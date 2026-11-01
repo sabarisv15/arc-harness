@@ -37,6 +37,7 @@ from .tools import skill as skill_tool
 from .tools.base import TRACE_KEY, existing_path
 from .trajectory import Trajectory
 from .workspace import files_note
+from .tools.skill import native_paths
 from .approvals import ApprovalGate, gate as default_gate
 from .fixes import (BackgroundJobs, CompletionGate, EpisodeLog, NoteArbiter, DRAFT_NOTE, LENGTH_NOTE, PROBE_CMD)
 from .tools.todo import render as render_todos
@@ -187,6 +188,9 @@ class Orchestrator:
                 real=f"(its real path is {real})" if real != "/work" else ""), 1)
             net = prompts.CONTAINER_NET_LINE if self.sandbox.network else prompts.CONTAINER_NONET_LINE
             system = system.replace(prompts.WEB_TOOLS_LINE, net, 1).replace(prompts.WEB_LINE, net, 1)
+        if self.sandbox.backend == "native":           # ARCNAVE-DESKTOP: the real folder, as Claude Code's <env>
+            system = system.replace(prompts.WORKSPACE_LINE, prompts.NATIVE_WORKSPACE_LINE.format(
+                win=self.workdir, bash=self.sandbox.bash_path()), 1)
         if getattr(self.settings.ingest, "scan_route", "transcribe") == "image":
             system = system.replace(prompts.BRACKETS_LINE, prompts.IMAGES_LINE + "\n" + prompts.BRACKETS_LINE, 1)
         system = prompts.with_round_lines(system, self.settings.fixes, self.effort.max_tokens)
@@ -387,6 +391,8 @@ class Orchestrator:
         self.log.write_notes = bool(fx.progress_draft)
         self.gate = CompletionGate(self.log) if fx.completion_gate else None
         files = files_note(self.workdir) if self.settings.workspace_files else ""
+        if files and self.sandbox.backend == "native":  # paths relative to the folder (bash has no /work)
+            files = native_paths(self.sandbox, files.replace("Files in /work,", "Files in the folder,"))
         attached = await self._attach_pdf_pages(task)  # the attached pages first, the question after them (BUILD-25-10)
         if attached:
             task = attached_task_text(task, attached)
@@ -485,6 +491,43 @@ class Orchestrator:
         return t is not None and (t.available is None or bool(t.available())) and \
             (self.tool_allow is None or name in self.tool_allow)
 
+    def _native_no_work(self, tc: ToolCall) -> Optional[str]:
+        """ARCNAVE-DESKTOP native backend: Git Bash has no /work (there it means the Git install folder). A command that
+        names it is returned unrun, before the user is asked to approve it (2026-11-01 test t2c: `mkdir -p /work/rows`)."""
+        if self.sandbox.backend != "native" or tc.name != "bash":
+            return None
+        cmd = str(tc.arguments.get("cmd") or tc.arguments.get("command") or "")
+        if not _WORK_IN_BASH.search(cmd):
+            return None
+        return ("[error] not run: bash on this computer has no /work. Every command starts in the user's folder "
+                f"({self.sandbox.bash_path()}), so use paths relative to it (for example rows/p1.txt instead of "
+                "/work/rows/p1.txt).")
+
+    def _native_approval(self, tc: ToolCall) -> Tuple[Optional[str], Optional[str]]:
+        """ARCNAVE-DESKTOP native backend: no sandbox, so ask first, as Claude Code does without one
+        (code.claude.com/docs/en/iam, "Permission system": read-only tools need no approval; Bash commands and file
+        modifications do). Read-only commands (the bash forms of Read / LS / Grep) and new files the agent makes run
+        without asking; Claude Cowork also creates files in the chosen folder without asking. (reason, kind) or
+        (None, None)."""
+        if tc.name == "bash":
+            cmd = str(tc.arguments.get("cmd") or tc.arguments.get("command") or "")
+            if read_only_command(cmd) or self.approvals.always_allowed(self.session_id, "bash"):
+                return None, None
+            return f"Run a command on your computer: {cmd.strip()[:200]}", "bash"
+        if tc.name in ("write", "edit"):
+            try:
+                hp = self.sandbox.host_path(str(tc.arguments.get("path") or ""))
+            except Exception:
+                return None, None                       # the tool refuses the path itself
+            made = self.tctx.extra.setdefault("native_made", set())
+            if not hp.exists():
+                made.add(str(hp))                       # a new file: the agent's own from now on
+                return None, None
+            if str(hp) in made or self.approvals.always_allowed(self.session_id, "edit"):
+                return None, None
+            return f"Change your file {hp.name}", "edit"
+        return None, None
+
     def _read_only(self, name: str) -> bool:
         t = self.tools.get(name)
         return bool(t is not None and t.read_only)
@@ -498,6 +541,8 @@ class Orchestrator:
         bus.emit(self.session_id, "tool_start", name=tc.name, args=tc.arguments, step=self.hstate.steps)
         t1 = time.time()
         obs = await self.tools.call(tc.name, ctx, tc.arguments)
+        if self.sandbox.backend == "native" and tc.name != "read" and isinstance(obs, str):
+            obs = native_paths(self.sandbox, obs)     # ARCNAVE-DESKTOP: paths as bash can use them (no /work)
         imgs = ctx.extra.pop(ATTACH_KEY, None) or []
         tb = ctx.extra.pop(TRACE_KEY, None)
         if tb:                                           # TOOLS-14-17: the full stack trace goes to the trajectory, not to the model
@@ -969,10 +1014,19 @@ class Orchestrator:
                         self.traj.record("tool", name=tc.name, args=tc.arguments, result=blocked, blocked=True)
                         continue
                     # approval gate
+                    nowork = self._native_no_work(tc)
+                    if nowork:
+                        self.ctx.add_tool_result(tc.id, tc.name, nowork)
+                        self.traj.record("tool", name=tc.name, args=tc.arguments, result=nowork, blocked=True)
+                        continue
                     why = self.approvals.needs_approval(tc.name, tc.arguments)
+                    akey = None
+                    if not why and self.sandbox.backend == "native":
+                        why, akey = self._native_approval(tc)
                     if why:
                         self.traj.record("approval", why=why)
-                        ok = await self.approvals.confirm(self.session_id, why, json.dumps(tc.arguments, ensure_ascii=False)[:500])
+                        ok = await self.approvals.confirm(self.session_id, why, json.dumps(tc.arguments, ensure_ascii=False)[:500],
+                                                          always_key=akey)
                         note = self._count_denial(not ok, why)
                         if note:
                             pending_notes.append(note)
@@ -1331,3 +1385,28 @@ class Orchestrator:
 
     def close(self) -> None:
         bus.emit(self.session_id, "session_end")
+
+
+# ARCNAVE-DESKTOP: commands that only read (the bash forms of Claude Code's Read / LS / Glob / Grep tools, which need no
+# approval). Anything with a redirect into a file, command substitution or an unknown program is asked.
+_RO_WORDS = {"ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "find", "wc", "pwd", "echo", "file", "stat",
+             "du", "df", "which", "sort", "uniq", "tree", "date", "cd", "basename", "dirname", "realpath", "cut", "less"}
+_RO_SPLIT = re.compile(r"&&|\|\||;|\||\n")
+_RO_REDIRECT_OK = re.compile(r"\d?>\s*/dev/null|2>&1")
+
+
+def read_only_command(cmd: str) -> bool:
+    c = _RO_REDIRECT_OK.sub(" ", cmd or "")
+    if not c.strip() or ">" in c or "`" in c or "$(" in c:
+        return False
+    for seg in _RO_SPLIT.split(c):
+        words = seg.strip().split()
+        if not words:
+            continue
+        if words[0] not in _RO_WORDS:
+            return False
+        if words[0] == "find" and any(w in ("-exec", "-execdir", "-delete", "-ok", "-fprint", "-fprintf", "-fls")
+                                      for w in words):
+            return False
+    return True
+_WORK_IN_BASH = re.compile(r"(?<![\w.~$-])/work(?=/|\s|$|[\"';)|&])")

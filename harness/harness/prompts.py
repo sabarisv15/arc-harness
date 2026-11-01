@@ -36,6 +36,13 @@ WORKSPACE_LINE = ("- Workspace: /work. Uploaded documents are under /work/docs/<
                   "  text of each page. Files you create stay in /work for later messages in this chat.")
 CONTAINER_WORKSPACE_LINE = ("- You work inside the task's own container. /work is the task directory {real}; every tool takes\n"
                             "  absolute paths, so write deliverables to the exact path the task names.")
+# ARCNAVE-DESKTOP native backend (Windows desktop app): Claude Code's <env> states the working directory and platform
+# as facts ("Working directory: ...", "Platform: win32"); the model works with the real paths.
+NATIVE_WORKSPACE_LINE = ("- You work directly in the user's own folder on their Windows computer: {win}\n"
+                         "  (in Git Bash: {bash}). Every bash command starts in this folder, so use paths relative to it;\n"
+                         "  bash has no /work. The file tools take the same relative paths (/work/<path> also names this\n"
+                         "  folder). The shell is Git Bash on Windows; python is the user's Windows Python. Change only\n"
+                         "  files inside this folder. The user is asked before a command runs or one of their files changes.")
 CONTAINER_NET_LINE = "- This container has internet: pip install, apt-get install and downloads work."
 CONTAINER_NONET_LINE = "- This container has no internet: pip install and downloads fail, so use what is installed."
 

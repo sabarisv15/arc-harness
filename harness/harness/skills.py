@@ -123,12 +123,13 @@ class SkillRegistry:
         return [s.name for s in self._skills.values()
                 if any(_glob_re(g).match(r) for g in s.paths for r in rel_paths)]
 
-    def materialize(self, name: str, workdir: str) -> None:
-        """Copy scripts/references into the sandbox workspace (/work/.skills/<name>)."""
+    def materialize(self, name: str, workdir: str, root: Path | None = None) -> None:
+        """Copy scripts/references into the sandbox workspace (/work/.skills/<name>), or into `root`/<name> (the
+        native backend keeps them outside the user's folder: Sandbox.skills_root)."""
         sk = self.get(name)
         if not sk:
             return
-        dst = Path(workdir) / ".skills" / name
+        dst = (Path(root) if root is not None else Path(workdir) / ".skills") / name
         for sub in ("scripts", "references", "assets"):
             src = sk.path / sub
             if src.exists():

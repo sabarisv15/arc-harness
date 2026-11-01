@@ -44,7 +44,7 @@ from .orchestrator import Orchestrator, SessionStateError
 from .skills import SkillRegistry
 from .tools import default_registry, AGENT_TOOLS
 from . import subagents  # noqa: F401  (registers tools)
-from .workspace import Workspace
+from .workspace import FolderWorkspace, Workspace
 from .memory import Memory
 from .index import Index
 from .ingest import Ingestor, UnsupportedFormat
@@ -138,7 +138,15 @@ async def chat_completions(req: Request):
     created = int(time.time())
     cid = "chatcmpl-" + uuid.uuid4().hex[:12]
 
-    ws = Workspace(user, body.get("workspace", "default"))
+    # ARCNAVE-DESKTOP: "folder" = the user's own folder (desktop app, native backend only); the chat works in it
+    folder = body.get("folder")
+    if folder:
+        if settings().sandbox.backend != "native" or not isinstance(folder, str) or not Path(folder).is_dir():
+            return JSONResponse({"error": {"message": f"this harness cannot work in the folder {str(folder)[:200]}",
+                                           "type": "bad_folder"}}, status_code=400)
+        ws = FolderWorkspace(folder)
+    else:
+        ws = Workspace(user, body.get("workspace", "default"))
     mem = Memory(user)
     orch = _sessions.get(session_id)
     try:

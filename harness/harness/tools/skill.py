@@ -62,9 +62,19 @@ def load_into(ctx: ToolContext, name: str) -> str:
 
 
 def _one(ctx: ToolContext, name: str, sk, needed_by: str = "") -> str:
-    ctx.skills.materialize(name, ctx.sandbox.workdir)
+    native = getattr(ctx.sandbox, "backend", "") == "native"
+    ctx.skills.materialize(name, ctx.sandbox.workdir, ctx.sandbox.skills_root() if native else None)
     res = [f"scripts/{s}" for s in sk.scripts] + [f"references/{r}" for r in sk.references]
     attrs = f' name="{name}"' + (f' needed_by="{needed_by}"' if needed_by else "")
     tail = f"\nSkill folder: /work/.skills/{name}/" + (f"\nResources (run scripts with bash; read references when "
                                                        f"needed): {', '.join(res)}" if res else "")
-    return f"<skill_content{attrs}>\n{sk.body().strip()}\n{tail}\n</skill_content>"
+    text = f"<skill_content{attrs}>\n{sk.body().strip()}\n{tail}\n</skill_content>"
+    return native_paths(ctx.sandbox, text) if native else text
+
+
+def native_paths(sandbox, text: str) -> str:
+    """ARCNAVE-DESKTOP, native backend: Git Bash has no /work. Skill paths become the real copy folder, and /work/<file>
+    becomes <file>, relative to the user's folder (the current directory of every command; the file tools take
+    relative paths too). Claude Code's skills give real paths the same way."""
+    sk = sandbox.bash_path(str(sandbox.skills_root())).rstrip("/")
+    return text.replace("/work/.skills/", sk + "/").replace("/work/", "")

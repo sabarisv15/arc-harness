@@ -20,7 +20,7 @@ _DESTRUCTIVE = re.compile(r"\b(rm\s+-rf?|rm\s+|rmdir|shred|mkfs|dd\s+if=|git\s+p
 # deletes written in Python or find, which the shell words above miss (inside /work the per-message git commit still
 # allows a restore; this asks first)
 _DELETE_CODE = re.compile(r"(os\.(remove|unlink|rmdir|removedirs)\s*\(|shutil\.rmtree\s*\(|\.unlink\s*\(|\.rmdir\s*\(|\bfind\b[^|;&]*\s-delete\b)")
-_YES = ("yes", "y", "approve", "approved", "allow", "ok", "true", "1")
+_YES = ("yes", "y", "approve", "approved", "allow", "ok", "true", "1", "always")
 # gates.always_ask categories (asked even in auto_allow). delete_upload: a delete that names the uploaded documents
 # (/work/docs/..., uploads/); send: mail / sendmail.
 _UPLOAD_PATH = re.compile(r"(?:/work/|(?<![\w.-]))docs/|(?<![\w.-])uploads?/|/uploads?\b")
@@ -61,6 +61,12 @@ class ApprovalGate:
         self.timeout_s = timeout_s
         self._pending: Dict[str, asyncio.Future] = {}
         self._parent: Dict[str, str] = {}            # subagent session id -> the session that started it
+        # ARCNAVE-DESKTOP: (session, kind) the user allowed for the rest of the chat. Claude Code's prompt offers "Yes,
+        # and don't ask again" next to Yes / No; here the kinds are "bash" (commands) and "edit" (changing their files).
+        self._always: set = set()
+
+    def always_allowed(self, session_id: str, kind: str) -> bool:
+        return (self._root(session_id), kind) in self._always
 
     # ---- subagent requests reach the user (Managed Agents: a subagent's permission request is cross-posted to the
     # primary thread with the originating thread id; Claude Code agent teams: the prompt appears in the lead session)
@@ -108,7 +114,8 @@ class ApprovalGate:
                 return f"deletes files: {cmd[:120]}"
         return None
 
-    async def confirm(self, session_id: str, action: str, details: str = "", force: bool = False) -> bool:
+    async def confirm(self, session_id: str, action: str, details: str = "", force: bool = False,
+                      always_key: Optional[str] = None) -> bool:
         # Claude Code: some prompts appear in every permission mode. An always_ask action skips auto_allow and waits
         # for a person (interactive path below; nobody answering = denied at the timeout). deny_all still denies.
         # force=True: a PreToolUse hook's "ask" decision prompts even in auto mode (CC2-08-589).
@@ -121,7 +128,9 @@ class ApprovalGate:
         rid = uuid.uuid4().hex[:10]
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        self._emit(session_id, "approval_request", request_id=rid, action=action, details=details, kind="confirm")
+        extra = {"allow_always": True} if always_key else {}
+        self._emit(session_id, "approval_request", request_id=rid, action=action, details=details, kind="confirm",
+                   **extra)
         try:
             ans = await asyncio.wait_for(fut, timeout=self.timeout_s)
         except asyncio.TimeoutError:
@@ -129,6 +138,8 @@ class ApprovalGate:
         finally:
             self._pending.pop(rid, None)
         ok = _approved(ans)
+        if ok and always_key and isinstance(ans, str) and ans.strip().lower() == "always":
+            self._always.add((self._root(session_id), always_key))
         self._emit(session_id, "approval_result", request_id=rid, approved=ok)
         return ok
 

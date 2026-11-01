@@ -103,6 +103,27 @@ class Workspace:
              "--allow-empty")
 
 
+class FolderWorkspace:
+    """ARCNAVE-DESKTOP: the user's own folder (Claude Code works in the folder it is opened in). No git repository is
+    made in it: a per-message checkpoint commits every file, which would copy the whole folder (a 9.8 GB book folder),
+    so rewind is not offered for folder chats."""
+
+    def __init__(self, folder: str):
+        self.path = Path(folder).resolve()
+
+    def commit(self, message: str) -> str:
+        return ""
+
+    def checkpoint(self, session_id: str) -> int:
+        return 0
+
+    def rewind_files(self, session_id: str, turn: int) -> dict:
+        return {"ok": False, "error": "files in the user's own folder have no checkpoints"}
+
+    def mark_rewind(self, session_id: str, turn: int) -> None:
+        return None
+
+
 FILES_NOTE_MAX = 30
 REUSE_RULE = ("When a question needs data you already put in one of these files and checked (for example a table whose "
               "totals you verified), use that file instead of extracting the data again. If you find a mistake in it, fix "

@@ -2,3 +2,5 @@ data/
 .venv/
 __pycache__/
 *.pyc
+tools/dl/
+tools/poppler/

@@ -143,10 +143,12 @@ def save_uploads() -> None:
     tmp.replace(p)
 
 
-def new_thread() -> dict:
+def new_thread(folder: str | None = None) -> dict:
+    """folder: ARCNAVE-DESKTOP, the local folder a desktop-app chat works in (fixed when the chat is made). The harness
+    works in it directly (native backend); None = the chat's own workspace."""
     t = {"id": new_id("t_"), "title": "New chat", "created_at": now(), "updated_at": now(), "pinned": False,
-         "project": "default", "deleted": False, "messages": [], "runs": {}, "gen": 0, "started_sessions": [],
-         "running_run": None}
+         "project": "default", "folder": folder, "deleted": False, "messages": [], "runs": {}, "gen": 0,
+         "started_sessions": [], "running_run": None, "made": {}}
     THREADS[t["id"]] = t
     save(t)
     return t
@@ -158,7 +160,13 @@ def get_thread(tid: str) -> dict | None:
 
 
 def workspace(tid: str) -> Path:
+    t = THREADS.get(tid)
+    if t and t.get("folder"):
+        return Path(t["folder"])                 # ARCNAVE-DESKTOP: the user's own folder
     return HDATA / "workspaces" / HUSER / tid
+
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "$RECYCLE.BIN", "System Volume Information"}
 
 
 def snapshot(tid: str) -> dict[str, tuple[float, int]]:
@@ -166,11 +174,22 @@ def snapshot(tid: str) -> dict[str, tuple[float, int]]:
     out: dict[str, tuple[float, int]] = {}
     if not root.exists():
         return out
-    for p in root.rglob("*"):
-        rel = p.relative_to(root)
-        if p.is_file() and not any(part.startswith(".") or part in ("docs", "__pycache__") for part in rel.parts):
-            st = p.stat()
-            out[rel.as_posix()] = (st.st_mtime, st.st_size)
+    folder = bool((THREADS.get(tid) or {}).get("folder"))
+    # a user's folder can be big: walk it without hidden or dependency folders, at most 50,000 files
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS
+                       and not (d == "docs" and not folder and Path(dirpath) == root)]
+        for fn in filenames:
+            if fn.startswith("."):
+                continue
+            p = Path(dirpath) / fn
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            out[p.relative_to(root).as_posix()] = (st.st_mtime, st.st_size)
+            if len(out) >= 50000:
+                return out
     return out
 
 
@@ -364,7 +383,8 @@ class Run:
             await self.emit("notice", kind="compaction", name="compaction", text="Older steps were summarised to save room.")
         elif t == "approval_request":
             await self.emit("approval.requested", request_id=ev.get("request_id"), kind=ev.get("kind", "confirm"),
-                            action=ev.get("action", ""), details=ev.get("details", ""), options=ev.get("options") or [])
+                            action=ev.get("action", ""), details=ev.get("details", ""), options=ev.get("options") or [],
+                            allow_always=bool(ev.get("allow_always")))
         elif t == "approval_result":
             data = {"answer": ev["answer"]} if "answer" in ev else {"approved": bool(ev.get("approved"))}
             await self.emit("approval.resolved", request_id=ev.get("request_id"), auto=False, **data)
@@ -409,6 +429,8 @@ class Run:
         self.files_before = cur
         for p in changed:
             self.changed[p] = cur[p][1]
+            if self.thread.get("folder"):
+                self.thread.setdefault("made", {})[p] = cur[p][1]     # the Files panel of a folder chat
         return changed
 
     async def offer_files(self) -> None:
@@ -497,7 +519,8 @@ class Run:
         body = {"model": "arcnave", "stream": True, "session_id": self.session, "effort": EFFORT[self.mode],
                 "skills": skills,
                 "workspace": tid, "messages": [{"role": "user", "content": task}], "attachments": self.attachments,
-                "include_reasoning": True, "web": self.web}
+                "include_reasoning": True, "web": self.web,
+                **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
         headers = {"X-User": LOGIN, **HHEAD}
         await self.emit("run.status", phase="reading_files" if self.attachments else "thinking")
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=None, write=60, pool=10)) as c:
@@ -750,7 +773,15 @@ async def me(req: Request):
 
 def thread_row(t: dict) -> dict:
     return {"id": t["id"], "title": t["title"], "updated_at": t["updated_at"], "created_at": t["created_at"],
-            "pinned": t["pinned"], "project": t["project"], "running": bool(t["running_run"])}
+            "pinned": t["pinned"], "project": t["project"], "folder": t.get("folder"), "running": bool(t["running_run"])}
+
+
+def folder_of(body: dict) -> str | None:
+    """ARCNAVE-DESKTOP: an existing local folder from the request, else None."""
+    f = body.get("folder")
+    if isinstance(f, str) and f.strip() and Path(f).is_dir():
+        return str(Path(f).resolve())
+    return None
 
 
 @app.get("/api/threads")
@@ -764,8 +795,11 @@ async def list_threads(q: str = ""):
 
 
 @app.post("/api/threads")
-async def create_thread():
-    return {"id": new_thread()["id"]}
+async def create_thread(req: Request):
+    body = {}
+    with contextlib.suppress(Exception):
+        body = await req.json()
+    return {"id": new_thread(folder_of(body if isinstance(body, dict) else {}))["id"]}
 
 
 @app.get("/api/threads/{tid}")
@@ -848,9 +882,13 @@ async def start_run(tid: str, req: Request):
     body = await req.json()
     text = str(body.get("text") or "").strip()
     mode = body.get("mode") if body.get("mode") in EFFORT else "think"
-    t = new_thread() if tid == "new" else get_thread(tid)
+    if tid == "new" and body.get("folder") and not folder_of(body):
+        return err(400, "BAD_REQUEST", "That folder does not exist on this computer any more.")
+    t = new_thread(folder_of(body)) if tid == "new" else get_thread(tid)
     if not t:
         return err(404, "NOT_FOUND", "This chat does not exist.")
+    if t.get("folder") and not Path(t["folder"]).is_dir():
+        return err(409, "FOLDER_MISSING", f"The folder {t['folder']} is not on this computer any more.")
     if t["running_run"]:
         return err(409, "THREAD_BUSY", "This chat is still answering. Stop it first.")
     context = ""
@@ -957,6 +995,8 @@ async def files(tid: str):
     if not t:
         return err(404, "NOT_FOUND", "This chat does not exist.")
     snap = await asyncio.to_thread(snapshot, tid)
+    if t.get("folder"):
+        snap = {p: v for p, v in snap.items() if p in t.get("made", {})}
     return {"files": [{"path": p, "size": v[1], "mime": mime_of(p), "modified": v[0], "run_id": None}
                       for p, v in sorted(snap.items(), key=lambda kv: -kv[1][0])]}
 

@@ -10,6 +10,11 @@ Backends
   unshare : util-linux `unshare -rn` (user+net namespace) + rlimits. Weaker; no network at all (no proxy path).
   unsafe  : plain subprocess with rlimits. DEV/TEST ONLY; refused unless
             ARCNAVE_ALLOW_UNSAFE_SANDBOX=1.
+  native  : ARCNAVE-DESKTOP. Windows desktop app: commands run in Git Bash on the user's own computer, in the folder
+            the user chose, with no sandbox. Claude Code on native Windows works this way (Git Bash is its shell;
+            sandboxing exists only on macOS, Linux and WSL2) and asks permission before commands and edits instead
+            (Orchestrator._native_approval). The model sees the real folder path, as in Claude Code's working
+            directory line; /work stays a name the file tools accept for that folder.
 """
 from __future__ import annotations
 
@@ -85,6 +90,8 @@ class Sandbox:
                 return False
             self.ok, self.reason = True, "UNSAFE backend (dev only)"
             return True
+        if self.backend == "native":
+            return self._native_self_test()
         if self.backend == "bwrap" and not shutil.which("bwrap"):
             self.ok, self.reason = False, "bwrap not installed (apt install bubblewrap)"
             if not cfg.fail_closed and shutil.which("unshare"):
@@ -115,6 +122,37 @@ class Sandbox:
                 return False
         self.ok, self.reason = True, f"{self.backend} ok"
         return True
+
+    # ------------------------------------------------------------ native (Windows desktop app)
+    def _native_self_test(self) -> bool:
+        if os.name != "nt":
+            self.ok, self.reason = False, "native backend is for the Windows desktop app only"
+            return False
+        if not git_bash():
+            self.ok, self.reason = False, "Git Bash not found (install Git for Windows, or set ARCNAVE_GIT_BASH)"
+            return False
+        self.ok, self.reason = True, ""
+        r = self.run("echo CANARY_OK; python -c 'print(1+1)'", timeout_s=30)
+        if "CANARY_OK" not in r.stdout or "2" not in r.stdout:
+            self.ok, self.reason = False, f"self-test output unexpected: {r.stdout[:200]} {r.stderr[:200]}"
+            return False
+        self.ok, self.reason = True, "native ok"
+        return True
+
+    def _native_env(self, extra: Dict[str, str]) -> Dict[str, str]:
+        """The user's own environment (Claude Code's commands inherit it), minus the harness's secrets and config."""
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith(("ARCNAVE_", "BRIDGE_", "MSYS", "ORIGINAL_PATH"))}
+        env.update(extra)
+        env.update({"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1", "MPLBACKEND": "Agg",
+                    "CHERE_INVOKING": "1"})
+        # python3 is the Microsoft Store stub on Windows; the shim folder makes it the same Python as `python`
+        env["PATH"] = str(_shim_dir()) + os.pathsep + os.environ.get("PATH", "")
+        return env
+
+    def bash_path(self, p: Optional[str] = None) -> str:
+        """A Windows path as Git Bash writes it (D:\\a b -> /d/a b)."""
+        return to_bash(p or self.workdir)
 
     # ------------------------------------------------------------ command build
     def _bwrap_cmd(self, cmd: str, env: Dict[str, str]) -> List[str]:
@@ -210,6 +248,12 @@ class Sandbox:
             argv = self._bwrap_cmd(cmd, base_env)
             cwd = None
             penv = None
+        elif self.backend == "native":
+            argv = [git_bash(), "-lc", cmd]
+            cwd = self.workdir
+            # Linux-only values from base_env stay out (Windows keeps its own PATH, HOME, temp and locale)
+            penv = self._native_env({k: v for k, v in base_env.items()
+                                     if k not in ("PATH", "HOME", "LANG", "TMPDIR", "MPLCONFIGDIR")})
         elif self.backend == "unshare":
             argv = self._unshare_cmd(cmd, base_env)
             cwd = None
@@ -225,8 +269,11 @@ class Sandbox:
         t0 = time.time()
         timed_out = False
         try:
-            p = subprocess.run(argv, cwd=cwd, env=penv, capture_output=True, text=True,
-                               timeout=timeout_s or self.timeout_s, preexec_fn=None if os.name == "nt" else self._limits())
+            # Windows: decode as UTF-8 (the locale code page garbles Tamil and fails on it)
+            enc = {"encoding": "utf-8", "errors": "replace"} if os.name == "nt" else {"text": True}
+            p = subprocess.run(argv, cwd=cwd, env=penv, capture_output=True, stdin=subprocess.DEVNULL,
+                               timeout=timeout_s or self.timeout_s, preexec_fn=None if os.name == "nt" else self._limits(),
+                               **enc)
             out, err, code = p.stdout, p.stderr, p.returncode
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -249,7 +296,7 @@ class Sandbox:
           unshare : sh runs in the unshare process itself (no --fork), so the process group holds the whole job.
           unsafe  : plain child process (dev / container only).
         The run end kills every job (orchestrator _kill_jobs), so none outlives its task."""
-        return self.ok and self.backend in ("bwrap", "unshare", "unsafe")
+        return self.ok and self.backend in ("bwrap", "unshare", "unsafe", "native")
 
     def popen(self, cmd: str, out_path: Path, err_path: Optional[Path] = None) -> subprocess.Popen:
         """Start cmd as a job with stdout in out_path and stderr in err_path (or merged into out_path), both harness
@@ -284,6 +331,8 @@ class Sandbox:
             if not hp.is_relative_to(root):            # path-aware, not a string prefix (spill vs spill2)
                 raise PermissionError(f"path escapes spill dir: {sandbox_path}")
             return hp
+        if self.backend == "native":
+            return self._native_host_path(p)
         if p == "/work" or p.startswith("/work/"):
             p = p[len("/work"):].lstrip("/")
         elif p.startswith("/"):
@@ -294,6 +343,80 @@ class Sandbox:
         if not hp.is_relative_to(self.workdir):        # a sibling workspace "a2" shares the prefix of "a" (A3)
             raise PermissionError(f"path escapes workspace: {sandbox_path}")
         return hp
+
+    def skills_root(self) -> Path:
+        """Where skill folders are copied. native: outside the user's folder (Claude Code keeps skills in its own
+        folder, never in the project), so nothing appears among the user's files."""
+        if self.backend == "native":
+            import hashlib
+            key = hashlib.sha1(self.workdir.lower().encode("utf-8")).hexdigest()[:12]
+            return Path(settings().paths.data_dir) / "skillcopies" / key
+        return Path(self.workdir) / ".skills"
+
+    def _native_host_path(self, p: str) -> Path:
+        """native: /work/..., a path relative to the folder, or a real path inside it (D:\\..., D:/..., /d/...).
+        Skill copies are readable too. Anything else is refused (Claude Code: edits stay in the working directory)."""
+        root = Path(self.workdir)
+        sk = self.skills_root().resolve()
+        if p == "/work/.skills" or p.startswith("/work/.skills/"):
+            hp = (sk / p[len("/work/.skills"):].lstrip("/")).resolve()
+            if not hp.is_relative_to(sk):
+                raise PermissionError(f"path escapes the skills folder: {p}")
+            return hp
+        if p == "/work" or p.startswith("/work/"):
+            hp = (root / p[len("/work"):].lstrip("/")).resolve()
+        else:
+            hp = Path(from_bash(p))
+            hp = (hp if hp.is_absolute() else root / hp).resolve()
+        if hp.is_relative_to(sk):
+            return hp
+        if not hp.is_relative_to(root):
+            raise PermissionError(f"path outside the chat's folder ({self.workdir}): {p}")
+        return hp
+
+
+def git_bash() -> str:
+    """Git for Windows' bash.exe (Claude Code: CLAUDE_CODE_GIT_BASH_PATH, else found next to git.exe). Never
+    System32 bash.exe, which is WSL."""
+    env = os.environ.get("ARCNAVE_GIT_BASH", "")
+    if env and Path(env).is_file():
+        return env
+    cands = []
+    git = shutil.which("git")
+    if git:
+        g = Path(git).resolve()
+        cands += [g.parent.parent / "bin" / "bash.exe", g.parent.parent.parent / "bin" / "bash.exe"]
+    cands += [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe",
+              Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Git" / "bin" / "bash.exe"]
+    for c in cands:
+        if c.is_file():
+            return str(c)
+    return ""
+
+
+def to_bash(p: str) -> str:
+    """D:\\a b -> /d/a b (Git Bash form)."""
+    s = str(p).replace("\\", "/")
+    if len(s) >= 2 and s[1] == ":":
+        s = "/" + s[0].lower() + s[2:]
+    return s
+
+
+def from_bash(p: str) -> str:
+    """/d/x -> D:/x; other paths unchanged."""
+    s = str(p)
+    if os.name == "nt" and len(s) >= 2 and s[0] == "/" and s[1].isalpha() and (len(s) == 2 or s[2] == "/"):
+        return s[1].upper() + ":/" + s[3:]
+    return s
+
+
+def _shim_dir() -> Path:
+    d = Path(settings().paths.data_dir) / "shim"
+    f = d / "python3"
+    if not f.exists():
+        d.mkdir(parents=True, exist_ok=True)
+        f.write_text('#!/bin/sh\nexec python "$@"\n', encoding="utf-8", newline="\n")
+    return d
 
 
 def make_sandbox(workdir: str) -> Sandbox:
