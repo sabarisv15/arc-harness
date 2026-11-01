@@ -827,6 +827,28 @@ async def list_threads(q: str = ""):
     return {"threads": [thread_row(t) for t in rows], "next": None}
 
 
+@app.get("/api/artifacts")
+async def list_artifacts():
+    """ARCNAVE-DESKTOP: Claude's Artifacts page, every file a chat offered for download (newest first), with its chat."""
+    out = []
+    for t in THREADS.values():
+        if t["deleted"]:
+            continue
+        for rid, r in (t.get("runs") or {}).items():
+            for ev in r.get("events") or []:
+                if ev.get("event") == "artifact" and ev.get("path"):
+                    out.append({"thread_id": t["id"], "thread_title": t["title"], "path": ev["path"], "size": ev.get("size"),
+                                "mime": ev.get("mime"), "url": ev.get("url"), "at": ev.get("ts") or t["updated_at"],
+                                "project": t.get("project"), "folder": t.get("folder")})
+    seen, rows = set(), []
+    for a in sorted(out, key=lambda x: -(x["at"] or 0)):
+        k = (a["thread_id"], a["path"])
+        if k not in seen:
+            seen.add(k)
+            rows.append(a)
+    return {"artifacts": rows[:500]}
+
+
 @app.get("/api/projects")
 async def list_projects():
     rows = sorted(PROJECTS.values(), key=lambda x: -x.get("updated_at", 0))

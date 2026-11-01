@@ -190,7 +190,9 @@ class Orchestrator:
             system = system.replace(prompts.WEB_TOOLS_LINE, net, 1).replace(prompts.WEB_LINE, net, 1)
         if self.sandbox.backend == "native":           # ARCNAVE-DESKTOP: the real folder, as Claude Code's <env>
             # Claude Code's scratchpad: temporary and working files go in a session folder, never in the project
-            scratch = Path(self.settings.paths.data_dir) / "scratch" / self.session_id
+            # where Claude Code keeps it: the system temp folder, <temp>/claude/<project>/<session>/scratchpad
+            import tempfile
+            scratch = Path(tempfile.gettempdir()) / "arcnave" / self.session_id / "scratchpad"
             scratch.mkdir(parents=True, exist_ok=True)
             self.sandbox.scratch = scratch
             system = system.replace(prompts.WORKSPACE_LINE, prompts.NATIVE_WORKSPACE_LINE.format(
