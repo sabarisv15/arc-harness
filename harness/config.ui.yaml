@@ -1,0 +1,112 @@
+# Arcnave harness config for the chat UI (scripts/harness_bridge.py in the arcnave repo).
+# Start: ARCNAVE_CONFIG=config.ui.yaml ARCNAVE_API_TOKEN=<secret> python3 -m harness.api   (no ARCNAVE_FIXES_ALL:
+# the fixes are listed here, and env flags would override this file).
+# The benchmark runs (TB, ARC) keep config.yaml and their own flags; nothing here changes them.
+#
+# Chat UI = how Claude Code and ChatGPT work: tools are offered on every model call and the model decides whether to
+# use them; no forced plan call, no checking pass after the answer; independent tool calls run in one turn.
+llm:
+  base_url: http://127.0.0.1:8000/v1
+  model: qwen3.8-27b
+  default_effort: medium
+  use_thinking_budget: true
+  # Qwen3.6-27B card "Best Practices": thinking mode for general tasks 1.0 / 0.95 / 20 / min_p 0 / presence 0;
+  # instruct (non-thinking) mode 0.7 / 0.80 / 20 / presence 1.5 (only for calls that set no temperature of their own)
+  temperature: 0.6               # owner 2026-10-31: Qwen3 card thinking value (0.6/0.95/20), as the TB BF16 52/89 run
+  top_p: 0.95
+  top_k: 20
+  min_p: 0.0
+  presence_penalty: 0.0
+  nothink_temperature: 0.7
+  nothink_top_p: 0.8
+  nothink_presence_penalty: 1.5
+  max_retries: 2
+sandbox:
+  backend: bwrap
+  fail_closed: true
+  network: true                   # Web toggle may turn the internet on (owner's decision, 2026-10-28; needs offline_mode: false below).
+  # Web on never shares the VM's network: bwrap always runs --unshare-net and the internet goes through the allowlist
+  # proxy (harness/netproxy.py, Claude Code's sandbox-runtime design). Loopback (vLLM :8000, harness API :8900),
+  # link-local (169.254.169.254 cloud metadata) and the VM's own addresses are refused even under "*". Web off = no network.
+  web_domains: ["*"]              # Web on: every public host; or a list, e.g. [pypi.org, files.pythonhosted.org, cdn.jsdelivr.net]
+  # proxy_domains: [pypi.org]     # optional: hosts reachable while Web is off (default none = no network at all)
+browser:
+  allowed_domains: ["*"]          # check_page pages may load from any public site (loopback, link-local, private: blocked)
+budget:
+  max_steps: 80                   # ceiling; each effort below has its own cap (Deep 60)
+  max_wall_s: 0                   # no session time cap (Claude: none); the stop button and the token budget stay
+  max_total_tokens: 600000        # owner decision 2026-10-28 (was 150000; = config_bench.yaml)
+  max_tool_calls_per_step: 8      # independent tool calls from one model turn run in order (benchmarks: 1)
+  parallel_read_only: true        # read-only calls in one turn run together (Claude: Read/Glob/Grep)
+  read_tool_max_tokens: 25000     # Claude Read: up to 25K tokens per call
+  # Claude Code compaction near the window (vLLM serves 1,048,576 with YaRN): summarise at window - 33K; every user
+  # message kept, recent files re-read. The three thresholds below are used only when auto_compact is false.
+  auto_compact: true
+  # Tool-result clearing (Anthropic context editing) also runs in auto mode: from 100K tokens, last 3 results kept
+  clear_tool_results_after_tokens: 100000
+  max_verifications: 2
+  stuck_action_observation: 4
+  stuck_action_error: 3
+  mask_observations_after_tokens: 60000
+  summarize_after_tokens: 85000
+  hard_context_limit_tokens: 100000
+# plan_preview off: no separate plan call before the first step (the worker prompt still says to plan in its thinking)
+efforts:
+  light:    {reasoning_effort: low,    thinking_budget: 2048,  max_tokens: 8192,  max_steps: 40, subagents_allowed: 0, plan_preview: false}
+  # 2026-10-30 owner test: standard and high think up to 24K (was 6K / 12K: GATE 6K 33/100 vs 24K 60/100 on Qwen3.8);
+  # standard allows 4 subagents (was 2: a 3-subject NEET solve lost its third subagent, t_1997dc474b)
+  # owner 2026-10-31 (Qwen tester advice): hard 4K thinking per step + a visible short plan before any tool call
+  standard: {reasoning_effort: medium, thinking_budget: 4000, max_tokens: 32768, max_steps: 40, subagents_allowed: 4, plan_preview: true}
+  high:     {reasoning_effort: medium, thinking_budget: 8000, max_tokens: 32768, max_steps: 60, subagents_allowed: 4, plan_preview: false}
+  # ultra max_tokens 81,920: Qwen3.6 card, "highly complex problems such as math and programming competitions"
+  ultra:    {reasoning_effort: xhigh,  thinking_budget: 24000, max_tokens: 81920, max_steps: 80, subagents_allowed: 8, plan_preview: false}
+ingest:
+  vlm_parallel: 6
+  vlm_long_side_px: 2800
+  page_dpi: 110
+  scan_route: image               # Claude PDF design: no transcription at upload; the agent sees page image + text
+  layout_text: true               # pages/NNN.layout.txt (pdftotext -layout) keeps table columns
+  auto_rotate: true               # turn sideways scanned pages upright
+  # an attached PDF goes into the message as every page image + its text, up to Claude's 600-page request limit
+  # (BUILD-25-01) while the pages fit in half the served window (BUILD-25-02); a bigger one keeps the view_pages route
+  attach_pdf_pages: 600
+  attach_max_window_frac: 0.5
+web:
+  fetch_enabled: true             # web_fetch while the message has Web on (no web_search)
+gates:
+  pii_enabled: true
+  injection_scan_enabled: true
+  require_approval_for: [delete, send]   # network: the allowlist proxy decides (Claude Code: no prompt inside it)
+# fixes-v1 as the UI used them with ARCNAVE_FIXES_ALL=1, except completion_gate (it forced a tool call before any
+# answer, so "hi" got a plan, and it ran a checking pass after the answer: 8-70 s before the next message could be sent)
+fixes:
+  env_probe: true
+  medium_effort: true
+  truncation_guard: true
+  repetition_trigger: true
+  background_exec: false          # needs the unsafe sandbox; on bwrap it only returned an error
+  spill_steering: true
+  clear_tool_results: true
+  progress_draft: true
+  soft_budget: true
+  completion_gate: false
+  bash_benign_exit1: true         # grep/find/diff exit 1 is not an error (Claude Bash)
+  # 2026-10-29 round (eval/harness_fulltest/failure_classification_20261029.md in the arcnave repo); see FixesConfig
+  keep_loop_thinking: true        # N  BUILD-01-14 / BUILD-10-12 + Qwen3.6 card "Preserve Thinking"
+  clear_warning: true             # O  BUILD-08-15
+  stream_retry: true              # P  LOG-01-431
+  prompt_reflect: false            # Q  BUILD-34-32  (owner 2026-10-31: off, invited re-checks)
+  prompt_output_limit: true       # R  BUILD-36-15
+  prompt_claim_check: false        # S  BUILD-37-03  (owner 2026-10-31: off, invited re-checks)
+  patch_in_place: true            # Y  owner 2026-10-31: a file written in this message is patched with edit, not rewritten whole
+  # 2026-10-31 round (TB 2.1 BF16 analysis, F1-F5); T-W act only on the unsafe backend (TB)
+  container_paths: true           # T  F1
+  container_env_line: true        # U  F2
+  keep_services: true             # V  F3
+  bash_shell: true                # W  F4
+  time_capped_calls: true         # X  F5
+  full_trace: true                #    logging only
+port: 8900
+host: 127.0.0.1
+offline_mode: false               # the UI harness has internet (sandbox.network above); config.yaml (benchmarks) stays offline
+workspace_files: true             # exact /work paths + files made earlier, under every user message (ChatGPT /mnt/data)

@@ -1,0 +1,12 @@
+[Unit]
+Description=Arcnave vLLM (Qwen3.8-27B NVFP4)
+After=network.target
+[Service]
+User=%i
+WorkingDirectory=/opt/arcnave-harness
+Environment=HF_HUB_OFFLINE=1
+ExecStart=/opt/arcnave-harness/.venv/bin/bash -lc '/opt/arcnave-harness/serve.sh mtp'
+Restart=always
+RestartSec=10
+[Install]
+WantedBy=multi-user.target

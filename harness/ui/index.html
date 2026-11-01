@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcnave Worker</title>
+<style>
+  :root{--bg:#0f1115;--panel:#161a22;--panel2:#1c2130;--line:#262c3a;--fg:#e6e8ee;--mut:#8b93a7;--acc:#5aa9ff;--ok:#49c98a;--warn:#f5b642;--err:#ff6b6b;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+  @media (prefers-color-scheme: light){:root{--bg:#f6f7fb;--panel:#fff;--panel2:#f0f2f7;--line:#dde1ea;--fg:#1a1d26;--mut:#5f6677}}
+  *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,"Noto Sans Tamil",sans-serif;height:100vh;display:grid;grid-template-rows:48px 1fr;grid-template-columns:1fr 420px}
+  header{grid-column:1/3;display:flex;align-items:center;gap:12px;padding:0 16px;border-bottom:1px solid var(--line);background:var(--panel)}
+  header b{letter-spacing:.3px}header .sp{flex:1}
+  select,button,input[type=text]{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font:inherit}
+  button.primary{background:var(--acc);color:#fff;border-color:transparent}button:disabled{opacity:.5}
+  #chat{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(--line)}
+  #msgs{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+  .m{max-width:860px;padding:10px 14px;border-radius:12px;white-space:pre-wrap;word-break:break-word}
+  .m.user{align-self:flex-end;background:var(--acc);color:#fff}.m.bot{background:var(--panel);border:1px solid var(--line)}
+  .m.sys{align-self:center;color:var(--mut);font-size:12px;background:transparent}
+  #composer{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line);background:var(--panel)}
+  #composer textarea{flex:1;min-height:44px;max-height:160px;resize:vertical;background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit}
+  #side{display:flex;flex-direction:column;min-height:0;background:var(--panel)}
+  #side h3{margin:0;padding:10px 14px;font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--mut);border-bottom:1px solid var(--line)}
+  #traj{flex:1;overflow:auto;padding:10px 14px;font-family:var(--mono);font-size:12px}
+  .ev{padding:4px 8px;margin:3px 0;border-left:3px solid var(--line);background:var(--panel2);border-radius:0 6px 6px 0;white-space:pre-wrap;word-break:break-word}
+  .ev.tool_start{border-color:var(--acc)}.ev.tool_end{border-color:var(--ok)}.ev.hook{border-color:var(--warn)}.ev.approval_request{border-color:var(--err);background:#2a1a1a}
+  .ev.reasoning{color:var(--mut);border-color:transparent;background:transparent;padding:0 8px}.ev.receipt{border-color:var(--ok)}.ev.plan{border-color:var(--acc)}
+  .ev.ingest_progress{border-color:var(--acc)}
+  .apr{display:flex;gap:6px;margin-top:6px}.apr button{padding:4px 10px}
+  #files{padding:8px 14px;border-top:1px solid var(--line);display:flex;gap:8px;align-items:center;font-size:12px;color:var(--mut)}
+  #stats{padding:8px 14px;border-top:1px solid var(--line);font-size:12px;color:var(--mut);display:flex;gap:14px;flex-wrap:wrap}
+  .pill{display:inline-block;padding:1px 8px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);font-size:11px;color:var(--mut)}
+  a{color:var(--acc)}
+</style>
+</head>
+<body>
+<header>
+  <b>Arcnave</b><span class="pill" id="health">…</span>
+  <select id="effort"><option value="light">Light</option><option value="standard" selected>Standard</option><option value="high">High</option><option value="ultra">Ultra</option></select>
+  <input type="text" id="user" value="local" style="width:110px" title="user id">
+  <span class="sp"></span>
+  <a href="/sessions" target="_blank">sessions</a>
+  <input type="text" id="resumeId" placeholder="session id to resume" style="width:150px">
+  <button id="resumeBtn">Resume</button>
+  <button id="newSession">New session</button>
+</header>
+<section id="chat">
+  <div id="msgs"></div>
+  <div id="composer">
+    <textarea id="box" placeholder="Task… (Shift+Enter = newline)"></textarea>
+    <button class="primary" id="send">Send</button>
+  </div>
+</section>
+<aside id="side">
+  <h3>Trajectory <span id="sid" class="pill"></span></h3>
+  <div id="traj"></div>
+  <div id="files"><input type="file" id="up" multiple><button id="upBtn">Ingest</button><span id="upStat"></span></div>
+  <div id="stats"><span>steps <b id="st">0</b></span><span>tools <b id="tc">0</b></span><span>hooks <b id="hk">0</b></span><span>thinking tok <b id="rt">0</b></span><span>ttft <b id="ttft">–</b></span></div>
+</aside>
+<script>
+const $=s=>document.querySelector(s);
+let session=newSid(), es=null, attachments=[], stats={st:0,tc:0,hk:0,rt:0};
+function newSid(){return Math.random().toString(16).slice(2,14)}
+function addMsg(cls,text){const d=document.createElement('div');d.className='m '+cls;d.textContent=text;$('#msgs').appendChild(d);$('#msgs').scrollTop=1e9;return d}
+function ev(type,text,extra){const d=document.createElement('div');d.className='ev '+type;d.textContent=text;if(extra)d.appendChild(extra);$('#traj').appendChild(d);$('#traj').scrollTop=1e9;return d}
+function subscribe(){ if(es)es.close(); $('#traj').innerHTML=''; $('#sid').textContent=session; stats={st:0,tc:0,hk:0,rt:0}; paint();
+  es=new EventSource('/events/'+session);
+  let rbuf=null;
+  es.onmessage=e=>{};
+  const on=(t,f)=>es.addEventListener(t,e=>f(JSON.parse(e.data)));
+  on('task',d=>ev('task','▶ '+d.text.slice(0,200)));
+  on('plan',d=>ev('plan','Plan:\n'+d.text));
+  on('reasoning',d=>{ if(!rbuf||rbuf.dataset.done){rbuf=ev('reasoning','');rbuf.dataset.len=0} rbuf.textContent+=d.text; if(rbuf.textContent.length>1200) rbuf.textContent=rbuf.textContent.slice(-1200) });
+  on('llm',d=>{rbuf&&(rbuf.dataset.done=1);stats.st++;stats.rt+=d.reasoning_tokens||0;if(d.ttft_s)$('#ttft').textContent=d.ttft_s+'s';paint()});
+  on('tool_start',d=>{rbuf&&(rbuf.dataset.done=1);stats.tc++;paint();ev('tool_start','⚙ '+d.name+' '+JSON.stringify(d.args).slice(0,300))});
+  on('tool_end',d=>ev('tool_end','↳ '+(d.result||'').slice(0,500)+'  ('+d.duration_s+'s)'));
+  on('hook',d=>{stats.hk++;paint();ev('hook','⚑ '+d.name+' ['+d.control+'] '+d.note.slice(0,200))});
+  on('compaction',d=>ev('hook','⇣ compaction: '+d.tokens_before+' → '+d.tokens_after+' tokens'+(d.summarized?' (summary)':' (masked)')));
+  on('approval_request',d=>{const box=document.createElement('div');box.className='apr';
+    if(d.kind==='question'){const inp=document.createElement('input');inp.type='text';inp.placeholder='answer';const b=document.createElement('button');b.textContent='Reply';b.onclick=()=>approve(d.request_id,{answer:inp.value},box);box.append(inp,b);(d.options||[]).forEach(o=>{const ob=document.createElement('button');ob.textContent=o;ob.onclick=()=>approve(d.request_id,{answer:o},box);box.appendChild(ob)})}
+    else{const a=document.createElement('button');a.textContent='Allow';a.className='primary';a.onclick=()=>approve(d.request_id,{approved:true},box);const n=document.createElement('button');n.textContent='Deny';n.onclick=()=>approve(d.request_id,{approved:false},box);box.append(a,n)}
+    ev('approval_request','⚠ '+d.action+'\n'+(d.details||''),box)});
+  on('approval_result',d=>ev('hook','approval → '+(d.approved!==undefined?(d.approved?'allowed':'denied'):('answer: '+d.answer))));
+  on('final',d=>ev('final','✔ final ('+d.stopped_by+')'));
+  on('receipt',d=>ev('receipt',d.text));
+  on('ingest_progress',d=>{$('#upStat').textContent=d.file+': '+d.status+(d.done?` ${d.done}/${d.total}`:'')+(d.pages?` ${d.pages}p`:'');ev('ingest_progress','📄 '+d.file+' '+d.status+(d.done?` ${d.done}/${d.total}`:'')+(d.seconds?` ${d.seconds}s`:''))});
+  on('session_end',()=>{});
+}
+async function approve(id,body,box){await fetch('/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({request_id:id},body))});box.innerHTML='<i>sent</i>'}
+function paint(){$('#st').textContent=stats.st;$('#tc').textContent=stats.tc;$('#hk').textContent=stats.hk;$('#rt').textContent=stats.rt}
+async function send(){const t=$('#box').value.trim();if(!t)return;$('#box').value='';addMsg('user',t);$('#send').disabled=true;
+  const bot=addMsg('bot','');
+  const body={model:'arcnave',messages:[{role:'user',content:t}],stream:true,session_id:session,effort:$('#effort').value,attachments:attachments};
+  try{const r=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','X-User':$('#user').value,'X-Session':session},body:JSON.stringify(body)});
+    if(!r.ok){bot.textContent='error '+r.status+': '+(await r.text()).slice(0,300);return}
+    const rd=r.body.getReader();const dec=new TextDecoder();let buf='';
+    while(true){const {value,done}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});
+      let i;while((i=buf.indexOf('\n\n'))>=0){const line=buf.slice(0,i).trim();buf=buf.slice(i+2);if(!line.startsWith('data:'))continue;const data=line.slice(5).trim();if(data==='[DONE]')continue;
+        try{const j=JSON.parse(data);const d=j.choices[0].delta;if(d.content)bot.textContent+=d.content;}catch(e){}}}
+    if(!bot.textContent)bot.textContent='(see trajectory panel)';
+  }catch(e){bot.textContent='network error: '+e}
+  finally{$('#send').disabled=false;attachments=[]}
+}
+$('#send').onclick=send;$('#box').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
+$('#newSession').onclick=()=>{session=newSid();$('#msgs').innerHTML='';subscribe();addMsg('sys','new session '+session)};
+$('#resumeBtn').onclick=async()=>{const id=$('#resumeId').value.trim();if(!id)return;session=id;$('#msgs').innerHTML='';subscribe();
+  try{const r=await fetch('/sessions/'+id);const j=await r.json();(j.records||[]).forEach(x=>{if(x.kind==='task')addMsg('user',x.text);if(x.kind==='final'&&x.text)addMsg('bot',x.text)});addMsg('sys','resumed session '+id+' — context continues on the server')}catch(e){addMsg('sys','could not load session')}};
+$('#upBtn').onclick=async()=>{const fs=$('#up').files;if(!fs.length)return;for(const f of fs){const fd=new FormData();fd.append('file',f);fd.append('scope',$('#user').value);fd.append('session_id',session);
+  $('#upStat').textContent='uploading '+f.name+'…';const r=await fetch('/ingest',{method:'POST',body:fd});const m=await r.json();if(m.hash){attachments.push(m.hash);addMsg('sys',`ingested ${m.file}: ${m.pages} pages, ${m.chars} chars, ${m.figures||0} figures (${m.seconds}s). It will be attached to your next task.`)}else addMsg('sys','ingest error: '+JSON.stringify(m))}};
+fetch('/health').then(r=>r.json()).then(h=>{$('#health').textContent=(h.ok?'vLLM ok':'vLLM DOWN')+' · '+h.model+' · sandbox: '+h.sandbox;$('#health').style.color=h.ok?'var(--ok)':'var(--err)'}).catch(()=>$('#health').textContent='api down');
+subscribe();addMsg('sys','Arcnave. Pick an effort, add files, send a task. Tool steps, hooks and approvals appear on the right.');
+</script>
+</body>
+</html>

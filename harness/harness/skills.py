@@ -1,0 +1,135 @@
+"""Skill registry — Perplexity/Anthropic Agent Skills format.
+
+skills/<name>/SKILL.md  (frontmatter: name, description[, compatibility, paths, metadata: {arcnave-depends}]) + body
+skills/<name>/scripts/  (optional, copied into /work/.skills/<name>/scripts)
+skills/<name>/references/ (optional)
+
+Index line per skill (~100 tokens) goes into the system prompt; body (<5K
+tokens recommended) loads on demand via load_skill.
+"""
+from __future__ import annotations
+
+import re
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from .config import settings
+
+_FM = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.S)
+
+
+@dataclass
+class Skill:
+    name: str
+    description: str
+    path: Path
+    depends: List[str] = field(default_factory=list)
+    scripts: List[str] = field(default_factory=list)
+    references: List[str] = field(default_factory=list)
+    paths: List[str] = field(default_factory=list)       # Claude Code `paths`: globs relative to /work
+
+    def body(self) -> str:
+        text = (self.path / "SKILL.md").read_text(encoding="utf-8")
+        m = _FM.match(text)
+        return text[m.end():] if m else text
+
+
+def _glob_re(pattern: str) -> "re.Pattern[str]":
+    """A `paths` glob as a regex: `**/` any folders (or none), `*` and `?` stay inside one folder."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def _parse_frontmatter(text: str) -> Dict[str, str]:
+    """Flat `key: value` lines, plus one level of nesting for the spec's `metadata:` map (stored as
+    "metadata.<key>"). Enough for the Agent Skills fields; no YAML dependency."""
+    m = _FM.match(text)
+    fm: Dict[str, str] = {}
+    if not m:
+        return fm
+    parent = ""
+    for line in m.group(1).splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        v = v.strip().strip('"').strip("'")
+        if line[:1] in (" ", "\t") and parent:
+            fm[f"{parent}.{k.strip()}"] = v
+            continue
+        parent = k.strip() if not v else ""
+        fm[k.strip()] = v
+    return fm
+
+
+# names of the last loaded registry, for load_skill's enum (the tool schema has no registry of its own)
+LOADED_NAMES: List[str] = []
+
+
+class SkillRegistry:
+    def __init__(self, root: Optional[str] = None):
+        self.root = Path(root or settings().paths.skills_dir)
+        self._skills: Dict[str, Skill] = {}
+        self.reload()
+
+    def reload(self) -> None:
+        self._skills.clear()
+        if not self.root.exists():
+            return
+        for d in sorted(self.root.iterdir()):
+            f = d / "SKILL.md"
+            if not d.is_dir() or not f.exists():
+                continue
+            fm = _parse_frontmatter(f.read_text(encoding="utf-8"))
+            name = fm.get("name") or d.name
+            desc = fm.get("description") or ""
+            # spec: non-standard keys live under metadata (the Claude API rejects unknown top-level keys);
+            # a bare `depends:` from older skills is still read
+            raw = fm.get("metadata.arcnave-depends") or fm.get("depends", "")
+            dep = [x.strip() for x in raw.split(",") if x.strip()]
+            scripts = sorted(p.name for p in (d / "scripts").glob("*")) if (d / "scripts").exists() else []
+            refs = sorted(p.name for p in (d / "references").glob("*")) if (d / "references").exists() else []
+            globs = [x.strip() for x in fm.get("paths", "").split(",") if x.strip()]
+            self._skills[name] = Skill(name, desc, d, dep, scripts, refs, globs)
+        # a skill whose dependency is missing is left out of the catalog (agentskills.io: hide unavailable skills)
+        for n in [n for n, s in self._skills.items() if any(x not in self._skills for x in s.depends)]:
+            del self._skills[n]
+        LOADED_NAMES[:] = list(self._skills)
+
+    def get(self, name: str) -> Optional[Skill]:
+        return self._skills.get(name)
+
+    def names(self) -> List[str]:
+        return list(self._skills)
+
+    def all(self) -> List[Skill]:
+        return list(self._skills.values())
+
+    def for_paths(self, rel_paths: List[str]) -> List[str]:
+        """Names of the skills whose `paths` globs match any of these /work-relative paths (Claude Code: a skill with
+        `paths` loads automatically when Claude reads, writes or edits a matching file)."""
+        return [s.name for s in self._skills.values()
+                if any(_glob_re(g).match(r) for g in s.paths for r in rel_paths)]
+
+    def materialize(self, name: str, workdir: str) -> None:
+        """Copy scripts/references into the sandbox workspace (/work/.skills/<name>)."""
+        sk = self.get(name)
+        if not sk:
+            return
+        dst = Path(workdir) / ".skills" / name
+        for sub in ("scripts", "references", "assets"):
+            src = sk.path / sub
+            if src.exists():
+                shutil.copytree(src, dst / sub, dirs_exist_ok=True)

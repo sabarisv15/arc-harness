@@ -1,0 +1,370 @@
+"""Central configuration for the Arcnave harness.
+
+Loaded from (in priority order): environment variables (ARCNAVE_*),
+a YAML file given by ARCNAVE_CONFIG, and the defaults below.
+
+Design rule (Perplexity local-first agent): the harness is deterministic code.
+Every policy knob lives here, not inside the model prompt.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+try:
+    import yaml  # type: ignore
+except Exception:  # pragma: no cover
+    yaml = None
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass
+class LLMConfig:
+    base_url: str = "http://127.0.0.1:8000/v1"
+    model: str = "qwen3.8-27b"            # served model name in vLLM
+    api_key: str = "EMPTY"
+    timeout_s: int = 600
+    max_retries: int = 2                   # connection errors, 408/409/429/5xx: retried with 1 s, 2 s, ... waits
+    max_model_len: int = 131072           # fallback when the server's /v1/models does not report max_model_len
+    # Qwen3.8 reasoning levels: low | medium | xhigh. Default xhigh is the overthinking culprit.
+    default_effort: str = "medium"
+    # vLLM per-request thinking cap (merged PR #20859). Must stay <= max_tokens - 256.
+    use_thinking_budget: bool = True
+    temperature: float = 0.6
+    top_p: float = 0.95
+    top_k: int = 20
+    min_p: float = 0.0            # >0 is rejected by vLLM when speculative decoding is on
+    presence_penalty: float = 0.0
+
+
+@dataclass
+class SandboxConfig:
+    backend: str = "bwrap"                 # bwrap | unshare | unsafe (dev only)
+    fail_closed: bool = True               # if sandbox self-test fails -> harness refuses tools
+    network: bool = False                  # Web on: internet through the proxy (never the host network)
+    timeout_s: int = 120
+    memory_mb: int = 4096
+    cpu_seconds: int = 300
+    max_file_mb: int = 2048                # RLIMIT_FSIZE: one runaway write cannot fill the disk
+    # raw capture per stream; the model sees at most budget.tool_output_max_tokens, the rest is spilled to a file
+    max_output_chars: int = 1_000_000
+    ro_binds: List[str] = field(default_factory=lambda: ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/alternatives", "/etc/ssl", "/etc/python3",
+                                                                   "/etc/matplotlibrc", "/etc/fonts", "/etc/libreoffice"])
+    # The sandbox never shares the host network (bwrap --unshare-net, A1). Internet goes through the allowlist proxy
+    # (harness/netproxy.py), which also refuses loopback, link-local (cloud metadata) and this machine's own addresses.
+    # Web on  (network true, the chat's Web toggle): hosts in web_domains, "*" = every public host.
+    # Web off: hosts in proxy_domains; empty = no network at all.
+    proxy_domains: List[str] = field(default_factory=list)
+    web_domains: List[str] = field(default_factory=lambda: ["*"])
+
+
+@dataclass
+class BudgetConfig:
+    max_steps: int = 40
+    max_wall_s: int = 900                      # used only when the caller passes no deadline (Orchestrator deadline_s)
+    deadline_margin_frac: float = 0.10         # leave this share of a caller deadline for the final answer ...
+    deadline_margin_min_s: int = 60            # ... but at least this many seconds
+    max_total_tokens: int = 600_000            # owner decision 2026-10-28 (was 150_000; = config_bench.yaml)
+    # max_total_tokens counts completion + new prompt tokens at 1 and the prompt prefix served from vLLM's prefix
+    # cache at this weight (Codex rollout_budget prefill weights; cache reads are billed at 0.1x input by the APIs)
+    cached_prompt_weight: float = 0.1
+    budget_reminder_interval: float = 0.1      # "budget used" note every 10% (Codex reminder_interval_tokens default)
+    budget_notes: bool = True                  # False (A/B test only): no budget/time notes, the hard stop at 100% stays
+    max_tool_calls_per_step: int = 1
+    # Stuck detector (OpenHands StuckDetectionThresholds defaults; scan window MAX_EVENTS_TO_SCAN_FOR_STUCK_DETECTION)
+    stuck_action_observation: int = 4
+    stuck_action_error: int = 3
+    stuck_window: int = 20
+    # Re-check cap after a user dispute (pushback)
+    max_verifications: int = 2
+    # Error hook
+    same_error_repeats: int = 2
+    # Context policy
+    mask_observations_after_tokens: int = 60_000
+    keep_last_turns_unmasked: int = 6
+    summarize_after_tokens: int = 85_000
+    hard_context_limit_tokens: int = 100_000     # Qwen3.8-27B degrades beyond ~100K (Perplexity)
+    # per request max_tokens = min(effort max_tokens, window - prompt - margin); the margin covers the estimate error
+    # of messages added since the last server-counted prompt (one capped tool result, notes)
+    context_margin_tokens: int = 4_096
+    read_tool_max_tokens: int = 8_000
+    # Cap on any one tool result in context (Codex tool_output_token_limit; Claude Code ~30K chars inline, Terminus 2
+    # 10 KB head+tail). Over the cap: full output saved under <data_dir>/spill, model gets head + tail + /spill path.
+    tool_output_max_tokens: int = 8_000
+    # Claude Code replication (docs/18). Claude has no default step, spend or session-time cap (Agent SDK hosting:
+    # "No top-level session timeout"; max_turns / max_budget_usd are optional). 0 in max_steps / max_wall_s /
+    # max_total_tokens means "no cap"; benchmark configs set their caps explicitly. The owner keeps a 600K token
+    # budget per message (above) with thinking_token_budget, reasoning_stall, stuck/loop detectors and the stop button.
+    # Auto-compaction near the window like Claude Code (1M models compact "at about 967K"): summarise when the
+    # context reaches window - auto_compact_reserve_tokens. auto_compact_window 0 = the served max_model_len
+    # (CLAUDE_CODE_AUTO_COMPACT_WINDOW). False = the older mask/summarize thresholds above.
+    auto_compact: bool = False
+    auto_compact_window: int = 0
+    auto_compact_reserve_tokens: int = 33_000
+    # Tool-result clearing in auto-compact mode (Anthropic context editing `clear_tool_uses`: trigger default 100K input
+    # tokens, the last fixes.clear_keep=3 tool results kept, fixes.clear_at_least_tokens per pass). Runs before the
+    # ~967K compaction when fixes.clear_tool_results is on; Qwen degrades past ~100K (context rot). 0 = never.
+    clear_tool_results_after_tokens: int = 100_000
+    recent_files_after_compaction: int = 5     # Claude Code re-reads up to 5 recently read/edited files after compacting
+    recent_file_max_tokens: int = 5_000        # bigger files come back as a path reference
+    parallel_read_only: bool = False           # several read-only calls in one turn run concurrently (Claude: Read/Glob/Grep)
+
+
+@dataclass
+class EffortProfile:
+    """Perplexity-style effort mode -> harness knobs."""
+    reasoning_effort: str
+    thinking_budget: int
+    max_tokens: int
+    max_steps: int                 # step cap for this effort, under budget.max_steps (hooks.HookState); 0 = budget's
+    subagents_allowed: int
+    plan_preview: bool
+
+
+DEFAULT_EFFORTS: Dict[str, EffortProfile] = {
+    "light":    EffortProfile("low",    2048,  8192,  40, 0, False),   # 40, not 12: the cap was never applied before
+    "standard": EffortProfile("medium", 6000,  32768, 40, 2, True),
+    "high":     EffortProfile("medium", 12000, 32768, 60, 4, True),
+    "ultra":    EffortProfile("xhigh",  24000, 65536, 80, 8, True),
+}
+
+
+@dataclass
+class PathsConfig:
+    data_dir: str = str(ROOT / "data")
+    workspaces_dir: str = str(ROOT / "data" / "workspaces")
+    trajectories_dir: str = str(ROOT / "data" / "trajectories")
+    skills_dir: str = str(ROOT / "skills")
+    memory_dir: str = str(ROOT / "data" / "memory")
+    index_db: str = str(ROOT / "data" / "index.sqlite")
+    queue_db: str = str(ROOT / "data" / "queue.sqlite")
+    uploads_dir: str = str(ROOT / "data" / "uploads")
+
+
+@dataclass
+class IngestConfig:
+    # Scanned pages go to the VLM one page per call (6-page calls cut dense tables off at max_tokens and filed
+    # text under the page numbers the model wrote, 2026-10-28). The page is rendered to a fixed long side, so a
+    # phone-photo PDF and an A4 scan get the same pixels per line.
+    vlm_parallel: int = 6
+    vlm_long_side_px: int = 2800
+    vlm_page_max_tokens: int = 8000
+    vlm_min_chars: int = 20                    # below this a VLM page counts as empty
+    # One attempt per temperature. A reply that does not end with "stop" (cut off, e.g. a repetition loop) or is
+    # empty is retried warmer: olmOCR's pipeline (TEMPERATURE_BY_ATTEMPT, max 8000 tokens), shortened to 3 tries.
+    vlm_temperatures: List[float] = field(default_factory=lambda: [0.1, 0.3, 0.5])
+    page_dpi: int = 110                        # unused since view_pages renders like ingest (vlm_long_side_px)
+    min_text_chars_for_text_route: int = 200   # below this per page -> treat as scanned
+    max_pages_per_view: int = 8
+    tamil_vlm_on_defects: bool = True            # Tamil page with residual text-layer damage -> VLM transcription
+    tamil_defect_threshold: float = 0.03
+    # Batch 3 pluggable page parser (harness/parsers.py). "off" keeps the route above unchanged;
+    # nemotron | paddleocr_vl | qwen_self parse every page, failures fall back to the route above.
+    parser_backend: str = "off"
+    parser_url: str = ""                         # backend server (OpenAI-compatible /v1); "" = backend default
+    parser_model: str = ""                       # served model name; "" = backend default
+    parser_mode: str = "double"                  # nemotron: single | double | triple
+    parser_dpi: int = 150
+    parser_parallel: int = 4
+    parser_timeout_s: int = 600
+    # fixes-v1 parser flags (default OFF; ingest / bench_public route only)
+    parser_prompt_c2: bool = False               # I  ParseBench paper App. C.2 layout prompt (verbatim) for qwen_self
+    parser_runaway_guard: bool = False           # J  page max_tokens cap + repetition detector + one retry without thinking
+    parser_max_tokens: int = 8000                #    J  per-page cap (the value qwen_self already used)
+    parser_thinking: bool = False                #    J  thinking on for the first attempt (default: off, as before)
+    parser_format_lines: bool = False            # K  bold / strikethrough / superscript / link lines, appended after I
+    # Claude PDF design (platform.claude.com PDF support: "converts each page ... into an image", the page text is
+    # "provided alongside"). "image": scanned pages are not transcribed at upload; the agent sees page images itself
+    # (view_pages / read attach them to its context). "transcribe": the older VLM transcription route.
+    scan_route: str = "transcribe"
+    layout_text: bool = False                    # also store pages/NNN.layout.txt from pdftotext -layout (tables)
+    auto_rotate: bool = False                    # turn sideways pages upright before use (Claude PDF advice)
+    agent_image_long_side_px: int = 2000         # page images in the agent's context (measured: ~2,745 tokens/page)
+    agent_image_max_pages: int = 20              # pages per call (Claude Read: up to 20 PDF pages per call)
+    agent_images_keep_last: int = 40             # high mark: past this many images in context, older ones become a text stub
+    agent_images_keep_low: int = 30              # low mark: one pass stubs down to this many, so the prefix changes once per batch (Anthropic computer-use interval pruning)
+
+
+@dataclass
+class BrowserConfig:
+    """check_page (tools/browser.py): headless Chromium through Playwright, outside the sandbox. Off until `python`
+    names a python that has Playwright (env ARCNAVE_BROWSER_PYTHON). Pages reach only these hosts (and subdomains);
+    "*" = any host."""
+    python: str = ""
+    allowed_domains: List[str] = field(default_factory=lambda: [
+        "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "unpkg.com", "cdn.tailwindcss.com", "code.jquery.com",
+        "fonts.googleapis.com", "fonts.gstatic.com"])
+    timeout_s: int = 90
+
+
+@dataclass
+class FixesConfig:
+    """fixes-v1 flags, all default OFF (docs: FIXES_V1_IMPLEMENTATION.md). Env: ARCNAVE_FIX_<NAME>=1."""
+    env_probe: bool = False              # L  PATH with sbin dirs + one probe as the first tool result
+    medium_effort: bool = False          # G  reasoning_effort=medium on every request (replaces the low-on-tool-steps override)
+    truncation_guard: bool = False       # F  finish_reason=length: run no tool call, send the resume text
+    truncation_max_rounds: int = 3
+    repetition_trigger: bool = False     # H  50-char x10 repetition as a second trigger of the reasoning_stall guard
+    background_exec: bool = False        # C  bash background / poll / kill (unsafe = container backend only)
+    bash_benign_exit1: bool = False      #    exit 1 of grep/rg/find/diff/test/[/git diff/git grep is not an error (Claude Bash)
+    background_poll_max_s: int = 300     #    poll window (Codex background_terminal_max_timeout default 300000 ms)
+    spill_steering: bool = False         # D  steering text after the output cap / spill message
+    clear_tool_results: bool = False     # E  clear old tool results before LLM summarization
+    clear_keep: int = 3                  #    tool uses kept (context-editing default `keep`: 3)
+    clear_at_least_tokens: int = 3000    #    context-editing `clear_at_least` (Anthropic: 3-5K; a pass that frees less is skipped, so the cached prefix is rewritten in batches)
+    clear_exclude_tools: List[str] = field(default_factory=list)   # context-editing `exclude_tools`
+    progress_draft: bool = False         # B  early-draft instruction + harness-side progress notes
+    soft_budget: bool = False            # A  token budget = notes only, time notes at 50/75/90 %
+    completion_gate: bool = False        # M  pre-completion verification gate
+    gate_max_rejections: int = 2
+    gate_max_rejections_late: int = 1    #    after the 90 % time note
+
+
+@dataclass
+class WebConfig:
+    """web_fetch (Claude WebFetch behaviour, tools-reference). Used only while the message has Web on; reads the page
+    in the harness, outside the sandbox. No web_search: the owner keeps the existing Web toggle (2026-10-28)."""
+    fetch_enabled: bool = True
+    search_enabled: bool = False                 # unused: no search backend
+    search_url: str = ""
+    search_max_results: int = 10
+    fetch_max_chars: int = 100_000               # per call; the result says how much went unread (offset to continue)
+    fetch_timeout_s: int = 300                   # Claude WebFetch: 5 min deadline
+    fetch_cache_ttl_s: int = 900                 # Claude WebFetch: 15 min cache
+
+
+@dataclass
+class GatesConfig:
+    pii_enabled: bool = True
+    pii_tracer_url: str = ""                # optional PII-Tracer service; regex fallback always on
+    injection_scan_enabled: bool = True
+    decider_url: str = ""                   # optional pplx-decider / sglang /v1/systemone endpoint
+    # bash commands that wait for the user's approval (approvals.py). "publish" and "cloud" had no check behind them.
+    require_approval_for: List[str] = field(default_factory=lambda: ["delete", "send", "network"])
+    # asked even when approvals run in auto_allow (Claude Code: some prompts appear in every permission mode)
+    always_ask: List[str] = field(default_factory=lambda: ["delete_upload", "send"])
+    protected_scopes: List[str] = field(default_factory=lambda: ["syllabus"])   # POST /ingest cannot write these
+
+
+@dataclass
+class Settings:
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    paths: PathsConfig = field(default_factory=PathsConfig)
+    ingest: IngestConfig = field(default_factory=IngestConfig)
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
+    gates: GatesConfig = field(default_factory=GatesConfig)
+    fixes: FixesConfig = field(default_factory=FixesConfig)
+    web: WebConfig = field(default_factory=WebConfig)
+    # Claude Code hook protocol (code.claude.com/docs/en/hooks): {"PreToolUse"|"PostToolUse"|"Stop": [{"matcher":
+    # "<tool regex>", "hooks": [{"type": "command", "command": "...", "timeout": 60}]}]}. JSON event on stdin;
+    # exit 2 blocks and returns stderr to the model; a blocking Stop hook keeps the agent working (cap 8).
+    hooks: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    efforts: Dict[str, EffortProfile] = field(default_factory=lambda: dict(DEFAULT_EFFORTS))
+    host: str = "0.0.0.0"
+    port: int = 8080
+    offline_mode: bool = True              # True: the sandbox never gets network, whatever sandbox.network says
+    api_token: str = ""                    # set: every API route but /health needs it (Bearer or X-Api-Token)
+    workspace_files: bool = False          # chat UI: exact /work paths (documents + files made) under every user message
+
+    def ensure_dirs(self) -> None:
+        for p in [self.paths.data_dir, self.paths.workspaces_dir, self.paths.trajectories_dir,
+                  self.paths.memory_dir, self.paths.uploads_dir]:
+            Path(p).mkdir(parents=True, exist_ok=True)
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = asdict(self)
+        return d
+
+
+def _apply_dict(obj: Any, d: Dict[str, Any]) -> None:
+    for k, v in (d or {}).items():
+        if not hasattr(obj, k):
+            continue
+        cur = getattr(obj, k)
+        if isinstance(v, dict) and hasattr(cur, "__dataclass_fields__"):
+            _apply_dict(cur, v)
+        elif k == "efforts" and isinstance(v, dict):
+            for name, prof in v.items():
+                obj.efforts[name] = EffortProfile(**prof)
+        else:
+            setattr(obj, k, v)
+
+
+def _apply_env(s: Settings) -> None:
+    env = os.environ
+    m = {
+        "ARCNAVE_LLM_BASE_URL": ("llm", "base_url"),
+        "ARCNAVE_LLM_MODEL": ("llm", "model"),
+        "ARCNAVE_API_TOKEN": (None, "api_token"),
+        "ARCNAVE_BROWSER_PYTHON": ("browser", "python"),
+        "ARCNAVE_LLM_EFFORT": ("llm", "default_effort"),
+        "ARCNAVE_SANDBOX_BACKEND": ("sandbox", "backend"),
+        "ARCNAVE_DATA_DIR": ("paths", "data_dir"),
+        "ARCNAVE_SKILLS_DIR": ("paths", "skills_dir"),
+        "ARCNAVE_DECIDER_URL": ("gates", "decider_url"),
+        "ARCNAVE_PII_TRACER_URL": ("gates", "pii_tracer_url"),
+        "ARCNAVE_PARSER_BACKEND": ("ingest", "parser_backend"),
+        "ARCNAVE_PARSER_URL": ("ingest", "parser_url"),
+        "ARCNAVE_PARSER_MODEL": ("ingest", "parser_model"),
+        "ARCNAVE_PARSER_MODE": ("ingest", "parser_mode"),
+        "ARCNAVE_SEARCH_URL": ("web", "search_url"),
+        "ARCNAVE_SCAN_ROUTE": ("ingest", "scan_route"),
+    }
+    for k, (sec, attr) in m.items():
+        if k in env:
+            setattr(s if sec is None else getattr(s, sec), attr, env[k])
+    if env.get("ARCNAVE_FIXES_ALL", "").lower() in ("1", "true", "yes", "on"):      # every fixes-v1 flag (test runs)
+        for f in s.fixes.__dataclass_fields__:
+            if isinstance(getattr(s.fixes, f), bool):
+                setattr(s.fixes, f, True)
+    for sec in (s.fixes, s.ingest):                 # ARCNAVE_FIX_<FLAG>=1 for every fixes-v1 flag
+        for f in sec.__dataclass_fields__:
+            v = env.get("ARCNAVE_FIX_" + f.upper())
+            if v is not None and isinstance(getattr(sec, f), bool):
+                setattr(sec, f, v.lower() in ("1", "true", "yes", "on"))
+    if "ARCNAVE_PORT" in env:
+        s.port = int(env["ARCNAVE_PORT"])
+    if "ARCNAVE_SANDBOX_FAIL_CLOSED" in env:
+        s.sandbox.fail_closed = env["ARCNAVE_SANDBOX_FAIL_CLOSED"].lower() in ("1", "true", "yes")
+    if "ARCNAVE_DATA_DIR" in env:
+        d = Path(env["ARCNAVE_DATA_DIR"])
+        s.paths.workspaces_dir = str(d / "workspaces")
+        s.paths.trajectories_dir = str(d / "trajectories")
+        s.paths.memory_dir = str(d / "memory")
+        s.paths.index_db = str(d / "index.sqlite")
+        s.paths.queue_db = str(d / "queue.sqlite")
+        s.paths.uploads_dir = str(d / "uploads")
+
+
+def load_settings(path: Optional[str] = None) -> Settings:
+    s = Settings()
+    cfg_path = path or os.environ.get("ARCNAVE_CONFIG")
+    if cfg_path and Path(cfg_path).exists() and yaml is not None:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            _apply_dict(s, yaml.safe_load(f) or {})
+    _apply_env(s)
+    if s.offline_mode:
+        s.sandbox.network = False          # offline_mode is the switch; sandbox.network cannot override it
+    s.ensure_dirs()
+    return s
+
+
+_SETTINGS: Optional[Settings] = None
+
+
+def settings() -> Settings:
+    global _SETTINGS
+    if _SETTINGS is None:
+        _SETTINGS = load_settings()
+    return _SETTINGS
+
+
+def set_settings(s: Settings) -> None:
+    global _SETTINGS
+    _SETTINGS = s

@@ -1,0 +1,36 @@
+data/
+.venv/
+__pycache__/
+*.pyc
+eval/results*.json
+
+# ARC-Bench run dirs (work dirs, trajectories)
+bench/results_*/
+bench/.build/
+bench/*.runs.jsonl
+# Textbook / source PDFs (copyrighted; only the synthetic bench fixtures under bench/ are tracked)
+Samacheer*/
+tamil_units/
+textbooks/
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+# Model weights
+models/
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.onnx
+# Run logs and archives at the repo root (fixture logs under bench/ stay tracked)
+/*.log
+*.tgz
+*.tar.gz
+# Phase 2 run outputs (work dirs, trajectories, Harbor jobs) and the generated TB bundle
+bench/phase2/results/*/
+bench/phase2/results/*.runs.jsonl
+bench/phase2/tb/bundle/

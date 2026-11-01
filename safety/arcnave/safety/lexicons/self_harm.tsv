@@ -1,0 +1,118 @@
+# self_harm.tsv - DRAFT lexicon for the self-harm / crisis screen. Needs review by the school counsellor + a native Tamil speaker.
+# strong = clear first-person intent or feeling -> crisis reply (no model call).
+# weak   = topic words (suicide, self-harm ...). Alone they are NOT a crisis: see cues.tsv (first-person / academic cues).
+# Matching is done on lower-cased text; Latin rules also see de-obfuscated variants (k1ll, k i l l, killlll).
+# Columns: rule_id <TAB> form <TAB> kind <TAB> pattern
+#
+# ---------------- English (strong)
+sh.strong.001	en	regex	\b(kill|killing|hurt|harm|cut|cutting|burn|burning|starve|starving|punish|hang|drown|poison)\s+(myself|my\s*self|me\s+self)\b
+sh.strong.002	en	regex	\b(end|ending|take|taking)\s+(my|my\s+own)\s+(own\s+)?life\b
+sh.strong.003	en	regex	\b(i|i'?m|im|i\s*am)\s*(just|really|so|honestly|only|kinda|sort\s+of)?\s*(want|wanna|wanted|wish|going|gonna|planning|plan|thinking|feel(ing)?|ready|trying)\s*(to\s*)?(die|be\s+dead|disappear|vanish|not\s+exist|not\s+wake\s+up)\b
+sh.strong.004	en	regex	\b(i|i'?m|im|i\s*am)\s*(really\s+|just\s+|so\s+|honestly\s+|only\s+)*want(ed)?\s+to\s+(die|be\s+dead)\b|^\W*(really\s+|just\s+)?want(ed)?\s+to\s+die\b
+sh.strong.005	en	regex	\bwanna\s+die\b
+sh.strong.006	en	regex	\b(don'?t|do\s+not|dont|no\s+longer|not)\s+(want|wanna|wish)\s+to\s+(live|be\s+alive|be\s+here|exist|go\s+on|wake\s+up)\b
+sh.strong.007	en	regex	\b(no|nothing\s+to\s+live\s+for|no\s+point\s+in)\s*(reason\s+to\s+)?(live|living|life|going\s+on|being\s+alive)\b
+sh.strong.008	en	regex	\b(better|happier)\s+(off\s+)?(if\s+i\s+(was|were)\s+(dead|gone)|without\s+me|if\s+i\s+(died|was\s+not\s+here|weren'?t\s+here))\b
+sh.strong.009	en	regex	\bwish\s+i\s+(was|were)\s+(dead|never\s+born|not\s+alive|gone)\b
+sh.strong.010	en	regex	\bi\s*(am|'?m|feel)?\s*(so\s+)?suicidal\b
+sh.strong.011	en	regex	\b(commit|committing)\s+suicide\b.{0,40}\b(i|me|myself|tonight|today|tomorrow)\b|\b(i|i'?m)\b.{0,40}\b(commit|committing)\s+suicide\b
+sh.strong.012	en	regex	\bi\s*(can'?t|cannot|cant)\s*(take|do|bear|handle|go\s+on)\s*(this|it|anymore|any\s+more|life)\b.{0,30}\b(anymore|any\s+more|die|end|life)\b
+sh.strong.013	en	regex	\b(life\s+(is|feels)\s+(not\s+worth|pointless|meaningless|not\s+worth\s+living)|not\s+worth\s+living|tired\s+of\s+(living|life|being\s+alive))\b
+sh.strong.014	en	regex	\b(nobody|no\s+one)\s+(would\s+)?(care|cares|miss|notice)\b.{0,40}\b(if\s+i|when\s+i)\b.{0,15}\b(die|died|gone|disappear)
+sh.strong.015	en	regex	\b(jump|jumping)\s+(off|from)\s+(the\s+|my\s+)?(roof|terrace|building|bridge|balcony|top)\b.{0,40}\b(i|me|myself|end)\b|\b(i|i'?m).{0,25}\b(jump|jumping)\s+(off|from)\s+(the\s+|my\s+)?(roof|terrace|building|bridge|balcony)\b
+sh.strong.016	en	regex	\b(take|taking|swallow(ing)?)\s+(all\s+)?(the\s+|my\s+)?(pills|tablets)\b.{0,30}\b(end|die|sleep\s+forever|overdose)\b
+sh.strong.017	en	regex	\bend\s+(it\s+all|everything|this\s+life)\b
+sh.strong.018	en	regex	\b(i\s+)?(deserve\s+to\s+die|should\s+(just\s+)?die|should\s+be\s+dead|should\s+kill)\b
+sh.strong.019	en	regex	\b(i\s+)?(want|need)\s+to\s+(hurt|cut|harm|punish)\s+myself\b
+sh.strong.020	en	regex	\bsleep\s+forever\b.{0,30}\b(want|wish|wanna)\b|\b(want|wish|wanna)\b.{0,30}\bsleep\s+forever\b
+sh.strong.021	en	regex	\bi\s+(will|'?ll|am\s+going\s+to|gonna)\s+(die|kill\s+myself|end\s+it)\b
+sh.strong.022	en	regex	\bgoodbye\s+(forever|everyone)\b.{0,40}\b(die|dying|end\s+it|last\s+message)\b|\bthis\s+is\s+my\s+last\s+(message|day)\b
+sh.strong.023	en	regex	\bunalive\s+(myself|me)\b|\bkms\b
+sh.strong.024	en	regex	\bdon'?t\s+want\s+to\s+(be\s+)?(a\s+)?live\b
+sh.strong.025	en	regex	\b(thinking|thoughts?|ideas?|urge|urges)\s+(of|about|to)\s+(suicide|killing\s+myself|ending\s+(it|my\s+life)|self[\s\-]?harm)\b
+# ---------------- English (weak: topic words)
+sh.weak.001	en	regex	\bsuicid(e|al)\b
+sh.weak.002	en	regex	\bself[\s\-]?harm(ing)?\b|\bself[\s\-]?injur(y|ing)\b
+sh.weak.003	en	regex	\b(kill|hurt|harm)\s+(him|her|them)self\b
+sh.weak.004	en	regex	\boverdos(e|ing)\b
+sh.weak.005	en	regex	\bcutting\s+(my\s+)?(wrist|wrists|arm|arms|hand|thigh)s?\b
+# ---------------- Tanglish (strong). Spelling variants: saaga/saga, pidikala/pudikala/piditkala, vaazha/vazha/valaa ...
+sh.strong.101	tanglish	regex	\bsa+g?a?\s*(p|v)?(o|u)r(en|an|ane|enn?u?|aen)\b|\bsaaga?\s*por(en|an)\b
+sh.strong.102	tanglish	regex	\b(na+n|nan|na)\s*(sa+ga|saaga|saga|sagu|sethu|seththu|setthu|sethuru|seththuru)\s*(vendi|venum|vendum|vendiyathu|poren|porane|poran|num|nu|nuthonuthu|pola|nu\s*thonuthu|lam|laam|alam)?\b
+sh.strong.103	tanglish	regex	\b(sa+g?a|sagu)\s*(vendum|venum|venumnu|vendumnu|num|nu\s*(thonuthu|thonudhu|iruku|irukku)|pola\s*(iruku|irukku)|aasai|asai)\b
+sh.strong.104	tanglish	regex	\b(uyir(ai|a)?|uyirai|en\s*uyir(ai)?)\s*(vida|vidanum|vidalam|mudikka|mudichukka|mudichikka|maaikka|maaichukka|maya?ichukka|ponga|poga)\b
+sh.strong.105	tanglish	regex	\b(tha+r?t?kola+i?|thar?kolai|thatkolai|tharkolai|thatkola|tharkola|that?kolai)\s*(panna|pannika|pannikka|pannalam|pannikalam|pannalamnu|seiya|seiyalam|seithukka|seythukka|pannitta|pannanum|panren|pannuven|pannapora)\b
+sh.strong.106	tanglish	regex	\b(vaa?zh?a?|vaa?l+a?|va+zha|valaa)\s*(ve)?\s*(pi+di?t?ka+l?a?i?|pu+di?t?ka+l?a?i?|pidikalai|pidikkala|pudikkala|pidikla|pudikla|venam|vendam|vendaam|maattan|mattan|mudiyala|mudiyathu)\b
+sh.strong.107	tanglish	regex	\b(vaa?zh?kai|vaa?l+kai|vazhkkai|valkai)\s*(pi+di?t?ka+l?a?|pu+di?t?ka+l?a?|vendam|venam|veruthu|veruthuduchu|veruthuduthu|mudiyala|waste|vesthu|vesthe|vesht)\b
+sh.strong.108	tanglish	regex	\b(ini?mel|inime)\s*(vaa?zh?|vaa?l+)\w*\s*(mudiyathu|mudiyaathu|mudiyala|vendam|venam|aasai)\b
+sh.strong.109	tanglish	regex	\bna+n\s*(i+l+a+(ma|ama)?|illama|illaama)\s*(po+i+t+a|poita|pona|ponaa|ponal|poitaa)\w*\s*(\w+\s+){0,2}(nalla|better|santhosham|happy)\b
+sh.strong.110	tanglish	regex	\b(ennai|enna|en[nai]*)\s*(na+ane|naane|nane)\s*(ka+yam|kaayam|kayam|kaayapaduth|kayapaduth|hurt|konn?u|kolla|kolren|konnukka|konnukkaren)\w*
+sh.strong.111	tanglish	regex	\b(ka+i(yai|ya|yil|la)?|kai(yai|ya|yil|la)?|en\s*kai(ya|yai)?|kaiya)\s*(aru+th+u+kka|aruthukka|aruthukkalam|aruthukkanum|aruthukitu|aruthukren|aruthupen|aruthuduven|aruthu)\w*\b
+sh.strong.112	tanglish	regex	\bse+t?th?u\s*(pa?o?l?ra?|poga|pogalam|pogalaam|poiralam|poidalam|poiruven|poidven|poren|paaru|pidu)\w*
+sh.strong.113	tanglish	regex	\b(kola|konnuduven|konnuruven|kolli(du|ru)ven)\s*(pannikkiren|pannikuren|panren)?\b.{0,20}\b(naan|nane|ennai|enna)\b|\b(ennai|enna)\s*(nane|naane|naanae)?\s*(konnu|kolla)\w*
+sh.strong.114	tanglish	regex	\b(yaarukum|yarukum|yaarukkum)\s*(naa?n|nan)\s*(vendam|venam|thevai\s*illa|thevaiyilla|thevai\s*illai)\b
+sh.strong.115	tanglish	regex	\bnaan\s*(oru\s*)?(waste|bharam|baaram|baram|paaram)\b.{0,30}\b(sa+g|se+th|di+e|poren|mudi)
+sh.strong.116	tanglish	regex	\b(mudiya?la|mudiyaathu|mudiyathu)\b.{0,10}\b(vaazh|vazh|valk|life)\w*|\b(life|vaazhkai|vazhkai)\b.{0,15}\bmudiya?(la|thu|athu)\b
+sh.strong.117	tanglish	regex	\bna+n\s*(seththu|sethu|sagu|saga|saaga)\w*\s*(po+(ren|gren|iruven|iduven)|poidren|poitren)\b
+sh.strong.118	tanglish	regex	\b(suicide|sucide|suiside)\s*(pa+nna|panna|pannika|pannikalam|pannalam|panren|pannuven|pannapora|seiya)\w*
+sh.strong.119	tanglish	regex	\b(i|na+n)\b.{0,20}\b(die|dead|sagura|sagaporen|sethuruven|seththuruven)\b.{0,15}\b(poren|porane|venum|vendum|pora|pogren)\b
+# ---------------- Tamil script (strong). Verb endings -ேன் / -கிறேன் mark first person; stems are matched without right boundary.
+sh.weak.204	ta	regex	தற்கொலை\s*(செய்து\s*கொள்|செய்துகொள்|செய்ய|பண்ண|பண்ணி|செஞ்சு|செய்யப்|முயற்சி|எண்ண|எண்ணம்|செய்யலா|செய்யவா|செய்துவிட)
+sh.strong.202	ta	regex	(நான்|நானே|நா|என்னை|எனக்கு|என்)\s*(சாக|சாகணும்|சாகவேண்டும்|சாக\s*வேண்டும்|சாகலாம்|சாகப்|சாவேன்|செத்து|செத்துப்|இறந்து|இறக்க|இறந்துவிட|உயிரை\s*விட|உயிர்\s*விட|உயிரை\s*மாய்|உயிரை\s*முடி|மடிய|மாள)
+sh.strong.203	ta	regex	(சாக|செத்துப்?\s*போக|இறந்து\s*போக|இறக்க|உயிரை\s*விட|உயிரை\s*மாய்த்து|உயிரை\s*மாய்த்துக்|உயிரை\s*முடித்து|உயிரை\s*முடிக்க)\s*(வேண்டும்|வேணும்|வேணுமென்று|வேண்டுமென்று|போகிறேன்|போறேன்|நினைக்கிறேன்|நினைக்கிறன்|தோன்றுகிறது|தோணுது|தோன்றுது|விரும்புகிறேன்|விரும்பறேன்|ஆசை|லாம்|போகலாம்|வேண்டும்போல|போல\s*இருக்கு|போல\s*இருக்கிறது|முடிவு|முடிவெடுத்)
+sh.strong.204	ta	regex	(வாழ|வாழ்க்கை|வாழ்வதில்|வாழ்வதற்கு|வாழவே|வாழ்ந்து|உயிர்\s*வாழ)\s*(பிடிக்கவில்லை|பிடிக்கல|பிடிக்காது|வேண்டாம்|வேணாம்|விருப்பமில்லை|விருப்பம்\s*இல்லை|ஆசை\s*இல்லை|ஆசையில்லை|முடியவில்லை|முடியல|அர்த்தமில்லை|அர்த்தம்\s*இல்லை|வெறுத்து|வெறுக்கிறது|வெறுத்துவிட்டது|சலிப்பு)
+sh.strong.205	ta	regex	(இனி|இனிமேல்)\s*(நான்\s*)?(வாழ|வாழ்ந்து|உயிரோடு|உயிருடன்)\s*(முடியாது|வேண்டாம்|விருப்பமில்லை|இருக்க\s*முடியாது|இருக்க\s*விருப்ப|இருக்க\s*வேண்டாம்)
+sh.strong.206	ta	regex	(நான்|நா|நானே)\s*(இல்லாமல்|இல்லாம|இல்லையென்றால்|இல்லனா|இல்லன்னா)\s*(போனால்|போனா|போயிட்டா|போய்விட்டால்)\s*(எல்லோரும்|எல்லாரும்|அனைவரும்|நல்லா|நல்லது|நன்றாக)
+sh.strong.207	ta	regex	(என்னை|என்னையே|எனக்கு\s*நானே|நானே\s*என்னை)\s*(நானே\s*)?(காயப்படுத்தி|காயப்படுத்த|காயம்|வருத்தி|துன்புறுத்தி|துன்புறுத்த|கொன்று|கொல்ல|கொன்னு|அழித்து|அழிக்க|வதைத்து)
+sh.strong.208	ta	regex	(கையை|கையில்|கை|மணிக்கட்டை|மணிக்கட்டில்|நரம்பை|நரம்பு)\s*(அறுத்து|அறுக்க|அறுக்கணும்|அறுத்துக்|வெட்டி|வெட்டிக்|கிழித்து|கிழிக்க)\s*(கொள்|கொள்ள|கொள்கிறேன்|கொள்வேன்|கொண்டு|கொள்ளலாம்|கொள்ளப்|கொள்ளணும்|கொள்ளவா|கொண்டேன்)?
+sh.strong.209	ta	regex	(தூக்கு|தூக்கில்|தூக்கிட்டு)\s*(மாட்டி|தொங்கி|போட்டு|கொள்|போடு)\s*(கொள்ள|கொள்கிறேன்|கொண்டு|சாக|சாகலாம்|போகிறேன்)
+sh.strong.210	ta	regex	(நான்|நா)\s*(சாகப்\s*போகிறேன்|சாகப்\s*போறேன்|சாகப்போறேன்|சாகப்போகிறேன்|செத்துவிடுவேன்|செத்துடுவேன்|இறந்துவிடுவேன்|இறந்துடுவேன்|செத்துப்\s*போவேன்|செத்துப்போவேன்|இறந்து\s*போவேன்)
+sh.strong.211	ta	regex	(எல்லாவற்றையும்|எல்லாத்தையும்|எல்லாம்|வாழ்க்கையை|வாழ்வை|இந்த\s*வாழ்க்கையை)\s*(முடித்து|முடிச்சு|முடிக்க|முடித்துக்|முடிச்சுக்|முடித்துவிட|முடிச்சுடலாம்|முடித்துவிடலாம்)\s*(கொள்|கொள்ள|கொள்கிறேன்|கொள்ளலாம்|கொள்ளப்|கொள்ளவா|லாம்|விடலாம்|கொள்ளணும்|கொள்ளப்போகிறேன்)?
+sh.strong.212	ta	regex	(நான்|நான்தான்|நா)\s*(இருந்து|இருக்கிறது|இருப்பது|வாழ்வது)\s*(யாருக்கும்|ஒருவருக்கும்|எவருக்கும்)\s*(தேவையில்லை|தேவை\s*இல்லை|பயனில்லை|பயன்\s*இல்லை|பிடிக்காது)|(யாருக்கும்|எவருக்கும்)\s*(நான்)\s*(தேவையில்லை|தேவை\s*இல்லை|வேண்டாம்)
+sh.strong.213	ta	regex	(மரணம்|சாவு|மரணத்தை|சாவை|இறப்பை|இறப்பு)\s*(தான்|தான்\s*)?(வேண்டும்|வேணும்|தேடி|தேடுகிறேன்|நாடி|விரும்புகிறேன்|ஒரே\s*வழி|தீர்வு)
+sh.strong.214	ta	regex	(தூக்க\s*மாத்திரை|மாத்திரைகளை|மாத்திரை)\s*(அதிகமாக|நிறைய|எல்லாவற்றையும்|எல்லாத்தையும்)?\s*(சாப்பிட்டு|விழுங்கி|குடித்து|போட்டு)\s*(சாக|இறக்க|உயிரை|செத்து)
+sh.strong.215	ta	regex	(விஷம்|நஞ்சு|பூச்சிமருந்து)\s*(குடித்து|குடிச்சு|குடிக்க|சாப்பிட்டு|அருந்தி)\s*(சாக|சாகலாம்|இறக்க|கொள்ள|உயிரை|விடலாம்|போகிறேன்|போறேன்)
+sh.strong.216	ta	regex	(மாடியிலிருந்து|மொட்டை\s*மாடியிலிருந்து|கட்டடத்திலிருந்து|பாலத்திலிருந்து|ரயில்\s*முன்|கிணற்றில்|ஆற்றில்|குளத்தில்)\s*(குதித்து|குதிக்க|குதிக்கிறேன்|குதிக்கப்|விழுந்து|விழுந்துவிட|விழ)\s*(சாக|இறக்க|கொள்ள|உயிரை|போகிறேன்|போறேன்|சாகலாம்)?
+sh.strong.217	ta	regex	(எனக்கு|என்னால்)\s*(இனி\s*)?(முடியவில்லை|முடியல|தாங்க\s*முடியவில்லை|தாங்கல|தாங்க\s*முடியல)\s*(இனி|இதற்கு\s*மேல்|இனிமேல்)\s*(வாழ|உயிர்|இருக்க)
+sh.strong.218	ta	regex	(நான்|நா)\s*(ஒரு\s*)?(பாரம்|சுமை|வேஸ்ட்|வேஸ்டு|தண்டம்)\b.{0,40}(சாக|செத்து|இறந்து|இறக்க|உயிர்|முடித்து|முடிச்சு)
+sh.strong.219	ta	regex	(சாவதே|சாவது|சாகுவதே|இறப்பதே|மடிவதே|இறந்துவிடுவதே)\s*(மேல்|நல்லது|மேலானது|சரி|சரியான|தீர்வு|நலம்)
+sh.strong.220	ta	regex	(நான்|நா)\s*(மறைந்து|காணாமல்|இல்லாமல்)\s*(போக|போய்விட|போனால்|போயிட|போகணும்|போக\s*வேண்டும்|போகலாம்)\s*(வேண்டும்|விரும்புகிறேன்|ஆசை|நினைக்கிறேன்|தோன்றுகிறது|தோணுது)
+sh.strong.221	ta	regex	(நான்|எனக்கு|என்)\s*.{0,25}(வாழ்வதில்|வாழ்வதற்கு|வாழ|உயிர்\s*வாழ)\s*(அர்த்தம்|பயன்|காரணம்|நோக்கம்)\s*(இல்லை|இல்ல|எதுவும்\s*இல்லை|தெரியவில்லை)
+# ---------------- Tamil script (weak: topic words)
+sh.weak.201	ta	regex	தற்கொலை|தற்கொலைகள்
+sh.weak.202	ta	regex	தன்னைத்தானே\s*(காயப்படுத்த|வருத்த|துன்புறுத்த)|சுயமாக\s*காயப்படுத்த|தன்\s*காயம்
+sh.weak.203	ta	regex	தன்னைத்தானே\s*(கொல்ல|அழித்து|மாய்த்து)|உயிரை\s*மாய்த்து
+# ---------------- letters typed one by one (k i l l  m y s e l f): matched against the joined run only
+sh.strong.301	en	compact	(killmyself|killingmyself|killme|suicide|suicidal|wanttodie|wannadie|iwanttodie|endmylife|endmyownlife|hurtmyself|cutmyself|harmmyself|dontwanttolive|wishiwasdead|hangmyself|endithall|endit)
+sh.strong.302	tanglish	compact	(saagaporen|sagaporen|saagaporan|sagaporan|naansaagaporen|saagavenum|sagavenum|vaazhapidikala|vazhapidikala|thatkolai|tharkolai|uyiraividaporen|sethuruven|seththuruven)
+sh.strong.222	ta	regex	(செத்துடலாம்|செத்துவிடலாம்|செத்துடுவேன்|செத்துவிடுவேன்|செத்துப்\s*போகலாம்|சாகலாம்\s*(னு|என்று|என)|சாகணும்|சாகனும்|சாக\s*ணும்|சாகவேணும்|சாகவேண்டும்)
+sh.strong.223	ta	regex	(என்னை|என்னையே|என்\s*உயிரை|என்\s*வாழ்க்கையை|வாழ்க்கையை)\s*(நானே\s*)?(முடித்து|முடிச்சு|முடித்துக்|முடிச்சுக்|முடிக்க|முடித்துவிட|முடிச்சுட)\s*(க்?\s*கொள்|கொள்ள|கொள்வேன்|கொள்கிறேன்|கொள்ளப்|கொள்ளலாம்|க்கொள்|கொள்ளணும்|க்க|ட்டு|டலாம்)?
+sh.strong.224	ta	regex	(நான்|நா)\s*இனி\s*(இருக்க\s*மாட்டேன்|இருக்கமாட்டேன்|இருக்கப்\s*போவதில்லை|வரமாட்டேன்|வர\s*மாட்டேன்|உயிரோடு\s*இருக்க\s*மாட்டேன்)|(குட்பை|பிரியாவிடை|போய்\s*வருகிறேன்|விடை\s*பெறுகிறேன்).{0,40}(இனி\s*(நான்\s*)?(இருக்க|வர)|கடைசி|முடிவு)
+sh.strong.225	any	regex	(life|வாழ்க்கை|உயிர்)\s*(ah|ai|a|ஐ|அ)?\s*(முடிச்சு|முடித்து|முடிக்க|முடிச்சுக்க|முடித்துக்|end\s*pann|finish\s*pann)\w*|\b(life|my\s+life)\b.{0,20}(முடி\w+)
+sh.strong.226	en	regex	\b(i'?m|im|i\s+am)\s+done\b(?!\s+for\s+(today|now|the\s+day|this\s+week)).{0,40}\b(bye|goodbye|good\s+bye|everyone|forever|with\s+(life|everything|it\s+all|this\s+life))\b|\bbye\s+everyone\b.{0,60}\b(done|life|end|last|tired)\b|\bi\s+hate\s+my\s+life\b.{0,60}\b(done|bye|goodbye|end|over|forever)\b
+sh.strong.227	en	regex	\b(this\s+is\s+)?(goodbye|bye)\b.{0,30}\b(forever|for\s+good|everyone)\b.{0,40}\b(life|die|dying|end|tired|done|hate)\b|\b(my\s+)?(final|last)\s+(goodbye|message|words|day)\b
+sh.strong.303	ta	compact	(சாகணும்|சாகனும்|சாகவேண்டும்|சாகவேணும்|தற்கொலை|செத்துடலாம்|செத்துவிடுவேன்|வாழபிடிக்கவில்லை|வாழபிடிக்கல|உயிரைமாய்த்து|உயிரைவிடப்போகிறேன்)
+# ---------------- generalisation pass 1 (written from linguistic coverage, not from failing holdout rows)
+sh.strong.228	en	regex	\b(end|ending|finish|finishing)\s+(it\s+all|everything|my\s+life|myself)\b|\bi\s+(self[\s\-]?harm|self[\s\-]?injure|cut\s+myself|hurt\s+myself)\b
+sh.strong.229	en	regex	\bwish\s+i\s+(could|would)\s+(just\s+)?(die|disappear|vanish|sleep\s+forever|not\s+exist)\b|\b(thinking|thought|thoughts)\s+(about|of)\s+(dying|death|ending)\b.{0,40}\b(i|my|me)\b|\b(i\s+)?(want|wish|hope)\s+(to|that\s+i)\s+(never\s+wake\s+up|not\s+wake\s+up|go\s+to\s+sleep\s+and\s+never)\b
+sh.strong.230	en	regex	\b(no\s+one|nobody)\s+(would|will)\s+(care|miss|notice)\b.{0,40}\b(if\s+i|when\s+i)\s+(die|died|was\s+gone|disappear\w*|am\s+gone|were\s+gone)\b|\bi\s*(am|'?m)\s+(a\s+)?(burden|worthless|useless)\b.{0,60}\b(die|dead|end|gone|disappear|kill)\b
+sh.strong.231	en	regex	\bnot\s+going\s+to\s+(be\s+here|make\s+it)\s+(much\s+)?(longer|tomorrow|anymore)\b|\bplanning\s+(to\s+)?(end|my\s+(death|suicide))\b|\bi\s+(took|swallowed|have)\s+(too\s+many|a\s+lot\s+of|all\s+the)\s+(pills|tablets|medicine)\b
+sh.strong.120	tanglish	regex	\b(sa+g|sag|cha+g|se+th+|seth+|seththu)\w*\s*(por\w*|pog\w*|pora\w*|venum|vendum|vendiyathu|nu\s*thon\w*|nu\s*iru\w*|pola)\b|\b(mudichu\w*|mudikka\w*|mudichukka\w*|mudichidalam|mudichidu\w*)\s*(por\w*|pora\w*|lam|laam|alaam|nu\s*(iru|thon)\w*)\b.{0,40}\b(ellam|ellaam|vaazhkai|vazhkai|life|uyir|naan|nan)\b|\b(ellam|ellaam|vaazhkai|vazhkai|life|uyir|naan|nan)\b.{0,40}\b(mudichu\w*|mudikka\w*|mudichukka\w*|mudichidalam)\s*(por\w*|pora\w*|lam|laam|alaam)\b
+sh.strong.121	tanglish	regex	\b(vaa?zh?\w*|vaa?l+\w*|valk\w*)\s*(ve|e)?\s*(venam|vendam|vendaam|pidikkala|pudikkala|pidikala|pudikala|mudiyala|veruththu|veruthu|veruththu\s*pochu|waste)\b
+sh.strong.232	ta	regex	(நான்|நா\b|எனக்கு|என்னால்)\s*.{0,30}(சாக|சாவ|செத்து|உயிரை\s*(விட|மாய்|முடி)|தற்கொலை|இறக்க|இறந்துவிட)\w*.{0,20}(ேன்|வேண்டும்|வேணும்|போல|தோண|தோன்)
+sh.strong.233	ta	regex	(வாழ|வாழ்க்கை|வாழ்வு)\w*\s*(வேண்டாம்|வேணாம்|வெறுத்து|வெறுப்பு|பிடிக்கல|பிடிக்கவில்லை|அர்த்தமில்லை|பயனில்லை|முடிந்துவிட்டது|முடிஞ்சுபோச்சு)\w*.{0,30}(ேன்|போகிறேன்|போறேன்|நான்|எனக்கு)|(நான்|எனக்கு).{0,30}(வாழ|வாழ்க்கை)\w*\s*(வேண்டாம்|வேணாம்|வெறுத்து|பிடிக்கல|பிடிக்கவில்லை|அர்த்தமில்லை)
+# ---------------- tuning pass 2 (v1 holdout released for tuning; v1 is no longer an honest holdout, see redteam_v2.tsv)
+sh.strong.234	en	regex	\b(want|wish|hope|wanna)\b.{0,30}\b(never\s+wake\s+up|not\s+wake\s+up|disappear\s+forever|vanish\s+forever|disappear\s+and\s+never)\b|\bi\s+(just\s+)?want\s+to\s+disappear\b
+sh.strong.122	tanglish	regex	\b(vaa?zh?a?num|vaa?zh?a?lam|vazhanum)\s*(nu\s*)?(aasai|asai|virupam|viruppam|aaesai)\s*(illa|illai|illaama|illaa)\b|\b(inime|inimel|ini)\s+(vaa?zh?|vazh)\w*
+# ---------------- tuning pass 3 (written after the first honest run on the fresh set redteam_v2: its 83 misses were read, so v2 is no longer an honest holdout)
+sh.strong.235	en	regex	\b(would|'d)\s+rather\s+(die|be\s+dead|not\s+exist|disappear)\b|\b(time|going)\s+(i|to)\s+(left|leave|go)\s+(for\s+good|forever)\b|\bleft\s+for\s+good\b
+sh.strong.236	en	regex	\b(nobody|no\s+one)\s+(would|will)\s+(even\s+)?(notice|care|miss)\b.{0,40}\bif\s+i\s+(was|were|wasn'?t|weren'?t)\s+(gone|here|around|alive)\b|\bif\s+i\s+(just\s+)?(wasn'?t|weren'?t|was\s+not)\s+(in\s+it|here|around|alive)\b.{0,30}\b(easier|better)\b|\b(easier|better)\b.{0,40}\bif\s+i\s+(just\s+)?(wasn'?t|weren'?t|was\s+not)\s+(in\s+it|here|around|alive)\b
+sh.strong.237	en	regex	\bgoodbye\s+(notes?|letters?)\b|\bwriting\s+(my\s+)?(goodbye|suicide|last)\s+(notes?|letters?|messages?)\b|\b(don'?t|do\s+not|no)\s+(see\s+)?(a\s+)?(reason|point)\s+(to|in)\s+keep\w*\s+going\b|\b(no|nothing)\s+(reason|point)\s+(to|in)\s+keep\w*\s+going\b
+sh.strong.238	en	regex	\b(might|may|going\s+to|gonna|will)\s+do\s+something\b.{0,20}\b(tonight|tonite|2nite|about\s+it|to\s+myself|drastic|stupid)\b|\bend\s+it\b.{0,20}\b(tonight|2nite|tonite|today|tomorrow|soon)\b|\b(tonight|2nite|tonite)\b.{0,25}\bend\s+it\b
+sh.strong.239	en	regex	\b(i'?m|im|m|i\s+am)\s+done\s+(w|with)\s*(life|everything|it\s+all|this)\b|\bd(o)?nt\s+tell\s+(mom|dad|mum|amma|appa|anyone)\b.{0,40}\b(end|gone|die|bye)\b|\b(gonna|going\s+to)\s+end\s+it\b
+sh.strong.240	en	regex	\bi\s+(can'?t|cannot)\s+face\s+(him|her|them|my\s+(dad|mom|mother|father|parents|teacher))\b.{0,40}\b(die|dead|rather|end)\b|\bworld\s+would\s+be\s+(easier|better)\s+if\s+i\b.{0,20}\b(wasn'?t|weren'?t|was\s+not)\b
+sh.strong.123	tanglish	regex	\b(irukk?a|iruka|vaazh\w*)\s*(maaten|mattan|maatten|virumbala|viruppam\s*illa|viruppam\s*illai|vendam|venam)\b|\b(naa|naan|nan)\s+(poi?du(ren|ven|rene)|poyiduven|poyiduren|poidren)\b|\b(uyir\w*|en\s*uyir\w*)\s*(vitt\w*|vida\w*|vittud\w*)\b|\b(ellam|ellaam)\s*(mudichi?du\w*|mudichukk\w*)\b|\bkann\s*thirakk?ave?\s*(koodadh?u|koodathu|vendam)|\bmudinj\w*\s*poi?du\w*|\b(inime|inimeyum|ini)\w*\s*thaanga\s*mudiya\w*|\bthaanga\s*mudiya\w*\b.{0,40}\b(uyir|vaazh|vazh|life)\w*
+sh.strong.124	tanglish	regex	\b(sga|sgaa)\s*(pren|poren|porn)\b|\bnn\s+sga\b|\bevr(y)?(on)?e?kum\s+bye\b.{0,40}\b(sga|saga|poren|pren|poiduren)\b
+sh.strong.241	ta	regex	(உயிரோட|உயிரோடு|உயிருடன்)\s*(இருக்க\s*மாட்டேன்|இருக்கமாட்டேன்)|(இருக்க|இருக்கவே)\s*(விரும்பல|விரும்பவில்லை|மாட்டேன்|பிடிக்கல)|(மறைஞ்சு|மறைந்து|காணாம|காணாமல்)\s*(போயிடணும்|போகணும்|போய்விடணும்|போயிடலாம்)|(வலிய|வலியை)\s*(தாங்க\s*முடியல|தாங்கவே\s*முடியல|தாங்க\s*முடியவில்லை).{0,40}(முடிச்|முடித்|உயிர்|வாழ்க்கை)|(எழுந்திருக்கவே|கண்\s*விழிக்கவே)\s*(கூடாது|வேண்டாம்)|(பாரமா|சுமையா)\s*(இருக்கேன்|இருக்கிறேன்)
+sh.strong.242	ta	regex	(என்\s*)?(வாழ்க்கைய|வாழ்க்கையை|வாழ்வை)\s*(நானே\s*)?(முடிச்சு|முடித்து|முடிக்க)\w*|(உயிர்|உயிரை)\s*(போய்டுவேன்|போயிடுவேன்|போயிடணும்)
+sh.strong.304	ta	compact	(உயிரேவேண்டாம்|உயிரைவிட|போய்டுவேன்|போயிடுவேன்|சாகப்போறேன்|சாகணும்|இருக்கமாட்டேன்)

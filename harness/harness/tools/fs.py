@@ -1,0 +1,599 @@
+"""File tools: read / write / edit / grep / glob. All paths are workspace-relative or /work/...
+
+Output discipline (Perplexity "keep context small"): read is capped; large
+results tell the model to use offset/limit instead of dumping everything.
+
+Claude Code tool behaviour re-implemented here (code.claude.com/docs/en/tools-reference):
+- read: the whole file up to the token cap by default; over the cap, its first part with a PARTIAL view notice (that
+  read does not count as reading the file); a whole file over 256 KB, or an offset/limit range over the cap, is an
+  error naming a smaller range or grep; notices for an empty file and an offset past the end. PDFs and images go to
+  read_media (page images in the agent's context) when ingest.scan_route is "image"; a PDF over 10 pages needs pages.
+- write: refuses content with U+FFFD; replacing an existing file needs a read of the whole file.
+- edit: a PARTIAL read does not count; a file changed on disk since the read is edited only on a unique match, and
+  the result says the file has other changes.
+- grep: output_mode files_with_matches (default) | content | count (with a total); case-sensitive unless -i;
+  head_limit / offset paging ("No entries at this offset").
+"""
+from __future__ import annotations
+
+import codecs
+import fnmatch
+import hashlib
+import inspect
+import os
+import re
+from pathlib import Path
+from typing import Any, List, Optional
+
+from ..config import settings
+from ..llm import estimate_tokens
+from ..gates import scan_injection
+from .base import tool, ToolContext, existing_path
+
+# binary formats read() cannot show; the error names the tool that can (Claude Code Read refuses them too)
+BINARY = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".xlsx", ".xls", ".docx", ".pptx", ".zip"}
+MEDIA = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
+WHOLE_FILE_MAX_BYTES = 256 * 1024      # Claude Read: a whole file over 256 KB is refused
+READ_MAX_LINES = 2000                  # lines per ranged read
+PDF_WHOLE_MAX_PAGES = 10               # Claude Read: a PDF over 10 pages is read in ranges (`pages`)
+
+
+def _p(ctx: ToolContext, path: str) -> Path:
+    return ctx.sandbox.host_path(path)
+
+
+def _git_protected(ctx: ToolContext, p: Path) -> str:
+    """Error text when p is /work/.git or below. Claude Code's sandbox write allowlist denies .git/hooks and
+    .git/config (2.1.149); the host runs git in this folder, so the whole .git folder is closed to write and edit
+    (CC2-22-63, LOG-01c-057, LOG2E-W23-01)."""
+    try:
+        rel = p.resolve().relative_to(Path(ctx.sandbox.workdir).resolve())
+    except ValueError:
+        return ""
+    if rel.parts and rel.parts[0].lower() == ".git":
+        return (f"[error] /work/{rel.as_posix()} is under /work/.git, a protected path: git hooks and config there would "
+                "run outside the sandbox. write and edit cannot change it; leave the .git folder alone.")
+    return ""
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha1(data).hexdigest()
+
+
+def _touched(ctx: ToolContext) -> set:
+    out = set()
+    for f in ctx.extra.get("files_touched", set()):
+        try:
+            out.add(str(ctx.sandbox.host_path(f)))
+        except Exception:
+            continue
+    return out
+
+
+def _known(ctx: ToolContext, p: Path, whole: bool = False) -> bool:
+    """A file the model has read or written in this chat. write over / edit of any other existing file is refused
+    until it reads it (Claude Code: Edit and Write need a prior Read), so `old` and overwrites match what is there.
+    A read cut short by the token cap (PARTIAL view) does not count. whole=True (write): a read of only some lines
+    (offset/limit) does not count either, because write replaces the whole file."""
+    k = str(p)
+    if k in _touched(ctx):
+        return True
+    if k not in ctx.extra.get("files_read", set()):
+        return False
+    return not whole or k not in ctx.extra.get("files_ranged", set())
+
+
+def _mark_read(ctx: ToolContext, p: Path, data: Optional[bytes] = None, whole: bool = True) -> None:
+    """Record a read (files_read is saved with the session state) and the file's mtime + hash at that moment."""
+    k = str(p)
+    reads = ctx.extra.setdefault("files_read", set())
+    ranged = ctx.extra.setdefault("files_ranged", set())
+    stamps = ctx.extra.setdefault("read_stamps", {})
+    try:
+        new = [p.stat().st_mtime_ns, _sha(data if data is not None else p.read_bytes())]
+    except OSError:
+        new = None
+    if whole:
+        ranged.discard(k)
+    elif k not in reads or k in ranged or stamps.get(k) != new:      # a part of a file not seen whole as it is now
+        ranged.add(k)
+    reads.add(k)
+    ctx.extra.setdefault("files_partial", set()).discard(k)
+    if new is not None:
+        stamps[k] = new
+
+
+def _mark_partial(ctx: ToolContext, p: Path) -> None:
+    if str(p) not in ctx.extra.get("files_read", set()):
+        ctx.extra.setdefault("files_partial", set()).add(str(p))
+
+
+def _decode(data: bytes):
+    """(text, encoding name or ""): UTF-8 with a BOM and UTF-16 LE/BE with a BOM are decoded properly (Claude Code Read
+    decodes UTF-16LE with BOM; Excel "Unicode text" exports are UTF-16LE). Anything else: UTF-8, bad bytes replaced."""
+    if data.startswith(codecs.BOM_UTF8):
+        return data.decode("utf-8-sig", errors="replace"), "UTF-8"
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        le = data.startswith(codecs.BOM_UTF16_LE)
+        return data.decode("utf-16", errors="replace"), "UTF-16 " + ("LE" if le else "BE")
+    return data.decode("utf-8", errors="replace"), ""
+
+
+def _numbered(lines: List[str], start: int) -> str:
+    return "\n".join(f"{i + start:6d}| {l}" for i, l in enumerate(lines))
+
+
+def _fit(lines: List[str], cap: int) -> int:
+    """How many of these lines fit under cap tokens (line-number prefix included)."""
+    acc = n = 0
+    for l in lines:
+        acc += estimate_tokens(l) + 2
+        if acc > cap:
+            break
+        n += 1
+    return n
+
+
+def _image_route() -> bool:
+    return getattr(settings().ingest, "scan_route", "transcribe") == "image"
+
+
+def _parse_pages(pages: Any) -> Optional[List[int]]:
+    """'3', '1-5', '1,3,5-7', 4 or [1, 3] -> sorted unique 1-based page numbers; None when not given."""
+    if pages is None or pages == "" or pages == []:
+        return None
+    items = pages if isinstance(pages, (list, tuple)) else str(pages).split(",")
+    out: List[int] = []
+    for it in items:
+        s = str(it).strip()
+        if not s:
+            continue
+        if "-" in s:
+            a, b = (x.strip() for x in s.split("-", 1))
+            lo, hi = int(a), int(b)
+            if lo > hi:
+                raise ValueError(f"range {s} runs backwards")
+            out.extend(range(lo, hi + 1))
+        else:
+            out.append(int(s))
+    if any(x < 1 for x in out):
+        raise ValueError("page numbers start at 1")
+    return sorted(set(out)) or None
+
+
+def _sandbox_name(ctx: ToolContext, p: Path, path: str) -> str:
+    try:
+        return "/work/" + p.resolve().relative_to(Path(ctx.sandbox.workdir).resolve()).as_posix()
+    except Exception:
+        return path
+
+
+async def _read_media(ctx: ToolContext, p: Path, path: str, pages: Any) -> Optional[str]:
+    """PDF / image through docs.read_media (page images attached to the agent's context). None: not available."""
+    try:
+        from .docs import read_media
+    except ImportError:
+        return None
+    pl = None
+    if p.suffix.lower() == ".pdf":
+        from .docs import pdf_page_count
+        mx = int(getattr(settings().ingest, "agent_image_max_pages", 20) or 20)
+        try:
+            pl = _parse_pages(pages)
+        except ValueError as e:
+            return f"[error] bad pages {pages!r}: {e}. Use a range such as '1-5', or a list such as [1, 3]."
+        n = pdf_page_count(p)
+        if pl is None and n > PDF_WHOLE_MAX_PAGES:
+            return (f"[error] {path} has {n} pages. A PDF over {PDF_WHOLE_MAX_PAGES} pages is read in ranges: pass "
+                    f"pages, e.g. pages='1-5' (at most {mx} pages per call). Its page text, when ingested, is in "
+                    "/work/docs/<id>/pages/NNN.md (grep it to find the pages you need).")
+        if pl is not None:
+            if n and pl[-1] > n:
+                return f"[error] {path} has {n} pages; pages {', '.join(str(x) for x in pl if x > n)} do not exist."
+            if len(pl) > mx:
+                return f"[error] {len(pl)} pages asked; at most {mx} pages per call. Split the range into several reads."
+    out = read_media(ctx, _sandbox_name(ctx, p, path), pages=pl, region=None, zoom=1.0)
+    if inspect.isawaitable(out):
+        out = await out
+    return out if isinstance(out, str) else str(out)
+
+
+_READ_DESC = ("Read a text file in the workspace (or list a folder) and get numbered lines like '    12| text'. "
+              "Use it for code, notes, CSV/JSON and the page text of uploaded documents (/work/docs/<id>/pages/NNN.md). "
+              "Without offset and limit it shows the whole file up to the read limit (about {cap} tokens); a longer "
+              "file shows only its start with a PARTIAL view notice, and that view does not count as reading the file "
+              "for edit or write. A whole file over 256 KB, or an offset/limit range over the read limit, is refused: "
+              "read a smaller range or grep for the lines you need. {media}If the name is slightly misspelled and "
+              "exactly one close name exists, that file is opened with a note.")
+_MEDIA_TEXT = ("It shows text only: for PDF or image pages use view_pages, for xlsx/docx/pptx use python in bash or the "
+               "matching skill. ")
+_MEDIA_IMAGE = ("A PDF or an image (png, jpg, gif, webp) is shown to you as page images: a PDF of up to 10 pages "
+                "whole, a longer one only with pages (e.g. '1-5', at most {mx} pages per call). For xlsx/docx/pptx use "
+                "python in bash or the matching skill. ")
+_READ_PARAMS = {"type": "object", "properties": {
+    "path": {"type": "string", "description": "file or folder path, e.g. /work/report.md"},
+    "offset": {"type": "integer", "description": "1-based first line to show (leave out to read the whole file)"},
+    "limit": {"type": "integer", "description": "number of lines to show from offset (max 2000)"}},
+    "required": ["path"]}
+
+
+def _read_schema():
+    cap = settings().budget.read_tool_max_tokens
+    if not _image_route():
+        return {"description": _READ_DESC.format(cap=cap, media=_MEDIA_TEXT), "parameters": _READ_PARAMS}
+    mx = int(getattr(settings().ingest, "agent_image_max_pages", 20) or 20)
+    params = {"type": "object", "properties": dict(_READ_PARAMS["properties"], pages={
+        "type": "string", "description": f"PDF only: pages to show, e.g. '3', '1-5' or '1,4,7' (at most {mx})"}),
+        "required": ["path"]}
+    return {"description": _READ_DESC.format(cap=cap, media=_MEDIA_IMAGE.format(mx=mx)), "parameters": params}
+
+
+@tool("read", _READ_DESC.format(cap=8000, media=_MEDIA_TEXT), _READ_PARAMS, read_only=True, schema_fn=_read_schema)
+async def read(ctx: ToolContext, path: str, offset: Optional[int] = None, limit: Optional[int] = None,
+               pages: Any = None) -> str:
+    p, note = existing_path(ctx, path)
+    if p is None:
+        return note
+    if p.is_dir():
+        items = sorted(os.listdir(p))[:300]
+        return note + ("\n".join(items) or "(empty dir)")
+    ext = p.suffix.lower()
+    if ext in BINARY:
+        if ext in MEDIA and _image_route():
+            out = await _read_media(ctx, p, path, pages)
+            if out is not None:
+                return note + out
+        how = "view_pages(path, pages=[...])" if ext in MEDIA \
+            else "python in bash (openpyxl / python-docx / zipfile) or the matching skill"
+        return f"[error] {path} is a binary {ext} file and read shows text only. Use {how}."
+    try:
+        data = p.read_bytes()
+    except Exception as e:
+        return f"[error] cannot read {path}: {e}"
+    ranged = (offset is not None and int(offset or 1) > 1) or (limit is not None and int(limit or 0) > 0)
+    if not ranged and len(data) > WHOLE_FILE_MAX_BYTES:
+        nl = data.count(b"\n") + 1
+        return (f"{note}[error] {path} is {len(data) // 1024} KB ({nl} lines), over the 256 KB limit "
+                "for reading a whole file. Read a part with offset and limit (e.g. offset=1, limit=200), or grep for "
+                "the lines you need.")
+    text, enc = _decode(data)
+    if enc:
+        note += f"[note] {path} is {enc} text (byte order mark); shown decoded.\n"
+    if not text:
+        _mark_read(ctx, p, data)
+        return f"{note}[{path} exists but its contents are empty (0 lines)]"
+    lines = text.splitlines()
+    total = len(lines)
+    cap = settings().budget.read_tool_max_tokens
+    start = max(1, int(offset or 1))
+    if start > total:
+        return f"{note}[offset {start} is past the end of {path}: the file has {total} lines]"
+    if ranged:
+        n = max(1, min(int(limit or READ_MAX_LINES), READ_MAX_LINES))
+        chunk = lines[start - 1: start - 1 + n]
+        body = _numbered(chunk, start)
+        tok = estimate_tokens(body)
+        if tok > cap:
+            fit = _fit(chunk, cap)
+            how = (f"about {fit} lines from offset={start} fit" if fit else
+                   f"line {start} alone is over it; look at part of it with grep or python in bash")
+            return (f"{note}[error] lines {start}-{start + len(chunk) - 1} of {path} come to about {tok} tokens, over "
+                    f"the read limit of about {cap} tokens. Read a smaller range ({how}), or grep for the lines you "
+                    "need.")
+        last = start + len(chunk) - 1
+        _mark_read(ctx, p, data, whole=(start == 1 and last >= total))
+        if start == 1 and last >= total:
+            footer = f"\n[lines 1-{total} of {total}]"
+        else:
+            footer = (f"\n[lines {start}-{last} of {total} - PARTIAL view"
+                      + (f"; continue with offset={last + 1}, limit={n}]" if last < total else "]"))
+    else:
+        body = _numbered(lines, 1)
+        if estimate_tokens(body) <= cap:
+            _mark_read(ctx, p, data)
+            footer = f"\n[lines 1-{total} of {total}]"
+        else:
+            k = _fit(lines, cap)
+            if k == 0:
+                return (f"{note}[error] line 1 of {path} alone is over the read limit of about {cap} tokens; look at "
+                        "part of it with grep or python in bash.")
+            body = _numbered(lines[:k], 1)
+            _mark_partial(ctx, p)
+            footer = (f"\n[lines 1-{k} of {total} - PARTIAL view: the file is over the read limit of about {cap} "
+                      f"tokens, so this is only its start and it does not count as reading the file for edit or "
+                      f"write. Read on with offset={k + 1}, limit={k}, or grep for specific content]")
+    # untrusted content (ingested docs, downloads) is scanned for instruction-like text
+    if "/docs/" in str(p) or "/downloads/" in str(p) or "/uploads/" in str(p):
+        r = scan_injection(body, source=path)
+        if r.blocked:
+            body = r.redacted
+    return note + body + footer
+
+
+@tool("write", "Create a new file, or replace a whole file, in the workspace with the given UTF-8 text. Use it for "
+      "reports, scripts and data you generate. To change part of an existing file use edit, so the rest stays "
+      "intact. Replacing an existing file is refused unless you have read the whole file (or written it) in this "
+      "chat, so you do not overwrite work you have not seen. Text containing the replacement character U+FFFD is "
+      "refused. Office files (docx, xlsx, pptx, pdf) are binary: write their source (Markdown, CSV, HTML) and "
+      "convert it with the matching skill.",
+      {"type": "object", "properties": {"path": {"type": "string", "description": "file path under /work"},
+                                        "content": {"type": "string", "description": "the complete new file text"}},
+       "required": ["path", "content"]})
+async def write(ctx: ToolContext, path: str, content: str) -> str:
+    if "�" in content:
+        return (f"[error] the content for {path} contains U+FFFD, the replacement character read shows for bytes it "
+                "could not decode, so writing it would save garbled text. Rebuild the text from its source instead "
+                "(for example python in bash, opening the file with its real encoding), or remove those characters.")
+    p = _p(ctx, path)
+    if _git_protected(ctx, p):
+        return _git_protected(ctx, p)
+    if p.is_file() and not _known(ctx, p, whole=True):
+        k = str(p)
+        if k in ctx.extra.get("files_read", set()) or k in ctx.extra.get("files_partial", set()):
+            return (f"[error] you have read only part of {path} (PARTIAL view), and write replaces the whole file. "
+                    "Read the whole file first, or use edit to change the part you read.")
+        return (f"[error] {path} already exists and you have not read it in this chat. Read it first, then write the "
+                "whole new content (or use edit for a partial change).")
+    if settings().fixes.patch_in_place and p.is_file() and str(p) in ctx.extra.get("written_this_run", set()):
+        return (f"[error] {path} was already written in this task, so it is not written whole again. Test it first "
+                "(check_page for a page, run it with bash for a script), then fix what fails with edit, one change "
+                "at a time. A full rewrite happens only when the user asks for one in a new message.")
+    existed = p.exists()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = content.encode("utf-8")
+    p.write_bytes(data)                              # bytes as given: no newline translation on any OS
+    ctx.extra.setdefault("files_touched", set()).add(str(path))
+    ctx.extra.setdefault("written_this_run", set()).add(str(p))
+    _mark_read(ctx, p, data)
+    return f"{'replaced' if existed else 'created'} {path} ({len(content)} chars)"
+
+
+@tool("edit", "Replace an exact piece of text in an existing workspace file. `old` must match the file exactly "
+      "(spaces, tabs and line breaks count) and must appear once; add a few surrounding lines to make it unique, "
+      "or set replace_all=true to change every occurrence (for example a renamed variable). Read the file in this "
+      "chat before editing it (a read cut short with a PARTIAL view notice does not count; reading the lines with "
+      "offset and limit does), and copy `old` from that read without the line-number prefix. If the file changed "
+      "since your read, the edit is made only when `old` matches exactly once. Use write instead to create a file "
+      "or replace all of it.",
+      {"type": "object", "properties": {"path": {"type": "string", "description": "file path under /work"},
+                                        "old": {"type": "string", "description": "exact current text to replace"},
+                                        "new": {"type": "string", "description": "replacement text"},
+                                        "replace_all": {"type": "boolean", "description": "replace every occurrence", "default": False}},
+       "required": ["path", "old", "new"]})
+async def edit(ctx: ToolContext, path: str, old: str, new: str, replace_all: bool = False) -> str:
+    p = _p(ctx, path)
+    if _git_protected(ctx, p):
+        return _git_protected(ctx, p)
+    if not p.is_file():
+        return f"[error] not found: {path}. Use write to create a new file."
+    if not _known(ctx, p):
+        if str(p) in ctx.extra.get("files_partial", set()):
+            return (f"[error] your read of {path} was cut short at the read limit (PARTIAL view), so it does not count "
+                    "as reading it. Read the lines you will change with offset and limit, then edit.")
+        return f"[error] read {path} before editing it, so `old` matches the current text exactly."
+    raw = p.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"[error] {path} is not UTF-8 text; edit works on text files only (use python in bash for this file)."
+    if old == new:
+        return "[error] old and new are the same; nothing to change."
+    stamp = ctx.extra.get("read_stamps", {}).get(str(p))
+    changed = bool(stamp) and stamp[1] != _sha(raw)                  # changed on disk since the last read / write
+    n = text.count(old)
+    if n == 0:
+        return (f"[error] old text not found in {path}. "
+                + ("The file has changed since you read it: read it again, then copy `old` from that read."
+                   if changed else
+                   "Read the lines again and copy them exactly (spaces, tabs and line breaks count; leave out the "
+                   "'    12| ' line-number prefix)."))
+    if n > 1 and (changed or not replace_all):
+        at, i = [], text.find(old)
+        while i >= 0 and len(at) < 10:
+            at.append(text.count("\n", 0, i) + 1)
+            i = text.find(old, i + 1)
+        if changed:
+            return (f"[error] {path} has changed since you read it and old text matches {n} places (lines "
+                    f"{', '.join(map(str, at))}). Read it again before editing.")
+        return (f"[error] old text matches {n} places in {path} (lines {', '.join(map(str, at))}). Add surrounding "
+                "lines to make it unique, or set replace_all=true to change every one.")
+    out = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+    data = out.encode("utf-8")
+    p.write_bytes(data)                              # keeps the file's own line endings (CRLF stays CRLF)
+    ctx.extra.setdefault("files_touched", set()).add(str(path))
+    if stamp:                                        # this edit is known; other changes stay flagged in this result only
+        ctx.extra["read_stamps"][str(p)] = [p.stat().st_mtime_ns, _sha(data)]
+    msg = f"edited {path} ({n if replace_all else 1} replacement{'s' if replace_all and n > 1 else ''})"
+    if changed:
+        msg += (". Note: the file has other changes since your last read (made outside this edit); re-read it before "
+                "edits that depend on the surrounding content.")
+    return msg
+
+
+GREP_MAX = 100
+GREP_MODES = ("files_with_matches", "content", "count")
+
+
+def _contain_root(ctx: ToolContext, root: Path) -> Path:
+    """The folder a search under root may read from: the workspace, or the spill folder for /spill paths."""
+    try:
+        spill = ctx.sandbox.host_path("/spill")
+        if root.is_relative_to(spill):
+            return spill
+    except Exception:
+        pass
+    return Path(ctx.sandbox.workdir).resolve()
+
+
+def _inside(fp: Path, contain: Path) -> bool:
+    try:
+        return fp.resolve().is_relative_to(contain)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _grep_files(root: Path, glob: str, single: bool, base: str, contain: Optional[Path] = None,
+                skipped: Optional[list] = None):
+    """Files to search. With contain, a file whose resolved path (symlinks followed) is outside it is skipped and
+    counted in skipped: grep runs on the host, so a symlink made in bash must not expose a host file (Claude Code applies
+    its read limits to files reached through symlinks, LOG-01-B187)."""
+    if single:
+        if contain is not None and not _inside(root, contain):
+            if skipped is not None:
+                skipped.append(base)
+            return
+        yield root, base
+        return
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if not d.startswith("."))
+        for fn in sorted(fns):
+            if fnmatch.fnmatch(fn, glob):
+                fp = Path(dp) / fn
+                if contain is not None and not _inside(fp, contain):
+                    if skipped is not None:
+                        skipped.append(base + "/" + fp.relative_to(root).as_posix())
+                    continue
+                yield fp, base + "/" + fp.relative_to(root).as_posix()
+
+
+def _skip_note(skipped: list, what: str = "file") -> str:
+    if not skipped:
+        return ""
+    return (f"\n[skipped {len(skipped)} {what}{'s' if len(skipped) != 1 else ''}: a symlink that points outside the "
+            "workspace]")
+
+
+@tool("grep", "Search file contents with a regular expression (Python syntax) under a folder or in one file. "
+      "output_mode: 'files_with_matches' (the default) lists the files that match; 'content' gives path:line:text "
+      "for each matching line (-A / -B / -C add lines of context after / before / around); 'count' gives the "
+      "matches per file and a total. Case-sensitive unless -i is true. At most head_limit entries (default 100) "
+      "starting at offset (default 0); the result says when more exist and the offset to continue. Use it to find "
+      "where a term, number or name appears before reading, for example in /work/docs/<id>/pages to find the page "
+      "that holds a table. Narrow the search with glob (e.g. '*.md') or a sub-folder. To find files by name use "
+      "glob instead.",
+      {"type": "object", "properties": {
+          "pattern": {"type": "string", "description": "Python regular expression"},
+          "path": {"type": "string", "description": "folder (or file) to search", "default": "/work"},
+          "glob": {"type": "string", "description": "file-name filter, e.g. *.md", "default": "*"},
+          "output_mode": {"type": "string", "enum": list(GREP_MODES), "default": "files_with_matches"},
+          "-i": {"type": "boolean", "description": "case-insensitive search", "default": False},
+          "-A": {"type": "integer", "description": "content mode: lines to show after each match"},
+          "-B": {"type": "integer", "description": "content mode: lines to show before each match"},
+          "-C": {"type": "integer", "description": "content mode: lines to show before and after each match"},
+          "head_limit": {"type": "integer", "description": "entries to return (default 100; 0 = all)"},
+          "offset": {"type": "integer", "description": "entries to skip first (default 0)"}},
+       "required": ["pattern"]}, read_only=True)
+async def grep(ctx: ToolContext, pattern: str, path: str = "/work", glob: str = "*",
+               output_mode: str = "files_with_matches", head_limit: Optional[int] = None, offset: int = 0,
+               **flags) -> str:
+    root = _p(ctx, path)
+    if not root.exists():
+        found, note = existing_path(ctx, path)
+        if found is None:
+            return note
+        root = found
+    mode = str(output_mode or "files_with_matches").strip().lower()
+    mode = {"files": "files_with_matches", "file": "files_with_matches", "lines": "content"}.get(mode, mode)
+    if mode not in GREP_MODES:
+        return f"[error] output_mode must be one of {', '.join(GREP_MODES)}, not {output_mode!r}."
+    ci = bool(flags.get("-i") or flags.get("i") or flags.get("ignore_case") or flags.get("case_insensitive"))
+    try:
+        rx = re.compile(pattern, re.IGNORECASE if ci else 0)
+    except re.error as e:
+        return f"[error] bad regex {pattern!r}: {e}. Escape special characters such as ( ) [ ] . + with a backslash."
+    try:
+        c = int(flags.get("-C") or flags.get("context") or 0)
+        after = max(0, int(flags.get("-A") or c))
+        before = max(0, int(flags.get("-B") or c))
+        lim = GREP_MAX if head_limit is None else int(head_limit)
+        off = max(0, int(offset or 0))
+    except (TypeError, ValueError) as e:
+        return f"[error] bad number for grep: {e}"
+    need = None if mode == "count" or lim <= 0 else off + lim + 1       # stop scanning once paging is decided
+    single = root.is_file()
+    base = (path if path.startswith("/") else "/work/" + path).rstrip("/")
+    entries: List[str] = []
+    total = nfiles = 0
+    skipped: List[str] = []
+    for fp, shown in _grep_files(root, glob, single, base, _contain_root(ctx, root), skipped):
+        try:
+            if fp.stat().st_size > 20_000_000:
+                continue
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except Exception:
+            continue
+        hits = [i for i, line in enumerate(lines) if rx.search(line)]
+        if not hits:
+            continue
+        nfiles += 1
+        total += len(hits)
+        if mode == "files_with_matches":
+            entries.append(shown)
+        elif mode == "count":
+            entries.append(f"{shown}:{len(hits)}")
+        elif not (before or after):
+            entries.extend(f"{shown}:{i + 1}:{lines[i].rstrip()[:300]}" for i in hits)
+        else:                                        # ripgrep style: ':' on matches, '-' on context, '--' between groups
+            hit, last = set(hits), -2
+            for i in hits:
+                lo, hi = max(0, i - before), min(len(lines) - 1, i + after)
+                if entries and lo > last + 1:
+                    entries.append("--")
+                for j in range(max(lo, last + 1), hi + 1):
+                    sep = ":" if j in hit else "-"
+                    entries.append(f"{shown}{sep}{j + 1}{sep}{lines[j].rstrip()[:300]}")
+                last = max(last, hi)
+        if need is not None and len(entries) >= need:
+            break
+    if not total:
+        return f"(no matches for {pattern!r} in {path})" + _skip_note(skipped)
+    page = entries[off: off + lim] if lim > 0 else entries[off:]
+    if not page:
+        return f"No entries at this offset (offset={off}; there are {len(entries)} entries). Use a smaller offset."
+    out = "\n".join(page)
+    out += _skip_note(skipped)
+    if len(entries) > off + len(page):
+        out += (f"\n[entries {off + 1}-{off + len(page)} shown; more exist: continue with offset={off + len(page)}, "
+                "or narrow the pattern, path or glob]")
+    if mode == "count":
+        out += f"\n[total: {total} match{'es' if total != 1 else ''} in {nfiles} file{'s' if nfiles != 1 else ''}]"
+    # hits from untrusted content (ingested docs, downloads) are scanned like read() output
+    if mode == "content" and any(seg in h for h in page for seg in ("/docs/", "/downloads/", "/uploads/")):
+        r = scan_injection(out, source=path)
+        if r.blocked:
+            out = r.redacted
+    return out
+
+
+GLOB_MAX = 100
+
+
+@tool("glob", "List workspace files whose path matches a glob pattern, newest first, at most 100, with their sizes. "
+      "Use it to find exact file names before you read them, e.g. '**/*.pdf' or 'docs/*/pages/00*.md'. Paths are "
+      "relative to /work; hidden folders are skipped. To search inside files use grep.",
+      {"type": "object", "properties": {"pattern": {"type": "string", "description": "e.g. **/*.pdf"}}, "required": ["pattern"]},
+      read_only=True)
+async def glob_(ctx: ToolContext, pattern: str) -> str:
+    root = Path(ctx.sandbox.workdir)
+    pattern = pattern[len("/work/"):] if pattern.startswith("/work/") else pattern
+    found, skipped = [], []
+    contain = root.resolve()
+    for p in root.glob(pattern):
+        if any(part.startswith(".") for part in p.relative_to(root).parts):
+            continue
+        if not _inside(p, contain):                  # symlink to outside the workspace (LOG-01-B187)
+            skipped.append(p)
+            continue
+        try:
+            found.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    if not found:
+        return f"(no files match {pattern!r} under /work)" + _skip_note(skipped, "path")
+    found.sort(key=lambda x: x[0], reverse=True)
+    out = ["/work/" + str(p.relative_to(root)) + ("/" if p.is_dir() else f"  ({p.stat().st_size} B)")
+           for _, p in found[:GLOB_MAX]]
+    if len(found) > GLOB_MAX:
+        out.append(f"[{GLOB_MAX} of {len(found)} shown; narrow the pattern]")
+    return "\n".join(out) + _skip_note(skipped, "path")

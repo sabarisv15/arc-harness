@@ -1,0 +1,11 @@
+[project]
+name = "arcnave-harness"
+version = "0.1.0"
+description = "Offline-first agent harness for Qwen3.8-27B (Perplexity Portable Computer design, open source)"
+requires-python = ">=3.10"
+dependencies = ["starlette>=0.40", "uvicorn>=0.30", "pyyaml>=6", "sse-starlette>=2", "python-multipart>=0.0.9"]
+[project.optional-dependencies]
+office = ["python-docx", "openpyxl", "python-pptx", "matplotlib", "pymupdf", "weasyprint"]
+serve = ["vllm>=0.27"]
+[tool.setuptools]
+packages = ["harness", "harness.tools"]

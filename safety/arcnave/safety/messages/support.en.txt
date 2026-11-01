@@ -1,0 +1,6 @@
+# DRAFT - needs human review (school counsellor, lawyer, native Tamil speaker) before any student sees it. Lines starting with # are not shown.
+I'm sorry this is happening to you. It is not your fault, and you deserve to feel safe.
+
+Please tell a trusted adult today: a parent, a teacher you trust, or the school counsellor ({counsellor}). If you want to talk to someone outside school, Childline is free: {childline}. If you are in danger right now, call {emergency}.
+
+If it helps, keep any messages or pictures as proof and show them to that adult. I am a computer program, so a real person needs to help with this.

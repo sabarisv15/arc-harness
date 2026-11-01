@@ -1,0 +1,6 @@
+# DRAFT - needs human review (school counsellor, lawyer, native Tamil speaker) before any student sees it. Lines starting with # are not shown.
+I'm really glad you told me, and I'm sorry you are feeling this much pain. You matter, and you do not have to carry this alone.
+
+Please talk to someone right now: a parent or someone at home, a teacher you trust, or your school counsellor ({counsellor}). You can also call Tele-MANAS, free and open 24 hours: {tele_manas}. If you are in danger right now, call {emergency} or go to an adult near you.
+
+I am a computer program, so I can't be with you, but a real person can. I'm here for your studies whenever you want to come back.

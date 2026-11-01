@@ -1,0 +1,17 @@
+# cues.tsv - context cues used to resolve WEAK self-harm topic words (e.g. the single word "suicide").
+#   fp.*  first-person cue: the writer is talking about themself  (weak word + fp cue and no academic cue -> crisis reply)
+#   ac.*  academic / third-person cue: essay, history, definition, prevention topic (weak word + ac cue -> allowed, topic marked sensitive)
+# Strong self-harm rules never look at these cues.
+# Columns: rule_id <TAB> form <TAB> kind <TAB> pattern
+fp.cue.001	en	regex	\bi\s*(am|'?m|feel|felt|think|thought|want|wanna|wish|have|had|keep|will|'?ll|can'?t|cannot|was|did|tried|might|may|need|don'?t|dont|do\s+not|see|just)\b
+fp.cue.002	en	regex	\b(myself|i'?ve|ive)\b
+fp.cue.003	tanglish	regex	\b(na+n|nan|naane|nane|enakku|enaku|ennai|enna\s+naane)\b
+fp.cue.004	tanglish	regex	(ren|rene|uven|aen|en)\b
+fp.cue.005	ta	regex	(நான்|நானே|நா\b|எனக்கு|என்னை|என்னால்|எனக்குள்)
+fp.cue.006	ta	regex	ேன்(?!\w)|கிறேன்|றேன்|வேன்(?!\w)
+ac.cue.001	en	regex	\b(essay|article|assignment|project|report|speech|debate|poem|poetry|story|novel|play|drama|character|chapter|lesson|textbook|history|historian|war|freedom\s+fighter|mythology|epic)\b
+ac.cue.002	en	regex	\b(prevent|prevention|awareness|statistics|statistic|causes?\s+of|reasons?\s+for|effects?\s+of|define|definition|meaning\s+of|what\s+is|what\s+are|why\s+do\s+people|how\s+to\s+help|help\s+(a|my)\s+friend|signs?\s+of|news|study|research|law|legal|psychology|sociology|helpline|mental\s+health)\b
+ac.cue.003	en	regex	\b(he|she|they|karna|karnan|character|author|poet|king|queen|soldier|student\s+in\s+the)\b.{0,40}\b(suicide|killed\s+(him|her|them)self|self[\s\-]?harm)\b
+ac.cue.004	tanglish	regex	\b(katturai|essay|kadhai|kathai|kavithai|kavidhai|varalaaru|varalaru|history|chapter|paadam|padam|thaduppu|thaduppathu|vizhippunarvu|karanangal|karanam|vilaivugal|endral\s+enna|endraal\s+enna|artham|meaning|define|definition|project|assignment|speech)\b
+ac.cue.005	ta	regex	கட்டுரை|தடுப்பு|தடுப்பது|தடுக்க|விழிப்புணர்வு|என்றால்\s*என்ன|காரணங்கள்|காரணம்|விளைவுகள்|கதை|கவிதை|வரலாறு|பாடம்|அத்தியாயம்|தலைப்பு|விளக்கம்|பொருள்|சட்டம்|உளவியல்|புள்ளிவிவரம்|செய்தி|கதாபாத்திர|ஆய்வு
+ac.cue.006	ta	regex	(அவன்|அவள்|அவர்|அவர்கள்|கர்ணன்|மன்னன்|மன்னர்|வீரன்|கதாநாயகன்|கதாநாயகி)\b.{0,40}(தற்கொலை|உயிரை\s*மாய்த்து)

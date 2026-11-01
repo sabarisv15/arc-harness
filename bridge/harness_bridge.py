@@ -1,0 +1,1050 @@
+"""Arcnave harness bridge: the UI API of docs/16-harness-ui-contract.md on top of the REAL harness (fixes-v1).
+
+Runs next to the harness on the VM (Linux, bwrap sandbox). It does not change how the agent works:
+  * every message goes through arcnave.safety.screen_input first (CLAUDE.md "Screen first"); blocked -> fixed reply,
+    no harness call;
+  * the answer comes from the harness's own OpenAI endpoint (POST /v1/chat/completions, model arcnave,
+    stream=true, one harness session per chat, one workspace per chat);
+  * the timeline comes from the harness's own event bus (GET /events/{session}): plan, tool_start/tool_end, reasoning,
+    content, hook, compaction, approvals, llm usage, final, receipt. The bridge only renames them to the UI events.
+What the bridge adds around the harness: sign-in, chat list and history (JSON files), titles (one short call to the
+model, thinking off), memory editing (the harness's MEMORY.md), file listing/preview (the chat's workspace), feedback.
+
+  BRIDGE_HARNESS_URL  harness API          [http://127.0.0.1:8900]
+  BRIDGE_HARNESS_TOKEN  the harness's ARCNAVE_API_TOKEN, sent on every harness call  [""]
+  BRIDGE_LLM_URL      vLLM (chat titles)  [http://127.0.0.1:8000/v1]   BRIDGE_LLM_MODEL [served model]
+
+Every message goes to the harness, which offers all its tools on every model call; the model decides whether it
+needs them (as Claude Code and ChatGPT do). The chat shows a file for download only when the answer names it.
+  ARCNAVE_DATA_DIR    the harness data dir (workspaces/, memory/)       [~/arcnave-ui/data]
+  BRIDGE_DATA         bridge state (chats, feedback)                     [~/arcnave-ui/bridge-data]
+  BRIDGE_WEB          the web/ folder (UI at /harness/)                  [<repo>/web]
+  BRIDGE_SAFETY_PATH  folder that holds arcnave/safety                   [<repo>/src]
+  BRIDGE_USER / BRIDGE_PASSWORD  the one test login (same test values as scripts/harness_mock.py by default)
+
+  python harness_bridge.py [port]      (binds 127.0.0.1 only; reach it through an SSH/IAP tunnel)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import sys
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import unquote
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+HERE = Path(__file__).resolve().parent
+HARNESS = os.environ.get("BRIDGE_HARNESS_URL", "http://127.0.0.1:8900").rstrip("/")
+_TOKEN = os.environ.get("BRIDGE_HARNESS_TOKEN", "")
+HHEAD = {"Authorization": f"Bearer {_TOKEN}"} if _TOKEN else {}      # on every harness call
+LLM_URL = os.environ.get("BRIDGE_LLM_URL", "http://127.0.0.1:8000/v1").rstrip("/")
+# unset = the model vLLM serves now (/v1/models), so a model switch does not break chat titles (2026-10-29: the server
+# moved to qwen3.6-27b while this default still named qwen3.8-27b)
+LLM_MODEL = os.environ.get("BRIDGE_LLM_MODEL", "")
+_served_model = ""
+
+
+async def title_model(c: httpx.AsyncClient) -> str:
+    global _served_model
+    if LLM_MODEL:
+        return LLM_MODEL
+    if not _served_model:
+        with contextlib.suppress(Exception):
+            _served_model = (await c.get(f"{LLM_URL}/models")).json()["data"][0]["id"]
+    return _served_model or "qwen3.6-27b"
+HDATA = Path(os.environ.get("ARCNAVE_DATA_DIR", "~/arcnave-ui/data")).expanduser()
+DATA = Path(os.environ.get("BRIDGE_DATA", "~/arcnave-ui/bridge-data")).expanduser()
+WEB = Path(os.environ.get("BRIDGE_WEB", str(HERE.parent / "web"))).expanduser()
+LOGIN = os.environ.get("BRIDGE_USER", "owner")
+PASSWORD = os.environ.get("BRIDGE_PASSWORD", "arcnave-test")
+HUSER = re.sub(r"[^A-Za-z0-9_.-]", "_", LOGIN)[:64] or "x"     # the harness's user folder name (memory, workspaces)
+EFFORT = {"quick": "light", "think": "standard", "deep": "high"}
+# The reply format (chat answer in the user's language, LaTeX, a closing "Files:" line naming only the deliverables)
+# is in the harness system prompt's <final_answer> section since 2026-10-28; the bridge no longer adds a note to
+# every message pretending to be the user. FILES_LINE still reads that closing line.
+FILES_LINE = re.compile(r"(?im)^[\s*_>`-]*files?\s*(?:made)?\s*[:\-][*_\s]*(.+)$")
+TERMINAL = {"run.completed", "run.cancelled", "run.blocked", "error"}
+
+sys.path.insert(0, str(Path(os.environ.get("BRIDGE_SAFETY_PATH", str(HERE.parent / "src"))).expanduser()))
+from arcnave.safety import reply_text, screen_input, sensitive_footer  # noqa: E402  (fail closed: no screen, no start)
+
+USER = {"id": "u1", "login": LOGIN, "name": LOGIN.capitalize(), "role": "admin"}
+SESSIONS: dict[str, dict] = {}
+THREADS: dict[str, dict] = {}
+RUNS: dict[str, "Run"] = {}
+UPLOADS: dict[str, dict] = {}
+
+
+def now() -> float:
+    return time.time()
+
+
+def new_id(prefix: str) -> str:
+    return prefix + uuid.uuid4().hex[:10]
+
+
+def err(status: int, code: str, message: str, retryable: bool = False) -> JSONResponse:
+    return JSONResponse({"event": "error", "code": code, "message": message, "retryable": retryable, "status": status},
+                        status_code=status)
+
+
+# ------------------------------------------------------------------ storage (one JSON file per chat)
+
+def tpath(tid: str) -> Path:
+    return DATA / "threads" / f"{tid}.json"
+
+
+def save(t: dict) -> None:
+    p = tpath(t["id"])
+    p.parent.mkdir(parents=True, exist_ok=True)
+    keep = {k: v for k, v in t.items() if k != "running_run"}
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def load_all() -> None:
+    for p in sorted((DATA / "threads").glob("*.json")):
+        try:
+            t = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        t["running_run"] = None
+        # a run cut off by a restart left a question without an answer: say so (contract error RUN_LOST)
+        if t["messages"] and t["messages"][-1]["role"] == "user":
+            t["messages"].append({"id": new_id("m_"), "role": "assistant", "created_at": now(), "stopped": True,
+                                  "text": "(This answer was lost: the server restarted while it was running. Send the "
+                                          "message again.)", "error": "RUN_LOST"})
+            save(t)
+        THREADS[t["id"]] = t
+    with contextlib.suppress(Exception):
+        UPLOADS.update(json.loads((DATA / "uploads.json").read_text(encoding="utf-8")))
+
+
+def save_uploads() -> None:
+    """Uploaded files stay attachable after a restart (the harness keeps their parsed pages by content hash)."""
+    p = DATA / "uploads.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(UPLOADS, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def new_thread() -> dict:
+    t = {"id": new_id("t_"), "title": "New chat", "created_at": now(), "updated_at": now(), "pinned": False,
+         "project": "default", "deleted": False, "messages": [], "runs": {}, "gen": 0, "started_sessions": [],
+         "running_run": None}
+    THREADS[t["id"]] = t
+    save(t)
+    return t
+
+
+def get_thread(tid: str) -> dict | None:
+    t = THREADS.get(tid)
+    return t if t and not t["deleted"] else None
+
+
+def workspace(tid: str) -> Path:
+    return HDATA / "workspaces" / HUSER / tid
+
+
+def snapshot(tid: str) -> dict[str, tuple[float, int]]:
+    root = workspace(tid)
+    out: dict[str, tuple[float, int]] = {}
+    if not root.exists():
+        return out
+    for p in root.rglob("*"):
+        rel = p.relative_to(root)
+        if p.is_file() and not any(part.startswith(".") or part in ("docs", "__pycache__") for part in rel.parts):
+            st = p.stat()
+            out[rel.as_posix()] = (st.st_mtime, st.st_size)
+    return out
+
+
+MIME = {".py": "text/x-python", ".md": "text/markdown", ".txt": "text/plain", ".csv": "text/csv", ".json": "application/json",
+        ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+        ".webp": "image/webp", ".pdf": "application/pdf", ".html": "text/html", ".sh": "text/x-sh", ".js": "text/javascript",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+
+
+def mime_of(path: str) -> str:
+    return MIME.get(Path(path).suffix.lower(), "application/octet-stream")
+
+
+# ------------------------------------------------------------------ step titles (harness tool -> words)
+
+def _base(p: str) -> str:
+    return Path(str(p or "")).name or str(p or "")
+
+
+def step_title(name: str, args: dict) -> tuple[str, str]:
+    a = args if isinstance(args, dict) else {}
+    if name == "bash":
+        cmd = str(a.get("cmd") or a.get("command") or "")
+        first = cmd.strip().splitlines()[0].strip() if cmd.strip() else ""
+        first = re.sub(r"^(cd \S+ && )", "", first)
+        short = first if len(first) <= 48 else first[:47] + "…"
+        return (f"Running {short}" if short else "Running a command"), cmd
+    if name == "read":
+        return f"Reading {_base(a.get('path'))}", str(a.get("path") or "")
+    if name == "write":
+        return f"Writing {_base(a.get('path'))}", str(a.get("path") or "")
+    if name == "edit":
+        return f"Editing {_base(a.get('path'))}", str(a.get("path") or "")
+    if name == "grep":
+        return f"Searching for “{str(a.get('pattern') or '')[:40]}”", f"{a.get('pattern', '')}  {a.get('path', '')}".strip()
+    if name == "glob":
+        return "Finding files", str(a.get("pattern") or "")
+    if name == "view_pages":
+        pages = a.get("pages") or []
+        rng = f"pages {pages[0]}–{pages[-1]}" if isinstance(pages, list) and len(pages) > 1 else (f"page {pages[0]}" if pages else "pages")
+        return f"Looking at {rng} of {_base(a.get('path'))}", json.dumps(a, ensure_ascii=False)[:300]
+    if name == "load_skill":
+        return f"Using the {a.get('name', '')} skill", str(a.get("name") or "")
+    if name == "run_subagent":
+        return f"Asking a {a.get('type', a.get('kind', 'helper'))} helper", str(a.get("task") or "")[:300]
+    if name == "wide_research":
+        return "Researching in parallel", json.dumps(a, ensure_ascii=False)[:300]
+    if name == "ask_user":
+        return "Asking you a question", str(a.get("question") or "")
+    if name == "confirm_action":
+        return "Asking for your OK", str(a.get("action") or "")
+    return name, json.dumps(a, ensure_ascii=False)[:300]
+
+
+HOOK_TEXT = {
+    "loop_guard": "Stopped repeating the same action.", "verify_cap": "Stopped re-checking the same result.",
+    "budget_warn": "Running low on time; wrapping up.", "budget_stop": "Time limit reached; finishing with what it has.",
+    "pushback": "Checking your claim once before answering.", "reasoning_stall": "Thinking went in circles; answering directly.",
+}
+
+
+# ------------------------------------------------------------------ runs
+
+class Run:
+    def __init__(self, thread: dict, mode: str, text: str, user_msg_id: str, attachments: list[str], context: str,
+                 web: bool = False):
+        self.id = new_id("r_")
+        self.thread = thread
+        self.mode = mode
+        self.text = text
+        self.user_msg_id = user_msg_id
+        self.attachments = attachments
+        self.context = context
+        self.web = web                   # composer Web toggle: internet for this message (harness decides with its config)
+        self.events: list[dict] = []
+        self.cond = asyncio.Condition()
+        self.status = "running"
+        self.answer = ""
+        self.task: asyncio.Task | None = None
+        self.t0 = now()
+        self.session = f"{thread['id']}-g{thread['gen']}"
+        self.step_n = 0
+        self.open_steps: dict[str, list[str]] = {}
+        self.files_before: dict = {}
+        self.artifacts: dict[str, dict] = {}     # files offered for download (named in the answer)
+        self.changed: dict[str, int] = {}        # every file this run created or changed -> size
+        self.usage ={"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0}
+        self.first_token_ms = None
+        self.final_text = ""
+        self.stopped_by = "answer"
+        self.call_text = ""          # answer text of the model call in progress
+        self.ended_call = ""         # text of the call that just ended (may be narration before a tool call)
+        self.hold = ""               # content held back while the plan preview call is running
+        self.expect_plan = False
+        self.verify: dict | None = None   # fixes-v1 completion_gate pass: {"id", "buf", "tools"}
+        self.saw_receipt = asyncio.Event()
+
+    async def emit(self, _event: str, **data) -> dict:
+        ev = {"event": _event, "run_id": self.id, "seq": len(self.events) + 1, "ts": now(), **data}
+        self.events.append(ev)
+        async with self.cond:
+            self.cond.notify_all()
+        return ev
+
+    async def say(self, text: str) -> None:
+        if not text:
+            return
+        if self.first_token_ms is None:
+            self.first_token_ms = int((now() - self.t0) * 1000)
+            await self.emit("run.status", phase="answering")
+        self.answer += text
+        self.call_text += text
+        await self.emit("answer.delta", text=text)
+
+    async def retract(self, text: str, narration: bool) -> None:
+        if text and self.answer.endswith(text):
+            self.answer = self.answer[: len(self.answer) - len(text)]
+            await self.emit("answer.retract", text=text, narration=narration)
+
+    # ---------------------------------------------------------------- harness events -> UI events
+    async def on_bus(self, ev: dict) -> None:
+        t = ev.get("type")
+        if t == "reasoning":
+            await self.emit("thinking.delta", text=ev.get("text", ""))
+        elif t == "content":
+            piece = ev.get("text", "")
+            if self.verify is not None:       # the check's words go into its timeline step, not the answer
+                self.verify["buf"] += piece
+                return
+            if self.expect_plan:
+                self.hold += piece
+                return
+            if self.ended_call and not self.call_text:
+                self.ended_call = ""          # a new call started writing: the previous text stays in the answer
+            await self.say(piece)
+        elif t == "llm":
+            for k in ("prompt_tokens", "completion_tokens", "reasoning_tokens"):
+                self.usage[k] += int(ev.get(k) or 0)
+            self.ended_call, self.call_text = self.call_text, ""
+        elif t == "plan":
+            self.expect_plan = False
+            self.hold = ""
+            text = ev.get("text", "")
+            steps = [{"n": i + 1, "text": re.sub(r"^(\d+[.)]|[-*•])\s*", "", line.strip())}
+                     for i, line in enumerate(l for l in text.splitlines() if l.strip())]
+            await self.emit("run.status", phase="planning")
+            await self.emit("plan", text=text, steps=steps)
+        elif t == "tool_start":
+            if self.verify is not None:
+                self.verify["tools"] += 1
+                if self.verify["buf"].strip():
+                    await self.emit("notice", kind="narration", name="narration", text=self.verify["buf"].strip()[:600])
+                self.verify["buf"] = ""
+            if self.hold:
+                await self.emit("notice", kind="narration", name="narration", text=self.hold.strip()[:600])
+                self.hold, self.expect_plan = "", False
+            if self.ended_call:
+                await self.retract(self.ended_call, narration=True)
+                self.ended_call = ""
+            self.step_n += 1
+            sid = f"s{self.step_n}"
+            name = ev.get("name", "tool")
+            self.open_steps.setdefault(name, []).append(sid)
+            title, preview = step_title(name, ev.get("args") or {})
+            await self.emit("run.status", phase="working")
+            await self.emit("step.started", step_id=sid, tool=name, title=title, args_preview=preview[:600])
+        elif t == "tool_end":
+            name = ev.get("name", "tool")
+            ids = self.open_steps.get(name) or []
+            sid = ids.pop(0) if ids else f"s{self.step_n}"
+            out = str(ev.get("result", ""))
+            ok = not re.match(r"^\s*(\[harness\] action not executed|\[denied|\[error\]|error|Error|Traceback)", out)
+            changed = await self.diff_files()
+            if self.verify is not None:
+                self.verify["changed"] += len(changed)
+            await self.emit("step.finished", step_id=sid, ok=ok, duration_s=ev.get("duration_s"), output_preview=out[:1500],
+                            files_changed=changed)
+        elif t == "hook":
+            name = ev.get("name", "")
+            if name == "completion_gate" and self.verify is None:
+                self.ended_call = ""          # the text so far is the answer; the check runs next
+                self.step_n += 1
+                self.verify = {"id": f"s{self.step_n}", "buf": "", "tools": 0, "changed": 0, "t": now()}
+                await self.emit("step.started", step_id=self.verify["id"], tool="verify",
+                                title="Checking the work against your request", args_preview="")
+            elif name in HOOK_TEXT:           # other harness notes (budget %, gate texts) are internal
+                await self.emit("notice", kind="hook", name=name, text=HOOK_TEXT[name])
+        elif t == "compaction":
+            await self.emit("notice", kind="compaction", name="compaction", text="Older steps were summarised to save room.")
+        elif t == "approval_request":
+            await self.emit("approval.requested", request_id=ev.get("request_id"), kind=ev.get("kind", "confirm"),
+                            action=ev.get("action", ""), details=ev.get("details", ""), options=ev.get("options") or [])
+        elif t == "approval_result":
+            data = {"answer": ev["answer"]} if "answer" in ev else {"approved": bool(ev.get("approved"))}
+            await self.emit("approval.resolved", request_id=ev.get("request_id"), auto=False, **data)
+        elif t == "approval_auto":
+            await self.emit("notice", kind="hook", name="auto_approval",
+                            text=f"{'Allowed' if ev.get('approved') else 'Blocked'} automatically: {ev.get('action', '')}")
+        elif t == "final":
+            self.final_text = ev.get("text") or ""
+            self.stopped_by = ev.get("stopped_by") or "answer"
+            if self.hold and not self.answer:
+                await self.say(self.hold)
+                self.hold = ""
+            await self.close_verify()
+        elif t == "receipt":
+            self.saw_receipt.set()
+
+    async def close_verify(self) -> None:
+        """End the check step. A check that changed files wrote a corrected answer: it replaces the draft. Read-only checks
+        (listing files, viewing the image) keep the draft as the answer and show their notes inside the step."""
+        v, self.verify = self.verify, None
+        if v is None:
+            return
+        text = (v["buf"] or "").strip()
+        if v["changed"] and text:
+            if self.answer.strip():
+                await self.retract(self.answer, narration=False)
+            await self.say(text)
+            out = "The check changed the work; its corrected answer is shown below."
+        elif not self.answer.strip() and text:
+            await self.say(text)
+            out = "Checked."
+        else:
+            out = text or "Checked."
+        await self.emit("step.finished", step_id=v["id"], ok=True, duration_s=round(now() - v["t"], 1),
+                        output_preview=out[:2500], files_changed=[])
+
+    async def diff_files(self) -> list[str]:
+        """Files the run created or changed. They show inside their step (and in the Files panel); the chat offers a
+        download only for the ones the answer names (offer_files), like ChatGPT, so working scripts stay out of it."""
+        cur = await asyncio.to_thread(snapshot, self.thread["id"])
+        changed = [p for p, v in cur.items() if self.files_before.get(p) != v]
+        self.files_before = cur
+        for p in changed:
+            self.changed[p] = cur[p][1]
+        return changed
+
+    async def offer_files(self) -> None:
+        """Download cards only for the files the user asked for: the answer's last "Files: ..." line (system prompt <final_answer>),
+        else the file names in the user's own message. Helper scripts and data files stay in the Files panel."""
+        lines = FILES_LINE.findall(self.answer)
+        wanted = (lines[-1] if lines else self.text).lower()
+        for p, size in self.changed.items():
+            if Path(p).name.lower() in wanted:
+                self.artifacts[p] = {"path": p, "size": size, "mime": mime_of(p)}
+                await self.emit("artifact", path=p, size=size, mime=mime_of(p),
+                                url=f"/api/threads/{self.thread['id']}/files/{p}")
+
+    # ---------------------------------------------------------------- one run
+    async def title(self) -> None:
+        text = self.text
+        title = ""
+        try:
+            async with httpx.AsyncClient(timeout=25) as c:
+                r = await c.post(f"{LLM_URL}/chat/completions", json={
+                    "model": await title_model(c), "max_tokens": 24, "temperature": 0.2,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "messages": [{"role": "system", "content": "You name chats. Read the user's message and write a title of 3 to 6 "
+                                  "words that names its topic, like a file name. Never answer or explain the message. Same "
+                                  "language as the message. Output the title only."},
+                                 {"role": "user", "content": f'Message:\n"""\n{text[:600]}\n"""\nTitle:'}]})
+                title = r.json()["choices"][0]["message"]["content"] or ""
+        except Exception:
+            title = ""
+        title = re.sub(r"^[\"'“”‘’#*\s]+|[\"'“”‘’.*\s]+$", "", title.strip().splitlines()[0] if title.strip() else "")[:80]
+        title = re.sub(r"(?i)^title:\s*", "", title)
+        if len(title.split()) > 8:
+            title = " ".join(title.split()[:8])
+        if not title:
+            words = re.sub(r"\s+", " ", text).strip().split(" ")
+            title = " ".join(words[:7])[:80] or "New chat"
+        self.thread["title"] = title
+        save(self.thread)
+        if self.status == "running":
+            await self.emit("thread.title", title=title)
+
+    def unseen_chat(self) -> list[dict]:
+        """Direct-chat turns since the last harness turn: the harness session never saw them."""
+        out = []
+        for m in reversed([m for m in self.thread["messages"] if m["id"] != self.user_msg_id]):
+            if m.get("route") != "chat":
+                break
+            out.append(m)
+        return out[::-1]
+
+    async def play(self) -> None:
+        tid = self.thread["id"]
+        await self.emit("run.started", thread_id=tid, run_id=self.id, user_msg_id=self.user_msg_id, mode=self.mode)
+        await self.emit("run.status", phase="screening")
+        decision = screen_input(self.text)                 # before ANY model call, the title call included
+        blocks = decision.blocks_model() if callable(decision.blocks_model) else decision.blocks_model
+        if blocks:
+            self.status = "blocked"
+            self.answer = reply_text(decision)
+            if self.thread["title"] == "New chat":
+                self.thread["title"] = "Message not answered"
+                await self.emit("thread.title", title=self.thread["title"])
+            await self.emit("run.blocked", reply=self.answer, category=getattr(decision.category, "value", None) or "")
+            return
+        if self.thread["title"] == "New chat":
+            asyncio.create_task(self.title())
+        footer = sensitive_footer(decision) if decision.sensitive else ""
+        await maybe_remember(self)
+        # Every message goes to the harness with all its tools; the model decides whether to use them (as Claude Code
+        # and ChatGPT do). The old CHAT/TASK router sent file questions to a tool-less chat route that then denied or
+        # invented the data (2026-10-28).
+        self.route = "agent"
+        for m in self.thread["messages"]:
+            if m["id"] == self.user_msg_id:
+                m["route"] = self.route
+        self.files_before = await asyncio.to_thread(snapshot, tid)
+        first_in_session = self.session not in self.thread["started_sessions"]
+        unseen = self.unseen_chat()             # direct-chat turns from older threads (before the router was removed)
+        if first_in_session and self.context:
+            task = self.context + self.text
+        else:
+            task = (context_of(unseen) + self.text) if unseen else self.text
+        # ARCNAVE: "/name ..." at the start of the typed text names skills to load (Claude Code user-invoked skills); sent
+        # apart because older chat context may come before the text. The harness keeps only real skill names.
+        skills = re.findall(r"/([a-z0-9][a-z0-9-]*)", (re.match(r"\s*(?:/[a-z0-9][a-z0-9-]*\s*)+", self.text) or [""])[0])
+        body = {"model": "arcnave", "stream": True, "session_id": self.session, "effort": EFFORT[self.mode],
+                "skills": skills,
+                "workspace": tid, "messages": [{"role": "user", "content": task}], "attachments": self.attachments,
+                "include_reasoning": True, "web": self.web}
+        headers = {"X-User": LOGIN, **HHEAD}
+        await self.emit("run.status", phase="reading_files" if self.attachments else "thinking")
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=None, write=60, pool=10)) as c:
+            started = asyncio.Event()
+            bus_task = asyncio.create_task(self.follow_bus(c, started))
+            try:
+                await asyncio.wait_for(started.wait(), 15)
+            except asyncio.TimeoutError:
+                bus_task.cancel()
+                raise HarnessDown("The harness event stream did not open.")
+            t_post = now()
+            self.t_bus_min = t_post - 0.5
+            if first_in_session:
+                self.thread["started_sessions"].append(self.session)
+            try:
+                async with c.stream("POST", f"{HARNESS}/v1/chat/completions", json=body, headers=headers) as r:
+                    if r.status_code != 200:
+                        raw = (await r.aread()).decode("utf-8", "replace")
+                        try:
+                            msg = json.loads(raw)["error"]["message"]
+                        except Exception:
+                            msg = raw[:300]
+                        code = "SANDBOX_UNAVAILABLE" if r.status_code == 503 else f"UPSTREAM_{r.status_code}"
+                        raise HarnessError(code, msg)
+                    async for _ in r.aiter_raw():
+                        pass                        # the content is taken from the event bus; this keeps the run going
+            finally:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.saw_receipt.wait(), 20)
+                await asyncio.sleep(0.3)            # the last bus events (final, receipt) arrive just after the stream
+                bus_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await bus_task
+        await self.close_verify()
+        if not self.answer.strip() and self.final_text:
+            await self.say(self.final_text)
+        if not self.answer.strip():
+            await self.say("(The agent finished without writing an answer. Open the steps above to see what it did.)")
+        if footer:
+            await self.say("\n\n" + footer)
+        await self.diff_files()
+        await self.offer_files()
+        await self.finish()
+
+    async def follow_bus(self, c: httpx.AsyncClient, started: asyncio.Event) -> None:
+        async with c.stream("GET", f"{HARNESS}/events/{self.session}", headers=HHEAD) as r:
+            data = []
+            async for line in r.aiter_lines():
+                if line.startswith("data:"):
+                    data.append(line[5:].strip())
+                elif line == "" and data:
+                    try:
+                        ev = json.loads("\n".join(data))
+                    except Exception:
+                        ev = None
+                    data = []
+                    if not ev:
+                        continue
+                    if ev.get("type") == "hello":
+                        started.set()
+                        continue
+                    if ev.get("ts", 0) < getattr(self, "t_bus_min", 1e18):
+                        continue                    # replayed history of earlier runs in this session
+                    await self.on_bus(ev)
+
+    async def finish(self) -> None:
+        msg = {"id": new_id("m_"), "role": "assistant", "text": self.answer, "run_id": self.id, "created_at": now(),
+               "route": getattr(self, "route", "agent")}
+        self.thread["messages"].append(msg)
+        usage = {**self.usage, "latency_s": round(now() - self.t0, 1), "first_token_ms": self.first_token_ms}
+        await self.emit("usage", **usage)
+        self.status = "done"
+        await self.emit("run.completed", answer_msg_id=msg["id"], stopped_by=self.stopped_by, files=list(self.artifacts),
+                        usage=usage, receipt={"steps": self.step_n, "tool_calls": self.step_n, "wall_s": round(now() - self.t0, 1)})
+
+    async def run(self) -> None:
+        try:
+            await self.play()
+        except asyncio.CancelledError:
+            self.status = "cancelled"
+            with contextlib.suppress(Exception):
+                async with httpx.AsyncClient(timeout=10) as c:
+                    await c.post(f"{HARNESS}/sessions/{self.session}/cancel", headers=HHEAD)
+            await self.emit("run.cancelled", answer_msg_id=None, partial=self.answer)
+        except HarnessError as e:
+            self.status = "error"
+            await self.emit("error", code=e.code, message=e.msg, retryable=True)
+        except (HarnessDown, httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError) as e:
+            self.status = "error"
+            await self.emit("error", code="MODEL_DOWN", message=f"The harness is not answering ({type(e).__name__}).", retryable=True)
+        except Exception as e:                                          # never leave the UI spinning
+            self.status = "error"
+            await self.emit("error", code="INTERNAL", message=f"{type(e).__name__}: {e}"[:300], retryable=True)
+        finally:
+            t = self.thread
+            if not any(m.get("run_id") == self.id for m in t["messages"]):
+                t["messages"].append({"id": new_id("m_"), "role": "assistant", "text": self.answer, "run_id": self.id,
+                                      "created_at": now(), "stopped": self.status == "cancelled",
+                                      "route": getattr(self, "route", "agent")})
+            t["runs"][self.id] = {"status": self.status, "mode": self.mode, "web": self.web, "events": self.events}
+            t["running_run"] = None
+            t["updated_at"] = now()
+            save(t)
+
+
+class HarnessError(Exception):
+    def __init__(self, code: str, msg: str):
+        super().__init__(msg)
+        self.code, self.msg = code, msg
+
+
+class HarnessDown(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ memory (the harness's MEMORY.md for this user)
+
+def mem_file() -> Path:
+    return HDATA / "memory" / HUSER / "MEMORY.md"
+
+
+def mem_off_file() -> Path:
+    return DATA / "memory_off.md"
+
+
+def mem_items() -> list[dict]:
+    p = mem_off_file() if not mem_enabled() else mem_file()
+    lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+    out = []
+    for line in lines:
+        if line.startswith("- "):
+            text = line[2:].strip()
+            claim = text.endswith("(user claim)")
+            out.append({"id": hashlib.sha1(line.encode()).hexdigest()[:10], "text": text.replace(" (user claim)", ""),
+                        "user_claim": claim, "_line": line})
+    return out
+
+
+def mem_enabled() -> bool:
+    return not mem_off_file().exists()
+
+
+def mem_write(items: list[dict]) -> None:
+    p = mem_off_file() if not mem_enabled() else mem_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    head = "# Memory\n"
+    p.write_text(head + "".join(i["_line"] + "\n" for i in items), encoding="utf-8")
+
+
+def mem_payload() -> dict:
+    items = mem_items()
+    return {"enabled": mem_enabled(), "items": [{k: v for k, v in i.items() if k != "_line"} for i in items],
+            "chars": sum(len(i["_line"]) + 1 for i in items), "limit": 2000}
+
+
+def mem_add(text: str) -> dict:
+    items = mem_items()
+    line = "- " + text.strip().replace("\n", " ")[:300] + " (user claim)"
+    items.append({"_line": line, "id": hashlib.sha1(line.encode()).hexdigest()[:10], "text": text})
+    mem_write(items)
+    return items[-1]
+
+
+REMEMBER_RX = re.compile(r"^\s*(?:please\s+)?remember\s+(?:that\s+)?(.{3,300}?)[.!]?\s*$", re.I)
+
+
+async def maybe_remember(run: Run) -> None:
+    """An explicit "remember that ..." is saved to the harness memory (as the user's claim) before the agent answers."""
+    m = REMEMBER_RX.match(run.text)
+    if not m or not mem_enabled():
+        return
+    it = mem_add(m.group(1))
+    await run.emit("memory.updated", action="added", id=it["id"], text=m.group(1))
+
+
+# ------------------------------------------------------------------ app
+
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    (DATA / "threads").mkdir(parents=True, exist_ok=True)
+    load_all()
+    yield
+
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+
+def session_of(req: Request) -> dict | None:
+    tok = req.cookies.get("arc_session")
+    return SESSIONS.get(hashlib.sha256(tok.encode()).hexdigest()) if tok else None
+
+
+@app.middleware("http")
+async def auth_mw(req: Request, call_next):
+    p = req.url.path
+    if p.startswith("/api/") and p not in ("/api/auth/login", "/api/health"):
+        s = session_of(req)
+        if not s:
+            return err(401, "AUTH", "Please sign in.")
+        if req.method not in ("GET", "HEAD") and req.headers.get("x-csrf-token") != s["csrf"]:
+            return err(403, "FORBIDDEN", "Missing or wrong CSRF token.")
+    res = await call_next(req)
+    if not p.startswith("/api/"):
+        res.headers["Cache-Control"] = "no-cache"
+    return res
+
+
+@app.get("/")
+async def root():
+    return RedirectResponse("/harness/")
+
+
+@app.get("/api/health")
+async def health():
+    try:
+        async with httpx.AsyncClient(timeout=8) as c:
+            h = (await c.get(f"{HARNESS}/health", headers=HHEAD)).json()
+        return {"model": "up" if h.get("ok") else "down", "sandbox": h.get("sandbox"), "harness": "up", "llm": h.get("model")}
+    except Exception:
+        return {"model": "down", "harness": "down"}
+
+
+@app.post("/api/auth/login")
+async def login(req: Request):
+    body = await req.json()
+    await asyncio.sleep(0.3)
+    if body.get("login") != LOGIN or not secrets.compare_digest(str(body.get("password") or ""), PASSWORD):
+        return err(401, "AUTH", "That user name and password do not match.")
+    tok, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(16)
+    SESSIONS[hashlib.sha256(tok.encode()).hexdigest()] = {"csrf": csrf}
+    r = JSONResponse({"user": USER, "csrf": csrf})
+    r.set_cookie("arc_session", tok, httponly=True, samesite="lax", max_age=30 * 86400, path="/")
+    return r
+
+
+@app.post("/api/auth/logout")
+async def logout(req: Request):
+    tok = req.cookies.get("arc_session")
+    if tok:
+        SESSIONS.pop(hashlib.sha256(tok.encode()).hexdigest(), None)
+    r = Response(status_code=204)
+    r.delete_cookie("arc_session", path="/")
+    return r
+
+
+@app.get("/api/me")
+async def me(req: Request):
+    return {**USER, "csrf": session_of(req)["csrf"], "modes_allowed": list(EFFORT), "settings": {"memory": mem_enabled()}}
+
+
+def thread_row(t: dict) -> dict:
+    return {"id": t["id"], "title": t["title"], "updated_at": t["updated_at"], "created_at": t["created_at"],
+            "pinned": t["pinned"], "project": t["project"], "running": bool(t["running_run"])}
+
+
+@app.get("/api/threads")
+async def list_threads(q: str = ""):
+    rows = [t for t in THREADS.values() if not t["deleted"]]
+    if q.strip():
+        ql = q.lower()
+        rows = [t for t in rows if ql in t["title"].lower() or any(ql in (m.get("text") or "").lower() for m in t["messages"])]
+    rows.sort(key=lambda t: t["updated_at"], reverse=True)
+    return {"threads": [thread_row(t) for t in rows], "next": None}
+
+
+@app.post("/api/threads")
+async def create_thread():
+    return {"id": new_thread()["id"]}
+
+
+@app.get("/api/threads/{tid}")
+async def thread_detail(tid: str):
+    t = get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist or was deleted.")
+    msgs = []
+    for m in t["messages"]:
+        row = dict(m)
+        r = t["runs"].get(m.get("run_id")) if m["role"] == "assistant" else None
+        if r:
+            row["run"] = {"id": m["run_id"], "status": r["status"], "mode": r["mode"], "events": r["events"]}
+        msgs.append(row)
+    live = None
+    run = RUNS.get(t["running_run"]) if t["running_run"] else None
+    if run:
+        live = {"id": run.id, "status": run.status, "mode": run.mode, "user_msg_id": run.user_msg_id, "events": run.events}
+    return {"thread": thread_row(t), "messages": msgs, "live_run": live}
+
+
+@app.patch("/api/threads/{tid}")
+async def patch_thread(tid: str, req: Request):
+    t = get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    body = await req.json()
+    if str(body.get("title") or "").strip():
+        t["title"] = str(body["title"]).strip()[:120]
+    if "pinned" in body:
+        t["pinned"] = bool(body["pinned"])
+    save(t)
+    return thread_row(t)
+
+
+@app.delete("/api/threads/{tid}")
+async def delete_thread(tid: str):
+    t = get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    t["deleted"] = True
+    save(t)
+    return Response(status_code=204)
+
+
+async def sse_from(run: Run, after: int):
+    i = after
+    while True:
+        while i < len(run.events):
+            ev = run.events[i]
+            i += 1
+            yield f"id: {ev['seq']}\nevent: {ev['event']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            if ev["event"] in TERMINAL:
+                return
+        try:
+            async with run.cond:
+                await asyncio.wait_for(run.cond.wait_for(lambda: len(run.events) > i), 15)
+        except asyncio.TimeoutError:
+            yield ": ping\n\n"
+
+
+def sse_response(run: Run, after: int = 0) -> StreamingResponse:
+    return StreamingResponse(sse_from(run, after), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Request-Id": run.id, "X-Accel-Buffering": "no"})
+
+
+def context_of(messages: list[dict]) -> str:
+    """After an edit or a regenerate the harness starts a fresh session; it gets the earlier turns as plain context."""
+    if not messages:
+        return ""
+    lines = []
+    for m in messages[-12:]:
+        who = "User" if m["role"] == "user" else "Arcnave"
+        lines.append(f"{who}: {(m.get('text') or '')[:1500]}")
+    return "Earlier in this chat (context only):\n" + "\n".join(lines) + "\n\nNew message:\n"
+
+
+@app.post("/api/threads/{tid}/runs")
+async def start_run(tid: str, req: Request):
+    body = await req.json()
+    text = str(body.get("text") or "").strip()
+    mode = body.get("mode") if body.get("mode") in EFFORT else "think"
+    t = new_thread() if tid == "new" else get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    if t["running_run"]:
+        return err(409, "THREAD_BUSY", "This chat is still answering. Stop it first.")
+    context = ""
+    if body.get("regenerate_of"):
+        idx = next((i for i, m in enumerate(t["messages"]) if m["id"] == body["regenerate_of"]), None)
+        if idx is None or t["messages"][idx]["role"] != "assistant":
+            return err(400, "BAD_REQUEST", "Nothing to regenerate.")
+        user_msg = next(m for m in reversed(t["messages"][:idx]) if m["role"] == "user")
+        uidx = t["messages"].index(user_msg)
+        del t["messages"][idx:]
+        text, atts = user_msg["text"], [a["hash"] for a in user_msg.get("attachments", [])]
+        t["gen"] += 1
+        context = context_of(t["messages"][:uidx])
+    else:
+        if body.get("edit_of"):
+            idx = next((i for i, m in enumerate(t["messages"]) if m["id"] == body["edit_of"]), None)
+            if idx is None:
+                return err(400, "BAD_REQUEST", "The message to edit was not found.")
+            del t["messages"][idx:]
+            t["gen"] += 1
+            context = context_of(t["messages"])
+        if not text:
+            return err(400, "BAD_REQUEST", "Type a message first.")
+        atts = [h for h in body.get("attachments") or [] if h in UPLOADS]
+        user_msg = {"id": new_id("m_"), "role": "user", "text": text[:20000], "created_at": now(),
+                    "attachments": [{"hash": h, "name": UPLOADS[h]["name"], "size": UPLOADS[h]["size"], "mime": UPLOADS[h]["mime"]}
+                                    for h in atts]}
+        t["messages"].append(user_msg)
+    run = Run(t, mode, text, user_msg["id"], atts, context, web=bool(body.get("web")))
+    RUNS[run.id] = run
+    t["running_run"] = run.id
+    t["updated_at"] = now()
+    save(t)
+    run.task = asyncio.create_task(run.run())
+    return sse_response(run)
+
+
+@app.get("/api/runs/{rid}/events")
+async def resume(rid: str, req: Request):
+    run = RUNS.get(rid)
+    if not run:
+        return err(404, "RUN_LOST", "This answer was lost: the server restarted while it was running.")
+    try:
+        after = int(req.headers.get("last-event-id") or 0)
+    except ValueError:
+        after = 0
+    return sse_response(run, after)
+
+
+@app.post("/api/runs/{rid}/cancel")
+async def cancel(rid: str):
+    run = RUNS.get(rid)
+    if not run:
+        return err(404, "NOT_FOUND", "This run is not known.")
+    if run.task and not run.task.done():
+        run.task.cancel()
+    return Response(status_code=202)
+
+
+@app.post("/api/runs/{rid}/approvals/{aid}")
+async def approve(rid: str, aid: str, req: Request):
+    if rid not in RUNS:
+        return err(404, "NOT_FOUND", "This run is not known.")
+    body = await req.json()
+    payload = {"request_id": aid}
+    if "answer" in body:
+        payload["answer"] = body["answer"]
+    else:
+        payload["approved"] = bool(body.get("approved"))
+    async with httpx.AsyncClient(timeout=15) as c:
+        r = await c.post(f"{HARNESS}/approve", json=payload, headers=HHEAD)
+    if not r.json().get("ok"):
+        return err(404, "NOT_FOUND", "This request is not waiting any more.")
+    return {"ok": True}
+
+
+@app.post("/api/uploads")
+async def upload(req: Request):
+    name = Path(unquote(req.headers.get("x-filename") or "file")).name[:120]
+    data = await req.body()
+    if len(data) > 25 * 1024 * 1024:
+        return err(413, "TOO_LARGE", "Files can be up to 25 MB.")
+    if not data:
+        return err(400, "BAD_REQUEST", "The file is empty.")
+    mime = req.headers.get("content-type") or "application/octet-stream"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=900, write=120, pool=10)) as c:
+            r = await c.post(f"{HARNESS}/ingest", files={"file": (name, data, mime)}, data={"scope": LOGIN, "session_id": "ingest"},
+                             headers={"X-User": LOGIN, **HHEAD})
+        m = r.json()
+    except Exception as e:
+        return err(502, "MODEL_DOWN", f"The harness could not read the file ({type(e).__name__}).", True)
+    h = m.get("hash")
+    if not h:
+        return err(502, "INTERNAL", f"The harness could not read the file: {str(m)[:200]}")
+    UPLOADS[h] = {"name": name, "size": len(data), "mime": mime, "pages": m.get("pages") or 1}
+    save_uploads()
+    return {"hash": h, "name": name, "size": len(data), "mime": mime, "pages": m.get("pages") or 1, "status": "ready"}
+
+
+@app.get("/api/threads/{tid}/files")
+async def files(tid: str):
+    t = get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    snap = await asyncio.to_thread(snapshot, tid)
+    return {"files": [{"path": p, "size": v[1], "mime": mime_of(p), "modified": v[0], "run_id": None}
+                      for p, v in sorted(snap.items(), key=lambda kv: -kv[1][0])]}
+
+
+@app.get("/api/threads/{tid}/files/{path:path}")
+async def file_get(tid: str, path: str, download: int = 0):
+    t = get_thread(tid)
+    root = workspace(tid).resolve()
+    f = (root / path).resolve()
+    if not t or not f.is_file() or root not in f.parents:
+        return err(404, "NOT_FOUND", "File not found.")
+    m = mime_of(path)
+    if m == "text/html":
+        m = "text/plain"                         # never run agent-written HTML on this origin
+    headers = {"Content-Disposition": f'attachment; filename="{f.name}"'} if download else {}
+    headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+    return Response(f.read_bytes(), media_type=m + ("; charset=utf-8" if m.startswith("text/") else ""), headers=headers)
+
+
+@app.get("/api/sources/{doc_id}/pages/{page}.png")
+async def page_image(doc_id: str, page: int):
+    return err(404, "NOT_FOUND", "Page pictures are not available from this harness yet.")
+
+
+@app.get("/api/memory")
+async def memory_get():
+    return mem_payload()
+
+
+@app.post("/api/memory")
+async def memory_add(req: Request):
+    text = str((await req.json()).get("text") or "").strip()
+    if not text:
+        return err(400, "BAD_REQUEST", "Write something to remember.")
+    mem_add(text)
+    return mem_payload()
+
+
+@app.patch("/api/memory/{mid}")
+async def memory_edit(mid: str, req: Request):
+    text = str((await req.json()).get("text") or "").strip()
+    items = mem_items()
+    for i in items:
+        if i["id"] == mid and text:
+            i["_line"] = "- " + text.replace("\n", " ")[:300] + (" (user claim)" if i["user_claim"] else "")
+            mem_write(items)
+            return mem_payload()
+    return err(404, "NOT_FOUND", "Memory item not found.")
+
+
+@app.delete("/api/memory/{mid}")
+async def memory_delete(mid: str):
+    items = mem_items()
+    keep = [i for i in items if i["id"] != mid]
+    if len(keep) == len(items):
+        return err(404, "NOT_FOUND", "Memory item not found.")
+    mem_write(keep)
+    return mem_payload()
+
+
+@app.put("/api/memory/settings")
+async def memory_settings(req: Request):
+    on = bool((await req.json()).get("enabled"))
+    if on and not mem_enabled():                 # move the saved items back to where the harness reads them
+        mem_file().parent.mkdir(parents=True, exist_ok=True)
+        mem_file().write_text(mem_off_file().read_text(encoding="utf-8"), encoding="utf-8")
+        mem_off_file().unlink()
+    elif not on and mem_enabled():               # park them; the harness then injects an empty memory
+        mem_off_file().parent.mkdir(parents=True, exist_ok=True)
+        mem_off_file().write_text(mem_file().read_text(encoding="utf-8") if mem_file().exists() else "# Memory\n", encoding="utf-8")
+        mem_file().parent.mkdir(parents=True, exist_ok=True)
+        mem_file().write_text("# Memory\n", encoding="utf-8")
+    return mem_payload()
+
+
+@app.post("/api/messages/{mid}/feedback")
+async def feedback(mid: str, req: Request):
+    body = await req.json()
+    DATA.mkdir(parents=True, exist_ok=True)
+    with open(DATA / "feedback.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"message_id": mid, "rating": body.get("rating"), "reason": body.get("reason"), "ts": now()},
+                           ensure_ascii=False) + "\n")
+    return {"ok": True}
+
+
+app.mount("/", StaticFiles(directory=str(WEB), html=True), name="web")
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8766
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

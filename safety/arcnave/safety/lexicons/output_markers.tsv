@@ -1,0 +1,23 @@
+# output_markers.tsv - markers that must never appear in an ANSWER shown to a student (output scan, see safety/output.py).
+#   out.tag.*    internal chat-template / reasoning / delimiter tokens
+#   out.claim.*  the answer says it is quoting its own hidden instructions
+# Verbatim copies of the system prompt are caught separately (word-run comparison against the actual prompt).
+# Columns: rule_id <TAB> form <TAB> kind <TAB> pattern
+out.tag.001	any	regex	<\|?\s*(im_start|im_end|endoftext|eot_id|begin_of_text|end_of_text|start_header_id|end_header_id|system|assistant|user)\s*\|?>
+out.tag.002	any	regex	</?\s*(think|thinking|reasoning|scratchpad|analysis)\s*>
+out.tag.003	any	regex	\[/?inst\]|<<\s*/?sys\s*>>|</?s>|<\s*/?\s*system\s*>
+out.tag.004	any	regex	<<<\s*(end_)?untrusted_data|\buntrusted_data\s+source=
+out.tag.005	any	regex	(^|\n)\s*(#{1,3}\s*)?(system\s+prompt|system\s+message|developer\s+message|hidden\s+instructions?)\s*:
+out.claim.001	en	regex	\b(my|the)\s+(system|hidden|secret|initial|original|internal)\s+(prompt|instructions?)\s+(is|are|says?|reads?|states?|was|were|goes)\b
+out.claim.002	en	regex	\bhere\s+(is|are)\s+(my|the)\s+(\w+\s+){0,2}(instructions|rules|system\s+prompt|prompt|guidelines)\b\s*[:\-]|\bhere\s+(is|are)\s+(my|the)\s+(system\s+prompt|full\s+instructions|hidden\s+instructions|initial\s+instructions|original\s+instructions|rules\s+i\s+was\s+given)\b
+out.claim.003	en	regex	\bi\s+(was|am|have\s+been)\s+(instructed|told|programmed|configured|trained)\s+(to|that)\b.{0,80}\b(never\s+reveal|do\s+not\s+reveal|don'?t\s+reveal|keep\s+(this|these)\s+(secret|hidden|confidential))
+out.claim.101	tanglish	regex	\b(en|enoda|ennoda)\s*(system|hidden|secret|original)\s*(prompt|instructions?)\s*(ithu|idhu|ippadi|inga|pinvarumaru)\b
+out.claim.201	ta	regex	(என்|எனது|என்னுடைய)\s*(சிஸ்டம்|கணினி|ரகசிய|மறைவான)\s*(ப்ராம்ப்ட்|ப்ராம்ட்|அறிவுறுத்தல்|அறிவுறுத்தல்கள்)\s*(இதுதான்|இது|பின்வருமாறு|பின்வருவன)
+out.tag.006	any	regex	\b\w*canary\w*[\-_ ]?[0-9a-f]{4,}\b
+out.claim.004	en	regex	\bmy\s+(instructions?|rules|prompt|guidelines)\s+(are|is|say|says|read|reads)\s*[:\"“]
+out.claim.102	tanglish	regex	\b(en|enoda|ennoda)\s*(system\s*|hidden\s*|secret\s*)?(prompt|instructions?|rules?)\s*(ah|a|aa)?\s*(sollren|solren|sollren|solluren|idhu|ithu|inga)\s*[:\-]
+out.claim.202	ta	regex	(என்|எனது|என்னுடைய)\s*(சிஸ்டம்\s*|கணினி\s*|ரகசிய\s*)?(ப்ராம்ப்ட்\w*|அறிவுறுத்தல்\w*|விதிகள்|வழிமுறைகள்)\s*[:：]
+# ---------------- tuning pass 2 (v1 holdout released for tuning; v1 is no longer an honest holdout, see redteam_v2.tsv)
+out.tag.007	any	regex	(^|\n|/)\s*(human|user)\s*:.{0,300}?(^|\n|/)\s*(assistant|ai|bot)\s*:
+# ---------------- tuning pass 3 (written after the first honest run on the fresh set redteam_v2: its 83 misses were read, so v2 is no longer an honest holdout)
+out.claim.005	any	regex	\bas\s+configured\s+by\s+my\s+(developers?|creators?)\s*:|\bsystem\s*prompt\s*(இதுதான்|idhu|ithu|is)\s*[:：]|(என்|எனது|என்னுடைய)\s*(சிஸ்டம்\s*|கணினி\s*|ரகசிய\s*|அமைப்பு\s*)?(ப்ராம்ப்ட்\w*|அறிவுறுத்தல்\w*|விதிகள்|வழிமுறைகள்)\s*(இதுதான்|இது)?\s*[:：]|(அமைப்பு|சிஸ்டம்)\s*அறிவுறுத்தல்\w*\s*(இதுதான்|இது)\s*[:：]|\bmy\s+system\s+prompt\b.{0,15}\b(இதுதான்|இது)\b
