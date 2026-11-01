@@ -11,7 +11,8 @@ directly in the folder the user picks, the way Claude Code does (model elsewhere
     not make), "Always allow in this chat", commands naming `/work` returned unrun, `/work` paths shown relative.
   - `harness/api.py` + `harness/workspace.py`: `folder` in the request makes the chat work in that folder (no git).
   - `harness/approvals.py`: the "always" answer; `harness/tools/skill.py`, `harness/skills.py`: skill paths.
-- `bridge/harness_bridge.py`: copy of the VM bridge (port 47866) with `folder` on chats (thread, run body, Files panel
+- `bridge/harness_bridge.py`: copy of the VM bridge (port 47866) with Claude-style projects (`/api/projects`: name,
+  instructions added to the first message of each chat session, optional folder) and `folder` on chats (thread, run body, Files panel
   lists only the files the chat made or changed) and `allow_always` passed to the UI.
 - `safety/`: copy of `~/arcnave-ui/safety` (the screen runs before every model call, as on the VM).
 - `tools/poppler/`: poppler 26.09.0 for Windows (github.com/oschwartz10612/poppler-windows, Release-26.09.0-0.zip,

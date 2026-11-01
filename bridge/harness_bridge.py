@@ -132,6 +132,29 @@ def load_all() -> None:
         THREADS[t["id"]] = t
     with contextlib.suppress(Exception):
         UPLOADS.update(json.loads((DATA / "uploads.json").read_text(encoding="utf-8")))
+    load_projects()
+
+
+PROJECTS: dict[str, dict] = {}
+
+
+def load_projects() -> None:
+    with contextlib.suppress(Exception):
+        PROJECTS.update(json.loads((DATA / "projects.json").read_text(encoding="utf-8")))
+
+
+def save_projects() -> None:
+    """ARCNAVE-DESKTOP: Claude Projects (support.claude.com "What are projects?"): a name, instructions that apply to
+    every chat in the project, and knowledge; here the knowledge is an optional local folder the project's chats work in."""
+    pth = DATA / "projects.json"
+    pth.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pth.with_suffix(".tmp")
+    tmp.write_text(json.dumps(PROJECTS, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(pth)
+
+
+def project_row(pr: dict) -> dict:
+    return {k: pr.get(k) for k in ("id", "name", "instructions", "folder", "created_at", "updated_at")}
 
 
 def save_uploads() -> None:
@@ -513,6 +536,11 @@ class Run:
             task = self.context + self.text
         else:
             task = (context_of(unseen) + self.text) if unseen else self.text
+        pr = PROJECTS.get(self.thread.get("project") or "")
+        if first_in_session and pr and (pr.get("instructions") or "").strip():
+            # Claude Projects: the project's instructions apply to every chat in it
+            task = (f"Project instructions (set by the user for every chat in the project \"{pr['name']}\"):\n"
+                    f"{pr['instructions'].strip()}\n\n" + task)
         # ARCNAVE: "/name ..." at the start of the typed text names skills to load (Claude Code user-invoked skills); sent
         # apart because older chat context may come before the text. The harness keeps only real skill names.
         skills = re.findall(r"/([a-z0-9][a-z0-9-]*)", (re.match(r"\s*(?:/[a-z0-9][a-z0-9-]*\s*)+", self.text) or [""])[0])
@@ -794,6 +822,61 @@ async def list_threads(q: str = ""):
     return {"threads": [thread_row(t) for t in rows], "next": None}
 
 
+@app.get("/api/projects")
+async def list_projects():
+    rows = sorted(PROJECTS.values(), key=lambda x: -x.get("updated_at", 0))
+    return {"projects": [project_row(x) for x in rows]}
+
+
+def _project_fields(body: dict, pr: dict) -> dict | None:
+    if "name" in body:
+        name = str(body.get("name") or "").strip()[:80]
+        if not name:
+            return None
+        pr["name"] = name
+    if "instructions" in body:
+        pr["instructions"] = str(body.get("instructions") or "")[:8000]
+    if "folder" in body:
+        pr["folder"] = folder_of(body)
+    pr["updated_at"] = now()
+    return pr
+
+
+@app.post("/api/projects")
+async def create_project(req: Request):
+    body = await req.json()
+    pr = _project_fields(body, {"id": new_id("p_"), "name": "", "instructions": "", "folder": None, "created_at": now()})
+    if not pr:
+        return err(400, "BAD_REQUEST", "Give the project a name.")
+    PROJECTS[pr["id"]] = pr
+    save_projects()
+    return project_row(pr)
+
+
+@app.patch("/api/projects/{pid}")
+async def edit_project(pid: str, req: Request):
+    pr = PROJECTS.get(pid)
+    if not pr:
+        return err(404, "NOT_FOUND", "This project does not exist.")
+    if not _project_fields(await req.json(), pr):
+        return err(400, "BAD_REQUEST", "Give the project a name.")
+    save_projects()
+    return project_row(pr)
+
+
+@app.delete("/api/projects/{pid}")
+async def delete_project(pid: str):
+    """The project goes; its chats stay, outside any project (Claude asks before deleting chats with it)."""
+    if PROJECTS.pop(pid, None) is None:
+        return err(404, "NOT_FOUND", "This project does not exist.")
+    for t in THREADS.values():
+        if t.get("project") == pid:
+            t["project"] = "default"
+            save(t)
+    save_projects()
+    return Response(status_code=204)
+
+
 @app.post("/api/threads")
 async def create_thread(req: Request):
     body = {}
@@ -884,9 +967,12 @@ async def start_run(tid: str, req: Request):
     mode = body.get("mode") if body.get("mode") in EFFORT else "think"
     if tid == "new" and body.get("folder") and not folder_of(body):
         return err(400, "BAD_REQUEST", "That folder does not exist on this computer any more.")
-    t = new_thread(folder_of(body)) if tid == "new" else get_thread(tid)
+    pr = PROJECTS.get(body.get("project") or "") if tid == "new" else None
+    t = new_thread(folder_of(body) or (pr or {}).get("folder")) if tid == "new" else get_thread(tid)
     if not t:
         return err(404, "NOT_FOUND", "This chat does not exist.")
+    if pr:
+        t["project"] = pr["id"]
     if t.get("folder") and not Path(t["folder"]).is_dir():
         return err(409, "FOLDER_MISSING", f"The folder {t['folder']} is not on this computer any more.")
     if t["running_run"]:
