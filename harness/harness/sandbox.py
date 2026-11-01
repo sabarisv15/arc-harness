@@ -73,6 +73,7 @@ class Sandbox:
         self.ro_binds = [p for p in cfg.ro_binds if Path(p).exists()]
         self.ok = False
         self.reason = ""
+        self.scratch: Optional[Path] = None      # native: the chat's scratch folder outside the user's folder
 
     @property
     def proxy(self):
@@ -369,6 +370,8 @@ class Sandbox:
             hp = Path(from_bash(p))
             hp = (hp if hp.is_absolute() else root / hp).resolve()
         if hp.is_relative_to(sk):
+            return hp
+        if self.scratch is not None and hp.is_relative_to(self.scratch.resolve()):
             return hp
         if not hp.is_relative_to(root):
             raise PermissionError(f"path outside the chat's folder ({self.workdir}): {p}")

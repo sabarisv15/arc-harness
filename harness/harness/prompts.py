@@ -42,7 +42,10 @@ NATIVE_WORKSPACE_LINE = ("- You work directly in the user's own folder on their 
                          "  (in Git Bash: {bash}). Every bash command starts in this folder, so use paths relative to it;\n"
                          "  bash has no /work. The file tools take the same relative paths (/work/<path> also names this\n"
                          "  folder). The shell is Git Bash on Windows; python is the user's Windows Python. Change only\n"
-                         "  files inside this folder. The user is asked before a command runs or one of their files changes.")
+                         "  files inside this folder. The user is asked before a command runs or one of their files changes.\n"
+                         "- Your scratch folder for this chat: {scratch} (in Git Bash: {scratch_bash}). Put every working file\n"
+                         "  there: extracted text, helper scripts, notes, intermediate data and checks. Save into the user's\n"
+                         "  folder only the files the user asked for (the deliverables), so their folder holds their files.")
 CONTAINER_NET_LINE = "- This container has internet: pip install, apt-get install and downloads work."
 CONTAINER_NONET_LINE = "- This container has no internet: pip install and downloads fail, so use what is installed."
 
@@ -250,7 +253,9 @@ COMPACTED_JOBS = "\nBackground jobs still running (do not start them again; poll
 HOOK_BLOCKED_TOOL = "[harness] not executed: a PreToolUse hook blocked this call. {reason}"
 HOOK_NOTE = "[Harness note] {event} hook: {text}"
 
-PLAN_PREVIEW_REQUEST = """Before acting, write a plan: 3-5 numbered steps, the files you will create, and which tools/skills you need. No tool call in this turn."""
+# ARCNAVE-DESKTOP: Claude Code tracks its plan with TodoWrite and marks each item completed as soon as it is done
+# (code.claude.com system prompt, "Task Management"); the app's Progress shows that list and ticks it live.
+PLAN_PREVIEW_REQUEST = """Before acting, write a plan: 3-5 numbered steps, the files you will create, and which tools/skills you need. No tool call in this turn. When you start acting, make your first tool call todo_write with these steps (the first one in_progress), and update it as each step is done."""
 
 RECEIPT_TEMPLATE = """--- Receipt ---
 Task: {task}

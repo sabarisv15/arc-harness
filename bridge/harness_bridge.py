@@ -379,6 +379,11 @@ class Run:
             name = ev.get("name", "tool")
             self.open_steps.setdefault(name, []).append(sid)
             title, preview = step_title(name, ev.get("args") or {})
+            if name == "todo_write":      # Claude Code's task list: the UI's Progress shows it and ticks items live
+                todos = [{"content": str(x.get("content", ""))[:200], "status": str(x.get("status", "pending"))}
+                         for x in ((ev.get("args") or {}).get("todos") or []) if isinstance(x, dict)]
+                if todos:
+                    await self.emit("todos", todos=todos[:30])
             await self.emit("run.status", phase="working")
             await self.emit("step.started", step_id=sid, tool=name, title=title, args_preview=preview[:600])
         elif t == "tool_end":

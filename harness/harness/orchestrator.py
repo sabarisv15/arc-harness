@@ -189,8 +189,13 @@ class Orchestrator:
             net = prompts.CONTAINER_NET_LINE if self.sandbox.network else prompts.CONTAINER_NONET_LINE
             system = system.replace(prompts.WEB_TOOLS_LINE, net, 1).replace(prompts.WEB_LINE, net, 1)
         if self.sandbox.backend == "native":           # ARCNAVE-DESKTOP: the real folder, as Claude Code's <env>
+            # Claude Code's scratchpad: temporary and working files go in a session folder, never in the project
+            scratch = Path(self.settings.paths.data_dir) / "scratch" / self.session_id
+            scratch.mkdir(parents=True, exist_ok=True)
+            self.sandbox.scratch = scratch
             system = system.replace(prompts.WORKSPACE_LINE, prompts.NATIVE_WORKSPACE_LINE.format(
-                win=self.workdir, bash=self.sandbox.bash_path()), 1)
+                win=self.workdir, bash=self.sandbox.bash_path(), scratch=str(scratch),
+                scratch_bash=self.sandbox.bash_path(str(scratch))), 1)
         if getattr(self.settings.ingest, "scan_route", "transcribe") == "image":
             system = system.replace(prompts.BRACKETS_LINE, prompts.IMAGES_LINE + "\n" + prompts.BRACKETS_LINE, 1)
         system = prompts.with_round_lines(system, self.settings.fixes, self.effort.max_tokens)
