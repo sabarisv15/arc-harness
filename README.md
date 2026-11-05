@@ -60,6 +60,9 @@ directly in the folder the user picks, the way Claude Code does (model elsewhere
   fast): a Play run lasts about 10 s in 2-4 captioned stages; slider changes animate over 2-3 s. Real-model check
   (Flash-Next): the bus picture followed the 10 s rule exactly; a dipole picture had no animation and showed p ten times
   too small, so picture numbers are not yet checked against the answer.
+- 2026-11-05 `skills/study-visual` simplified on the owner's word ("cartoon animation, konjam smart, no over
+  engineering"): default is one cartoon `widget:svg` that animates the one hidden idea in a ~10 s loop, at most 3
+  labels, no script; `widget:html` only for one slider on a numbers relation. The film storyboard is no longer asked for.
 
 The model (2026-11-04): Qwen3.8-Flash-Next on VM `arcnave-train-v4` (us-central1-c), served with a 974,592-token
 window through YaRN (`MAX_MODEL_LEN=974592` on docker `qwen38-tp1`); the harness reads the window from `/v1/models`.
