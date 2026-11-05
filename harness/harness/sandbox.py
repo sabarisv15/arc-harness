@@ -30,7 +30,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .config import settings
 from . import netproxy
@@ -149,6 +149,12 @@ class Sandbox:
                     "CHERE_INVOKING": "1"})
         # python3 is the Microsoft Store stub on Windows; the shim folder makes it the same Python as `python`
         env["PATH"] = str(_shim_dir()) + os.pathsep + os.environ.get("PATH", "")
+        # ARCNAVE-DESKTOP: LibreOffice from tools\libreoffice (the VM sandbox has it as a system package). Its program
+        # folder is not put on PATH: it holds its own python.exe. Skill scripts find soffice.exe through this variable
+        # (Anthropic's skills locate LibreOffice through a helper, scripts/office/soffice.py); bash gets the shims.
+        lo = _lo_program()
+        if lo is not None:
+            env["LIBREOFFICE_PROGRAM"] = str(lo)
         return env
 
     def bash_path(self, p: Optional[str] = None) -> str:
@@ -270,12 +276,12 @@ class Sandbox:
         t0 = time.time()
         timed_out = False
         try:
-            # Windows: decode as UTF-8 (the locale code page garbles Tamil and fails on it)
-            enc = {"encoding": "utf-8", "errors": "replace"} if os.name == "nt" else {"text": True}
-            p = subprocess.run(argv, cwd=cwd, env=penv, capture_output=True, stdin=subprocess.DEVNULL,
-                               timeout=timeout_s or self.timeout_s, preexec_fn=None if os.name == "nt" else self._limits(),
-                               **enc)
-            out, err, code = p.stdout, p.stderr, p.returncode
+            if os.name == "nt":
+                out, err, code = _run_nt(argv, cwd, penv, timeout_s or self.timeout_s)
+            else:
+                p = subprocess.run(argv, cwd=cwd, env=penv, capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                                   timeout=timeout_s or self.timeout_s, preexec_fn=self._limits())
+                out, err, code = p.stdout, p.stderr, p.returncode
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
             err = (e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
@@ -364,6 +370,22 @@ class Sandbox:
             if not hp.is_relative_to(sk):
                 raise PermissionError(f"path escapes the skills folder: {p}")
             return hp
+        if self.scratch is not None and (p == "/work/rows" or p.startswith("/work/rows/")):
+            # working data (transcribe_pages, the pdf-tools CSVs) lives in the chat's scratch folder, like Claude
+            # Code's scratchpad: a 2026-11-01 E-waste chat left rows/ in the user's folder and a later turn reused it
+            sc = self.scratch.resolve()
+            hp = (sc / p[len("/work/"):]).resolve()
+            if not hp.is_relative_to(sc):
+                raise PermissionError(f"path escapes the scratch folder: {p}")
+            return hp
+        if self.scratch is not None and (p == "/work/scratchpad" or p.startswith("/work/scratchpad/")):
+            # ARCNAVE-DESKTOP: /work/scratchpad is the chat's scratch folder itself (it is named "scratchpad"). On
+            # 2026-11-04 it fell through to <folder>/scratchpad, so one chat's notes and FINDINGS.md were read by the next
+            sc = self.scratch.resolve()
+            hp = (sc / p[len("/work/scratchpad"):].lstrip("/")).resolve()
+            if not hp.is_relative_to(sc):
+                raise PermissionError(f"path escapes the scratch folder: {p}")
+            return hp
         if p == "/work" or p.startswith("/work/"):
             hp = (root / p[len("/work"):].lstrip("/")).resolve()
         else:
@@ -419,7 +441,51 @@ def _shim_dir() -> Path:
     if not f.exists():
         d.mkdir(parents=True, exist_ok=True)
         f.write_text('#!/bin/sh\nexec python "$@"\n', encoding="utf-8", newline="\n")
+    lo = _lo_program()
+    for name in ("soffice", "libreoffice"):            # bash only; Python scripts use LIBREOFFICE_PROGRAM
+        s = d / name
+        if lo is not None and not s.exists():
+            s.write_text(f'#!/bin/sh\nexec "{to_bash(str(lo / "soffice.exe"))}" "$@"\n', encoding="utf-8", newline="\n")
+        elif lo is None and s.exists():
+            s.unlink()
     return d
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """ARCNAVE-DESKTOP: stop a command and every process it started. On Windows terminate() ends only bash.exe and its
+    python/node children keep running; Claude Code stops a command's tree with tree-kill, which on Windows runs
+    `taskkill /pid <pid> /T /F`. Elsewhere the caller's process-group kill already covers the tree."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, stdin=subprocess.DEVNULL)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    else:
+        proc.kill()
+
+
+def _run_nt(argv: List[str], cwd: Optional[str], env: Dict[str, str], timeout_s: int) -> Tuple[str, str, int]:
+    """ARCNAVE-DESKTOP: subprocess.run(timeout=) on Windows kills only the direct child, then waits for the pipes,
+    which a grandchild still holds: a 3 s timeout returned after 25.7 s (2026-11-01). Kill the whole tree instead.
+    Output is UTF-8 (the locale code page garbles Tamil and fails on it)."""
+    p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    try:
+        out, err = p.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        kill_tree(p)
+        out, err = p.communicate()
+        raise subprocess.TimeoutExpired(argv, timeout_s, output=out, stderr=err)
+    return out, err, p.returncode
+
+
+def _lo_program() -> Optional[Path]:
+    """ARCNAVE-DESKTOP: <repo>\\tools\\libreoffice\\program when LibreOffice was extracted there (Windows only)."""
+    if os.name != "nt":
+        return None
+    p = Path(__file__).resolve().parents[2] / "tools" / "libreoffice" / "program"
+    return p if (p / "soffice.exe").is_file() else None
 
 
 def make_sandbox(workdir: str) -> Sandbox:

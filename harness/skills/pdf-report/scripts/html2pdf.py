@@ -51,9 +51,16 @@ if not __import__('os').environ.get('ARCNAVE_STDLIB_ONLY') and not tamil and shu
         __import__('os').remove(pc)
     if ok and __import__('os').path.exists(dst) and __import__('os').path.getsize(dst) > 0:
         print('wrote', dst, '(wkhtmltopdf)'); sys.exit(0)
-for lo in ('libreoffice','soffice'):
+# ARCNAVE-DESKTOP: on Windows soffice.exe comes from LIBREOFFICE_PROGRAM (its folder is not on PATH) and the profile
+# goes to the Windows temp folder (there is no /tmp)
+_lo_prog = __import__('os').environ.get('LIBREOFFICE_PROGRAM') or ''
+_lo_exe = __import__('os').path.join(_lo_prog, 'soffice.exe') if _lo_prog else ''
+_lo_profile = (__import__('pathlib').Path(__import__('tempfile').gettempdir(), 'arcnave-lo').as_uri()
+               if __import__('os').name == 'nt' else 'file:///tmp/arcnave-lo')
+for lo in [x for x in (shutil.which('libreoffice'), shutil.which('soffice'),
+                       _lo_exe if _lo_exe and __import__('os').path.isfile(_lo_exe) else None) if x][:1]:
     # the default profile under HOME=/work crashes inside bwrap ("Unspecified Application Error"); keep it in /tmp
-    if not __import__('os').environ.get('ARCNAVE_STDLIB_ONLY') and shutil.which(lo) and try_cmd([lo,'-env:UserInstallation=file:///tmp/arcnave-lo','--headless','--convert-to','pdf','--outdir',str(__import__('pathlib').Path(dst).parent),src]):
+    if not __import__('os').environ.get('ARCNAVE_STDLIB_ONLY') and try_cmd([lo,'-env:UserInstallation='+_lo_profile,'--headless','--convert-to','pdf','--outdir',str(__import__('pathlib').Path(dst).parent),src]):
         import pathlib; p=pathlib.Path(src).with_suffix('.pdf')
         if p.exists() and str(p)!=dst: p.replace(dst)
         print('wrote', dst, '(libreoffice)'); sys.exit(0)

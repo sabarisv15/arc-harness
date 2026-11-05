@@ -45,6 +45,14 @@ class LLMConfig:
     nothink_temperature: Optional[float] = None
     nothink_top_p: Optional[float] = None
     nothink_presence_penalty: Optional[float] = None
+    # ARCNAVE-DESKTOP 2026-11-02: chat template family of the served model. "qwen" sends reasoning_effort and
+    # preserve_thinking; "nemotron" (Nemotron 3.5 Super VL model card + its chat_template.jinja) sends enable_thinking,
+    # medium_effort for low effort, and truncate_history_thinking=false for fix N. top_k <= 0 is left out of the request.
+    template: str = "qwen"
+    # calls with an image in the messages and no temperature of their own (Nemotron card: vision 0.6). None = as text.
+    vision_temperature: Optional[float] = None
+    # ceiling of one image's context cost (tools/docs.image_tokens); 0 = w*h/1024 with no ceiling (Qwen3.8)
+    image_max_tokens: int = 0
 
 
 @dataclass
@@ -233,6 +241,10 @@ class FixesConfig:
     progress_draft: bool = False         # B  early-draft instruction + harness-side progress notes
     soft_budget: bool = False            # A  token budget = notes only, time notes at 50/75/90 %
     completion_gate: bool = False        # M  pre-completion verification gate
+    announce_retry: bool = True          #    CC1-21-5: a final reply that announces a tool action but has no tool call is
+                                         #    asked again (max 2); JB 2026-11-03: three runs ended on "Now let me run ..."
+    open_todo_check: bool = True         #    BUILD-36-30: a final reply with open items on a task list written in this
+                                         #    message and no blocker stated is sent back naming them (max 2)
     gate_max_rejections: int = 2
     gate_max_rejections_late: int = 1    #    after the 90 % time note
     # 2026-10-29 round (eval/harness_fulltest/failure_classification_20261029.md), each one alone for ablation:
@@ -264,6 +276,13 @@ class FixesConfig:
     full_trace: bool = False             #    logging only: the trajectory keeps whole thinking, replies, tool arguments,
                                          #    tool results, probe output and hook notes, and every request body goes to
                                          #    <data_dir>/llm_requests.jsonl (benchmark runs; the owner: no log missed)
+    # ARCNAVE-DESKTOP 2026-11-02 (E-waste stock register, t_e7a3919e36 / t_e33a2e30f1): 15 of 38 scanned pages came back
+    # cut off and were never looked at, and a later answer said entries were "re-verified against the page images" for
+    # pages whose image was never attached. BUILD-36-22 (audit each claim against a tool result; say what is unverified)
+    # + BUILD-25-07 (Claude's PDF support gives the model each page's image) + Claude Code Stop hook (a block keeps the
+    # agent working with the reason) / Harness² plugin rule (a step the model must not skip goes in the tool loop).
+    scan_check: bool = False             # Z  one note on a final answer: cut-off scanned pages not looked at, or an
+                                         #    "image-verified" claim while some transcribed pages were never seen
 
 
 @dataclass

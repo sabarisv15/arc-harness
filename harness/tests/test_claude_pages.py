@@ -457,11 +457,22 @@ class TestIngestFlags(unittest.TestCase):
         with flags(auto_rotate=True):
             m, llm, _ = self._ingest()
             summary = ingest_mod.Ingestor(llm=llm).manifest_summary(m)
-        self.assertEqual(llm.rotate_calls, 2)                          # scanned pages only
+        self.assertEqual(llm.rotate_calls, 3)                          # scanned pages only; page 2 is asked again once turned
         self.assertEqual((m["auto_rotate"], m["rotation"]), (True, {"2": 90}))
+        self.assertEqual(m["rotate_method"], ingest_mod.ROTATE_METHOD)
         dims = {p: (w, h) for p, w, h in llm.transcribe}
         self.assertLess(dims[2][0], dims[2][1])                        # the sideways page was turned before transcription
         self.assertIn("Pages 2 were scanned sideways or upside down", summary)
+
+    def test_old_rotation_method_is_reingested(self):
+        with flags(auto_rotate=True):
+            m, _, src = self._ingest()
+            mf = Path(m["dir"], "manifest.json")
+            old = json.loads(mf.read_text(encoding="utf-8"))
+            old.pop("rotate_method")                                   # rotations from the one-answer method
+            mf.write_text(json.dumps(old), encoding="utf-8")
+            _, llm2, _ = self._ingest(src=src)
+        self.assertGreater(llm2.rotate_calls, 0)
 
     def test_image_upload_image_route(self):
         d = Path(tempfile.mkdtemp(prefix="img_"))
@@ -472,6 +483,53 @@ class TestIngestFlags(unittest.TestCase):
         self.assertEqual(llm.transcribe, [])
         self.assertEqual(m["route"], ["image"])
         self.assertTrue(Path(m["dir"], "pages", "001.md").read_text(encoding="utf-8").startswith(docs.SCAN_NOTE))
+
+
+class ScriptRotate:
+    """Orientation answers in order; records the size of each image it was shown."""
+
+    def __init__(self, answers):
+        self.answers, self.seen = list(answers), []
+
+    async def chat(self, messages, **kw):
+        img = base64.b64decode(messages[0]["content"][0]["image_url"]["url"].split(",", 1)[1])
+        self.seen.append(docs.image_size(img))
+        a = self.answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return LLMResult(content=a, finish_reason="stop")
+
+
+@unittest.skipUnless(HAVE_PIL, "Pillow missing")
+class TestUprightRotation(unittest.TestCase):
+    """2026-11-02 E-waste register: Qwen said 90 for pages that needed 270; olmOCR's loop (turn by the correction, ask
+    again, add up) gave 90, 180, 0 -> 270 on all of them."""
+
+    def ask(self, answers):
+        llm = ScriptRotate(answers)
+        return run(ingest_mod.upright_rotation(llm, jpeg_bytes(400, 200), "image/jpeg", 0.1)), llm
+
+    def test_upright_page_costs_one_call(self):
+        deg, llm = self.ask(["0"])
+        self.assertEqual((deg, len(llm.seen)), (0, 1))
+
+    def test_wrong_direction_is_corrected_by_asking_again(self):
+        deg, llm = self.ask(["90", "180", "0"])
+        self.assertEqual(deg, 270)
+        self.assertEqual(llm.seen[0], (400, 200))
+        self.assertEqual(llm.seen[1], (200, 400))                   # asked again on the page turned 90
+        self.assertEqual(llm.seen[2], (200, 400))                   # then on the page turned 270 (90 + 180)
+
+    def test_right_first_answer_is_confirmed(self):
+        deg, llm = self.ask(["270", "0"])
+        self.assertEqual((deg, len(llm.seen)), (270, 2))
+
+    def test_capped_and_failures(self):
+        deg, llm = self.ask(["90"] * 10)
+        self.assertEqual(len(llm.seen), ingest_mod.ROTATE_MAX_ASKS)
+        self.assertEqual(self.ask([RuntimeError("down")])[0], 0)
+        self.assertEqual(self.ask(["180", RuntimeError("down")])[0], 180)
+        self.assertEqual(self.ask(["sideways"])[0], 0)
 
 
 PROBE_STUB = """import json, sys

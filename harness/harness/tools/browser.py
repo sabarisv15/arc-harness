@@ -20,6 +20,13 @@ from .base import tool, ToolContext, existing_path
 from .docs import ask_vlm, attach_image
 
 PROBE = Path(__file__).with_name("page_probe.py")
+# Picture mode: a file named *.widget.html holds a ```widget:html fragment; it is opened inside the same picture kit the
+# app wraps it in (widget_kit_head.html, exported from web/js/widgetkit.js by scripts/export_widget_kit.mjs), so the
+# check sees what the student will see. Source: Claude Code verifies UI work with a screenshot before saying it works.
+KIT_HEAD = Path(__file__).with_name("widget_kit_head.html")
+PICTURE_LOOK = ("This is an explainer picture for a school student. Also check and report: is any label written on top of "
+                "another object or far from the thing it names (say which label and what it sits on); is anything cut "
+                "off at an edge; do the subtitle and the number cards match the drawing. ")
 LOOK = ("This is a screenshot of a web page rendered in a browser. Describe exactly what is visible: text, controls, "
         "images, 3D or canvas content. Say plainly if the main content area is empty, black or blank. ")
 
@@ -28,7 +35,8 @@ LOOK = ("This is a screenshot of a web page rendered in a browser. Describe exac
       "console errors and warnings, uncaught errors, failed or blocked requests, and what the screen shows. Use it "
       "after you write or change a web page, and before you say the page works; a page that throws an error often "
       "shows only a blank or black screen. External scripts and fonts load only when Web is on. It does not read "
-      "PDFs or images; use view_pages for those.",
+      "PDFs or images; use view_pages for those. A file named *.widget.html is opened as a ```widget:html picture, "
+      "inside the app's picture kit (window.Arcnave, styled controls), and also checked for misplaced labels.",
       {"type": "object", "properties": {
           "path": {"type": "string", "description": "the .html file under /work"},
           "question": {"type": "string", "description": "optional: what to look for on the screenshot", "default": ""},
@@ -43,6 +51,21 @@ async def check_page(ctx: ToolContext, path: str, question: str = "", wait_ms: i
         return "[error] check_page opens .html files; use read or view_pages for other files"
     root = ctx.sandbox.host_path("/work")
     wait_ms = max(500, min(int(wait_ms or 4000), 20000))
+    picture = p.name.lower().endswith(".widget.html") and KIT_HEAD.exists()
+    if picture:
+        wrapped = p.with_name("_preview_" + p.name)
+        wrapped.write_text(KIT_HEAD.read_text(encoding="utf-8") + p.read_text(encoding="utf-8", errors="replace"),
+                           encoding="utf-8")
+        p, root = wrapped, wrapped.parent           # /work/scratchpad lives outside /work on the desktop
+        question = PICTURE_LOOK + (question or "")
+    try:
+        return await _check(ctx, cfg, root, p, path, note, question, wait_ms)
+    finally:
+        if picture:
+            p.unlink(missing_ok=True)
+
+
+async def _check(ctx, cfg, root, p, path, note, question, wait_ms) -> str:
     with tempfile.TemporaryDirectory() as td:
         shot = Path(td) / "page.png"
         # Web off for this message (chat UI toggle): the page gets its own /work files only

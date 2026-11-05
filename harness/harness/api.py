@@ -458,6 +458,15 @@ async def session_cancel(req: Request):
     return JSONResponse({"ok": False})
 
 
+async def session_send_now(req: Request):
+    """ARCNAVE-DESKTOP: "Send now" on a queued message (Claude desktop): the running loop takes its queued messages at
+    once instead of after the current step (Orchestrator.send_now). ok false when nothing is queued or no run is going."""
+    sid = req.path_params["session_id"]
+    t, orch = _run_tasks.get(sid), _sessions.get(sid)
+    ok = bool(t and not t.done() and orch is not None and orch.send_now())
+    return JSONResponse({"ok": ok})
+
+
 async def session_detail(req: Request):
     sid = req.path_params["session_id"]
     if not _valid_session_id(sid):
@@ -562,6 +571,7 @@ routes = [
     Route("/tasks/{job_id}/cancel", task_cancel, methods=["POST"]),
     Route("/sessions", sessions),
     Route("/sessions/{session_id}/cancel", session_cancel, methods=["POST"]),
+    Route("/sessions/{session_id}/send_now", session_send_now, methods=["POST"]),
     Route("/sessions/{session_id}/rewind", session_rewind, methods=["POST"]),
     Route("/sessions/{session_id}", session_detail),
     Route("/memory", memory_get),

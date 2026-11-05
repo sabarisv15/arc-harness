@@ -94,6 +94,16 @@ def normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return merged
 
 
+def _has_image(messages: List[Dict[str, Any]]) -> bool:
+    """True when any message carries an image part (llm.vision_temperature applies)."""
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image")
+                                       for p in c):
+            return True
+    return False
+
+
 def _log_request(path: str, body: Dict[str, Any]) -> None:
     """fixes.full_trace: append one request body to <data_dir>/llm_requests.jsonl; a logging failure never fails a call."""
     try:
@@ -189,6 +199,7 @@ class VLLMClient:
             tb = max(256, mt - 256)
         ctk: Dict[str, Any] = {}
         temp, top_p, presence = s.temperature, s.top_p, s.presence_penalty
+        nemotron = s.template == "nemotron"
         if enable_thinking is False:
             ctk["enable_thinking"] = False
             if temperature is None:              # instruct-mode sampling for calls without their own (config comment)
@@ -197,20 +208,31 @@ class VLLMClient:
                 presence = s.nothink_presence_penalty if s.nothink_presence_penalty is not None else presence
             else:
                 presence = 0.0
+        elif nemotron:
+            # Nemotron card: reasoning off | on (medium) | on; "on (medium)" = {"enable_thinking": True, "medium_effort": True}.
+            # low -> on (medium); medium / xhigh -> on, length held by thinking_token_budget (vLLM, tested 2026-11-02)
+            ctk["enable_thinking"] = True
+            if eff == "low":
+                ctk["medium_effort"] = True
+            if settings().fixes.keep_loop_thinking:
+                ctk["truncate_history_thinking"] = False  # N: the template's own switch (default true drops old thinking)
         else:
             ctk["reasoning_effort"] = eff
             if settings().fixes.keep_loop_thinking:
                 ctk["preserve_thinking"] = True  # N: the harness decides which thinking is kept (context.py)
+        if temperature is None and s.vision_temperature is not None and _has_image(messages):
+            temp = s.vision_temperature
         req: Dict[str, Any] = {
             "model": model or self.model,
             "messages": normalize_messages(messages),
             "max_tokens": mt,
             "temperature": temp if temperature is None else temperature,
             "top_p": top_p,
-            "top_k": s.top_k,
             "stream": stream,
             "chat_template_kwargs": ctk,
         }
+        if s.top_k and s.top_k > 0:              # Nemotron card / Unsloth: top_k 0 = off, so it is not sent
+            req["top_k"] = s.top_k
         # vLLM rejects min_p/logit_bias together with speculative decoding; only send when > 0
         if s.min_p and s.min_p > 0:
             req["min_p"] = s.min_p
@@ -427,8 +449,11 @@ class VLLMClient:
             conn = conn_cls(host, port, timeout=10)
             conn.request("GET", base + "/models", headers={"Authorization": f"Bearer {self.api_key}"})
             for m in json.loads(conn.getresponse().read().decode("utf-8")).get("data", []):
-                if m.get("id") == self.model and m.get("max_model_len"):
-                    win = int(m["max_model_len"])
+                # vLLM: max_model_len; Anthropic Models API: max_input_tokens. ARCNAVE-DESKTOP 2026-11-04: a server that
+                # reports neither fell back to 131,072, so 1M-window models compacted at ~98K (T7 Gemini/Haiku logs)
+                w = m.get("max_model_len") or m.get("max_input_tokens")
+                if m.get("id") == self.model and w:
+                    win = int(w)
             conn.close()
         except Exception:
             pass

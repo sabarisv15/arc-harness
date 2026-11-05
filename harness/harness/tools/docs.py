@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import settings
+from ..fixes import scan_record
 from .base import tool, ToolContext, existing_path
 
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")      # Claude accepts JPEG, PNG, GIF and WebP (APP-06-03)
@@ -147,8 +148,12 @@ def image_size(data: bytes) -> Tuple[int, int]:
 
 
 def image_tokens(w: int, h: int) -> int:
-    """Context cost of an image for the agent: w*h/1024 (Qwen3.8 on vLLM, measured: a 2000-px-tall A4 page cost 2,745)."""
-    return max(1, -(-int(w) * int(h) // 1024))
+    """Context cost of an image for the agent: w*h/1024 (Qwen3.8 on vLLM, measured: a 2000-px-tall A4 page cost 2,745),
+    capped at llm.image_max_tokens when set (Nemotron 3.5 Super VL, measured 2026-11-02: 1414x2000 -> 2,838,
+    1980x2800 -> 3,315; its processor resizes to at most max_num_patches 13312 / 4 = 3,328 tokens)."""
+    t = max(1, -(-int(w) * int(h) // 1024))
+    cap = settings().llm.image_max_tokens
+    return min(t, cap) if cap and cap > 0 else t
 
 
 def attach_image(ctx: ToolContext, data: bytes, mime: str, label: str) -> int:
@@ -215,7 +220,7 @@ def _parse_pages(pages: Any) -> List[int]:
         return []
     if isinstance(pages, (int, float)) and not isinstance(pages, bool):
         return [int(pages)]
-    items = [pages] if isinstance(pages, str) else list(pages)
+    items = [pages.strip().strip("[]")] if isinstance(pages, str) else list(pages)   # "[3, 5]" as a string too
     out: List[int] = []
     for it in items:
         if isinstance(it, (int, float)) and not isinstance(it, bool):
@@ -268,6 +273,35 @@ def _rotation(man: Dict[str, Any], page: int) -> int:
         return int((man.get("rotation") or {}).get(str(page), 0)) % 360
     except (TypeError, ValueError):
         return 0
+
+
+async def page_rotation(ctx: ToolContext, pdf: Path, man: Dict[str, Any], page: int) -> int:
+    """ARCNAVE-DESKTOP: degrees clockwise that turn a PDF page upright. An uploaded file has them from ingest.auto_rotate
+    (its manifest); a PDF read straight from the user's folder had none, so sideways scans were read sideways (2026-11-01,
+    E-waste stock register photographed at 90 degrees: 15 of 38 pages looped on empty table rows up to the 8,000-token
+    cap). The same short vision question ingest asks (ROTATE_PROMPT on a small render; olmOCR also corrects page
+    rotation before transcribing), once per page, kept for the rest of the chat."""
+    if man.get("auto_rotate") or man.get("rotation"):       # an uploaded file: ingest already decided
+        return _rotation(man, page)
+    cfg = settings().ingest
+    if not cfg.auto_rotate or ctx.llm is None:
+        return 0
+    cache = ctx.extra.setdefault("page_rotation", {})
+    try:
+        key = (str(pdf.resolve()), pdf.stat().st_mtime_ns, page)
+    except OSError:
+        key = (str(pdf), 0, page)
+    if key in cache:
+        return cache[key]
+    from ..ingest import ROTATE_LONG_SIDE, upright_rotation    # ingest imports this module
+    deg = 0
+    try:
+        img = await asyncio.to_thread(render_pdf_page_long_side, pdf, page, ROTATE_LONG_SIDE)
+        deg = await upright_rotation(ctx.llm, img, "image/jpeg", cfg.vlm_temperatures[0])   # olmOCR loop (see ingest)
+    except Exception:
+        deg = 0
+    cache[key] = deg
+    return deg
 
 
 def _view_label(base: str, region: Optional[List[float]], zoom: float, rotate: int) -> str:
@@ -381,7 +415,7 @@ async def read_media(ctx: ToolContext, path: str, pages: Any = None, region: Any
 
     async def one(pg: int) -> Tuple[Optional[bytes], str, str, str, int]:
         async with sem:
-            rot = _rotation(man, pg)
+            rot = await page_rotation(ctx, p, man, pg)
             try:
                 raw = await asyncio.to_thread(render_pdf_page_long_side, p, pg, render_long)
                 img, mime, n3 = await asyncio.to_thread(prepare_image, raw, L, rot, reg, 1.0)
@@ -404,6 +438,7 @@ async def read_media(ctx: ToolContext, path: str, pages: Any = None, region: Any
             total, shown = total + t, shown + 1
             w, h = image_size(img)
             line += f"[image: {label}, {w}x{h} px, ~{t} tokens]"
+            scan_record(ctx.extra, str(p), "seen", [pg])     # Z: this page's image is in the agent's own context
         blocks.append(f"{head}\n{line.rstrip()}\n{txt}")
     from ..ingest import _ranges
     top = (f"{note}[{p.name}: pages {_ranges(sorted(want))} of {n}. {shown} page image(s) attached after this result "
@@ -490,9 +525,9 @@ def _view_pages_schema() -> Dict[str, Any]:
       "Use it when the page text (/work/docs/<id>/pages/NNN.md) is missing, garbled or a scan, and for tables, "
       "charts, diagrams, handwriting and Tamil pages; read the page text first when it looks clean, because that "
       "is faster. At most 8 pages per call; each page is read on its own and answered under its own '## Page N' "
-      "heading. Ask a specific question (e.g. 'list every row of the transactions table: date, debit, credit, "
-      "balance') rather than 'describe the page'; for a chart or a long table, ask it to list every data point or row "
-      "first. If a reply says it was cut off, ask again about fewer rows.",
+      "heading. Ask a specific question rather than 'describe the page': the question you need answered (e.g. 'which "
+      "entries have a 2015 date of receipt?'), or, only when every row must become data, 'list every row of the "
+      "transactions table: date, debit, credit, balance'. If a reply says it was cut off, ask again about fewer rows.",
       {"type": "object", "properties": {
           "path": {"type": "string", "description": "PDF or image path under /work"},
           "pages": {"type": "array", "items": {"type": "integer"}, "description": "1-based page numbers (PDF only)"},
@@ -541,13 +576,15 @@ async def view_pages(ctx: ToolContext, path: str, pages: Optional[List[int]] = N
         async with sem:
             try:
                 img = await asyncio.to_thread(render_pdf_page_long_side, p, pg, cfg.vlm_long_side_px)
-                if _rotation(man, pg):             # set only by ingest.auto_rotate
-                    img = (await asyncio.to_thread(prepare_image, img, MAX_IMAGE_PX, _rotation(man, pg)))[0]
+                rot = await page_rotation(ctx, p, man, pg)   # ingest.auto_rotate, or asked now for a folder file
+                if rot:
+                    img = (await asyncio.to_thread(prepare_image, img, MAX_IMAGE_PX, rot))[0]
             except Exception as e:
                 return f"[error] render failed: {e}"
             return await ask_vlm(ctx, [img], f"Page {pg} of {p.name}. {question}", "image/jpeg",
                                  max_tokens=cfg.vlm_page_max_tokens)
     answers = await asyncio.gather(*(one(pg) for pg in pages))
+    scan_record(ctx.extra, str(p), "seen", [pg for pg, a in zip(pages, answers) if not a.lstrip().startswith("[error]")])
     body = "\n\n".join(f"## Page {pg}\n{a.strip()}" for pg, a in zip(pages, answers))
     return f"{note}[pages {pages} of {n}, one vision call per page]\n{body}" + _save_views(ctx, p, list(zip(pages, answers)), question)
 

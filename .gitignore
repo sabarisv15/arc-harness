@@ -1,7 +1,12 @@
 data/
 data-dev/
 .venv/
+.venv-browser/
 __pycache__/
 *.pyc
 tools/dl/
 tools/poppler/
+tools/libreoffice/
+
+# local backups
+data-backup-*/

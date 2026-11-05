@@ -16,7 +16,11 @@ TRACE_KEY = "tool_traceback"       # ToolContext.extra key a failed tool call le
 INVALID_JSON_EXCERPT = 500
 # Claude Code accepts these argument names for the parameter a tool really has (LOG-01-206: file_path / path /
 # file_text / file_content aliases); applied only when the tool has the target and not the alias
-ARG_ALIASES = (("file_path", "path"), ("file_text", "content"), ("file_content", "content"))
+# Claude Code / Anthropic tool parameter names -> ours. "command" (Anthropic bash tool, TOOLS-16-08) for bash's "cmd":
+# Qwen3.8-Flash-Next sent "command" 7 times in two chats on 2026-11-02, each a failed call; old_string / new_string are
+# Claude Code's Edit names.
+ARG_ALIASES = (("file_path", "path"), ("file_text", "content"), ("file_content", "content"), ("command", "cmd"),
+               ("old_string", "old"), ("new_string", "new"))
 log = logging.getLogger("harness.tools")
 
 
@@ -75,6 +79,20 @@ class ToolRegistry:
             if n in self._tools:
                 r.register(self._tools[n])
         return r
+
+    def precheck(self, name: str, args: Dict[str, Any]) -> Tuple[Dict[str, Any], Optional[str]]:
+        """The argument checks of call() without running the tool: (arguments with aliases renamed, None) or
+        (args, error text). The orchestrator runs this before asking the user, so a call that would fail on its
+        arguments is never put to the user for approval (2026-11-02 logs: approvals for bash without cmd and edit
+        without path, each followed by a bad-arguments error)."""
+        t = self.get(name)
+        if t is None or not isinstance(args, dict) or invalid_json_args(args):
+            return args, None                    # call() reports these itself
+        try:
+            schema = t.schema()["function"]["parameters"]
+        except Exception:
+            schema = t.parameters
+        return check_args(name, schema, args)
 
     async def call(self, name: str, ctx: ToolContext, args: Dict[str, Any]) -> str:
         t = self.get(name)

@@ -43,16 +43,49 @@ from .tools.docs import (render_pdf_pages, render_pdf_page_long_side, image_cont
 # Transcription rules of a document normalizer (GH2-08-07): all substantive content, no summary or commentary, tables
 # as pipe tables, charts with the values read off them, definitions verbatim, document order kept; GH2-13-19: for a
 # complex chart list every data point first.
+# ARCNAVE-DESKTOP 2026-11-01: "leave out ruled lines that are completely empty": blank register rows looped to the
+# token cap (E-waste stock register, 851 empty rows on one page); with the page upright as well: 867 tokens, clean stop.
+# It is the last sentence: placed mid-prompt it did nothing (15 of 38 pages still looped, 2026-11-01).
 VLM_PROMPT = ("Transcribe ALL substantive text on this page exactly, in document order, top to bottom (keep Tamil as "
               "Tamil, keep equations). No summary and no commentary. Write every table as a pipe table "
               "(| col | col |), one row per line, keeping every row with every number exactly as printed; never skip, "
               "merge or summarise rows. Keep notes that define a metric, term or abbreviation word for word. After "
               "the text, give each chart or figure as '[Figure: ...]' describing it precisely and reading off its "
               "values (axis labels, every bar, point or slice with its number); for a complex chart first list every "
-              "data point you see.")
+              "data point you see. Leave out ruled lines that are completely empty (the blank rows of a form or "
+              "register): write only rows that have something written or printed in them.")
 ROTATE_PROMPT = ("Is the text on this image upright? Answer with one number only: 0 if it is upright, otherwise how "
                  "many degrees the image must be turned clockwise to make the text upright: 90, 180 or 270.")
 ROTATE_LONG_SIDE = 768        # small render for the orientation question (no Tesseract OSD on the VM)
+# ARCNAVE-DESKTOP 2026-11-02 (E-waste stock register): one answer is not enough. Qwen3.8 said 90 for 22 of 26 pages that
+# needed 270 (it mixes up the turn direction), so the agent read them upside down and misread models and amounts.
+# Tesseract OSD gave no answer on the handwritten pages ("Too few characters"). olmOCR pipeline.py does it this way: turn
+# the page by the model's correction, ask again, and add each new correction to the running total until the model says
+# the page is upright (cumulative_rotation; --max_page_retries 8). With it all 38 pages came out right; an upright page
+# still costs one call.
+ROTATE_MAX_ASKS = 4           # 0/90/180/270 needs at most 3 corrections; olmOCR allows up to 8 requests a page
+ROTATE_METHOD = 2             # manifests with an older method are re-ingested once (their rotations may be wrong)
+
+
+async def upright_rotation(llm: Any, img: bytes, mime: str, temperature: float) -> int:
+    """Degrees clockwise that turn the image upright: olmOCR's cumulative loop over ROTATE_PROMPT. An answer that is not
+    0/90/180/270, or a failed call, ends the loop with the total so far (a first failure gives 0)."""
+    cum = 0
+    for _ in range(ROTATE_MAX_ASKS):
+        view, vmime = img, mime
+        if cum:
+            view, vmime, _ = await asyncio.to_thread(prepare_image, img, ROTATE_LONG_SIDE, cum)
+        msgs = [{"role": "user", "content": image_content_parts([view], vmime) + [{"type": "text", "text": ROTATE_PROMPT}]}]
+        try:
+            r = await llm.chat(msgs, enable_thinking=False, max_tokens=16, reasoning_effort="low", temperature=temperature)
+        except Exception:
+            return cum
+        found = re.search(r"\b(0|90|180|270)\b", r.content or "")
+        step = int(found.group(1)) if found else 0
+        if step == 0:
+            return cum
+        cum = (cum + step) % 360
+    return cum
 # 2: one page per VLM call. 3: olmOCR temperature ladder on retries. Older VLM-route manifests are re-ingested once.
 # The flag-dependent routes are not versions: the manifest records scan_route, layout_text and auto_rotate, and
 # _cache_ok re-ingests when the current settings ask for something the cached ingest did not do.
@@ -493,6 +526,7 @@ class Ingestor:
             m["layout_text"], m["layout_pages"] = True, layout_pages
         if self.cfg.auto_rotate:
             m["auto_rotate"], m["rotation"] = True, {str(k): v for k, v in sorted(rotation.items())}
+            m["rotate_method"] = ROTATE_METHOD
         manifest.write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
         self.index.add_document(scope, display, pages, labels=labels)
         bus.emit(session_id, "ingest_progress", status="done", **{k: v for k, v in m.items() if k != "route"})
@@ -551,14 +585,7 @@ class Ingestor:
         return rot
 
     async def _ask_rotation(self, img: bytes, mime: str) -> int:
-        msgs = [{"role": "user", "content": image_content_parts([img], mime) + [{"type": "text", "text": ROTATE_PROMPT}]}]
-        try:
-            r = await self.llm.chat(msgs, enable_thinking=False, max_tokens=16, reasoning_effort="low",
-                                    temperature=self.cfg.vlm_temperatures[0])
-        except Exception:
-            return 0
-        found = re.search(r"\b(0|90|180|270)\b", r.content or "")
-        return int(found.group(1)) if found else 0
+        return await upright_rotation(self.llm, img, mime, self.cfg.vlm_temperatures[0])
 
     async def _vlm_transcribe(self, img: bytes, mime: str, lead: str) -> Tuple[str, str]:
         """One image -> text with the retry ladder (shared by PDF pages and uploaded images)."""
@@ -677,7 +704,7 @@ def _cache_ok(m: Dict[str, Any]) -> bool:
     # a manifest without scan_route predates the image route: it was transcribed
     if scanned and m.get("scan_route", "transcribe") != ("image" if cfg.scan_route == "image" else "transcribe"):
         return False
-    if scanned and cfg.auto_rotate and not m.get("auto_rotate"):
+    if scanned and cfg.auto_rotate and (not m.get("auto_rotate") or m.get("rotate_method", 1) < ROTATE_METHOD):
         return False
     if cfg.layout_text and str(m.get("source") or m.get("file") or "").lower().endswith(".pdf") and not m.get("layout_text"):
         return False

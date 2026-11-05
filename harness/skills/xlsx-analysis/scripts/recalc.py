@@ -12,6 +12,16 @@ or, when nothing could be recalculated, {"error": "..."} and exit code 1. Every 
 import json, os, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 
+
+def _soffice():
+    """soffice on PATH, else LIBREOFFICE_PROGRAM/soffice.exe (ARCNAVE-DESKTOP: the Windows harness sets it; the
+    program folder stays off PATH because it holds its own python.exe)."""
+    exe = shutil.which("soffice") or shutil.which("libreoffice")
+    prog = os.environ.get("LIBREOFFICE_PROGRAM")
+    if not exe and prog and os.path.isfile(os.path.join(prog, "soffice.exe")):
+        exe = os.path.join(prog, "soffice.exe")
+    return exe
+
 ERRORS = ("#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A")
 MAX_LOCATIONS = 100
 # LibreOffice keeps the cached values of an Excel file unless told to recalculate on load (0 = always).
@@ -66,13 +76,13 @@ def scan(path):
 
 def calc_installed():
     """The Calc module (libsclo) ships in the libreoffice-calc package, separately from Writer/Impress."""
-    exe = shutil.which("soffice") or shutil.which("libreoffice")
+    exe = _soffice()
     prog = Path(os.path.realpath(exe)).parent if exe else Path("/usr/lib/libreoffice/program")
-    return any(prog.glob("libsclo*")) or any(Path("/usr/lib/libreoffice/program").glob("libsclo*"))
+    return any(prog.glob("*sclo*")) or any(Path("/usr/lib/libreoffice/program").glob("libsclo*"))  # Windows: sclo.dll
 
 
 def recalc(path, timeout):
-    exe = shutil.which("soffice") or shutil.which("libreoffice")
+    exe = _soffice()
     if not exe:
         fail("LibreOffice (soffice) not found, so nothing was recalculated")
     ext = path.suffix.lower()

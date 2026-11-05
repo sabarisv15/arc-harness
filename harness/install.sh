@@ -21,8 +21,8 @@ if ! bwrap --ro-bind / / --unshare-user --unshare-net true 2>/dev/null; then
 fi
 echo "== python env"
 python3 -m venv "$HERE/.venv" && source "$HERE/.venv/bin/activate" && pip install -q --upgrade pip
-if [[ -n "$OFFLINE" ]]; then pip install -q --no-index --find-links "$OFFLINE/wheels" starlette uvicorn pyyaml sse-starlette pymupdf python-docx openpyxl python-pptx matplotlib vllm || true
-else pip install -q starlette uvicorn pyyaml sse-starlette pymupdf python-docx openpyxl python-pptx matplotlib; fi
+if [[ -n "$OFFLINE" ]]; then pip install -q --no-index --find-links "$OFFLINE/wheels" starlette uvicorn pyyaml sse-starlette httpx pymupdf python-docx openpyxl python-pptx matplotlib vllm || true
+else pip install -q starlette uvicorn pyyaml sse-starlette httpx pymupdf python-docx openpyxl python-pptx matplotlib; fi
 echo "== vLLM (skipped if present). For Blackwell NVFP4 use vLLM >= 0.27; DFlash2 needs a build with dflash support."
 python -c "import vllm" 2>/dev/null || { [[ -z "$OFFLINE" ]] && pip install -q vllm || true; }
 echo "== FlashInfer prebuilt kernels (vLLM pins flashinfer-python; needs matching jit-cache OR nvcc on PATH)"

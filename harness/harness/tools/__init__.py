@@ -7,7 +7,10 @@ returned as text so the loop stays deterministic.
 from .base import Tool, ToolContext, ToolRegistry, default_registry  # noqa: F401
 from . import fs, shell, docs, skill, user, browser, todo, web, transcribe  # noqa: F401
 
-AGENT_TOOLS = ["bash", "read", "write", "edit", "grep", "glob", "view_pages", "transcribe_pages", "load_skill",
+# ARCNAVE-DESKTOP 2026-11-01: transcribe_pages is not offered (the module stays registered). Claude reads PDF pages
+# as images and has no transcription tool (BUILD-25); on the E-waste register it took ~14 min against 2-3 min for the
+# page images with the same answer, and the model still chose it 1 run in 3 despite the skill's default.
+AGENT_TOOLS = ["bash", "read", "write", "edit", "grep", "glob", "view_pages", "load_skill",
                "todo_write", "ask_user",
                "confirm_action", "run_subagent", "wide_research", "check_page",     # check_page: only with settings.browser.python
                "web_fetch"]                                                          # web_fetch: only with settings.web.fetch_enabled

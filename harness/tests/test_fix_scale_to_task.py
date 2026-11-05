@@ -17,7 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 class TestScaleToTask(unittest.TestCase):
     def test_system_prompt_splits_many_part_tasks(self):
         self.assertIn("Scale the work to the task", prompts.SYSTEM)
-        self.assertIn("give each part to run_subagent (2 to 4 parts, called in\n   the same turn", prompts.SYSTEM)
+        self.assertIn("give each part to run_subagent (2 to 4 parts, called in the same turn", prompts.SYSTEM)
+        self.assertIn("(answer every\n   question of an exam paper", prompts.SYSTEM)          # the 180-question paper
+        # 2026-11-01 (E-waste register, 38 scans): a question about one document is one part (ENG1-07-17: a simple
+        # fact = 1 agent); 3 of 7 runs had split the pages across subagents that copied every row (11+ min)
+        self.assertIn("however many\n   pages it has, is one part", prompts.SYSTEM)
         self.assertIn("Never answer many parts at once from pages you read earlier", prompts.SYSTEM)
 
     def test_parallel_rule_names_subagents(self):

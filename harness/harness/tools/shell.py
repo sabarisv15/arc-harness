@@ -165,6 +165,9 @@ async def bash(ctx: ToolContext, cmd: str = "", timeout_s: int = 120, run_in_bac
     if not cmd:
         return "[error] bash needs cmd"
     timeout_s = max(1, min(int(timeout_s or 120), 600))
+    dl = ctx.extra.get("wall_deadline")
+    if dl is not None:               # like polls: a foreground wait never outlasts the time limit (TB polyglot-rust-c r1/r2,
+        timeout_s = max(1, min(timeout_s, int(dl - time.time())))   # mcmc r2: killed mid-command at the cap, nothing saved)
     if getattr(ctx.sandbox, "supports_background", False) and not cmd.lstrip().startswith("sleep"):
         r, jid = await asyncio.to_thread(_run_or_move, ctx, cmd, timeout_s)
         _track(ctx, cmd)             # track files for receipt

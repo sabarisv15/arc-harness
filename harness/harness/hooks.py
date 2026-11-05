@@ -169,11 +169,14 @@ class Hooks:
                 iv = Intervention("budget_warn", prompts.BUDGET_WARN_NOTE.format(pct=int(hard * 100)), "continue", meta=meta)
                 s.interventions.append(iv)
                 return iv
-            used_n = max(hard, f_tok)
+            # the reminder shows only what can stop the run: with tokens in it, "Budget used: 50%" came at 25-45 % of
+            # the wall time and the model stopped with most of its time left (JB training_dev t3 r1: no output at
+            # 720 of 2400 s, "I've hit the task's usage budget"); tokens keep their own one-time soft note
             step = b.budget_reminder_interval
-            if step > 0 and used_n < 0.85 and used_n >= s.next_reminder:
-                s.next_reminder = (int(used_n / step) + 1) * step
-                return Intervention("budget_note", prompts.BUDGET_NOTE.format(pct=int(used_n * 100)), "continue", meta=meta)
+            if step > 0 and hard < 0.85 and hard >= s.next_reminder:
+                s.next_reminder = (int(hard / step) + 1) * step
+                return Intervention("budget_note", prompts.BUDGET_NOTE.format(pct=int(hard * 100), basis="steps / time"),
+                                    "continue", meta=meta)
             return None
         if used > 1.0:
             iv = Intervention("budget_stop", prompts.BUDGET_STOP_NOTE, "stop", meta=meta)
@@ -189,7 +192,8 @@ class Hooks:
         step = b.budget_reminder_interval
         if step > 0 and used < 0.85 and used >= s.next_reminder:
             s.next_reminder = (int(used / step) + 1) * step
-            return Intervention("budget_note", prompts.BUDGET_NOTE.format(pct=int(used * 100)), "continue", meta=meta)
+            return Intervention("budget_note", prompts.BUDGET_NOTE.format(pct=int(used * 100), basis="steps / time / tokens"),
+                                "continue", meta=meta)
         return None
 
     def soft_notes(self) -> List[Intervention]:

@@ -18,9 +18,10 @@ def render(todos: List[Dict[str, str]]) -> str:
     return "\n".join(f"{MARK.get(t['status'], '[ ]')} {t['content']}" for t in todos)
 
 
+# ARCNAVE-DESKTOP: "a greeting or plain conversation" from the Claude Code TodoWrite rule (skip for conversational requests)
 @tool("todo_write", "Write your task list for this chat: the whole list each time, which replaces the previous one. "
       "Use it for work with three or more steps, so you and the user can see what is done and what is left; skip it "
-      "for a simple question. Keep exactly one item in_progress while you work, mark an item completed as soon as "
+      "for a simple question, a greeting or plain conversation. Keep exactly one item in_progress while you work, mark an item completed as soon as "
       "it is done (not in a batch at the end), and add items you discover on the way. Items are short imperative "
       "phrases, e.g. 'Extract KVB rows to transactions.xlsx'.",
       {"type": "object", "properties": {"todos": {"type": "array", "description": "the complete task list", "items": {

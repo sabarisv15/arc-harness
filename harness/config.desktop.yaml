@@ -8,12 +8,17 @@
 # use them; no forced plan call, no checking pass after the answer; independent tool calls run in one turn.
 llm:
   base_url: http://127.0.0.1:18000/v1   # ARCNAVE-DESKTOP: the VM vLLM through the IAP tunnel
-  model: qwen3.8-27b
+  model: Qwen3.8-Flash-Next      # 2026-11-02 owner: VM serves Qwen3.8-Flash-Next (~/run-qwen38fn.sh, docker qwen38-tp1)
   default_effort: medium
-  use_thinking_budget: true
-  # Qwen3.6-27B card "Best Practices": thinking mode for general tasks 1.0 / 0.95 / 20 / min_p 0 / presence 0;
-  # instruct (non-thinking) mode 0.7 / 0.80 / 20 / presence 1.5 (only for calls that set no temperature of their own)
-  temperature: 0.6               # owner 2026-10-31: Qwen3 card thinking value (0.6/0.95/20), as the TB BF16 52/89 run
+  use_thinking_budget: true      # tested 2026-11-02 on Flash-Next with MTP 3: budget 150 -> answer in ~1 s
+  # Qwen3.8-Flash-Next card "Best Practices": thinking 1.0 / 0.95 / top_k 20 / min_p 0 / presence 0;
+  # instruct (non-thinking) 0.7 / 0.80 / 20 / presence 1.5. Thinking controls: enable_thinking, preserve_thinking,
+  # reasoning_effort (low | medium | xhigh) = template qwen. No separate vision sampling; images cost w*h/1024 tokens
+  # with no ceiling (measured: 1980x2800 = 5,458).
+  # Nemotron 3.5 Super VL (~/vllm-nemotron35vl.sh): template nemotron, model qwen3.8-27b, temperature 1.0, top_k 0,
+  # vision_temperature 0.6, image_max_tokens 3328, nothink 1.0 / 0.95 / presence 0.
+  template: qwen
+  temperature: 1.0
   top_p: 0.95
   top_k: 20
   min_p: 0.0
@@ -32,15 +37,22 @@ sandbox:
   web_domains: ["*"]              # Web on: every public host; or a list, e.g. [pypi.org, files.pythonhosted.org, cdn.jsdelivr.net]
   # proxy_domains: [pypi.org]     # optional: hosts reachable while Web is off (default none = no network at all)
 browser:
+  # ARCNAVE-DESKTOP 2026-11-02: Playwright 1.64.1 + Chromium 1248 in their own venv (check_page was off on the desktop:
+  # no browser.python, so the agent could not open or see the pages it made)
+  python: D:/arcnave-local/.venv-browser/Scripts/python.exe
   allowed_domains: ["*"]          # check_page pages may load from any public site (loopback, link-local, private: blocked)
 budget:
-  max_steps: 80                   # ceiling; each effort below has its own cap (Deep 60)
+  # owner 2026-11-02: no step cap (Claude Code has none; the junction run stopped at step 36 of 40 with tokens at ~65%).
+  # The 600K token budget, stuck/loop detectors and the stop button stay. Was 80 here and 40/40/60/80 per effort.
+  max_steps: 0
   max_wall_s: 0                   # no session time cap (Claude: none); the stop button and the token budget stay
   max_total_tokens: 600000        # owner decision 2026-10-28 (was 150000; = config_bench.yaml)
-  max_tool_calls_per_step: 8      # independent tool calls from one model turn run in order (benchmarks: 1)
+  # owner 2026-11-02: 20 (was 8): calls past the cap were dropped unseen (every tool call needs a result, TOOLS-16-13),
+  # and 20 subagents can run at once
+  max_tool_calls_per_step: 20     # independent tool calls from one model turn run in order (benchmarks: 1)
   parallel_read_only: true        # read-only calls in one turn run together (Claude: Read/Glob/Grep)
   read_tool_max_tokens: 25000     # Claude Read: up to 25K tokens per call
-  # Claude Code compaction near the window (vLLM serves 1,048,576 with YaRN): summarise at window - 33K; every user
+  # Claude Code compaction near the window (VM vLLM since 2026-11-04: 974,592 with YaRN, read from /v1/models): summarise at window - 33K; every user
   # message kept, recent files re-read. The three thresholds below are used only when auto_compact is false.
   auto_compact: true
   # Tool-result clearing (Anthropic context editing) also runs in auto mode: from 100K tokens, last 3 results kept
@@ -53,14 +65,18 @@ budget:
   hard_context_limit_tokens: 100000
 # plan_preview off: no separate plan call before the first step (the worker prompt still says to plan in its thinking)
 efforts:
-  light:    {reasoning_effort: low,    thinking_budget: 2048,  max_tokens: 8192,  max_steps: 40, subagents_allowed: 0, plan_preview: false}
+  light:    {reasoning_effort: low,    thinking_budget: 2048,  max_tokens: 8192,  max_steps: 0, subagents_allowed: 0, plan_preview: false}
   # 2026-10-30 owner test: standard and high think up to 24K (was 6K / 12K: GATE 6K 33/100 vs 24K 60/100 on Qwen3.8);
   # standard allows 4 subagents (was 2: a 3-subject NEET solve lost its third subagent, t_1997dc474b)
+  # owner 2026-11-02: subagents_allowed = subagents running AT ONCE (more wait for a slot), no total per chat; 20 =
+  # Claude Code default (CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, LOG-01-044; its per-session spawn cap was removed)
   # owner 2026-10-31 (Qwen tester advice): hard 4K thinking per step + a visible short plan before any tool call
-  standard: {reasoning_effort: medium, thinking_budget: 4000, max_tokens: 32768, max_steps: 40, subagents_allowed: 4, plan_preview: true}
-  high:     {reasoning_effort: medium, thinking_budget: 8000, max_tokens: 32768, max_steps: 60, subagents_allowed: 4, plan_preview: false}
+  # ARCNAVE-DESKTOP 2026-11-01: plan_preview off (it planned even for "hi"); the model decides, as in Claude Code:
+  # todo_write for 3+ steps, none for a greeting or a simple question; the list shows in Progress
+  standard: {reasoning_effort: medium, thinking_budget: 4000, max_tokens: 32768, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  high:     {reasoning_effort: medium, thinking_budget: 8000, max_tokens: 32768, max_steps: 0, subagents_allowed: 20, plan_preview: false}
   # ultra max_tokens 81,920: Qwen3.6 card, "highly complex problems such as math and programming competitions"
-  ultra:    {reasoning_effort: xhigh,  thinking_budget: 24000, max_tokens: 81920, max_steps: 80, subagents_allowed: 8, plan_preview: false}
+  ultra:    {reasoning_effort: xhigh,  thinking_budget: 24000, max_tokens: 81920, max_steps: 0, subagents_allowed: 20, plan_preview: false}
 ingest:
   vlm_parallel: 6
   vlm_long_side_px: 2800
@@ -81,14 +97,17 @@ gates:
 # fixes-v1 as the UI used them with ARCNAVE_FIXES_ALL=1, except completion_gate (it forced a tool call before any
 # answer, so "hi" got a plan, and it ran a checking pass after the answer: 8-70 s before the next message could be sent)
 fixes:
-  env_probe: true
+  # L and B off (owner 2026-11-02): both come from Anthropic's long-running-agent post (TB-style tasks). In chat the
+  # probe sat in history as the model's own tool call and the draft note came with "hi", so Qwen3.8-Flash-Next went on
+  # probing python/packages for a greeting. Claude Code states the environment as text (NATIVE_WORKSPACE_LINE here).
+  env_probe: false
   medium_effort: true
   truncation_guard: true
   repetition_trigger: true
   background_exec: false          # needs the unsafe sandbox; on bwrap it only returned an error
   spill_steering: true
   clear_tool_results: true
-  progress_draft: true
+  progress_draft: false
   soft_budget: true
   completion_gate: false
   bash_benign_exit1: true         # grep/find/diff exit 1 is not an error (Claude Bash)
@@ -99,7 +118,9 @@ fixes:
   prompt_reflect: false            # Q  BUILD-34-32  (owner 2026-10-31: off, invited re-checks)
   prompt_output_limit: true       # R  BUILD-36-15
   prompt_claim_check: false        # S  BUILD-37-03  (owner 2026-10-31: off, invited re-checks)
-  patch_in_place: true            # Y  owner 2026-10-31: a file written in this message is patched with edit, not rewritten whole
+  # Y off (owner 2026-11-02): blocking a rewrite made the model delete the file (rm, an approval) and write it again
+  patch_in_place: false           # Y  owner 2026-10-31: a file written in this message is patched with edit, not rewritten whole
+  scan_check: true                # Z  2026-11-02 E-waste: cut-off scanned pages unseen / "image-verified" claim on OCR-only pages
   # 2026-10-31 round (TB 2.1 BF16 analysis, F1-F5); T-W act only on the unsafe backend (TB)
   container_paths: true           # T  F1
   container_env_line: true        # U  F2

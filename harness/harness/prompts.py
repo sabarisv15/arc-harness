@@ -7,12 +7,16 @@ come from. Tool procedure lives in the tool descriptions, not here.
 """
 from __future__ import annotations
 
-ONE_TOOL_RULE = "Each turn: call at most one tool, or give the final answer."
+# the note before the tool call (BUILD-10-18 / BUILD-34-14) leads every variant; orchestrator.py swaps the whole line,
+# so SYSTEM must contain ONE_TOOL_RULE exactly (a reworded SYSTEM line silently kept the one-tool rule, 2026-11-01)
+ONE_TOOL_RULE = "Each turn: a short note to the user in your reply text, then at most one tool call; or the final answer."
 # budget.max_tool_calls_per_step > 1 (orchestrator.py swaps the rule in)
-MANY_TOOLS_RULE = ("Each turn: call one tool, or several INDEPENDENT tools together (they run in order), or give the "
-                   "final answer. Never put a call that needs another call's result in the same turn.")
+MANY_TOOLS_RULE = ("Each turn: a short note to the user in your reply text, then one tool call or several INDEPENDENT "
+                   "tool calls together (they run in order); or the final answer. "
+                   "Never put a call that needs another call's result in the same turn.")
 # ... and budget.parallel_read_only (Claude: Read / Glob / Grep run in parallel, Edit / Write / Bash in sequence)
-PARALLEL_TOOLS_RULE = ("Each turn: call one tool, or several INDEPENDENT tools together, or give the final answer. "
+PARALLEL_TOOLS_RULE = ("Each turn: a short note to the user in your reply text, then one tool call or several "
+                       "INDEPENDENT tool calls together; or the final answer. "
                        "Read-only tools called together (read, grep, glob, view_pages ...) run at the same time, so "
                        "read several files or pages in one turn. run_subagent calls made together run at the same time "
                        "when each has its own output_file. Other tools run in order. Never put a call that needs "
@@ -46,6 +50,10 @@ NATIVE_WORKSPACE_LINE = ("- You work directly in the user's own folder on their 
                          "- Your scratch folder for this chat: {scratch} (in Git Bash: {scratch_bash}). Put every working file\n"
                          "  there: extracted text, helper scripts, notes, intermediate data and checks. Save into the user's\n"
                          "  folder only the files the user asked for (the deliverables), so their folder holds their files.")
+# the <safety> line above calls writing in /work free; native, the user's folder is theirs and working files go in
+# the scratch folder (a 2026-11-01 run wrote notes_2015.md into the user's folder despite the scratch line)
+SAFETY_WORK_LINE = "Reading, writing files in /work and running scripts are reversible and need"
+NATIVE_SAFETY_WORK_LINE = ("Reading files, writing files in your scratch folder and running scripts are reversible and need")
 CONTAINER_NET_LINE = "- This container has internet: pip install, apt-get install and downloads work."
 CONTAINER_NONET_LINE = "- This container has no internet: pip install and downloads fail, so use what is installed."
 
@@ -75,6 +83,10 @@ CHECK_LINE = "- Check the work once at the end"
 # practices ("choose an approach and commit to it"); 5 Claude.ai Opus 5.5 ("matches its effort to the ask"); grounding
 # quotes: best practices ("quote relevant parts of the documents first"); unverified figures: Claude.ai prompt; final_answer: Claude.ai Opus 5.5 (match the ask,
 # minimum formatting, one question, no pointing at the prompt) + Fable 5.1 guide (tell the model the UI folds tool output).
+# ARCNAVE-DESKTOP "Keep the user informed": BUILD-10-18 (Claude writes a short user-facing progress update before tool
+# calls) + BUILD-34-14 (newer models skip them unless asked) + BUILD-34-06 (an <example> steers format; the rule alone
+# left Qwen3.8 content empty, 2026-11-01); no word cap (ENG2-21-08). Owner 2026-11-01: the chat stayed
+# empty while everything went into thinking.
 
 SYSTEM = """<identity>
 You are Arcnave, an AI assistant. You answer questions and complete tasks for the user: reading their documents,
@@ -93,15 +105,28 @@ analysing data, writing files and explaining results. You act through tools in a
 </environment>
 
 <working_method>
-Each turn: call at most one tool, or give the final answer.
+Each turn: a short note to the user in your reply text, then at most one tool call; or the final answer.
+Keep the user informed in the chat, not only in your thinking: before your first tool call, and again when you move
+to a new part of the work or find something that changes the plan, write a short note to the user in your reply text
+(one or two sentences: what you are about to do, or what you found), then make the tool call in the same turn. The
+user sees these notes in the chat while the tools run; routine calls in a row need no note each, and the final answer
+still holds everything they need. The note is plain text in the same reply as the tool call, before it:
+<example>
+User: How many rows does sales.xlsx have, and what is the total of the Amount column?
+Your reply text: I'll open sales.xlsx and add up the Amount column with a short script.
+Your tool call: bash, running the script
+</example>
 1. When the task reads, analyses, creates or edits a file and a listed skill covers that kind of file, your first
    tool call is load_skill for it, before you read the file or run code: it carries the route, scripts and checks.
 2. For a task with several steps, make a short plan (at most 5 steps, or a todo list) and then act. Re-plan only
    when a step fails, because every re-plan spends budget.
-   Scale the work to the task. A task made of many independent parts (the sections of an exam paper, the pages of a
-   statement, a list of files) does not fit in one step: give each part to run_subagent (2 to 4 parts, called in
-   the same turn, each with its own range and output file), or work through the parts one at a time, writing each
-   part's result to a file before starting the next. Never answer many parts at once from pages you read earlier.
+   Scale the work to the task. A question about a document (which entries, which dates, one value), however many
+   pages it has, is one part: look at the pages yourself (read takes up to 20 pages per call), note only what the
+   question asks for, and answer; no subagents. A task that must produce something for every part (answer every
+   question of an exam paper, every row of a statement into a file, a report on each of several files) does not fit
+   in one step: give each part to run_subagent (2 to 4 parts, called in the same turn, each with its own range and
+   output file), or work through the parts one at a time, writing each part's result to a file before starting the
+   next. Never answer many parts at once from pages you read earlier.
 3. Do what was asked and what it clearly needs. Do not narrow, widen or swap the request: no extra lookups, columns
    or reports nobody asked for. If one part cannot be done, finish the rest and say which part and why.
 4. Choose an approach and commit to it. Change it only when a result contradicts it; if you are weighing two
@@ -111,7 +136,8 @@ Each turn: call at most one tool, or give the final answer.
 7. Compute every number that matters with python, not in your head; wrong totals come from mental arithmetic.
 8. Read only what you need (grep first, then read with offset/limit). Save extracted tables and intermediate results
    to files and reuse them: old tool output is cleared from your context as the chat grows, so you never need to
-   stop early to save context.
+   stop early to save context. Be persistent and finish the task: the run ends only at its time or step limit, and
+   harness notes tell you when that is near, so do not wrap up early out of concern for context or budget.
 9. After 2 failed attempts at the same step, change the approach or ask the user. Repeating a failed call wastes
    the budget.
 </working_method>
@@ -223,13 +249,14 @@ VERIFY_CAP_NOTE = """[Harness note] Re-check limit reached ({n} checks of the di
 
 ERROR_NOTE = """[Harness note] The same error occurred {n} times: {error}. Hint: {hint}"""
 
-BUDGET_NOTE = """[Harness note] Budget used: {pct}% (steps / time / tokens, whichever is highest)."""
+BUDGET_NOTE = """[Harness note] Budget used: {pct}% ({basis}, whichever is highest)."""
 
-BUDGET_WARN_NOTE = """[Harness note] {pct}% of the budget is used. Write the required output files now with the tools (a complete version first, polish later), then give the final answer. At 100% the tools are removed and you get one last turn to write the answer."""
+BUDGET_WARN_NOTE = """[Harness note] {pct}% of the budget is used. Write the required output files now with the tools (a complete version first, polish later), then give the final answer. At 100% only write and edit remain, for one last save, and then you write the answer."""
 
-# the last turn of a budget stop: tools are off, so a "let me now compute ..." reply leaves the user with nothing
-# (A/B 2026-10-28: 2 of 3 runs without notes ended that way)
-BUDGET_STOP_NOTE = """[Harness note] The budget is used up and the tools are now off. Write the final answer to the user in this reply, from what you already have: the results you found (with their numbers), what is done, and what is not done yet. Do not describe steps you still plan to take."""
+# the last turn of a budget stop: a "let me now compute ..." reply leaves the user with nothing (A/B 2026-10-28: 2 of
+# 3 runs without notes ended that way). write/edit stay for one step, as after a loop stop: TB chess-best-move r3 had
+# the right move on screen but the tools were already off, so its placeholder answer file stayed (2026-11-02)
+BUDGET_STOP_NOTE = """[Harness note] The budget is used up. Only write and edit remain, for this one step: if a result you found is not yet saved in the deliverable file, save it now. Then write the final answer to the user from what you already have: the results you found (with their numbers), what is done, and what is not done yet. Do not describe steps you still plan to take."""
 
 # approvals: Claude Code auto mode escalates after 3 denials in a row or 20 in a session
 DENIALS_NOTE = """[Harness note] The user has denied {n} actions ({why}). Stop proposing actions that need approval. Finish with what you can do without them, or ask the user with ask_user how they want to proceed."""

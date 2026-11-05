@@ -142,7 +142,8 @@ def _parse_pages(pages: Any) -> Optional[List[int]]:
     """'3', '1-5', '1,3,5-7', 4 or [1, 3] -> sorted unique 1-based page numbers; None when not given."""
     if pages is None or pages == "" or pages == []:
         return None
-    items = pages if isinstance(pages, (list, tuple)) else str(pages).split(",")
+    # ARCNAVE-DESKTOP 2026-11-04: "[1, 2, 3, 4]" as a string (the list form our own error text suggests) failed on "[1"
+    items = pages if isinstance(pages, (list, tuple)) else str(pages).strip().strip("[]").split(",")
     out: List[int] = []
     for it in items:
         s = str(it).strip()

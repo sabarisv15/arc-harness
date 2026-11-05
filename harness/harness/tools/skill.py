@@ -77,4 +77,6 @@ def native_paths(sandbox, text: str) -> str:
     becomes <file>, relative to the user's folder (the current directory of every command; the file tools take
     relative paths too). Claude Code's skills give real paths the same way."""
     sk = sandbox.bash_path(str(sandbox.skills_root())).rstrip("/")
+    if getattr(sandbox, "scratch", None) is not None:      # /work/rows is in the scratch folder (sandbox.host_path)
+        text = text.replace("/work/rows", sandbox.bash_path(str(sandbox.scratch)).rstrip("/") + "/rows")
     return text.replace("/work/.skills/", sk + "/").replace("/work/", "")

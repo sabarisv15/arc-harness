@@ -142,11 +142,21 @@ async def run_subagent(ctx: ToolContext, kind: str, task: str = "", output_file:
     if not str(task).strip():
         return "[error] run_subagent needs task: the complete brief (goal, file paths, what done looks like)"
     allowed = settings().efforts[ctx.extra.get("effort_name", "standard")].subagents_allowed
-    used = ctx.extra.get("subagents_used", 0)
-    if used >= allowed:
-        return f"[error] subagent budget exhausted ({allowed}); do the work yourself"
-    ctx.extra["subagents_used"] = used + 1
-    return await _run_sub(ctx, kind, task, output_file, effort)
+    if allowed <= 0:
+        return "[error] subagents not allowed at this effort level; do the work yourself"
+    async with _slots(ctx, allowed):
+        return await _run_sub(ctx, kind, task, output_file, effort)
+
+
+def _slots(ctx: ToolContext, allowed: int) -> asyncio.Semaphore:
+    """subagents_allowed = how many subagents run at the same time; more calls wait for a free slot. No total per
+    chat (Claude Code: concurrent subagents capped at 20, the per-session spawn cap removed, LOG-01-044; BUILD-17-03:
+    separate concurrency from totals). The old chat-wide count never reset, so a 2026-11-02 chat lost its 5th subagent
+    and every subagent of its next message."""
+    held = ctx.extra.get("subagent_slots")
+    if held is None or held[0] != allowed:
+        held = ctx.extra["subagent_slots"] = (allowed, asyncio.Semaphore(allowed))
+    return held[1]
 
 
 async def wide_research(ctx: ToolContext, items: List[str], question: str, output_dir: str = "/work/wide") -> str:
@@ -155,7 +165,7 @@ async def wide_research(ctx: ToolContext, items: List[str], question: str, outpu
         return "[error] subagents not allowed at this effort level; use light sequential research"
     items = [str(x) for x in items][: max(1, allowed * 2)]
     ctx.sandbox.host_path(output_dir).mkdir(parents=True, exist_ok=True)
-    sem = asyncio.Semaphore(min(4, allowed))
+    sem = _slots(ctx, allowed)                     # shares the run_subagent slots
 
     async def one(i: int, it: str) -> str:
         async with sem:
@@ -193,7 +203,9 @@ def register(reg: ToolRegistry = default_registry) -> None:
                       "context in the same /work folder and writes its result to output_file; you get back a short "
                       "summary. Use it for a side task whose details would fill your own context (e.g. digging "
                       "through many pages for one fact). Scale to the task: a simple question needs no "
-                      "subagent; a task with 2 to 4 independent parts (exam sections, page ranges, files) gets one "
+                      "subagent, and neither does a question about one document, however many pages it has (look at "
+                      "its pages yourself); a task that must produce a result for each of 2 to 4 independent parts "
+                      "(exam sections, page ranges whose every row must be extracted, files) gets one "
                       "subagent per part, all called in the same turn so they run at the same time, each with its own "
                       "output_file; steps that depend on each other stay with you. Kinds: research (find and cite), coding "
                       "(change and run code), asset (make a document, chart, spreadsheet or slides), general, "

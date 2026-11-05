@@ -12,6 +12,7 @@ Context.build() emits them as system dicts and llm.normalize_messages() turns th
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import time
@@ -226,6 +227,50 @@ class CompletionGate:
         return hit
 
 
+# ---------------------------------------------------------------------------------------------- Z
+# What the agent saw of each scanned PDF, kept in ToolContext.extra["scan_pages"] and saved with the chat:
+# {path: {"ocr": pages transcribe_pages read, "unclear": pages it could not read cleanly, "seen": pages looked at}}
+SCAN_UNSEEN_NOTE = ("[Harness note] transcribe_pages could not read these scanned pages cleanly, and you have not looked at "
+                    "them: {pages}. Look at each with view_pages before you answer, or name them in your answer as pages "
+                    "whose rows are unverified.")
+SCAN_CLAIM_NOTE = ("[Harness note] Your answer says the entries were checked against the page images, but in this chat the "
+                   "page images you looked at are {seen}; {unseen} come only from the OCR text of transcribe_pages. Say "
+                   "which pages you checked against the image and which rest on the OCR text, or look at the others with "
+                   "view_pages first.")
+_IMAGE_CLAIM = re.compile(r"(?i)(verif|check|confirm|compar)\w*[^.\n]{0,80}\bimages?\b|\bimages?\b[^.\n]{0,40}"
+                          r"(verif|confirm|clearly shows?|shows? clearly)|\bzoom(ed)?\b")
+
+
+def scan_record(extra: Dict[str, Any], path: str, key: str, pages: List[int]) -> None:
+    rec = extra.setdefault("scan_pages", {}).setdefault(path, {"ocr": set(), "unclear": set(), "seen": set()})
+    rec[key].update(int(x) for x in pages)
+    if key == "ocr":
+        extra.setdefault("scan_run", set()).add(path)
+
+
+def _page_list(by_file: Dict[str, List[int]]) -> str:
+    from .ingest import _ranges
+    return "; ".join(f"{Path(f).name} page(s) {_ranges(sorted(p))}" for f, p in by_file.items())
+
+
+def scan_check(scan: Dict[str, Dict[str, Any]], final_text: str, run_files: Any = ()) -> Optional[Tuple[str, str]]:
+    """(check name, note) when a final answer leaves cut-off pages of a PDF transcribed in this message (run_files)
+    unseen, or claims image verification while some transcribed pages of the chat were never looked at; else None."""
+    unseen = {f: sorted(set(r["unclear"]) - set(r["seen"])) for f, r in (scan or {}).items() if f in set(run_files)}
+    unseen = {f: p for f, p in unseen.items() if p}
+    if unseen:
+        return "unclear_unseen", SCAN_UNSEEN_NOTE.format(pages=_page_list(unseen))
+    if not _IMAGE_CLAIM.search(final_text or ""):
+        return None
+    ocr_only = {f: sorted(set(r["ocr"]) - set(r["seen"])) for f, r in (scan or {}).items()}
+    ocr_only = {f: p for f, p in ocr_only.items() if p}
+    if not ocr_only:
+        return None
+    seen = {f: sorted(r["seen"]) for f, r in scan.items() if r["seen"]}
+    return "image_claim", SCAN_CLAIM_NOTE.format(seen=_page_list(seen) if seen else "none",
+                                                 unseen=_page_list(ocr_only))
+
+
 # ---------------------------------------------------------------------------------------------- A
 class TimeNotes:
     """Time notes at 50/75/90 % of the wall limit (hstate.max_wall_s = the caller deadline minus its margin)."""
@@ -333,7 +378,9 @@ class BackgroundJobs:
             if os.name != "nt":
                 os.killpg(os.getpgid(j.proc.pid), signal.SIGTERM)
             else:
-                j.proc.terminate()
+                from .sandbox import kill_tree        # ARCNAVE-DESKTOP: terminate() left the job's children running
+                kill_tree(j.proc)
+                return
             try:
                 j.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:

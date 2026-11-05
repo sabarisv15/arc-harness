@@ -39,7 +39,8 @@ from .trajectory import Trajectory
 from .workspace import files_note
 from .tools.skill import native_paths
 from .approvals import ApprovalGate, gate as default_gate
-from .fixes import (BackgroundJobs, CompletionGate, EpisodeLog, NoteArbiter, DRAFT_NOTE, LENGTH_NOTE, PROBE_CMD)
+from .fixes import (BackgroundJobs, CompletionGate, EpisodeLog, NoteArbiter, DRAFT_NOTE, LENGTH_NOTE, PROBE_CMD,
+                    scan_check)
 from .tools.todo import render as render_todos
 from . import prompts
 import re
@@ -51,6 +52,51 @@ ATTACH_KEY = "attach_images"                # ToolContext.extra key a tool appen
 FILE_TOOLS = ("read", "write", "edit")      # tools whose `path` counts as a recently read / written file
 EMPTY_NUDGE_MAX = 3                         # Anthropic computer-use loop: an empty reply is re-prompted, at most 3 times
 EMPTY_REPLY_NOTE = "Please continue, do not produce an empty response."
+ANNOUNCE_RETRY_MAX = 2                      # Claude Code: a reply that says it calls a tool but has none is asked again,
+                                            # at most two times (CC1-21-5)
+ANNOUNCE_NOTE = ("[Harness note] Your last reply says what you will do next but contains no tool call, so nothing ran. "
+                 "Make that tool call now. If the work is already finished, give the final answer instead: the results, "
+                 "the files written, and anything not done.")
+# the last sentence announces an action: "Now let me run ...", "Next, I'll write ...", "Now generating ...", or a short
+# reply that is only a gerund ("Patching the last engine fixes and saving a summary file"); "Let me know ..." is not one
+_ANNOUNCE_VERB = re.compile(r"^(?:(?:now|next|then|first|so)[,\s]+)?(?:let me|let's|i'll|i will|i'm going to|i am going to"
+                            r"|going to)\s+(?!know\b|be\b)\w+|^(?:now|next)[,\s]+\w+ing\b", re.I)
+_ANNOUNCE_GERUND = re.compile(r"^[A-Z][a-z]+ing\b")
+_DONE_WORDS = re.compile(r"\b(?:done|complete[d]?|finished|passed|saved|written)\b", re.I)
+
+
+OPEN_TODO_MAX = 2                           # BUILD-36-30: stop after 2-3 automatic continuations
+OPEN_TODO_NOTE = ("[Harness note] Your task list still has open items: {items}. Your reply is a report, not the end of "
+                  "the task: do those items now. If something blocks one, say what blocks it in the final answer. "
+                  # ARCNAVE-DESKTOP 2026-11-04 (APP-04-15: after tool calls, answer in one or two sentences and don't
+                  # repeat what was already said): T7 Gemini had done the work, ticked the list and re-sent its whole report
+                  "The user has already seen your reply: if an item is already done, mark it done with todo_write and "
+                  "then say only what changed in one or two sentences; do not repeat your report.")
+_BLOCKER = re.compile(r"\?\s*$|\b(?:blocked|cannot|can't|can not|unable|need you|needs you|waiting for|requires? your)\b", re.I)
+
+
+def open_todo_note(todos: list, final_text: str) -> Optional[str]:
+    """BUILD-36-30: a text-only end of turn with open items on the task list and no blocker stated gets a note naming
+    them. Only lists written in the current message count (the caller checks), so "hi" after a finished task passes."""
+    open_items = [t["content"] for t in todos or [] if t.get("status") in ("pending", "in_progress")]
+    if not open_items or _BLOCKER.search(final_text or ""):
+        return None
+    return OPEN_TODO_NOTE.format(items="; ".join(open_items[:8]) + (" ..." if len(open_items) > 8 else ""))
+
+
+def announces_action(text: str) -> bool:
+    """A final reply whose last sentence announces a tool action instead of reporting a result (CC1-21-5; JB
+    bookkeeping t2 r1, mechanical_engineering_technicians t1 r2, web_admin t1 r3 ended there with the work undone)."""
+    t = (text or "").strip()
+    if not t or len(t) > 1500:
+        return False
+    sentences = [s.strip(" .:…*_`\"'") for s in re.split(r"(?<=[.!?:…])\s+|\n+", t) if s.strip(" .:…*_`\"'")]
+    if not sentences:
+        return False
+    last = sentences[-1]
+    if _ANNOUNCE_VERB.search(last):
+        return True
+    return len(t) <= 200 and bool(_ANNOUNCE_GERUND.search(last)) and not _DONE_WORDS.search(t)
 DEFAULT_DECODE_TOK_S = 40.0                 # X: assumed until a run has 5 s of measured decode (TB 2.1 BF16 at -n 4: 55)
 log = logging.getLogger("harness.orchestrator")
 
@@ -167,6 +213,7 @@ class Orchestrator:
         self.effort: EffortProfile = self.settings.efforts[self.effort_name]
         self.llm = llm or VLLMClient(model=model)
         self.workdir = str(Path(workdir).resolve())
+        shared_sandbox = sandbox is not None                          # only a subagent gets its parent's sandbox
         self.sandbox = sandbox or make_sandbox(self.workdir)      # raises if fail-closed and broken
         self.tools = tools or default_registry
         self.tool_allow = tool_allowlist
@@ -191,13 +238,25 @@ class Orchestrator:
         if self.sandbox.backend == "native":           # ARCNAVE-DESKTOP: the real folder, as Claude Code's <env>
             # Claude Code's scratchpad: temporary and working files go in a session folder, never in the project
             # where Claude Code keeps it: the system temp folder, <temp>/claude/<project>/<session>/scratchpad
-            import tempfile
-            scratch = Path(tempfile.gettempdir()) / "arcnave" / self.session_id / "scratchpad"
-            scratch.mkdir(parents=True, exist_ok=True)
-            self.sandbox.scratch = scratch
-            system = system.replace(prompts.WORKSPACE_LINE, prompts.NATIVE_WORKSPACE_LINE.format(
+            # A subagent shares its parent's sandbox and uses the parent's scratch folder (one scratchpad per Claude
+            # Code session); making its own replaced the parent's, so the parent's /work/rows moved (2026-11-01)
+            if shared_sandbox and self.sandbox.scratch is not None:
+                scratch = self.sandbox.scratch
+            else:
+                import tempfile
+                scratch = Path(tempfile.gettempdir()) / "arcnave" / self.session_id / "scratchpad"
+                scratch.mkdir(parents=True, exist_ok=True)
+                self.sandbox.scratch = scratch
+            env = prompts.NATIVE_WORKSPACE_LINE.format(
                 win=self.workdir, bash=self.sandbox.bash_path(), scratch=str(scratch),
-                scratch_bash=self.sandbox.bash_path(str(scratch))), 1)
+                scratch_bash=self.sandbox.bash_path(str(scratch)))
+            if prompts.WORKSPACE_LINE in system:
+                system = system.replace(prompts.WORKSPACE_LINE, env, 1)
+            else:
+                # the short subagent prompts (subagents.py) have no <environment>: without it a subagent took the
+                # Windows folder for a Linux /work sandbox and wrote to /tmp and into the user's folder (2026-11-01)
+                system += "\n\n<environment>\n" + env + "\n</environment>"
+            system = system.replace(prompts.SAFETY_WORK_LINE, prompts.NATIVE_SAFETY_WORK_LINE, 1)
         if getattr(self.settings.ingest, "scan_route", "transcribe") == "image":
             system = system.replace(prompts.BRACKETS_LINE, prompts.IMAGES_LINE + "\n" + prompts.BRACKETS_LINE, 1)
         system = prompts.with_round_lines(system, self.settings.fixes, self.effort.max_tokens)
@@ -220,6 +279,7 @@ class Orchestrator:
         self.cmd_hooks = CommandHooks(self.settings.hooks, self.session_id, self.workdir, str(self.traj.path))
         self._stop_blocks = 0
         self._inbox: List[str] = []                # messages queued while a run is going (C4)
+        self._send_now = False                     # the user asked for the queued messages now (send_now)
         self._tool_calls_n = 0
         self._state_failed = False
         self._recent_files: List[str] = []         # /work paths read or written, most recent last (re-read after compaction)
@@ -257,6 +317,9 @@ class Orchestrator:
                                "files_partial": sorted(x.get("files_partial", set())),
                                "read_stamps": x.get("read_stamps", {}),
                                "todos": x.get("todos", []),
+                               # Z: which scanned pages were OCR only, unclear, or looked at (a later message can claim them)
+                               "scan_pages": {f: {k: sorted(v) for k, v in r.items()}
+                                              for f, r in x.get("scan_pages", {}).items()},
                                "recent_files": self._recent_files[-50:]},
                               ensure_ascii=False, default=str)
             p = self._state_path()
@@ -294,7 +357,9 @@ class Orchestrator:
                       "files_read": set(d.get("files_read", [])), "files_ranged": set(d.get("files_ranged", [])),
                       "files_partial": set(d.get("files_partial", [])),
                       "read_stamps": {str(k): list(v) for k, v in stamps.items()} if isinstance(stamps, dict) else {},
-                      "todos": list(d.get("todos", []))}
+                      "todos": list(d.get("todos", [])),
+                      "scan_pages": {str(f): {k: set(int(x) for x in r.get(k, [])) for k in ("ocr", "unclear", "seen")}
+                                     for f, r in (d.get("scan_pages") or {}).items() if isinstance(r, dict)}}
             recent = [str(x) for x in d.get("recent_files", [])]
             had_answer = bool(d.get("had_answer"))
         except Exception as e:
@@ -364,7 +429,18 @@ class Orchestrator:
             self.traj.record("steer", text=text[:2000])
             bus.emit(self.session_id, "steer", text=text[:500])
             n += 1
+        self._send_now = False
         return n
+
+    def send_now(self) -> bool:
+        """The user's "Send now" on a queued message (Claude desktop; Claude Code Esc: stop at once, keep the work so
+        far, then send what is queued, CC1-01-46): a model call in progress is cut and called again with the queued
+        messages; a running tool finishes first. False when nothing is queued."""
+        if not self._inbox:
+            return False
+        self._send_now = True
+        self.traj.record("send_now_requested", waiting=len(self._inbox))
+        return True
 
     def set_effort(self, name: Optional[str]) -> bool:
         """Switch effort from the next model call on (APP-08-03, SDK-05-22: effort can change at any point of a chat). The
@@ -394,6 +470,8 @@ class Orchestrator:
         self._task_text = task
         self._stop_blocks = 0
         self.tctx.extra["written_this_run"] = set()     # Y: files write made in this message (patch them with edit)
+        self._scan_checked = False                      # Z: at most one scan note per message
+        self.tctx.extra["scan_run"] = set()             # Z: PDFs transcribed in this message
         self.log.begin_episode()
         self.log.write_notes = bool(fx.progress_draft)
         self.gate = CompletionGate(self.log) if fx.completion_gate else None
@@ -468,7 +546,10 @@ class Orchestrator:
         # a stopped first run leaves had_answer False but its budget spent: the next message still gets its own budget
         r = await (self.follow_up(task) if self.had_answer or self.hstate.steps or self.hstate.tokens else self.run(task))
         while self._inbox:
-            r = await self.follow_up(self._inbox.pop(0))
+            text = self._inbox.pop(0)
+            self.traj.record("steer", text=text[:2000], how="next_run")
+            bus.emit(self.session_id, "steer", text=text[:500])    # the UI marks it delivered, as for a mid-run one
+            r = await self.follow_up(text)
         return r
 
     def _new_message_budget(self) -> None:
@@ -835,6 +916,20 @@ class Orchestrator:
         self._log_hook(iv)
         return hit[1]
 
+    def _scan_note(self, final_text: str, final_by: str, force_final: bool, write_only: bool) -> Optional[str]:
+        """Z: one note per message on an agent-initiated final: cut-off scanned pages never looked at, or an
+        "image-verified" claim while some transcribed pages were never seen. Hard stops skip it."""
+        if not self.settings.fixes.scan_check or self._scan_checked or final_by or force_final or write_only:
+            return None
+        hit = scan_check(self.tctx.extra.get("scan_pages", {}), final_text, self.tctx.extra.get("scan_run", set()))
+        if hit is None:
+            return None
+        self._scan_checked = True
+        iv = Intervention("scan_check", hit[1], "continue", meta={"check": hit[0]})
+        self.hstate.interventions.append(iv)
+        self._log_hook(iv)
+        return hit[1]
+
     def _arb_active(self) -> bool:
         f = self.settings.fixes
         return bool(f.truncation_guard or f.repetition_trigger or f.completion_gate or f.soft_budget)
@@ -860,6 +955,8 @@ class Orchestrator:
         fx = self.settings.fixes
         self._len_rounds = 0
         empty_nudges = 0            # C1: empty replies in a row that were re-prompted
+        announce_retries = 0        # CC1-21-5: announced-but-missing tool calls asked again since the last tool call
+        open_todo_rounds = 0        # BUILD-36-30: continuations for open task-list items in this message
         while True:
             self._guard_fired = False
             iv = self.hooks.before_step()
@@ -867,8 +964,11 @@ class Orchestrator:
                 self._log_hook(iv)
                 pending_notes.append(_note(iv.name, iv.note))
                 if iv.control in ("stop", "finalize"):
-                    force_final = True
-                    write_only = False
+                    if iv.name == "budget_stop" and not (force_final or final_by):
+                        write_only = True        # one write/edit-only step to save a result (BUDGET_STOP_NOTE); the
+                    else:                        # next step's budget_stop then ends the run
+                        force_final = True
+                        write_only = False
                     final_by = final_by or iv.name
             if self.hstate.soft:                      # A: time notes; the 90 % note is the lowest-priority blocking one
                 for siv in self.hooks.soft_notes():
@@ -897,7 +997,11 @@ class Orchestrator:
                 if info.get("summarized"):
                     pending_notes.append(self._compacted_note())
             if info.get("clear_warning"):             # O (BUILD-08-15)
-                pending_notes.append(prompts.CLEAR_WARNING_NOTE.format(keep=self.settings.fixes.clear_keep))
+                note = prompts.CLEAR_WARNING_NOTE.format(keep=self.settings.fixes.clear_keep)
+                if self.sandbox.scratch is not None:  # native: working files go in the scratch folder
+                    note = note.replace("a file in /work", "a file in your scratch folder ("
+                                        + self.sandbox.bash_path(str(self.sandbox.scratch)) + ")")
+                pending_notes.append(note)
                 self.traj.record("clear_warning", tokens=info.get("tokens_before"))
                 bus.emit(self.session_id, "hook", name="clear_warning")
             # stored notes go into the history now (after the last tool result); transient ones ride this request only
@@ -933,6 +1037,8 @@ class Orchestrator:
             # ---- C1: no tool call and no text (also a reply that is only thinking): the empty reply is not added to the
             # history; the model is asked to continue, at most EMPTY_NUDGE_MAX times in a row (Anthropic computer-use loop,
             # LOG-01-430, GH2-04-40), then the run ends with an honest message instead of an empty answer
+            if res.tool_calls:
+                announce_retries = 0
             if res.tool_calls or res.content.strip():
                 empty_nudges = 0
             else:
@@ -960,10 +1066,36 @@ class Orchestrator:
             if not res.tool_calls:
                 final_text = res.content.strip()
                 self.ctx.add_assistant(final_text, None, res.reasoning)
+                znote = self._scan_note(final_text, final_by, force_final, write_only)   # Z
+                if znote:
+                    pending_notes.append(znote)
+                    self.hstate.last_reasoning_windows.clear()                  # a rejection turn is not a stall
+                    continue
                 gnote = self._gate_note(final_by, force_final, write_only)      # M
                 if gnote:
                     self.arb.offer("completion_gate", gnote)
                     self.hstate.last_reasoning_windows.clear()                  # a rejection turn is not a stall
+                    continue
+                if (fx.announce_retry and not (final_by or force_final or write_only)
+                        and announce_retries < ANNOUNCE_RETRY_MAX and announces_action(final_text)):
+                    announce_retries += 1                                       # CC1-21-5
+                    iv = Intervention("announce_retry", ANNOUNCE_NOTE, "continue", meta={"round": announce_retries})
+                    self.hstate.interventions.append(iv)
+                    self._log_hook(iv)
+                    pending_notes.append(ANNOUNCE_NOTE)
+                    self.hstate.last_reasoning_windows.clear()                  # a re-prompt turn is not a stall
+                    continue
+                tnote = None
+                if (fx.open_todo_check and not (final_by or force_final or write_only) and open_todo_rounds < OPEN_TODO_MAX
+                        and self.log.last_index(("todo_write",)) >= self.log.base):   # list written in this message
+                    tnote = open_todo_note(self.tctx.extra.get("todos") or [], final_text)
+                if tnote:
+                    open_todo_rounds += 1                                       # BUILD-36-30
+                    iv = Intervention("open_todos", tnote[:300], "continue", meta={"round": open_todo_rounds})
+                    self.hstate.interventions.append(iv)
+                    self._log_hook(iv)
+                    pending_notes.append(tnote)
+                    self.hstate.last_reasoning_windows.clear()
                     continue
                 if not (force_final or write_only):
                     snote = await self._stop_hook(final_text)                  # settings().hooks Stop
@@ -1020,6 +1152,13 @@ class Orchestrator:
                         self.ctx.add_tool_result(tc.id, tc.name, blocked)
                         self.traj.record("tool", name=tc.name, args=tc.arguments, result=blocked, blocked=True)
                         continue
+                    # arguments first: a call that fails on them is answered with the error, never put to the user
+                    fixed, bad = self.tools.precheck(tc.name, tc.arguments)
+                    if bad:
+                        self.ctx.add_tool_result(tc.id, tc.name, bad)
+                        self.traj.record("tool", name=tc.name, args=tc.arguments, result=bad, blocked=True)
+                        continue
+                    tc.arguments = fixed
                     # approval gate
                     nowork = self._native_no_work(tc)
                     if nowork:
@@ -1172,7 +1311,9 @@ class Orchestrator:
             stall_trigger = ""
             self.hooks.new_stream()
             try:
-                async for ev in self.llm.stream(msgs, tools=tools, should_stop=lambda: stall["flag"], **kw):
+                async for ev in self.llm.stream(msgs, tools=tools,
+                                                should_stop=lambda: stall["flag"] or (self._send_now and bool(self._inbox)),
+                                                **kw):
                     t = ev.get("type")
                     if t == "reasoning":
                         reasoning_buf += ev["text"]
@@ -1219,6 +1360,13 @@ class Orchestrator:
                 self.traj.record("overflow_recovery", how=how, error=str(e)[:300], tokens_before=before,
                                  tokens_after=self.ctx.total_tokens())
                 bus.emit(self.session_id, "compaction", overflow_recovery=how)
+                msgs = self.ctx.build() + extra
+                continue
+            if self._send_now and self._inbox and (res is None or res.raw.get("aborted")):
+                # "Send now": this call was cut for the queued messages; they join the context and the call runs again
+                n = self._take_steering()
+                self.traj.record("send_now", messages=n, reasoning_chars=len(reasoning_buf))
+                bus.emit(self.session_id, "hook", name="send_now")
                 msgs = self.ctx.build() + extra
                 continue
             break

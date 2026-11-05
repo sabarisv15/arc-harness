@@ -14,8 +14,9 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import settings
+from ..fixes import scan_record
 from .base import tool, ToolContext, existing_path
-from .docs import (MAX_IMAGE_PX, _doc_of, _rotation, image_content_parts, pdf_page_count, prepare_image,
+from .docs import (MAX_IMAGE_PX, _doc_of, _rotation, image_content_parts, page_rotation, pdf_page_count, prepare_image,
                    render_pdf_page_long_side)
 
 MAX_PAGES_PER_CALL = 60
@@ -96,7 +97,7 @@ async def transcribe_pages(ctx: ToolContext, path: str, pages: Optional[List[int
 
     async def run(pg: int) -> Dict[str, Any]:
         async with sem:
-            txt, issue = await _one_page(ctx, p, pg, _rotation(man, pg), focus)
+            txt, issue = await _one_page(ctx, p, pg, await page_rotation(ctx, p, man, pg), focus)
         name = f"page_{pg:03d}.md"
         (out_dir / name).write_text(txt, encoding="utf-8")
         if ctx.events is not None:
@@ -116,6 +117,16 @@ async def transcribe_pages(ctx: ToolContext, path: str, pages: Optional[List[int
             lines.append(f"    first row: {r['first'][:200]}")
         if r["last"] and r["last"] != r["first"]:
             lines.append(f"    last row:  {r['last'][:200]}")
+    failed = [r["page"] for r in sorted(res, key=lambda x: x["page"]) if r["issue"]]
+    scan_record(ctx.extra, str(p), "ocr", want)          # Z: the final-answer check knows which pages are OCR only
+    scan_record(ctx.extra, str(p), "unclear", failed)
+    if failed:
+        # ARCNAVE-DESKTOP: a run with 15 of 38 pages cut off answered "I transcribed every page" (2026-11-01, E-waste)
+        warn = (f"WARNING: {len(failed)} of {len(res)} pages were NOT read cleanly (pages {', '.join(map(str, failed))}); "
+                "their rows are incomplete. Look at each of them with view_pages before you answer, or name them in "
+                "your answer as pages you could not read. Do not say every page was read.")
+        lines.insert(1, warn)
+        lines.append(warn)
     lines.append("Each page was read on its own and can contain misread digits. Parse the pipe tables of these files "
                  "with one Python script (load the files; never paste rows into the script), and check that each page's "
                  "first balance or serial number follows the previous page's last one before you report totals.")

@@ -10,6 +10,16 @@ import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 
+def _soffice():
+    """soffice on PATH, else LIBREOFFICE_PROGRAM/soffice.exe (ARCNAVE-DESKTOP: the Windows harness sets it; the
+    program folder stays off PATH because it holds its own python.exe)."""
+    exe = shutil.which("soffice") or shutil.which("libreoffice")
+    prog = os.environ.get("LIBREOFFICE_PROGRAM")
+    if not exe and prog and os.path.isfile(os.path.join(prog, "soffice.exe")):
+        exe = os.path.join(prog, "soffice.exe")
+    return exe
+
+
 def fail(msg):
     print(json.dumps({"error": msg}))
     sys.exit(1)
@@ -41,7 +51,7 @@ def main(argv):
     if src.suffix.lower() == ".pdf":
         pdf = src
     else:
-        exe = shutil.which("soffice") or shutil.which("libreoffice")
+        exe = _soffice()
         if not exe:
             fail("LibreOffice (soffice) not found; cannot convert to PDF")
         # own profile: the default one under HOME=/work fails inside the sandbox

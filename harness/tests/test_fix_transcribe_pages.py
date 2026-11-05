@@ -116,8 +116,9 @@ class TestTranscribePages(unittest.TestCase):
         no_llm = ToolContext(sandbox=ctx.sandbox, workdir=ctx.workdir, session_id="t", llm=None)
         self.assertIn("no vision model", run(transcribe.transcribe_pages(no_llm, "/work/s.pdf")))
 
-    def test_offered_to_the_agent(self):
-        self.assertIn("transcribe_pages", AGENT_TOOLS)
+    def test_registered_but_not_offered(self):
+        # ARCNAVE-DESKTOP 2026-11-01: page images instead (harness/tools/__init__.py)
+        self.assertNotIn("transcribe_pages", AGENT_TOOLS)
         self.assertIsNotNone(default_registry.get("transcribe_pages"))
 
 

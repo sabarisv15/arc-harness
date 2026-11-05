@@ -133,6 +133,28 @@ def load_all() -> None:
     with contextlib.suppress(Exception):
         UPLOADS.update(json.loads((DATA / "uploads.json").read_text(encoding="utf-8")))
     load_projects()
+    load_sessions()
+
+
+SESSION_DAYS = 30                                   # = the arc_session cookie's max_age
+
+
+def load_sessions() -> None:
+    """ARCNAVE-DESKTOP: sign-ins survive a restart. The app starts a new bridge on every launch, and sessions kept only
+    in memory made the owner sign in each time. Only SHA-256 hashes of the tokens are stored (never the tokens), and a
+    session ends with its cookie (30 days) or at sign-out."""
+    with contextlib.suppress(Exception):
+        old = time.time() - SESSION_DAYS * 86400
+        saved = json.loads((DATA / "sessions.json").read_text(encoding="utf-8"))
+        SESSIONS.update({h: s for h, s in saved.items() if s.get("created", 0) > old})
+
+
+def save_sessions() -> None:
+    p = DATA / "sessions.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(SESSIONS), encoding="utf-8")
+    tmp.replace(p)
 
 
 PROJECTS: dict[str, dict] = {}
@@ -350,6 +372,9 @@ class Run:
             if self.ended_call and not self.call_text:
                 self.ended_call = ""          # a new call started writing: the previous text stays in the answer
             await self.say(piece)
+        elif t == "steer":
+            # a message queued during this run reached the model (UI: the "Send now" link goes away)
+            await self.emit("message.delivered", text=ev.get("text", ""))
         elif t == "llm":
             for k in ("prompt_tokens", "completion_tokens", "reasoning_tokens"):
                 self.usage[k] += int(ev.get(k) or 0)
@@ -499,6 +524,20 @@ class Run:
         save(self.thread)
         if self.status == "running":
             await self.emit("thread.title", title=title)
+
+    async def steer(self, text: str, attachments: list[str]) -> None:
+        """A message the user sent while this run works: posted to the same harness session, which queues it for the
+        running loop's next step (harness api.py, busy session -> orch.queue_message). Raises when the harness says no."""
+        body = {"model": "arcnave", "stream": False, "session_id": self.session, "effort": EFFORT[self.mode],
+                "workspace": self.thread["id"], "messages": [{"role": "user", "content": text}],
+                "attachments": attachments, "web": self.web,
+                **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=120, write=60, pool=10)) as c:
+            r = await c.post(f"{HARNESS}/v1/chat/completions", json=body, headers={"X-User": LOGIN, **HHEAD})
+        if r.status_code != 200:
+            raise RuntimeError(f"harness HTTP {r.status_code}: {r.text[:200]}")
+        if not (r.json().get("arcnave") or {}).get("queued"):
+            raise RuntimeError("the harness did not queue the message (the run may have just ended)")
 
     def unseen_chat(self) -> list[dict]:
         """Direct-chat turns since the last harness turn: the harness session never saw them."""
@@ -783,7 +822,8 @@ async def login(req: Request):
     if body.get("login") != LOGIN or not secrets.compare_digest(str(body.get("password") or ""), PASSWORD):
         return err(401, "AUTH", "That user name and password do not match.")
     tok, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(16)
-    SESSIONS[hashlib.sha256(tok.encode()).hexdigest()] = {"csrf": csrf}
+    SESSIONS[hashlib.sha256(tok.encode()).hexdigest()] = {"csrf": csrf, "created": time.time()}
+    save_sessions()
     r = JSONResponse({"user": USER, "csrf": csrf})
     r.set_cookie("arc_session", tok, httponly=True, samesite="lax", max_age=30 * 86400, path="/")
     return r
@@ -794,6 +834,7 @@ async def logout(req: Request):
     tok = req.cookies.get("arc_session")
     if tok:
         SESSIONS.pop(hashlib.sha256(tok.encode()).hexdigest(), None)
+        save_sessions()
     r = Response(status_code=204)
     r.delete_cookie("arc_session", path="/")
     return r
@@ -1003,7 +1044,29 @@ async def start_run(tid: str, req: Request):
     if t.get("folder") and not Path(t["folder"]).is_dir():
         return err(409, "FOLDER_MISSING", f"The folder {t['folder']} is not on this computer any more.")
     if t["running_run"]:
-        return err(409, "THREAD_BUSY", "This chat is still answering. Stop it first.")
+        # ARCNAVE-DESKTOP 2026-11-02: a new message during a run goes to that run (Claude Code: a message sent while it
+        # works is queued and the agent sees it at its next step; the harness queues it, api.py QUEUED_NOTE / C4).
+        # Regenerate and edit still need the run to end first.
+        run = RUNS.get(t["running_run"])
+        if body.get("regenerate_of") or body.get("edit_of") or not text or run is None or run.status != "running":
+            return err(409, "THREAD_BUSY", "This chat is still answering. Stop it first.")
+        decision = screen_input(text)                      # screen first, as for every chat message
+        blocks = decision.blocks_model() if callable(decision.blocks_model) else decision.blocks_model
+        if blocks:
+            return err(400, "BLOCKED", reply_text(decision))
+        atts = [h for h in body.get("attachments") or [] if h in UPLOADS]
+        try:
+            await run.steer(text, atts)
+        except Exception as e:
+            return err(502, "HARNESS_DOWN", f"Could not add the message to the running task: {e}")
+        user_msg = {"id": new_id("m_"), "role": "user", "text": text[:20000], "created_at": now(), "queued": True,
+                    "route": "agent",
+                    "attachments": [{"hash": h, "name": UPLOADS[h]["name"], "size": UPLOADS[h]["size"],
+                                     "mime": UPLOADS[h]["mime"]} for h in atts]}
+        t["messages"].append(user_msg)
+        t["updated_at"] = now()
+        save(t)
+        return JSONResponse({"queued": True, "user_msg_id": user_msg["id"], "run_id": run.id})
     context = ""
     if body.get("regenerate_of"):
         idx = next((i for i, m in enumerate(t["messages"]) if m["id"] == body["regenerate_of"]), None)
@@ -1059,6 +1122,19 @@ async def cancel(rid: str):
     if run.task and not run.task.done():
         run.task.cancel()
     return Response(status_code=202)
+
+
+@app.post("/api/runs/{rid}/send_now")
+async def send_now(rid: str):
+    """Claude desktop "Send now" on a queued message: the harness cuts the model call in progress and gives the model
+    the queued messages at once (a running tool finishes first)."""
+    run = RUNS.get(rid)
+    if not run or run.status != "running":
+        return err(409, "NOT_RUNNING", "This answer has already finished.")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10)) as c:
+        r = await c.post(f"{HARNESS}/sessions/{run.session}/send_now", headers=HHEAD)
+    ok = r.status_code == 200 and bool(r.json().get("ok"))
+    return JSONResponse({"ok": ok})
 
 
 @app.post("/api/runs/{rid}/approvals/{aid}")
