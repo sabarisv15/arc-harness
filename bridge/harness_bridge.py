@@ -492,7 +492,10 @@ class Run:
         lines = FILES_LINE.findall(self.answer)
         wanted = (lines[-1] if lines else self.text).lower()
         for p, size in self.changed.items():
-            if Path(p).name.lower() in wanted:
+            # an explainer video (render_animation) is part of the answer, like a picture: the tool tells the model
+            # the chat shows it by itself and not to name it, so it is always offered (2026-11-05: two videos made
+            # for a static-electricity doubt never appeared)
+            if Path(p).name.lower() in wanted or Path(p).suffix.lower() in (".mp4", ".webm"):
                 self.artifacts[p] = {"path": p, "size": size, "mime": mime_of(p)}
                 await self.emit("artifact", path=p, size=size, mime=mime_of(p),
                                 url=f"/api/threads/{self.thread['id']}/files/{p}")
