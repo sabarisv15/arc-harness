@@ -2,6 +2,7 @@ data/
 data-dev/
 .venv/
 .venv-browser/
+.venv-manim/
 __pycache__/
 *.pyc
 tools/dl/

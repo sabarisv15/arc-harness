@@ -63,6 +63,12 @@ directly in the folder the user picks, the way Claude Code does (model elsewhere
 - 2026-11-05 `skills/study-visual` simplified on the owner's word ("cartoon animation, konjam smart, no over
   engineering"): default is one cartoon `widget:svg` that animates the one hidden idea in a ~10 s loop, at most 3
   labels, no script; `widget:html` only for one slider on a numbers relation. The film storyboard is no longer asked for.
+- 2026-11-05 study pictures: `skills/study-visual` now puts an Arcnave Lab simulation first (```widget:lab, 10
+  checked sims in the arcnave repo `web/js/lab/`, sources PhET + Mayer), a Manim video when no sim fits, svg last.
+  New locked tool `render_animation` (`harness/tools/animation.py`, runner `manim_run.py`, guard `manim_guard.py`,
+  venv `D:/arcnave-local/.venv-manim`, config `manim.python`): AST allowlist, reduced builtins, 120 s, 3 calls per
+  message (`orchestrator.py` resets the count), light style, captions fitted, frames back to the model; bridge
+  serves mp4. Tests: `tests/test_render_animation.py`. Details: arcnave repo `docs/23-arcnave-lab.md`.
 
 The model (2026-11-04): Qwen3.8-Flash-Next on VM `arcnave-train-v4` (us-central1-c), served with a 974,592-token
 window through YaRN (`MAX_MODEL_LEN=974592` on docker `qwen38-tp1`); the harness reads the window from `/v1/models`.

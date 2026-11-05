@@ -223,6 +223,16 @@ class BrowserConfig:
 
 
 @dataclass
+class ManimConfig:
+    """render_animation (tools/animation.py): renders one Manim Community scene to an mp4, in its own venv outside the
+    sandbox (like check_page). Off until `python` names a python that has manim (env ARCNAVE_MANIM_PYTHON)."""
+    python: str = ""
+    font: str = "Nirmala UI"        # default Text font: Windows' Tamil + Latin font (Pango shapes Tamil correctly)
+    quality: str = "low_quality"    # manim -ql: 854x480, 15 fps; ~12 s to render a 10 s scene on the laptop
+    timeout_s: int = 120
+
+
+@dataclass
 class FixesConfig:
     """fixes-v1 flags, all default OFF (docs: FIXES_V1_IMPLEMENTATION.md). Env: ARCNAVE_FIX_<NAME>=1."""
     env_probe: bool = False              # L  PATH with sbin dirs + one probe as the first tool result
@@ -319,6 +329,7 @@ class Settings:
     paths: PathsConfig = field(default_factory=PathsConfig)
     ingest: IngestConfig = field(default_factory=IngestConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
+    manim: ManimConfig = field(default_factory=ManimConfig)
     gates: GatesConfig = field(default_factory=GatesConfig)
     fixes: FixesConfig = field(default_factory=FixesConfig)
     web: WebConfig = field(default_factory=WebConfig)
@@ -364,6 +375,7 @@ def _apply_env(s: Settings) -> None:
         "ARCNAVE_LLM_MODEL": ("llm", "model"),
         "ARCNAVE_API_TOKEN": (None, "api_token"),
         "ARCNAVE_BROWSER_PYTHON": ("browser", "python"),
+        "ARCNAVE_MANIM_PYTHON": ("manim", "python"),
         "ARCNAVE_LLM_EFFORT": ("llm", "default_effort"),
         "ARCNAVE_SANDBOX_BACKEND": ("sandbox", "backend"),
         "ARCNAVE_DATA_DIR": ("paths", "data_dir"),

@@ -472,6 +472,7 @@ class Orchestrator:
         self.tctx.extra["written_this_run"] = set()     # Y: files write made in this message (patch them with edit)
         self._scan_checked = False                      # Z: at most one scan note per message
         self.tctx.extra["scan_run"] = set()             # Z: PDFs transcribed in this message
+        self.tctx.extra["render_calls"] = 0             # render_animation calls in this message (tools/animation.py cap)
         self.log.begin_episode()
         self.log.write_notes = bool(fx.progress_draft)
         self.gate = CompletionGate(self.log) if fx.completion_gate else None

@@ -240,7 +240,7 @@ def snapshot(tid: str) -> dict[str, tuple[float, int]]:
 
 MIME = {".py": "text/x-python", ".md": "text/markdown", ".txt": "text/plain", ".csv": "text/csv", ".json": "application/json",
         ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
-        ".webp": "image/webp", ".pdf": "application/pdf", ".html": "text/html", ".sh": "text/x-sh", ".js": "text/javascript",
+        ".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm", ".pdf": "application/pdf", ".html": "text/html", ".sh": "text/x-sh", ".js": "text/javascript",
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
