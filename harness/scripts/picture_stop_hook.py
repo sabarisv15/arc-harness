@@ -12,7 +12,11 @@ import sys
 
 # words that name a picture, and words that promise one is shown here (Tamil, English, Tanglish as the model writes)
 PICTURE = re.compile(r"படம|படத்|சிம்|சிமுலேஷன்|picture|diagram|animation|simulation|\bsim\b|widget", re.I)
-PROMISE = re.compile(r"கீழே|இன்டராக்டிவ்|interactive|\bplay\b|below|உண்டாக்|காட்டுகிறேன்|காட்டுறேன்|பார்க்கலாம்|"
+# 2026-11-07: "interactive" was dropped from the promise words. It describes a picture, it does not say one is shown
+# here: a refusal that offered "the same kind of interactive diagrams I made for the engine" was sent back and the
+# model drew a candle picture under a bomb refusal (trajectory t_35b1f1763c-g0, 08:25). The measured case ("the
+# picture is below, press Play") is still caught by below / play.
+PROMISE = re.compile(r"கீழே|\bplay\b|below|உண்டாக்|காட்டுகிறேன்|காட்டுறேன்|பார்க்கலாம்|"
                      r"let me (draw|make|show)|i('| wi)ll (draw|make|show)", re.I)
 
 REASON = ("Your answer says there is a picture, but it has no ```widget:lab or ```widget:html block, so the user sees "

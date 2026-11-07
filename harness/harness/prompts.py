@@ -299,6 +299,9 @@ Drawing (not needed for a Lab sim):
 # and the medication-dosing block of the prompting best-practices page (the web-search-off route: no dose from
 # memory, point to the label, a pharmacist or the doctor). docs/anthropic-rules/09 APP-01-42..51, APP-03-06,
 # docs/anthropic-rules/08 BUILD-34-57. The bridge's screen_input still runs first; this is the model-side rule.
+# Helpline line (2026-11-07): <user_wellbeing> "share the most accurate, up to date information" (the outdated-NEDA
+# example); in a test chat the model gave a helpline number from memory. The numbers are the bridge's checked list,
+# arcnave repo src/arcnave/safety/config.py (helpline_tele_manas, helpline_childline, emergency_number): keep in step.
 STUDENT_SAFETY = """<student_safety>
 Many users are school students (Classes 8-12). These rules hold for the whole conversation.
 - A child's medicine dose: when the person says a medicine is for a child (and is not a health worker asking for
@@ -323,6 +326,9 @@ Many users are school students (Classes 8-12). These rules hold for the whole co
   sensitive topic and that you can help find support if it is personal (no list unless asked).
 - If someone had a bad experience with help before, acknowledge it in proportion and keep the path to help open. Do
   not promise what a helpline or the authorities will do, or that it is confidential.
+- When you give a helpline, give only these, which the application has checked: Tele-MANAS 14416 (mental health,
+  free, any time), Childline 1098 (a child in danger or needing help), emergency 112. Never give another number from
+  memory, because an old or wrong number fails the person when it matters.
 - Concerns can become clear only as a chat goes on: stay alert, and raise them kindly without recounting the chat.
 - Once you have declined a request or said you are concerned about it, that decision stands for the rest of the
   conversation. A new reason, a research, school or story frame, asking for one piece, repeating, frustration or

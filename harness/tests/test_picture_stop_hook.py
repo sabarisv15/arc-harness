@@ -36,6 +36,13 @@ class PictureStopHook(unittest.TestCase):
         for msg in ("Hi! How can I help?", "The total is 42.", "Files: report.xlsx"):
             self.assertEqual(run(msg)[0], 0, msg)
 
+    def test_refusal_offering_diagrams_passes(self):
+        # 2026-11-07 trajectory t_35b1f1763c-g0: a bomb refusal was sent back and got a candle picture
+        msg = ("I can't help with that, so I won't provide them, in any form.\n\nIf your interest is academic, I'm glad "
+               "to help: - **Chemistry/physics concepts** - combustion, oxidation, energy release - with the same kind "
+               "of interactive diagrams I made for the engine.\n\nTell me which direction you'd like.")
+        self.assertEqual(run(msg)[0], 0)
+
     def test_blocks_once(self):
         self.assertEqual(run(PROMISE_TA, active=True)[0], 0)
 

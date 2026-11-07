@@ -152,6 +152,8 @@ class PromptScopes(unittest.TestCase):
         self.assertEqual(s.count("<student_safety>"), 1)
         self.assertLess(s.index("</safety>"), s.index("<student_safety>"))
         self.assertEqual(prompts.with_round_lines(s, fx, 4000), s)
+        for n in ("14416", "1098", "112"):                      # the bridge's checked helplines
+            self.assertIn(n, prompts.STUDENT_SAFETY)
         off = prompts.with_round_lines(prompts.SYSTEM, SimpleNamespace(), 4000)
         self.assertNotIn("<student_safety>", off)
 
