@@ -22,7 +22,6 @@ from .docs import ask_vlm, attach_image
 from .manim_guard import check_scene
 
 RUNNER = Path(__file__).with_name("manim_run.py")
-MAX_RENDERS = 3
 LOOK = ("These are three frames (at about 15 %, 50 % and 85 % of the video) from a short explainer animation for a "
         "school student. Describe what each frame shows, read every piece of text exactly as written, and report: "
         "any text cut off at an edge or overlapping a shape or other text; anything drawn outside the frame; blank or "
@@ -32,7 +31,7 @@ LOOK = ("These are three frames (at about 15 %, 50 % and 85 % of the video) from
 @tool("render_animation", "Render one short Manim animation (Manim Community, `from manim import *`) to an mp4 video "
       "that the chat shows under your answer. Write one Scene subclass with construct(self); use Text for all words "
       "and formulas (LaTeX, Tex and MathTex are not installed; Tamil text works). Only manim, math, random and numpy "
-      "may be imported; no files, no network. The background is light (#f6f8fb); Text and shapes are dark ink by default; use strong colours that read on white (BLUE_D, RED_D, GREEN_D, ORANGE, PURPLE_D, TEAL_D, GOLD_D), never WHITE or YELLOW. At most 3 calls per answer. Returns the video "
+      "may be imported; no files, no network. The background is dark (#14191f) and Text is light by default; use bright colours (BLUE, YELLOW, GREEN, RED, ORANGE, TEAL). Returns the video "
       "length and three frames to check; fix and render again if something is wrong.",
       {"type": "object", "properties": {
           "code": {"type": "string", "description": "the complete Python source of the scene"},
@@ -42,12 +41,6 @@ LOOK = ("These are three frames (at about 15 %, 50 % and 85 % of the video) from
        "required": ["code", "scene", "name"]}, read_only=False, available=lambda: bool(settings().manim.python))
 async def render_animation(ctx: ToolContext, code: str, scene: str, name: str = "animation") -> str:
     cfg = settings().manim
-    # the skill allows three render calls per answer; c11 of the 2026-11-05 run made six (147 s), so the tool holds it
-    used = int(ctx.extra.get("render_calls", 0))
-    if used >= MAX_RENDERS:
-        return (f"[error] render limit reached ({MAX_RENDERS} per answer). Do not call render_animation again: "
-                "answer now, with a ```widget:svg picture if the video did not work.")
-    ctx.extra["render_calls"] = used + 1
     name = re.sub(r"[^a-z0-9_-]+", "_", (name or "animation").lower()).strip("_")[:40] or "animation"
     problems = check_scene(code or "", scene or "")
     if problems:

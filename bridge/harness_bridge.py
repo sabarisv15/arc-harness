@@ -432,6 +432,10 @@ class Run:
                                 title="Checking the work against your request", args_preview="")
             elif name in HOOK_TEXT:           # other harness notes (budget %, gate texts) are internal
                 await self.emit("notice", kind="hook", name=name, text=HOOK_TEXT[name])
+        elif t == "retrying":                 # 2026-11-06: Claude Code shows "Retrying in Ns · attempt x/y" (errors page)
+            await self.emit("notice", kind="hook", name="retrying",
+                            text=f"The model did not answer; retrying in {ev.get('wait_s', 0)} s (attempt {ev.get('attempt', 1)}"
+                                 f" of {ev.get('of', 1)}).")
         elif t == "compaction":
             await self.emit("notice", kind="compaction", name="compaction", text="Older steps were summarised to save room.")
         elif t == "approval_request":
@@ -452,6 +456,7 @@ class Run:
                 self.hold = ""
             await self.close_verify()
         elif t == "receipt":
+            self.receipt_text = ev.get("text") or ""
             self.saw_receipt.set()
 
     async def close_verify(self) -> None:
@@ -630,6 +635,12 @@ class Run:
                 with contextlib.suppress(BaseException):
                     await bus_task
         await self.close_verify()
+        if self.stopped_by == "error":
+            # 2026-11-06: the harness ends an errored run with an empty final and the cause in the receipt's first line
+            # ("Run stopped by an error: ..."); it was dropped and the user read "finished without writing an answer".
+            # Claude Code names the cause of a failed request (code.claude.com/docs/en/errors), so it goes to the
+            # error event the UI labels; a partial answer stays in the chat (run() keeps self.answer).
+            raise HarnessError(*run_error(getattr(self, "receipt_text", "")))
         if not self.answer.strip() and self.final_text:
             await self.say(self.final_text)
         if not self.answer.strip():
@@ -705,6 +716,22 @@ class HarnessError(Exception):
     def __init__(self, code: str, msg: str):
         super().__init__(msg)
         self.code, self.msg = code, msg
+
+
+_CONN_WORDS = ("connection", "refused", "reset", "timed out", "timeout", "unreachable", "remotedisconnected",
+               "stream cut", "name or service", "getaddrinfo")
+
+
+def run_error(receipt: str) -> tuple[str, str]:
+    """(code, message) for a run the harness ended with stopped_by="error": the cause from the receipt's first line, in
+    words the user can act on. A lost connection to the model (tunnel or VM down) is MODEL_DOWN, which the UI labels."""
+    first = (receipt or "").strip().splitlines()[0] if (receipt or "").strip() else ""
+    cause = first.split(":", 1)[1].strip() if first.lower().startswith("run stopped by an error") and ":" in first else first
+    cause = cause[:300] or "unknown error"
+    if any(w in cause.lower() for w in _CONN_WORDS):
+        return "MODEL_DOWN", (f"The model could not be reached ({cause}). Check that the VM is on and the connection "
+                              "is up, then send the message again.")
+    return "MODEL_ERROR", f"The model stopped with an error: {cause}. Send the message again; if it repeats, start a new chat."
 
 
 class HarnessDown(Exception):

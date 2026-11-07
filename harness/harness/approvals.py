@@ -56,8 +56,11 @@ def _approved(ans: Any) -> bool:
 
 
 class ApprovalGate:
-    def __init__(self, mode: Optional[str] = None, timeout_s: int = 600):
+    def __init__(self, mode: Optional[str] = None, timeout_s: Optional[float] = None):
         self.mode = mode or ("auto_allow" if os.environ.get("ARCNAVE_AUTO_APPROVE") == "1" else "interactive")
+        # 2026-11-06: no time limit by default (Agent SDK user-input docs: approval and question callbacks "can stay
+        # pending indefinitely"; audit 02 N06-17). A user who stepped away came back to a step denied after 600 s.
+        # The run's Stop still ends a waiting request; a caller can pass a limit (tests, benchmarks).
         self.timeout_s = timeout_s
         self._pending: Dict[str, asyncio.Future] = {}
         self._parent: Dict[str, str] = {}            # subagent session id -> the session that started it
@@ -115,7 +118,9 @@ class ApprovalGate:
         return None
 
     async def confirm(self, session_id: str, action: str, details: str = "", force: bool = False,
-                      always_key: Optional[str] = None) -> bool:
+                      always_key=None) -> bool:
+        """always_key: a kind ("edit") or, for bash, a list of command-prefix keys ("bash:npm run"); "always" saves each
+        one (Claude Code saves "don't ask again" per command, one rule per subcommand: permissions docs)."""
         # Claude Code: some prompts appear in every permission mode. An always_ask action skips auto_allow and waits
         # for a person (interactive path below; nobody answering = denied at the timeout). deny_all still denies.
         # force=True: a PreToolUse hook's "ask" decision prompts even in auto mode (CC2-08-589).
@@ -139,7 +144,8 @@ class ApprovalGate:
             self._pending.pop(rid, None)
         ok = _approved(ans)
         if ok and always_key and isinstance(ans, str) and ans.strip().lower() == "always":
-            self._always.add((self._root(session_id), always_key))
+            for k in ([always_key] if isinstance(always_key, str) else list(always_key)):
+                self._always.add((self._root(session_id), k))
         self._emit(session_id, "approval_result", request_id=rid, approved=ok)
         return ok
 

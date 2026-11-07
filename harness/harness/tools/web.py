@@ -21,9 +21,14 @@ import socket
 import time
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
 from .. import netguard
+
+# query parameters that carry a secret (check_url refuses such URLs)
+_SECRET_PARAM = re.compile(r"(?i)^(api[_-]?key|apikey|key|access[_-]?token|auth[_-]?token|id[_-]?token|token|secret|"
+                           r"client[_-]?secret|password|passwd|pwd|session[_-]?id|sid|sig|signature|"
+                           r"x-amz-signature|x-amz-credential|x-goog-signature|x-goog-credential|auth|authorization)$")
 from ..config import settings
 from ..gates import scan_injection
 from .base import tool, ToolContext
@@ -31,21 +36,7 @@ from .base import tool, ToolContext
 MAX_DOWNLOAD_BYTES = 10_000_000          # safety cap on one response body
 MAX_REDIRECTS = 10
 EXTRACT_MAX_TOKENS = 4096
-# A contact URL in the User-Agent (Wikimedia User-Agent policy, meta.wikimedia.org/wiki/User-Agent_policy): without
-# one, Wikipedia (en and ta) answered 403 "Please respect our robot policy" to every web_fetch (2026-11-05).
-USER_AGENT = "ArcNave-User/1.0 (+https://github.com/sabarisv15/seva1stchallenge; web_fetch)"
-
-
-def _tls_verify():
-    """Verify certificates with the operating system's trust store (truststore, as pip does since 24.2), so sites that
-    send an incomplete chain still work the way they do in a browser or curl: ncert.nic.in and other nic.in sites
-    failed with CERTIFICATE_VERIFY_FAILED under httpx's own bundle. Falls back to httpx's default without truststore."""
-    try:
-        import ssl
-        import truststore
-        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    except Exception:
-        return True
+USER_AGENT = "ArcNave-User/1.0 (web_fetch)"
 ACCEPT = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.8, */*;q=0.5"
 _CACHE: Dict[str, Tuple[float, str, str]] = {}      # url -> (time, final url, page text)
 # tests only: hostname -> base URL of a local stub server ("http://127.0.0.1:PORT"). The host checks run on the
@@ -90,6 +81,12 @@ def check_url(url: str) -> Tuple[str, str]:
         return "", f"[error] web_fetch: no host in {url!r}"
     if parts.username or parts.password:
         return "", "[error] web_fetch does not send credentials in URLs"
+    # 2026-11-06 (web fetch tool docs: URLs that look like they contain a credential are refused; audit 06): a key,
+    # token, password or signature in the query string would send a secret to the site, or carry data out
+    for k, v in parse_qsl(parts.query, keep_blank_values=False):
+        if _SECRET_PARAM.match(k) and len(v) >= 8:
+            return "", (f"[error] web_fetch does not fetch URLs that carry a credential (the '{k}' parameter). "
+                        "Ask the user to open that link themselves.")
     if host == "localhost" or host.endswith(".localhost") or ("." not in host and ":" not in host) or _blocked_ip(host):
         return "", (f"[error] web_fetch cannot fetch {host}: it refuses localhost, private addresses and hostnames "
                     "without a dot. For a server on this machine, use curl in bash.")
@@ -124,8 +121,7 @@ async def _download(url: str) -> Tuple[str, str, str, int, bytes, bool]:
     cut). A redirect to another host stops here with its target."""
     import httpx
     cur = url
-    async with httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(60.0, connect=20.0),
-                                 verify=_tls_verify()) as client:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(60.0, connect=20.0)) as client:
         for _ in range(MAX_REDIRECTS + 1):
             target, headers = _target(cur)
             async with client.stream("GET", target, headers=headers) as r:
@@ -377,9 +373,7 @@ async def _page(url: str) -> Tuple[str, str, str, bool]:
         return url, "", (f"[redirect] {url} redirects to {redirect}, a different host, so it was not followed. To read "
                          f"it, call web_fetch again with url='{redirect}'."), False
     if status >= 400:
-        hint = (" The site refuses automated readers (bot protection); use another source for the same facts."
-                if status in (401, 403, 429) else "")
-        return final, "", f"[error] web_fetch: {final} returned HTTP {status}.{hint}", False
+        return final, "", f"[error] web_fetch: {final} returned HTTP {status}.", False
     text, kind = _to_text(ctype, body, final)
     if text is None:
         return final, "", (f"[error] {final} is {kind or 'binary'} content, not a page web_fetch can read. With Web on, "

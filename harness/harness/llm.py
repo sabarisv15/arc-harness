@@ -14,6 +14,9 @@ import asyncio
 import http.client
 import json
 import os
+import select
+import socket
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -48,6 +51,12 @@ class LLMResult:
 
 
 STREAM_CUT = "stream cut:"          # LLMError text of a reply whose connection broke mid-stream (fix P resends it once)
+# 2026-11-06, Claude Code errors / network-config pages: retries back off from 0.5 s doubling to a 32 s ceiling, a
+# Retry-After header wins (capped here at 60 s), and a stream that delivers nothing for 5 minutes is aborted
+RETRY_BASE_S = 0.5
+RETRY_CAP_S = 32.0
+RETRY_AFTER_MAX_S = 60.0
+STREAM_IDLE_S = 300.0
 
 
 class LLMError(RuntimeError):
@@ -74,6 +83,12 @@ def normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             # image messages (context.add_images): the harness's private part keys ("_label", "_tokens") stay local
             out.append({**m, "content": [{k: v for k, v in p.items() if not str(k).startswith("_")}
                                          if isinstance(p, dict) else p for p in m["content"]]})
+        elif m.get("role") == "assistant" and m.get("reasoning_content") and not m.get("reasoning"):
+            # 2026-11-06, reproduced on the VM (/tokenize + /detokenize): this vLLM build renders an assistant turn's
+            # earlier thinking only from the "reasoning" field; "reasoning_content" is dropped and the model saw an
+            # empty <think></think> before every tool result. Thinking must go back with the tool result (BUILD-01-14)
+            # and 5.x keeps prior turns' thinking, so it is sent under both names (older servers read the other one).
+            out.append({**m, "reasoning": m["reasoning_content"]})
         else:
             out.append(m)
     # merge consecutive user turns (template rejects user-after-user on some builds)
@@ -123,6 +138,96 @@ def _parse_url(base_url: str):
     port = u.port or (443 if secure else 80)
     path = u.path.rstrip("/")
     return secure, host, port, path
+
+
+# ---------------- connection pool (2026-11-06) ----------------
+# Reproduced: every request opened a new TCP connection; through the desktop IAP tunnel (gcloud start-iap-tunnel, one
+# IAP WebSocket per TCP connection) that costs ~1.9 s before the server sees the request (measured: /v1/models 1.92 s
+# on a new connection, 0.26 s on a kept-alive one; a 10K-token chat request 2.24 s -> 0.40 s; on the VM itself
+# 0.01 s). Practice adopted, written for the stdlib client: the Anthropic Python SDK sends every request of a client
+# through one httpx client that keeps its connections (closed only when the client is closed) and sets TCP keep-alive
+# (platform.claude.com/docs/en/cli-sdks-libraries/sdks/python, "Long requests", "Managing HTTP resources"); httpx
+# "Why use a Client?": connection pooling reuses the TCP connection instead of recreating one per request, "reduced
+# latency across requests (no handshaking)". httpcore's rule: an idle pooled socket that is readable has been closed
+# by the peer and is discarded before reuse. Parallel requests still get one connection each (the IAP fix of
+# 2026-11-01: one stream for all requests stalled), so the pool holds several idle connections per server.
+_POOL_MAX_IDLE = 20                       # = subagents_allowed: 20 model calls can run at once
+_pool: Dict[tuple, List[http.client.HTTPConnection]] = {}
+_pool_lock = threading.Lock()
+
+
+def _keepalive(conn: http.client.HTTPConnection) -> None:
+    """TCP keep-alive on a fresh connection (Anthropic SDK default), so an idle pooled socket is not silently dropped."""
+    try:
+        conn.connect()
+        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass                              # request() reconnects and reports the error as usual
+
+
+def _idle_dead(conn: http.client.HTTPConnection) -> bool:
+    """httpcore's check: an idle keep-alive socket that is readable has data or EOF waiting = closed by the peer."""
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return True
+    try:
+        r, _, _ = select.select([sock], [], [], 0)
+        return bool(r)
+    except (OSError, ValueError):
+        return True
+
+
+def _take_conn(secure: bool, host: str, port: int, timeout: float):
+    """An idle pooled connection to host:port that is still open, or a new one. Returns (conn, reused)."""
+    key = (secure, host, port)
+    while True:
+        with _pool_lock:
+            idle = _pool.get(key)
+            conn = idle.pop() if idle else None
+        if conn is None:
+            break
+        if _idle_dead(conn):
+            conn.close()
+            continue
+        conn.timeout = timeout
+        try:
+            conn.sock.settimeout(timeout)
+        except OSError:
+            conn.close()
+            continue
+        return conn, True
+    cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
+    conn = cls(host, port, timeout=timeout)
+    _keepalive(conn)
+    return conn, False
+
+
+def _give_conn(secure: bool, host: str, port: int, conn: http.client.HTTPConnection, resp) -> None:
+    """Back to the pool only when the reply was read to its end and the server keeps the connection; else close."""
+    if resp is None or not resp.isclosed() or resp.will_close or getattr(conn, "sock", None) is None:
+        conn.close()
+        return
+    key = (secure, host, port)
+    with _pool_lock:
+        idle = _pool.setdefault(key, [])
+        if len(idle) < _POOL_MAX_IDLE:
+            idle.append(conn)
+            return
+    conn.close()
+
+
+def _close_pool() -> None:
+    with _pool_lock:
+        conns = [c for v in _pool.values() for c in v]
+        _pool.clear()
+    for c in conns:
+        c.close()
+
+
+# served context window per (base_url, model), fetched once per process instead of once per chat: every chat makes
+# a new VLLMClient, and each /v1/models call cost ~1.9 s through the tunnel at the start of every chat (trajectories:
+# median 1.99 s before the first request on a chat's first message, 0.01 s on later messages)
+_window_cache: Dict[tuple, int] = {}
 
 
 # base_urls whose server has sent usage.prompt_tokens_details at least once. vLLM leaves the field out when nothing was
@@ -181,6 +286,9 @@ class VLLMClient:
         self.model = model or s.model
         self.api_key = api_key or s.api_key
         self.timeout_s = timeout_s or s.timeout_s
+        # called as on_retry(attempt, of, wait_s, reason) before each retry wait, so the user sees "Retrying in N s"
+        # (Claude Code errors page, "What you see during retries"); the orchestrator sets it to a bus event
+        self.on_retry = None
 
     # ---------------- request building ----------------
     def build_request(self, messages: List[Dict[str, Any]], *, tools: Optional[List[Dict[str, Any]]] = None,
@@ -258,47 +366,86 @@ class VLLMClient:
         return req
 
     # ---------------- transport ----------------
+    def _wait_retry(self, attempt: int, retries: int, reason: str, retry_after: Optional[str] = None) -> None:
+        """2026-11-06 (Claude Code errors page, "Automatic retries"; API errors page): exponential backoff from 0.5 s,
+        ceiling 32 s, the server's Retry-After when it sends one, and a visible notice before each wait."""
+        wait = min(RETRY_BASE_S * (2 ** attempt), RETRY_CAP_S)
+        try:
+            if retry_after:
+                wait = min(max(0.0, float(retry_after)), RETRY_AFTER_MAX_S)
+        except ValueError:
+            pass
+        if self.on_retry is not None:
+            try:
+                self.on_retry(attempt + 1, retries, round(wait, 1), reason)
+            except Exception:
+                pass
+        time.sleep(wait)
+
     def _post_sync(self, path: str, body: Dict[str, Any], stream: bool = False):
-        """POST with retries like the OpenAI / Anthropic SDKs: connection errors, 408, 409, 429 and 5xx are retried
-        (llm.max_retries times, waits 1 s, 2 s, 4 s ...) before any response body is read, so nothing is streamed twice.
-        Other 4xx (context overflow included) raise at once."""
+        """POST with retries like Claude Code: connection errors, 408, 409, 429 and 5xx are retried (llm.max_retries
+        times, default 10 in the desktop config; backoff 0.5 s doubling to 32 s, Retry-After honoured) before any
+        response body is read, so nothing is streamed twice. Other 4xx (context overflow included) raise at once.
+        A stream then reads with a body-idle limit of STREAM_IDLE_S (Claude Code's 5-minute idle watchdog)."""
         secure, host, port, base = _parse_url(self.base_url)
-        conn_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
         data = json.dumps(body).encode("utf-8")
         if settings().fixes.full_trace:          # logging only: every request body, one JSON line per call
             _log_request(path, body)
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"}
         retries = max(0, int(settings().llm.max_retries))
-        for attempt in range(retries + 1):
-            conn = conn_cls(host, port, timeout=self.timeout_s)
+        attempt = 0
+        while attempt <= retries:
+            conn, reused = _take_conn(secure, host, port, self.timeout_s)
+            conn._arc_key = (secure, host, port)
             try:
                 conn.request("POST", base + path, body=data, headers=headers)
                 resp = conn.getresponse()
             except (ConnectionError, http.client.HTTPException, TimeoutError, OSError) as e:
                 conn.close()
+                if reused and not isinstance(e, TimeoutError):
+                    continue                      # a pooled connection the peer had closed: fresh one, no retry used
                 if attempt < retries:
-                    time.sleep(2 ** attempt)
+                    self._wait_retry(attempt, retries, f"{type(e).__name__}: {e}"[:120])
+                    attempt += 1
                     continue
                 raise LLMError(f"connection to {path} failed after {attempt + 1} tries: {type(e).__name__}: {e}") from e
             if resp.status >= 400:
                 txt = resp.read().decode("utf-8", "replace")
-                conn.close()
+                retry_after = resp.getheader("Retry-After")
+                _give_conn(secure, host, port, conn, resp)
                 if resp.status in (408, 409, 429) or resp.status >= 500:
                     if attempt < retries:
-                        time.sleep(2 ** attempt)
+                        self._wait_retry(attempt, retries, f"HTTP {resp.status}", retry_after)
+                        attempt += 1
                         continue
                 raise LLMError(f"HTTP {resp.status} from {path}: {txt[:2000]}")
+            if stream:
+                try:                              # body-idle watchdog: a stream that stops delivering ends here
+                    conn.sock.settimeout(min(float(self.timeout_s), STREAM_IDLE_S))
+                except (OSError, AttributeError):
+                    pass
             return conn, resp
         raise LLMError(f"no response from {path}")
+
+    @staticmethod
+    def _release(conn, resp, ok: bool) -> None:
+        """Pool the connection after a reply read to its end; close it after an error or an aborted stream."""
+        key = getattr(conn, "_arc_key", None)
+        if ok and key:
+            _give_conn(*key, conn, resp)
+        else:
+            conn.close()
 
     def chat_sync(self, messages: List[Dict[str, Any]], **kw) -> LLMResult:
         t0 = time.time()
         body = self.build_request(messages, stream=False, **kw)
         conn, resp = self._post_sync("/chat/completions", body)
+        ok = False
         try:
             payload = json.loads(resp.read().decode("utf-8"))
+            ok = True
         finally:
-            conn.close()
+            self._release(conn, resp, ok)
         return self._result_from_payload(payload, t0)
 
     async def chat(self, messages: List[Dict[str, Any]], **kw) -> LLMResult:
@@ -361,6 +508,12 @@ class VLLMClient:
                         ev = json.loads(data)
                     except Exception:
                         continue
+                    if isinstance(ev, dict) and ev.get("error") and not ev.get("choices"):
+                        # a server error sent inside the stream after the 200 (API streaming docs, "Error events"):
+                        # it was skipped and the turn ended empty; now it is a cut stream like a dropped connection
+                        er = ev["error"]
+                        msg = er.get("message") if isinstance(er, dict) else str(er)
+                        raise http.client.HTTPException(f"server error in stream: {str(msg)[:300]}")
                     if first:
                         res.ttft_s = time.time() - t0
                         first = False
@@ -395,9 +548,11 @@ class VLLMClient:
                             res.finish_reason = ch["finish_reason"]
         except (http.client.HTTPException, ConnectionError, TimeoutError, OSError) as e:
             # the connection broke after the reply began (IncompleteRead, reset): marked so the loop can resend once
+            conn.close()
             raise LLMError(f"{STREAM_CUT} {type(e).__name__}: {e}") from e
         finally:
-            conn.close()
+            # read to the end: back to the pool; stopped early (stall detector, error): closed, never reused half-read
+            self._release(conn, resp, not aborted)
         for idx in sorted(tool_buf):
             slot = tool_buf[idx]
             res.tool_calls.append(ToolCall(slot["id"], slot["name"], _parse_tool_args(slot["args"])))
@@ -429,34 +584,45 @@ class VLLMClient:
 
     # ---------------- helpers ----------------
     def models_sync(self) -> List[str]:
+        return [m.get("id") for m in self._get_models()]
+
+    def _get_models(self) -> List[Dict[str, Any]]:
+        """GET /models on a pooled connection (see the pool notes above)."""
         secure, host, port, base = _parse_url(self.base_url)
-        conn_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
-        conn = conn_cls(host, port, timeout=10)
-        conn.request("GET", base + "/models", headers={"Authorization": f"Bearer {self.api_key}"})
-        resp = conn.getresponse()
-        payload = json.loads(resp.read().decode("utf-8"))
-        conn.close()
-        return [m.get("id") for m in payload.get("data", [])]
+        for _ in range(2):                         # second try only when a pooled connection had been closed
+            conn, reused = _take_conn(secure, host, port, 10)
+            try:
+                conn.request("GET", base + "/models", headers={"Authorization": f"Bearer {self.api_key}"})
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+            except (ConnectionError, http.client.HTTPException, OSError):
+                conn.close()
+                if reused:
+                    continue
+                raise
+            _give_conn(secure, host, port, conn, resp)
+            return payload.get("data", []) or []
+        return []
 
     def context_window(self) -> int:
-        """Server context length (vLLM reports max_model_len in /v1/models), cached; config fallback."""
+        """Server context length (vLLM reports max_model_len in /v1/models), cached per process and server; config
+        fallback (a failed lookup is not cached, so the next chat asks again)."""
         if getattr(self, "_window", None):
             return self._window
-        win = 0
-        try:
-            secure, host, port, base = _parse_url(self.base_url)
-            conn_cls = http.client.HTTPSConnection if secure else http.client.HTTPConnection
-            conn = conn_cls(host, port, timeout=10)
-            conn.request("GET", base + "/models", headers={"Authorization": f"Bearer {self.api_key}"})
-            for m in json.loads(conn.getresponse().read().decode("utf-8")).get("data", []):
-                # vLLM: max_model_len; Anthropic Models API: max_input_tokens. ARCNAVE-DESKTOP 2026-11-04: a server that
-                # reports neither fell back to 131,072, so 1M-window models compacted at ~98K (T7 Gemini/Haiku logs)
-                w = m.get("max_model_len") or m.get("max_input_tokens")
-                if m.get("id") == self.model and w:
-                    win = int(w)
-            conn.close()
-        except Exception:
-            pass
+        key = (self.base_url, self.model)
+        win = _window_cache.get(key, 0)
+        if not win:
+            try:
+                for m in self._get_models():
+                    # vLLM: max_model_len; Anthropic Models API: max_input_tokens. ARCNAVE-DESKTOP 2026-11-04: a server
+                    # that reports neither fell back to 131,072, so 1M-window models compacted at ~98K (T7 logs)
+                    w = m.get("max_model_len") or m.get("max_input_tokens")
+                    if m.get("id") == self.model and w:
+                        win = int(w)
+            except Exception:
+                pass
+            if win:
+                _window_cache[key] = win
         self._window = win or settings().llm.max_model_len
         return self._window
 

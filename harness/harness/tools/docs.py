@@ -75,6 +75,16 @@ def pdf_page_count(pdf: Path) -> int:
     return 0
 
 
+def pdf_is_encrypted(pdf: Path) -> bool:
+    """True when poppler says the PDF needs a password (pdfinfo: "Incorrect password" / "Encrypted: yes")."""
+    try:
+        r = subprocess.run(["pdfinfo", str(pdf)], capture_output=True, text=True, timeout=30)
+        out = (r.stdout + r.stderr).lower()
+        return "incorrect password" in out or "command line error: incorrect password" in out
+    except Exception:
+        return False
+
+
 def image_content_parts(images: List[bytes], mime: str = "image/png") -> List[dict]:
     parts = []
     for b in images:
@@ -394,6 +404,11 @@ async def read_media(ctx: ToolContext, path: str, pages: Any = None, region: Any
 
     n = await asyncio.to_thread(pdf_page_count, p)
     if n <= 0:
+        if await asyncio.to_thread(pdf_is_encrypted, p):
+            # 2026-11-06 (audit 05): a password-protected PDF was reported as damaged or as poppler missing; Claude's
+            # PDF support names it (pdf-support docs: password-protected or encrypted PDFs are not supported)
+            return (f"[error] {p.name} is password-protected, so its pages cannot be opened. Ask the user for an "
+                    "unprotected copy (for example printed again to PDF without a password).")
         return f"[error] could not read the page count of {p.name} (pdfinfo and pdftoppm from poppler-utils are needed, or the PDF is damaged)"
     try:
         want = _parse_pages(pages)

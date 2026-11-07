@@ -416,11 +416,21 @@ GREP_MODES = ("files_with_matches", "content", "count")
 
 
 def _contain_root(ctx: ToolContext, root: Path) -> Path:
-    """The folder a search under root may read from: the workspace, or the spill folder for /spill paths."""
+    """The folder a search under root may read from: the workspace, the spill folder for /spill paths, or the skill
+    copies for a skill's own files. 2026-11-06 (audit 05, docs/24 F1): on the desktop the skill copies live outside the
+    user's folder (sandbox.skills_root), which read already allows, but grep refused them, so the tamil-terms glossary
+    lookup always came back empty; a skill's bundled files are meant to be read by the agent (Agent Skills docs,
+    progressive disclosure: references are loaded when needed)."""
     try:
         spill = ctx.sandbox.host_path("/spill")
         if root.is_relative_to(spill):
             return spill
+    except Exception:
+        pass
+    try:
+        skills = Path(ctx.sandbox.skills_root()).resolve()
+        if root.resolve().is_relative_to(skills):
+            return skills
     except Exception:
         pass
     return Path(ctx.sandbox.workdir).resolve()
@@ -460,8 +470,8 @@ def _grep_files(root: Path, glob: str, single: bool, base: str, contain: Optiona
 def _skip_note(skipped: list, what: str = "file") -> str:
     if not skipped:
         return ""
-    return (f"\n[skipped {len(skipped)} {what}{'s' if len(skipped) != 1 else ''}: a symlink that points outside the "
-            "workspace]")
+    return (f"\n[skipped {len(skipped)} {what}{'s' if len(skipped) != 1 else ''}: outside the folders a search may read "
+            "(the workspace, /spill and the skill files)]")
 
 
 @tool("grep", "Search file contents with a regular expression (Python syntax) under a folder or in one file. "

@@ -61,11 +61,25 @@ def _tools_for(ctx: ToolContext, kind: str) -> List[str]:
     return names
 
 
+def _bill_parent(ctx: ToolContext, o) -> None:
+    """Add the subagent's spend (already weighted for cache hits) to the parent's budget (Agent SDK: the budget cap
+    covers subagents). add_usage(prompt=n) adds exactly n."""
+    add = ctx.extra.get("add_usage")
+    try:
+        if callable(add) and o is not None:
+            add(int(o.hstate.tokens), 0, 0)
+    except Exception:
+        pass
+
+
 async def _run_sub(ctx: ToolContext, kind: str, task: str, output_file: str, effort: str, resume: str = "") -> str:
     from .orchestrator import Orchestrator  # local import avoids cycle
     depth = int(ctx.extra.get("depth", 0))
     if depth >= 1:
         return "[error] subagents cannot spawn subagents (max depth 2)"
+    left = ctx.extra.get("budget_left")
+    if callable(left) and left() <= 0:      # Agent SDK: spawning after the cap fails with "Budget limit reached"
+        return "[error] Budget limit reached: no subagent can start. Finish the task yourself with what you have."
     if resume:
         sid = resume
     else:
@@ -99,6 +113,7 @@ async def _run_sub(ctx: ToolContext, kind: str, task: str, output_file: str, eff
     except Exception as e:
         # a rate limit, server error or dropped stream: keep what the subagent did, return it as PARTIAL with the
         # resume handle (Claude Code 2.1.199/2.1.257: a cut-off subagent returns its partial work instead of failing)
+        _bill_parent(ctx, o)
         if o is not None:
             try:
                 o.save_state()
@@ -109,6 +124,7 @@ async def _run_sub(ctx: ToolContext, kind: str, task: str, output_file: str, eff
         note = f" (output file written: {output_file})" if p.exists() else " (WARNING: output file missing)"
         return (f"[subagent {kind} stopped by an error ({type(e).__name__}: {str(e)[:200]}): PARTIAL result, the task is "
                 f"not finished]{note}\n[Whatever it saved is in the shared /work folder. {_resume_hint(kind, sid)}]")
+    _bill_parent(ctx, o)
     o.close()
     p = ctx.sandbox.host_path(output_file)
     if read_only and r.final.strip():      # it cannot write: the harness saves its report to output_file

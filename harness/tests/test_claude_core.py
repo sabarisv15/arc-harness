@@ -363,9 +363,9 @@ class TestBenignExit1(unittest.TestCase):
     def test_which_commands(self):
         for cmd in ("grep -n total statement.txt", "cd /work && git diff a.txt b.txt", "cat x | grep foo",
                     "FOO=1 rg pattern", "[ -f out.csv ]", "test -s out.csv", "find . -name '*.csv'", "diff a b",
-                    "/usr/bin/grep x y", "git --no-pager grep foo"):
+                    "/usr/bin/grep x y", "git --no-pager grep foo", "egrep x f", "fgrep x f"):
             self.assertTrue(benign_exit1(cmd), cmd)
-        for cmd in ("python3 run.py", "grep x f | wc -l", "grep x f; python3 y.py", "git status", "egrep x f", ""):
+        for cmd in ("python3 run.py", "grep x f | wc -l", "grep x f; python3 y.py", "git status", ""):   # egrep/fgrep benign since 2026-11-06 (CC1-15-44)
             self.assertFalse(benign_exit1(cmd), cmd)
 
     def test_no_match_is_not_an_error_when_on(self):

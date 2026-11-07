@@ -99,7 +99,7 @@ class TestA4Symlinks(unittest.TestCase):
         self.assertIn("/work/inside.txt:1:", out)
         self.assertNotIn("link.txt", out)
         self.assertNotIn("HOSTSECRET line", out)
-        self.assertIn("[skipped 1 file: a symlink that points outside the workspace]", out)
+        self.assertIn("[skipped 1 file: outside the folders a search may read (the workspace, /spill and the skill files)]", out)
 
     def test_grep_of_a_symlink_itself_is_refused(self):
         with self.assertRaises(PermissionError):                     # host_path resolves the link and refuses it
@@ -109,7 +109,7 @@ class TestA4Symlinks(unittest.TestCase):
         out = run(fs.glob_(self.ctx, "*.txt"))
         self.assertIn("/work/inside.txt", out)
         self.assertNotIn("link.txt", out)
-        self.assertIn("[skipped 1 path: a symlink that points outside the workspace]", out)
+        self.assertIn("[skipped 1 path: outside the folders a search may read (the workspace, /spill and the skill files)]", out)
 
 
 class TestA4SymlinksSimulated(unittest.TestCase):
@@ -132,13 +132,13 @@ class TestA4SymlinksSimulated(unittest.TestCase):
             out = run(fs.grep(ctx, "HOSTSECRET", "/work", output_mode="content"))
             self.assertIn("/work/inside.txt:1:", out)
             self.assertNotIn("link.txt", out)
-            self.assertIn("[skipped 1 file: a symlink that points outside the workspace]", out)
+            self.assertIn("[skipped 1 file: outside the folders a search may read (the workspace, /spill and the skill files)]", out)
             with self.assertRaises(PermissionError):                 # a single file is refused by host_path
                 run(fs.grep(ctx, "HOSTSECRET", "/work/link.txt"))
             g = run(fs.glob_(ctx, "*.txt"))
             self.assertIn("/work/inside.txt", g)
             self.assertNotIn("/work/link.txt", g)
-            self.assertIn("[skipped 1 path: a symlink that points outside the workspace]", g)
+            self.assertIn("[skipped 1 path: outside the folders a search may read (the workspace, /spill and the skill files)]", g)
         self.assertNotIn("skipped", run(fs.grep(ctx, "HOSTSECRET", "/work")))      # no symlink: nothing skipped
 
 

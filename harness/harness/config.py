@@ -263,10 +263,15 @@ class FixesConfig:
                                          #    user message (BUILD-01-16). Sends chat_template_kwargs.preserve_thinking
                                          #    (Qwen3.6 card "Preserve Thinking"): harness notes and images are user turns,
                                          #    which would otherwise end the template's in-loop window
+    keep_prior_thinking: bool = False    #    2026-11-06: with N, earlier turns' thinking is kept too (Claude 5.x "Keep all prior
+                                         #    turns", thinking docs; append-only history, preserved-thinking docs) instead
+                                         #    of being dropped at each user message (BUILD-01-16, older models)
     clear_warning: bool = False          # O  BUILD-08-15: one note when the context nears the tool-result clearing point,
     clear_warning_frac: float = 0.85     #    so the model saves what it still needs to files first
     stream_retry: bool = False           # P  LOG-01-431: a stream cut mid-reply (dropped connection) is sent again once
     prompt_reflect: bool = False         # Q  BUILD-34-32 line: after a tool result, judge it, then plan the next step
+    prompt_visual_explain: bool = False  # owner 2026-11-05: technical questions get an interactive picture: Lab sim or widget:html step player (prompts.VISUAL_EXPLAIN; 2026-11-06)
+    prompt_student_safety: bool = False  # 2026-11-07 audit item 20: model-side student safety rules (prompts.STUDENT_SAFETY; Claude <user_wellbeing>, dosing block)
     prompt_output_limit: bool = False    # R  BUILD-36-15 line: thinking and reply share one limit; write the output once
     prompt_claim_check: bool = False     # S  BUILD-37-03 line: find support for each claim before finishing, drop the rest
     patch_in_place: bool = False         # Y  owner 2026-10-31 (Qwen tester's rule; logs: cube.html and junction.html were

@@ -174,7 +174,11 @@ class Context:
 
     # ---------------- mutation ----------------
     def add_user(self, text: str) -> None:
-        if settings().fixes.keep_loop_thinking:
+        # 2026-11-06 keep_prior_thinking: Claude 5.x keeps every prior turn's thinking ("Keep all prior turns", thinking
+        # docs, preservation by model) and integrations must be append-only (preserved-thinking docs); dropping it here
+        # rewrote the history from the first assistant turn, so every follow-up re-read the conversation (37 times in the
+        # app log), and a message typed mid-run also wiped the running tool loop's thinking.
+        if settings().fixes.keep_loop_thinking and not settings().fixes.keep_prior_thinking:
             self.drop_turn_thinking()
         self.messages.append({"role": "user", "content": text})
 
@@ -309,6 +313,8 @@ class Context:
         if settings().fixes.keep_loop_thinking:   # N: the current turn's thinking stays, only earlier turns' goes
             a_idx = [i for i in a_idx if i < self._last_user_index()] + [len(self.messages)]
         to_strip = [i for i in a_idx[:-1] if "reasoning_content" in self.messages[i]]
+        if settings().fixes.keep_prior_thinking:         # 5.x: prior turns' thinking stays (see add_user)
+            to_strip = []
         if to_mask or to_strip:
             self._invalidate_from(min(to_mask + to_strip))
         for i in to_mask:

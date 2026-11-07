@@ -257,6 +257,8 @@ class Orchestrator:
                 # Windows folder for a Linux /work sandbox and wrote to /tmp and into the user's folder (2026-11-01)
                 system += "\n\n<environment>\n" + env + "\n</environment>"
             system = system.replace(prompts.SAFETY_WORK_LINE, prompts.NATIVE_SAFETY_WORK_LINE, 1)
+            system = system.replace(prompts.IDENTITY_LINUX, prompts.IDENTITY_NATIVE, 1)   # BUILD-15-10, 2026-11-06
+            system = system.replace(prompts.PYTHON_LINE, prompts.PYTHON_LINE_NATIVE, 1)
         if getattr(self.settings.ingest, "scan_route", "transcribe") == "image":
             system = system.replace(prompts.BRACKETS_LINE, prompts.IMAGES_LINE + "\n" + prompts.BRACKETS_LINE, 1)
         system = prompts.with_round_lines(system, self.settings.fixes, self.effort.max_tokens)
@@ -276,6 +278,11 @@ class Orchestrator:
         self.gate: Optional[CompletionGate] = None                                   # M, built per run
         self.arb = NoteArbiter()
         self.tctx.extra["wall_deadline"] = self._wall_deadline()    # C: polls never outlast the time limit
+        # 2026-11-06 (Agent SDK agent-loop docs: the budget cap covers subagents, their spend counts toward the total;
+        # audit 02 N06-09): subagents add their usage here, and none is started once the budget is spent
+        self.tctx.extra["add_usage"] = self.hooks.add_usage
+        self.tctx.extra["budget_left"] = lambda: (self.settings.budget.max_total_tokens - self.hstate.tokens
+                                                  if self.settings.budget.max_total_tokens else 1)
         self.cmd_hooks = CommandHooks(self.settings.hooks, self.session_id, self.workdir, str(self.traj.path))
         self._stop_blocks = 0
         self._inbox: List[str] = []                # messages queued while a run is going (C4)
@@ -472,7 +479,6 @@ class Orchestrator:
         self.tctx.extra["written_this_run"] = set()     # Y: files write made in this message (patch them with edit)
         self._scan_checked = False                      # Z: at most one scan note per message
         self.tctx.extra["scan_run"] = set()             # Z: PDFs transcribed in this message
-        self.tctx.extra["render_calls"] = 0             # render_animation calls in this message (tools/animation.py cap)
         self.log.begin_episode()
         self.log.write_notes = bool(fx.progress_draft)
         self.gate = CompletionGate(self.log) if fx.completion_gate else None
@@ -592,6 +598,19 @@ class Orchestrator:
                 f"({self.sandbox.bash_path()}), so use paths relative to it (for example rows/p1.txt instead of "
                 "/work/rows/p1.txt).")
 
+    def _native_no_web(self, tc: ToolCall) -> Optional[str]:
+        """ARCNAVE-DESKTOP native backend with Web off: a network command is returned unrun (audit item 3, see
+        _NET_COMMAND), before the user is asked to approve it."""
+        if self.sandbox.backend != "native" or tc.name != "bash" or self.sandbox.network:
+            return None
+        cmd = str(tc.arguments.get("cmd") or tc.arguments.get("command") or "")
+        m = _NET_COMMAND.search(cmd)
+        if not m:
+            return None
+        return (f"[error] not run: Web is off for this message, so commands that use the internet ({m.group(0).strip()}) "
+                "are refused. Do not try another way to reach the internet; use what is installed and the files here, "
+                "or tell the user that this needs Web on.")
+
     def _native_approval(self, tc: ToolCall) -> Tuple[Optional[str], Optional[str]]:
         """ARCNAVE-DESKTOP native backend: no sandbox, so ask first, as Claude Code does without one
         (code.claude.com/docs/en/iam, "Permission system": read-only tools need no approval; Bash commands and file
@@ -600,9 +619,17 @@ class Orchestrator:
         (None, None)."""
         if tc.name == "bash":
             cmd = str(tc.arguments.get("cmd") or tc.arguments.get("command") or "")
-            if read_only_command(cmd) or self.approvals.always_allowed(self.session_id, "bash"):
+            roots = [self.sandbox.bash_path()]
+            if self.sandbox.scratch is not None:
+                roots.append(self.sandbox.bash_path(str(self.sandbox.scratch)))
+            if read_only_command(cmd, roots):
                 return None, None
-            return f"Run a command on your computer: {cmd.strip()[:200]}", "bash"
+            # 2026-11-06: "always" covers the command's prefixes, one per subcommand, not every later command
+            # (Claude Code permissions docs, "Yes, and don't ask again" / compound commands; audit 02/03)
+            keys = command_keys(cmd)
+            if keys and all(self.approvals.always_allowed(self.session_id, k) for k in keys):
+                return None, None
+            return f"Run a command on your computer: {cmd.strip()[:200]}", (keys or None)
         if tc.name in ("write", "edit"):
             try:
                 hp = self.sandbox.host_path(str(tc.arguments.get("path") or ""))
@@ -770,6 +797,33 @@ class Orchestrator:
                         paths.append(p)
         return paths
 
+    def _attach_image_upload(self, path: str, side: int, room: int) -> bool:
+        p, _ = existing_path(self.tctx, path)
+        if p is None:
+            return False
+        try:
+            data = p.read_bytes()
+            if p.suffix.lower() == ".gif":
+                data = docs_tool.gif_to_png(data)
+                if data is None:
+                    return False
+            data, mime, _ = docs_tool.prepare_image(data, side)
+            w, h = docs_tool.image_size(data)
+            tokens = docs_tool.image_tokens(w, h)
+        except Exception:
+            log.exception("could not attach the image %s", path)
+            return False
+        if tokens > room:
+            self.traj.record("attach_skipped", path=path, pages=1, est_tokens=tokens, room=room)
+            return False
+        header = (f"[Attached image] {path}: the uploaded picture is below. It is already here, so do not open it again "
+                  "with read or view_pages; use view_pages only to zoom into a region of it.")
+        label = f"{p.name}"
+        self.ctx.add_page_images(header, [{"mime": mime, "data": data, "label": label, "tokens": tokens, "text": ""}])
+        self.traj.record("images_attached", tool="attach", labels=[label], tokens=tokens, stubbed_tokens=0)
+        bus.emit(self.session_id, "images_attached", tool="attach", labels=[label])
+        return True
+
     async def _attach_pdf_pages(self, task: str) -> List[str]:
         """Claude PDF support for an attached PDF of at most ingest.attach_pdf_pages pages: every page image with its
         text goes into the conversation before the question (BUILD-25-07, BUILD-25-10), instead of waiting for the
@@ -785,6 +839,14 @@ class Orchestrator:
         side = max(200, int(ing.agent_image_long_side_px))
         per_page = docs_tool.image_tokens(side, int(side / 1.414)) + 800          # A4 page image + its text, estimated
         for path in self._attached_paths(task):
+            if path.lower().endswith(docs_tool.IMAGE_EXTS):
+                # 2026-11-06 (vision docs: images work best placed before the text about them; audit 05): an uploaded
+                # photo goes into the message before the question, downscaled once before it is first sent (5.x
+                # preserved-thinking docs: downscale before sending, never re-encode later). Before, the model read the
+                # empty page stub first and spent an extra call to see the photo.
+                if self._attach_image_upload(path, side, room):
+                    done.append(path)
+                continue
             if not path.lower().endswith(".pdf"):
                 continue
             p, _ = existing_path(self.tctx, path)
@@ -1012,13 +1074,16 @@ class Orchestrator:
             self._take_steering()                     # C4: messages sent during the run, after the current tool results
             msgs = self.ctx.build([n for n in pending_notes if isinstance(n, _Transient)])
             pending_notes = []
-            if write_only:
-                allow = [n for n in ("write", "edit") if self.tool_allow is None or n in self.tool_allow]
-                tools = self.tools.schemas(allow) or None
-            else:
-                tools = None if force_final else self.tools.schemas(self.tool_allow)
+            # 2026-11-06: the tools list stays the same on every step. Claude 5.x docs (preserved-thinking edit table):
+            # adding or removing tools is an invalid edit, changing tool_choice is valid; the Qwen template renders the
+            # tools first, so dropping them re-read the whole context (4 times in the app log, ~47M chars). A final
+            # step sends tool_choice "none"; a write-only step keeps "auto" and the refusal below turns away any other
+            # tool, as before.
+            tools = self.tools.schemas(self.tool_allow)
+            tool_choice = "none" if (force_final and not write_only) else None
             eff_override = "medium" if self.hstate.pushback_active else None
-            res = await self._llm_call(msgs, tools=tools, effort_override=eff_override, stage="step")
+            res = await self._llm_call(msgs, tools=tools, effort_override=eff_override, stage="step",
+                                       tool_choice=tool_choice)
             # ---- F: output cut at the token limit -> execute no tool call from this response, ask to resume
             if res.finish_reason != "length":
                 self._len_rounds = 0
@@ -1112,11 +1177,16 @@ class Orchestrator:
             # budget.parallel_read_only, consecutive read-only calls run concurrently; results keep the call order).
             # Every call gets a result (the chat template needs one per call); once the run must finish, the rest are
             # answered unrun. Images a tool attached go in one user message per tool after the step's tool results.
-            calls = res.tool_calls[:max(1, int(self.settings.budget.max_tool_calls_per_step))]
+            cap_n = max(1, int(self.settings.budget.max_tool_calls_per_step))
+            # 2026-11-06 (parallel tool use docs: a call you choose not to run still gets a tool_result; TOOLS-05-05):
+            # calls past the cap stay in the history and are answered "not executed" instead of vanishing
+            calls = res.tool_calls
             self.ctx.add_assistant(res.content or "", [{"id": tc.id, "type": "function",
                                                         "function": {"name": tc.name, "arguments": json.dumps(tc.arguments, ensure_ascii=False)}}
                                                        for tc in calls], res.reasoning)
             skip = ""
+            over_calls = calls[cap_n:]
+            calls = calls[:cap_n]
             parallel = len(calls) > 1 and bool(self.settings.budget.parallel_read_only)
             prerun: Dict[int, Tuple[str, float, list, bool]] = {}
             images_after: List[Tuple[str, List[Dict[str, Any]]]] = []
@@ -1161,7 +1231,7 @@ class Orchestrator:
                         continue
                     tc.arguments = fixed
                     # approval gate
-                    nowork = self._native_no_work(tc)
+                    nowork = self._native_no_work(tc) or self._native_no_web(tc)
                     if nowork:
                         self.ctx.add_tool_result(tc.id, tc.name, nowork)
                         self.traj.record("tool", name=tc.name, args=tc.arguments, result=nowork, blocked=True)
@@ -1251,6 +1321,9 @@ class Orchestrator:
                 note = self._path_skill_note(tc)                                    # Claude Code `paths` skills
                 if note:
                     pending_notes.append(note)
+            for tc in over_calls:                  # results stay in call order: the cut calls are answered last
+                self.ctx.add_tool_result(tc.id, tc.name, f"[harness] not executed: at most {cap_n} tool calls run per "
+                                         "turn. Call it again in your next turn if you still need it.")
             for name, imgs in images_after:
                 self._add_images(name, imgs)
         # ---------------- wrap up
@@ -1285,9 +1358,19 @@ class Orchestrator:
             files=", ".join(files) or "-", interventions=", ".join(i.name for i in self.hstate.interventions) or "none")
 
     # ------------------------------------------------------------------ llm call w/ streaming + stall cut
-    async def _llm_call(self, msgs, *, tools, effort_override: Optional[str], stage: str) -> LLMResult:
+    async def _llm_call(self, msgs, *, tools, effort_override: Optional[str], stage: str,
+                        tool_choice: Optional[str] = None) -> LLMResult:
         eff = self.effort
         kw: Dict[str, Any] = {"effort": eff}
+        if tool_choice and tools:
+            kw["tool_choice"] = tool_choice
+        if int(self.tctx.extra.get("depth", 0) or 0) == 0:
+            # retries run in the client's worker thread: the notice goes to the bus on this loop (Claude Code shows
+            # "Retrying in Ns · attempt x/y"); subagents share the client, so their retries show in this chat
+            loop = asyncio.get_running_loop()
+            sid = self.session_id
+            self.llm.on_retry = lambda a, of, w, why: loop.call_soon_threadsafe(
+                lambda: bus.emit(sid, "retrying", attempt=a, of=of, wait_s=w, reason=why))
         if effort_override:
             kw["reasoning_effort"] = effort_override
         # tool steps after the plan use lower effort (routine), final/plan use profile effort
@@ -1300,7 +1383,8 @@ class Orchestrator:
         base = len(self.ctx.system_messages()) + len(self.ctx.messages)
         extra = msgs[base:]                       # this call's notes / requests, re-appended after any recovery
         recoveries = ["mask", "summarize", "minimal"]
-        stream_retried = False
+        stream_retries = 0                        # P: re-sends of a cut stream (at most 2, only before answer text)
+        content_seen = False                      # answer text already streamed to the user in this call
         while True:
             n_ctx = len(self.ctx.messages)
             cached = self.ctx.anchor_tokens()     # unchanged history since the last request: prefix-cache hit
@@ -1330,6 +1414,8 @@ class Orchestrator:
                             stall["flag"] = True
                             stall_trigger = hit
                     elif t == "content":
+                        if ev["text"].strip():
+                            content_seen = True
                         if self.stream_content and stage != "plan":
                             bus.emit(self.session_id, "content", text=ev["text"])
                     elif t == "error":
@@ -1337,10 +1423,13 @@ class Orchestrator:
                     elif t == "done":
                         res = ev["result"]
             except RuntimeError as e:
-                if fx.stream_retry and not stream_retried and STREAM_CUT in str(e):
-                    # P (LOG-01-431): a stream cut during the reply is sent again once instead of failing the turn
-                    stream_retried = True
-                    self.traj.record("stream_retry", error=str(e)[:300], reasoning_chars=len(reasoning_buf))
+                # P (LOG-01-431), 2026-11-06 by stage as Claude Code does (errors page): a stream cut before any answer
+                # text is sent again, up to 2 times; once answer text has streamed it is NOT re-sent (it would be shown
+                # twice): the run ends with the error and the partial answer stays.
+                if fx.stream_retry and stream_retries < 2 and STREAM_CUT in str(e) and not content_seen:
+                    stream_retries += 1
+                    self.traj.record("stream_retry", error=str(e)[:300], reasoning_chars=len(reasoning_buf),
+                                     attempt=stream_retries)
                     bus.emit(self.session_id, "hook", name="stream_retry")
                     continue
                 # context overflow (vLLM HTTP 400): recover instead of ending the run (Terminus 2 unwind ->
@@ -1545,24 +1634,152 @@ class Orchestrator:
 
 # ARCNAVE-DESKTOP: commands that only read (the bash forms of Claude Code's Read / LS / Glob / Grep tools, which need no
 # approval). Anything with a redirect into a file, command substitution or an unknown program is asked.
+# 2026-11-06 (Claude Code permissions docs, "Read-only commands", "Compound commands", UNC paths; audit 02/03 N-05..N-08):
+# the command is split with a quote-aware tokenizer (a quoted "a|b" is one argument, not a pipe); a command the
+# tokenizer cannot parse, or longer than 10,000 characters, is asked; write-capable forms (sort -o, uniq IN OUT,
+# tree -o, date -s, find -exec/-delete/-fprint), input redirects (<), network (UNC) paths and a cd outside the user's
+# folder or scratch folder are asked.
 _RO_WORDS = {"ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "find", "wc", "pwd", "echo", "file", "stat",
              "du", "df", "which", "sort", "uniq", "tree", "date", "cd", "basename", "dirname", "realpath", "cut", "less"}
-_RO_SPLIT = re.compile(r"&&|\|\||;|\||\n")
-_RO_REDIRECT_OK = re.compile(r"\d?>\s*/dev/null|2>&1")
+_RO_OPS = {";", "&&", "||", "|", "&", "\n"}
+_RO_MAX_CHARS = 10_000
 
 
-def read_only_command(cmd: str) -> bool:
-    c = _RO_REDIRECT_OK.sub(" ", cmd or "")
-    if not c.strip() or ">" in c or "`" in c or "$(" in c:
+def _segments(cmd: str) -> Optional[List[List[str]]]:
+    """Subcommands as word lists, quotes respected; None when the command cannot be parsed."""
+    import shlex
+    try:
+        lx = shlex.shlex(cmd.replace("\r", ""), posix=True, punctuation_chars=";&|<>")
+        lx.whitespace = " \t"                      # newlines separate commands
+        lx.whitespace_split = True
+        toks = list(lx)
+    except ValueError:
+        return None
+    segs: List[List[str]] = [[]]
+    for t in toks:
+        if t in _RO_OPS or t.strip() == "":
+            segs.append([])
+        else:
+            segs[-1].append(t)
+    return [s for s in segs if s]
+
+
+def _write_form(words: List[str]) -> bool:
+    w0, rest = words[0], words[1:]
+    flags = [w for w in rest if w.startswith("-")]
+    ops = [w for w in rest if not w.startswith("-")]
+    if w0 == "find":
+        return any(w in ("-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
+                   for w in rest)
+    if w0 == "sort":
+        return any(f == "-o" or f.startswith("--output") or (f.startswith("-") and not f.startswith("--") and "o" in f)
+                   for f in flags)
+    if w0 == "uniq":
+        return len(ops) >= 2                       # uniq IN OUT writes OUT
+    if w0 == "tree":
+        return "-o" in flags
+    if w0 == "date":
+        return any(f in ("-s", "--set") or f.startswith("--set=") for f in flags)
+    return False
+
+
+def read_only_command(cmd: str, roots: Optional[List[str]] = None) -> bool:
+    raw = cmd or ""
+    if not raw.strip() or len(raw) > _RO_MAX_CHARS or "`" in raw or "$(" in raw:
         return False
-    for seg in _RO_SPLIT.split(c):
-        words = seg.strip().split()
-        if not words:
+    segs = _segments(raw)
+    if segs is None:
+        return False
+    for words in segs:
+        # redirects (shlex tokens): "> /dev/null", "2> /dev/null", "&> /dev/null" and "2>&1" are read-only; any "<"
+        # and any other ">" target are asked
+        clean: List[str] = []
+        i = 0
+        while i < len(words):
+            w, nxt = words[i], (words[i + 1] if i + 1 < len(words) else "")
+            if w.startswith("<"):
+                return False
+            if w in (">", ">>", ">|", "&>", "&>>"):
+                if nxt != "/dev/null":
+                    return False
+            elif w == ">&":
+                if nxt not in ("1", "2"):
+                    return False
+            elif ">" in w:
+                return False                       # any other redirect form
+            else:
+                clean.append(w)
+                i += 1
+                continue
+            if clean and clean[-1].isdigit():      # the fd number before the redirect ("2" in 2>/dev/null)
+                clean.pop()
+            i += 2
+        if not clean:
             continue
-        if words[0] not in _RO_WORDS:
+        if clean[0] not in _RO_WORDS:
             return False
-        if words[0] == "find" and any(w in ("-exec", "-execdir", "-delete", "-ok", "-fprint", "-fprintf", "-fls")
-                                      for w in words):
+        if any(w.startswith("//") or w.startswith("\\\\") for w in clean[1:]):
+            return False                           # network (UNC) path: can send Windows credentials
+        if _write_form(clean):
+            return False
+        if clean[0] == "cd" and len(clean) > 1 and not _cd_inside(clean[1], roots):
             return False
     return True
+
+
+def _cd_inside(target: str, roots: Optional[List[str]]) -> bool:
+    """cd is read-only only into the user's folder or the scratch folder (Claude Code: a cd inside the working
+    directory is read-only)."""
+    t = target.replace("\\", "/")
+    if t in ("-", "~") or t.startswith("~"):
+        return False
+    if not t.startswith("/") and not re.match(r"^[A-Za-z]:", t):
+        parts = [p for p in t.split("/") if p not in ("", ".")]
+        depth = 0
+        for p in parts:
+            depth += -1 if p == ".." else 1
+            if depth < 0:
+                return False
+        return True
+    low = t.lower().rstrip("/")
+    for r in roots or []:
+        rr = str(r).replace("\\", "/").lower().rstrip("/")
+        if rr and (low == rr or low.startswith(rr + "/")):
+            return ".." not in low.split("/")
+    return False
+
+
+_SUBCOMMAND_PROGRAMS = {"git", "npm", "pnpm", "yarn", "npx", "pip", "pip3", "uv", "conda", "cargo", "go", "docker",
+                        "kubectl", "dotnet", "gcloud", "apt", "apt-get", "brew", "winget", "choco", "make", "poetry"}
+
+
+def command_keys(cmd: str) -> List[str]:
+    """Approval keys for "always": one per subcommand, its program plus a subcommand word when there is one
+    ("npm run", "git commit", "python"), like Claude Code's Bash(npm run test:*) rules."""
+    segs = _segments(cmd or "")
+    if not segs:
+        return []
+    keys: List[str] = []
+    for words in segs:
+        words = [w for w in words if not re.match(r"^\w+=", w)]      # leading VAR=value assignments
+        if not words:
+            continue
+        k = words[0]
+        if k in _SUBCOMMAND_PROGRAMS and len(words) > 1 and re.match(r"^[a-z][a-z0-9_-]*$", words[1]):
+            k += " " + words[1]
+        key = "bash:" + k
+        if key not in keys:
+            keys.append(key)
+    return keys
 _WORK_IN_BASH = re.compile(r"(?<![\w.~$-])/work(?=/|\s|$|[\"';)|&])")
+# 2026-11-07 (audit item 3): on the desktop (native Git Bash) Web off cannot be enforced by the OS, so the network
+# commands are refused while Web is off, as a Claude Code deny rule (`Bash(curl *)`) does (permissions docs, CC2-18-32,
+# CC2-19-53: deny curl/wget and keep page reads to the web tool). Like a deny rule it matches the command text, not
+# the program (CC2-19-47), so it is not a boundary: the note to the model says Web is off and asks it not to work
+# around it. Matched anywhere in the command, so `/usr/bin/curl` and `sh -c 'curl ...'` are caught too.
+_NET_COMMAND = re.compile(
+    r"(?<![\w.-])(curl|wget|ssh|scp|sftp|rsync|ftp|telnet|nc|ncat|socat|invoke-webrequest|invoke-restmethod|iwr|irm|"
+    r"start-bitstransfer|bitsadmin|certutil\s+-urlcache|winget|choco|scoop|"
+    r"(pip3?|python3?\s+-m\s+pip|py\s+-m\s+pip|uv\s+pip|conda|mamba)\s+(install|download)|uv\s+(add|sync)|uvx|pipx|"
+    r"(npm|pnpm)\s+(install|i|ci|add|update)|npx|yarn(\s+(add|install))?|"
+    r"git\s+(clone|fetch|pull|push|ls-remote|submodule\s+update)|apt(-get)?\s+install)(?![\w-])", re.I)

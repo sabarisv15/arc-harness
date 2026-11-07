@@ -73,7 +73,7 @@ _ERROR_HINTS = [
     (re.compile(r"old text not found", re.I), "read the file first and copy the snippet exactly, including whitespace"),
 ]
 # Claude Code Bash: exit 1 counts as success for these (tools-reference): grep with no match, diff with a difference ...
-BENIGN_EXIT1 = {"grep", "rg", "find", "diff", "test", "["}
+BENIGN_EXIT1 = {"grep", "rg", "egrep", "fgrep", "find", "diff", "test", "["}   # egrep/fgrep 2026-11-06 (CC1-15-44)
 BENIGN_EXIT1_GIT = {"diff", "grep"}
 
 

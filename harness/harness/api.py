@@ -64,6 +64,12 @@ WEB_OFF_NOTE = ("[Web is off for this message: no internet in the sandbox (pip i
                 "web_fetch is refused, and check_page pages can load only files from /work, so a page that loads "
                 "scripts or fonts from a CDN shows blocked requests there. If you need the internet, say so; the user "
                 "can turn Web on.]")
+# 2026-11-07 (audit item 3): the desktop runs Git Bash on the user's computer, which the OS does not cut off from the
+# internet, so the note says what is true there: the harness refuses network commands (orchestrator._NET_COMMAND).
+WEB_OFF_NOTE_NATIVE = ("[Web is off for this message: web_fetch is refused, and the harness refuses shell commands "
+                       "that use the internet (curl, wget, pip install, npm install, git clone and the like). Do not "
+                       "reach the internet any other way (for example from a Python script); use what is installed "
+                       "and the files here. If you need the internet, say so; the user can turn Web on.]")
 QUEUED_NOTE = ("[harness] This chat is still answering. Your message was added to the running task: the model sees it at its "
                "next step, or answers it right after if the task ends first.")
 _run_tasks: Dict[str, asyncio.Task] = {}     # ARCNAVE-UI: running agent task per session (for cancel)
@@ -179,7 +185,8 @@ async def chat_completions(req: Request):
         web = bool(body.get("web")) and settings().sandbox.network
         orch.sandbox.network = web
         orch.tctx.extra["web"] = web
-        task += "\n\n" + (WEB_ON_NOTE if web else WEB_OFF_NOTE)
+        off = WEB_OFF_NOTE_NATIVE if orch.sandbox.backend == "native" else WEB_OFF_NOTE
+        task += "\n\n" + (WEB_ON_NOTE if web else off)
     # attachments referenced by hash (already ingested) get linked into the workspace. Their summaries go BEFORE the
     # question (Anthropic long-context tip: documents first, query last)
     docs = []

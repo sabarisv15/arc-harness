@@ -223,6 +223,38 @@ def _docx_blocks(parent: ET.Element, styles: Dict[str, str], out: List[Tuple[str
                 _docx_blocks(content, styles, out)
 
 
+_OFFICE_MEDIA = re.compile(r"^(word|ppt)/media/[^/]+\.(png|jpe?g|gif|bmp|emf|wmf|tiff?|svg|webp)$", re.I)
+
+
+def _office_pdf_copy(src: Path, out: Path) -> Optional[Tuple[str, int]]:
+    """2026-11-06 (Files API docs: convert .docx / .pptx with pictures to PDF before sending; audit 05): the text
+    extract never showed a document's pictures. When the file holds pictures, LibreOffice (tools\\libreoffice, as the
+    docx/pptx skills use it) writes a PDF copy next to the parsed pages, so view_pages can show them. Returns
+    (copy name, picture count) or None (no pictures, no LibreOffice, or the conversion failed: text only, as before)."""
+    try:
+        with zipfile.ZipFile(src) as z:
+            n = sum(1 for name in z.namelist() if _OFFICE_MEDIA.match(name))
+    except (zipfile.BadZipFile, OSError):
+        return None
+    if not n:
+        return None
+    from .sandbox import _lo_program
+    prog = _lo_program()
+    exe = str(prog / "soffice.exe") if prog else (shutil.which("soffice") or shutil.which("libreoffice"))
+    if not exe:
+        return None
+    import tempfile
+    with tempfile.TemporaryDirectory() as profile:           # own profile: never clashes with the user's LibreOffice
+        cmd = [exe, f"-env:UserInstallation={Path(profile).as_uri()}", "--headless", "--convert-to", "pdf",
+               "--outdir", str(out), str(src)]
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=180, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    pdf = out / (src.stem + ".pdf")
+    return (pdf.name, n) if pdf.is_file() and pdf.stat().st_size > 0 else None
+
+
 def extract_docx(path: Path) -> List[str]:
     """Paragraph breaks, headings ("#"), list items ("-") and tables (pipe tables) are kept (GH2-08-08, GH1-04-06)."""
     with zipfile.ZipFile(path) as z:
@@ -417,6 +449,7 @@ class Ingestor:
         image_route = self.cfg.scan_route == "image"
         scan_notes: Dict[int, str] = {}                  # image route: page -> "look at the image" line
         rotation: Dict[int, int] = {}                    # auto_rotate: page -> degrees clockwise to turn upright
+        pdf_copy: Optional[Tuple[str, int]] = None       # .docx/.pptx with pictures: (PDF copy name, picture count)
         layout_pages: List[int] = []                     # layout_text: pages with pages/NNN.layout.txt
         orig = f"/work/docs/{h}/{src.name}"
         if ext == ".pdf":
@@ -494,9 +527,11 @@ class Ingestor:
                     warnings.append({"page": 1, "issue": issue})
         elif ext == ".docx":
             pages, route = extract_docx(src), ["text"]
+            pdf_copy = await asyncio.to_thread(_office_pdf_copy, src, out)
         elif ext == ".pptx":
             pages = extract_pptx(src)
             route = ["text"] * len(pages)
+            pdf_copy = await asyncio.to_thread(_office_pdf_copy, src, out)
         elif ext == ".xlsx":
             pages = extract_xlsx(src)
             route = ["text"] * len(pages)
@@ -518,6 +553,8 @@ class Ingestor:
              "seconds": round(time.time() - t0, 1), "dir": str(out), "figures": sum(p.count("[Figure") for p in pages),
              "ingest_version": INGEST_VERSION, "source": src.name,
              "scan_route": "image" if image_route else "transcribe"}
+        if pdf_copy:
+            m["pdf_copy"], m["pictures"] = pdf_copy
         if warnings:
             m["warnings"] = warnings
         if layouts:
@@ -654,6 +691,10 @@ class Ingestor:
         if m.get("warnings"):
             s += (" Pages NOT read cleanly: " + ", ".join(f"{w['page']} ({w['issue']})" for w in m["warnings"])
                   + ". Look at those pages with view_pages before using or reporting anything from them.")
+        if m.get("pdf_copy"):
+            s += (f" It contains {m.get('pictures', 0)} picture(s) that the parsed text does not show: a PDF copy with "
+                  f"them is at /work/docs/{m['hash']}/{m['pdf_copy']}; look at its pages with view_pages when the "
+                  "pictures, charts or diagrams matter.")
         return s
 
     def link_into_workspace(self, m: Dict[str, Any], workdir: str) -> None:

@@ -26,7 +26,7 @@ llm:
   nothink_temperature: 0.7
   nothink_top_p: 0.8
   nothink_presence_penalty: 1.5
-  max_retries: 2
+  max_retries: 10                # 2026-11-06: Claude Code retries up to 10 times with backoff to 32 s (errors page); was 2 (~3 s)
 sandbox:
   backend: native                # ARCNAVE-DESKTOP: Windows desktop app, Git Bash in the user's folder, no sandbox (approvals)
   fail_closed: true
@@ -44,7 +44,7 @@ browser:
 manim:
   # 2026-11-05 owner: study doubts get a Manim explainer video (render_animation, tools/animation.py); Manim
   # Community 0.22.1 in its own venv (PyAV brings ffmpeg; no LaTeX: scenes use Text)
-  python: D:/arcnave-local/.venv-manim/Scripts/python.exe
+  python: ""   # OFF 2026-11-05 owner: "manim vendam, just interactive HD animation" (was D:/arcnave-local/.venv-manim/Scripts/python.exe)
 budget:
   # owner 2026-11-02: no step cap (Claude Code has none; the junction run stopped at step 36 of 40 with tokens at ~65%).
   # The 600K token budget, stuck/loop detectors and the stop button stay. Was 80 here and 40/40/60/80 per effort.
@@ -90,7 +90,7 @@ ingest:
   auto_rotate: true               # turn sideways scanned pages upright
   # an attached PDF goes into the message as every page image + its text, up to Claude's 600-page request limit
   # (BUILD-25-01) while the pages fit in half the served window (BUILD-25-02); a bigger one keeps the view_pages route
-  attach_pdf_pages: 600
+  attach_pdf_pages: 100           # 2026-11-06: PDF support docs cap a request at 100 pages for windows under 1M (served: 974,592); was 600
   attach_max_window_frac: 0.5
 web:
   fetch_enabled: true             # web_fetch while the message has Web on (no web_search)
@@ -117,10 +117,13 @@ fixes:
   bash_benign_exit1: true         # grep/find/diff exit 1 is not an error (Claude Bash)
   # 2026-10-29 round (eval/harness_fulltest/failure_classification_20261029.md in the arcnave repo); see FixesConfig
   keep_loop_thinking: true        # N  BUILD-01-14 / BUILD-10-12 + Qwen3.6 card "Preserve Thinking"
+  keep_prior_thinking: true       #    2026-11-06: earlier turns' thinking kept (Claude 5.x keeps all prior turns; append-only)
   clear_warning: true             # O  BUILD-08-15
   stream_retry: true              # P  LOG-01-431
   prompt_reflect: false            # Q  BUILD-34-32  (owner 2026-10-31: off, invited re-checks)
   prompt_output_limit: true       # R  BUILD-36-15
+  prompt_visual_explain: true     # owner 2026-11-05: picture rule in the system prompt (no study-visual skill); 2026-11-06 interactive: Lab or widget:html step player
+  prompt_student_safety: true    # 2026-11-07 audit item 20: wellbeing, child dosing, a decline stands (Claude system prompt)
   prompt_claim_check: false        # S  BUILD-37-03  (owner 2026-10-31: off, invited re-checks)
   # Y off (owner 2026-11-02): blocking a rewrite made the model delete the file (rm, an approval) and write it again
   patch_in_place: false           # Y  owner 2026-10-31: a file written in this message is patched with edit, not rewritten whole
@@ -136,3 +139,9 @@ port: 47900
 host: 127.0.0.1
 offline_mode: false               # the UI harness has internet (sandbox.network above); config.yaml (benchmarks) stays offline
 workspace_files: true             # exact /work paths + files made earlier, under every user message (ChatGPT /mnt/data)
+# 2026-11-06: an answer that promises a picture must contain one (scripts/picture_stop_hook.py; Claude Code Stop hook:
+# exit 2 keeps the agent working with the reason; blocks at most once in a row via stop_hook_active)
+hooks:
+  Stop:
+    - hooks:
+        - {type: command, command: "D:/arcnave-local/.venv/Scripts/python.exe D:/arcnave-local/harness/scripts/picture_stop_hook.py", timeout: 15}

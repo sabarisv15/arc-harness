@@ -315,9 +315,12 @@ class TestOrchestrator(unittest.TestCase):
         r = run(o.run("Render the toolpath and write /work/out.txt."))
         self.assertEqual(Path(o.workdir, "out.txt").read_text(), "HELLO\n")
         self.assertEqual(r.stopped_by, "loop_stop")
-        offered = [sorted(t["function"]["name"] for t in b.get("tools") or []) for b in mock_vllm.REQUESTS]
-        self.assertIn(["edit", "write"], offered)                         # the write-only step
-        self.assertEqual(offered[-1], [])                                 # then no tools
+        # 2026-11-06: the tools list never changes (Claude 5.x: changing tools is an invalid edit, tool_choice is
+        # valid); the final step sends tool_choice "none" instead of dropping the tools
+        steps = [b for b in mock_vllm.REQUESTS if b.get("tools")]
+        offered = [sorted(t["function"]["name"] for t in b["tools"]) for b in steps]
+        self.assertTrue(all(x == offered[0] for x in offered), offered)
+        self.assertEqual(mock_vllm.REQUESTS[-1]["body"].get("tool_choice"), "none")
 
     def test_error_hint_fires(self):
         r = run(self._orch("mock-error").run("Summarize /work/missing.csv"))

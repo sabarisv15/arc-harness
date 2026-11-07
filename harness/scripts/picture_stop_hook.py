@@ -1,0 +1,41 @@
+"""Stop hook: an answer that promises a picture must contain one (owner 2026-11-06, interactive pictures).
+
+Measured 2026-11-06 (D:/arcnave-compare/t14_interactive): Qwen3.8-Flash-Next ended 2 of 3 electromagnetic-induction
+answers with "the picture is below, press Play" and no ```widget block (finish "stop", no tool call).
+Source: Claude Code hooks (code.claude.com/docs/en/hooks): a Stop hook that exits 2 blocks the stop and its stderr
+goes to the model as the reason to keep working; check stop_hook_active so the hook blocks at most once in a row.
+Wired in config.desktop.yaml under hooks.Stop. Reads the hook JSON on stdin; exit 0 = let the answer end.
+"""
+import json
+import re
+import sys
+
+# words that name a picture, and words that promise one is shown here (Tamil, English, Tanglish as the model writes)
+PICTURE = re.compile(r"படம|படத்|சிம்|சிமுலேஷன்|picture|diagram|animation|simulation|\bsim\b|widget", re.I)
+PROMISE = re.compile(r"கீழே|இன்டராக்டிவ்|interactive|\bplay\b|below|உண்டாக்|காட்டுகிறேன்|காட்டுறேன்|பார்க்கலாம்|"
+                     r"let me (draw|make|show)|i('| wi)ll (draw|make|show)", re.I)
+
+REASON = ("Your answer says there is a picture, but it has no ```widget:lab or ```widget:html block, so the user sees "
+          "no picture. Write the picture now, following <visual_explain>: the Lab block if a listed sim fits, "
+          "otherwise one ```widget:html block with the svg and the Arcnave.film step player, then the one line on "
+          "what to try. Do not repeat the explanation or the example that are already written.")
+
+
+def main() -> int:
+    try:
+        ev = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")   # the harness sends UTF-8
+    except ValueError:
+        return 0
+    if ev.get("stop_hook_active"):
+        return 0
+    text = str(ev.get("last_assistant_message") or "")
+    if "```widget:" in text:
+        return 0
+    if PICTURE.search(text) and PROMISE.search(text):
+        sys.stderr.write(REASON)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

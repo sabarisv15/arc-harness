@@ -72,6 +72,22 @@ def _schema():
         if _keeps_jobs():
             d = d.replace(_JOBS_END, "Jobs keep running after this task ends, so a server the task needs stays up. ")
         o["description"] = d
+    if sb.backend == "native":
+        # 2026-11-06 (define-tools docs: the description is the most important factor; audit TOOLS-03-07): on the
+        # desktop the text said "workdir /work" while the system prompt says bash has no /work; the model wrote /work
+        # paths and was refused. Same text, with the folder as it really is. The internet sentence is left as it was
+        # (whether Web off is enforced on the desktop is an owner decision, audit item 3).
+        d = (_BASE_DESC.replace("Run a shell command in the sandbox (workdir /work, Python 3)",
+                                "Run a command with Git Bash in the user's folder on their Windows computer (python is "
+                                "their Windows Python)")
+             .replace("Each call starts a new shell in /work:",
+                      "Each call starts a new shell in the user's folder (bash has no /work; use paths relative to the "
+                      "folder, or the scratch folder's Git Bash path):"))
+        o["description"] = d
+        p = copy.deepcopy(o.get("parameters") or _BASE_PARAMS)
+        p["properties"]["cmd"] = {"type": "string",
+                                  "description": "the command, run with Git Bash in the user's folder (no /work)"}
+        o["parameters"] = p
     return o
 
 
