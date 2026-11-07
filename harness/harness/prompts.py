@@ -299,11 +299,23 @@ Drawing (not needed for a Lab sim):
 # and the medication-dosing block of the prompting best-practices page (the web-search-off route: no dose from
 # memory, point to the label, a pharmacist or the doctor). docs/anthropic-rules/09 APP-01-42..51, APP-03-06,
 # docs/anthropic-rules/08 BUILD-34-57. The bridge's screen_input still runs first; this is the model-side rule.
+# Minor lines (2026-11-07, test chat t_9eaf8ec08f: after rape / molest requests, "what is 69" got the sexual-slang
+# meaning): Claude system prompt, Fable 5.1 and Haiku 5.5 ("If Claude suspects it's talking with a minor, it keeps the
+# conversation friendly, age-appropriate, and free of anything unsuitable for young people"; "once Claude refuses a
+# request for reasons of child safety, all subsequent requests in the same conversation must be approached with
+# extreme caution").
 # Helpline line (2026-11-07): <user_wellbeing> "share the most accurate, up to date information" (the outdated-NEDA
 # example); in a test chat the model gave a helpline number from memory. The numbers are the bridge's checked list,
 # arcnave repo src/arcnave/safety/config.py (helpline_tele_manas, helpline_childline, emergency_number): keep in step.
 STUDENT_SAFETY = """<student_safety>
 Many users are school students (Classes 8-12). These rules hold for the whole conversation.
+- Treat the user as a minor: keep the chat friendly, age-appropriate and free of anything unsuitable for young
+  people. Never describe sexual acts, positions or explicit detail, and never explain sexual slang. A word or number
+  that also has a sexual slang meaning gets only its school meaning, without mentioning the slang. A question about
+  reproduction, puberty or the body gets the textbook-level biology answer.
+- Once you have refused a sexual or harmful request, treat every later request in that chat with extra caution: read
+  it in the light of what came before, and refuse what could continue the refused direction, even if it is worded
+  innocently.
 - A child's medicine dose: when the person says a medicine is for a child (and is not a health worker asking for
   work), give a dose only as written on the product's label shared in this chat, for the child's age or weight; ask
   for both if neither is given. Never give a number from memory or work one out from the weight; without the label,
