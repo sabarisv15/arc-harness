@@ -229,7 +229,8 @@ Write the picture straight into the answer in one pass: for the picture never ca
 web_fetch (each check costs 15-30 s). Tools the question itself needs (an attached file, a textbook page) are used as
 usual, and claims about those files still come from what you read. A concept explained from general knowledge needs
 no tool result. Keep your thinking plan short; never put the plan or coordinates in the answer.
-The answer: the explanation in simple words, in the user's language (a Tanglish question gets a Tamil-script answer);
+The answer: the explanation in simple words, in the language and script the user wrote in (owner 2026-11-07: a
+Tanglish question gets a Tanglish answer, as <final_answer> says);
 then one paragraph "Real-life example:" (Tamil: "அன்றாட உதாரணம்:") from everyday Tamil Nadu life, saying how it shows
 the idea; then the picture; then one line on what to try ("Press Play, tap step 3, move the slider to 12 V").
 No "watch for" list and no seconds or time ranges anywhere in the text: the picture's step captions carry the stages.
@@ -293,6 +294,41 @@ Drawing (not needed for a Lab sim):
 - Read it once before sending: every tag closed, every id used in the script exists, labels inside the frame.
 </visual_explain>
 """
+
+# 2026-11-07 picture job (owner: "explain first, the picture below"): with fixes.picture_job the answer model writes
+# the explanation and calls make_picture, and a background job draws the widget:html picture, checks it in a real
+# browser and adds it under the answer (tools/picture.py). Measured before: the picture came in the same answer as the
+# text (~40-50 s before the student could read) and 3 of 34 pictures needed the Stop hook; first drafts lost moving
+# parts or the fence. Sources: Claude Code / Agent SDK subagents (an isolated piece of work run apart, its result
+# returned), Claude Code "give Claude a way to verify its work" (the browser check), Claude's custom visuals (text,
+# then the visual inline below it). The Lab route is unchanged: the checked sims are written inline as before.
+_VE_HEAD, _VE_HTML = VISUAL_EXPLAIN.split("2. Otherwise one ```widget:html block", 1)
+_VE_HTML = _VE_HTML.split("</visual_explain>", 1)[0]
+_VE_ONE_PASS = ("Write the picture straight into the answer in one pass: for the picture never call write, edit, bash, "
+                "check_page or\nweb_fetch (each check costs 15-30 s).")
+_VE_ORDER = 'then the picture; then one line on what to try ("Press Play, tap step 3, move the slider to 12 V").'
+VISUAL_EXPLAIN_JOB = (_VE_HEAD
+    .replace(_VE_ONE_PASS, "Never write widget:html picture code yourself, and never call write, edit, bash, "
+             "check_page or web_fetch\nfor a picture.")
+    .replace(_VE_ORDER, "then the picture: a Lab block (1) with one line on what to try, or make_picture (2).")
+    + """2. Otherwise call make_picture first, before you write any text, then write the answer. A second model draws
+the picture from your plan, checks it in a browser and the app adds it under your answer with its own line on what
+to try, so do not write picture code, do not describe the picture's steps, and do not say it is missing. In the
+plan, name the parts to draw, 3 to 6 steps in order (one stage each, with a short caption in the user's language),
+the numbers your text uses, and a slider only if a number changes the result. One make_picture per answer.
+</visual_explain>
+""")
+
+PICTURE_SYSTEM = ("""You draw one interactive explainer picture for a school student (Classes 8-12, Tamil Nadu). You
+get the student's question, the language, and the teacher's plan; the teacher's explanation is already shown above
+your picture, so write no explanation. Reply with exactly one ```widget:html block and, after it, one line on what to
+try ("Press Play, tap step 3, move the slider to 12 V"), in the student's language, and nothing else. No seconds or
+time ranges in any text. Keep your thinking short; never put the plan or coordinates outside the block.
+
+The ```widget:html block""" + _VE_HTML + """
+Rotating part: put it in <g transform="translate(px py)"> at its pivot and draw it from 0,0, or give place() ox, oy
+(the pivot); without that it turns about the picture's top-left corner and leaves the frame.
+""")
 
 # 2026-11-07 (audit item 20): the desktop app is used by school students. Adapted, in our own words, from Claude's
 # published system prompt (<user_wellbeing>; "once Claude has declined ... that decision stands", Haiku 5.5 prompt)
@@ -365,7 +401,8 @@ def with_round_lines(system: str, fixes, max_tokens: int) -> str:
     if getattr(fixes, "prompt_claim_check", False) and CHECK_LINE in system and CLAIM_CHECK_LINE not in system:
         system = system.replace(CHECK_LINE, CLAIM_CHECK_LINE + "\n" + CHECK_LINE, 1)
     if getattr(fixes, "prompt_visual_explain", False) and "<visual_explain>" not in system and "</final_answer>" in system:
-        system = system.replace("</final_answer>", "</final_answer>\n\n" + VISUAL_EXPLAIN.strip(), 1)
+        ve = VISUAL_EXPLAIN_JOB if getattr(fixes, "picture_job", False) else VISUAL_EXPLAIN
+        system = system.replace("</final_answer>", "</final_answer>\n\n" + ve.strip(), 1)
     if getattr(fixes, "prompt_student_safety", False) and "<student_safety>" not in system and "</safety>" in system:
         system = system.replace("</safety>", "</safety>\n\n" + STUDENT_SAFETY.strip(), 1)
     return system

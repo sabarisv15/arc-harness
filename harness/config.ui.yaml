@@ -69,8 +69,9 @@ ingest:
   auto_rotate: true               # turn sideways scanned pages upright
   # an attached PDF goes into the message as every page image + its text, up to Claude's 600-page request limit
   # (BUILD-25-01) while the pages fit in half the served window (BUILD-25-02); a bigger one keeps the view_pages route
-  attach_pdf_pages: 600
+  attach_pdf_pages: 20            # 2026-11-07 (audit F03): Claude Read's per-call cap; was 600 (a 1M window is not a reason to send it all every step)
   attach_max_window_frac: 0.5
+  attach_max_tokens: 60000
 web:
   fetch_enabled: true             # web_fetch while the message has Web on (no web_search)
 gates:
@@ -105,7 +106,7 @@ fixes:
   keep_services: true             # V  F3
   bash_shell: true                # W  F4
   time_capped_calls: true         # X  F5
-  full_trace: true                #    logging only
+  full_trace: false               #    2026-11-07 (audit F02): request bodies with images filled the disk; on for benchmarks only
 port: 8900
 host: 127.0.0.1
 offline_mode: false               # the UI harness has internet (sandbox.network above); config.yaml (benchmarks) stays offline

@@ -42,7 +42,6 @@ class Index:
         self.embed_model = embed_model
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self._labels: Dict[Tuple[str, str], List[str]] = {}
         self.conn.execute("""CREATE TABLE IF NOT EXISTS labels(scope TEXT, doc TEXT, page INTEGER, label TEXT, PRIMARY KEY(scope, doc, page))""")
         self.conn.execute("""CREATE TABLE IF NOT EXISTS docs(
             id INTEGER PRIMARY KEY, scope TEXT, doc TEXT, page INTEGER, chunk INTEGER, text TEXT, hash TEXT, emb BLOB)""")
@@ -57,8 +56,6 @@ class Index:
     # ---------------- write ----------------
     def add_document(self, scope: str, doc: str, pages: List[str], replace: bool = True, labels: Optional[List[str]] = None) -> int:
         """pages: list of page texts (index = page-1). labels: printed page numbers (optional). Returns number of chunks."""
-        if labels and len(labels) == len(pages):
-            self._labels[(scope, doc)] = labels
         if replace:
             self.conn.execute("DELETE FROM docs WHERE scope=? AND doc=?", (scope, doc))
         n = 0
@@ -97,8 +94,8 @@ class Index:
         rows = [{"id": r[0], "doc": r[1], "page": r[2], "chunk": r[3], "text": r[4], "bm25": r[5]} for r in cur.fetchall()]
         if not rows:
             # fallback: substring LIKE on the longest query word (Tamil/typos)
-            words = sorted(re.findall(r"\w+", query), key=len, reverse=True)[:2]
-            for w in words:
+            words = [w for w in sorted(re.findall(r"\w+", query), key=len, reverse=True) if len(w) >= 3][:2]
+            for w in words:        # a full scan of the scope's rows: short words are left out (audit 2026-11-07 F36)
                 cur = self.conn.execute("SELECT id, doc, page, chunk, text FROM docs WHERE scope=? AND text LIKE ? LIMIT ?", (scope, f"%{w}%", k))
                 rows += [{"id": r[0], "doc": r[1], "page": r[2], "chunk": r[3], "text": r[4], "bm25": 0.0} for r in cur.fetchall()]
                 if rows:

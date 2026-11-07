@@ -49,6 +49,16 @@ class EventBus:
     def history(self, session_id: str) -> List[Dict[str, Any]]:
         return list(self._hist.get(session_id, []))
 
+    def drop(self, session_id: str) -> None:
+        """Forget a session's history once nobody listens (audit 2026-11-07 F05: histories were kept for every session
+        the process ever saw). A subscriber that is still attached keeps its queue."""
+        self._hist.pop(session_id, None)
+        if not self._subs.get(session_id):
+            self._subs.pop(session_id, None)
+
+    def subscribers(self, session_id: str) -> int:
+        return len(self._subs.get(session_id, []))
+
 
 def sse_format(ev: Dict[str, Any]) -> str:
     return f"event: {ev.get('type','message')}\ndata: {json.dumps(ev, ensure_ascii=False, default=str)}\n\n"

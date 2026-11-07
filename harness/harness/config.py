@@ -206,8 +206,10 @@ class IngestConfig:
     # per-call cap above, under agent_images_keep_last so the pages are not stubbed. 0 = off (pages only via view_pages)
     attach_pdf_pages: int = 20
     # ... and only while the pages (images + text, estimated) fit in this share of the served window (BUILD-25-02: dense
-    # PDFs fill the context before the page limit); attached pages are never stubbed by the image pruning below
+    # PDFs fill the context before the page limit) AND under attach_max_tokens (audit 2026-11-07 F03: half of a 974K
+    # window admitted ~356K tokens of page images into every request of the chat). 0 = no token cap.
     attach_max_window_frac: float = 0.5
+    attach_max_tokens: int = 60_000
 
 
 @dataclass
@@ -249,7 +251,7 @@ class FixesConfig:
     clear_at_least_tokens: int = 10_000  #    context-editing `clear_at_least` (cookbook context_engineering_tools: 10K; a pass that frees less is skipped, so the cached prefix is rewritten in batches)
     clear_exclude_tools: List[str] = field(default_factory=list)   # context-editing `exclude_tools`
     progress_draft: bool = False         # B  early-draft instruction + harness-side progress notes
-    soft_budget: bool = False            # A  token budget = notes only, time notes at 50/75/90 %
+    soft_budget: bool = False            # A  time notes at 50/75/90 %, per-10% reminders on steps/time only (tokens still stop: F10)
     completion_gate: bool = False        # M  pre-completion verification gate
     announce_retry: bool = True          #    CC1-21-5: a final reply that announces a tool action but has no tool call is
                                          #    asked again (max 2); JB 2026-11-03: three runs ended on "Now let me run ..."
@@ -272,6 +274,7 @@ class FixesConfig:
     prompt_reflect: bool = False         # Q  BUILD-34-32 line: after a tool result, judge it, then plan the next step
     prompt_visual_explain: bool = False  # owner 2026-11-05: technical questions get an interactive picture: Lab sim or widget:html step player (prompts.VISUAL_EXPLAIN; 2026-11-06)
     prompt_student_safety: bool = False  # 2026-11-07 audit item 20: model-side student safety rules (prompts.STUDENT_SAFETY; Claude <user_wellbeing>, dosing block)
+    picture_job: bool = False  # 2026-11-07 owner: explanation first, the widget:html picture drawn + browser-checked by a background job (tools/picture.py)
     prompt_output_limit: bool = False    # R  BUILD-36-15 line: thinking and reply share one limit; write the output once
     prompt_claim_check: bool = False     # S  BUILD-37-03 line: find support for each claim before finishing, drop the rest
     patch_in_place: bool = False         # Y  owner 2026-10-31 (Qwen tester's rule; logs: cube.html and junction.html were
@@ -343,7 +346,7 @@ class Settings:
     # exit 2 blocks and returns stderr to the model; a blocking Stop hook keeps the agent working (cap 8).
     hooks: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     efforts: Dict[str, EffortProfile] = field(default_factory=lambda: dict(DEFAULT_EFFORTS))
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"                # loopback by default; another host needs api_token (api.main; audit F22)
     port: int = 8080
     offline_mode: bool = True              # True: the sandbox never gets network, whatever sandbox.network says
     api_token: str = ""                    # set: every API route but /health needs it (Bearer or X-Api-Token)

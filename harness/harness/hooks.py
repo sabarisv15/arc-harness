@@ -38,7 +38,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .config import settings
 from . import prompts
-from .fixes import TimeNotes, TOKEN_SOFT_NOTE
+from .fixes import TimeNotes
 from .repetition import RepetitionDetector
 
 
@@ -156,8 +156,12 @@ class Hooks:
         used = max(f_steps, f_wall, f_tok)
         meta = {"steps": s.steps, "wall": round(wall, 1), "tokens": s.tokens, "used": round(used, 3)}
         if s.soft:
-            # A: the hard stop and the 85 % warning follow steps and wall time only; tokens stay in the reminder notes
-            hard = max(f_steps, f_wall)
+            # A: the per-10% reminders follow steps and wall time only (see below). The hard stop and the 85 % warning
+            # take tokens too (audit 2026-11-07 F10): with max_steps 0 and max_wall_s 0 on the desktop nothing ever
+            # stopped a run although config.desktop.yaml says "the 600K token budget stays" (owner 2026-11-02, 10-28).
+            # Source: Claude Agent SDK max_budget_usd ends the turn when the budget is exceeded; Codex rollout_budget
+            # keeps the reminders. The stop is the same write/edit-only step, then the final answer.
+            hard = max(f_steps, f_wall, f_tok)
             if hard > 1.0:
                 iv = Intervention("budget_stop", prompts.BUDGET_STOP_NOTE, "stop", meta=meta)
                 s.interventions.append(iv)
@@ -169,13 +173,14 @@ class Hooks:
                 iv = Intervention("budget_warn", prompts.BUDGET_WARN_NOTE.format(pct=int(hard * 100)), "continue", meta=meta)
                 s.interventions.append(iv)
                 return iv
-            # the reminder shows only what can stop the run: with tokens in it, "Budget used: 50%" came at 25-45 % of
-            # the wall time and the model stopped with most of its time left (JB training_dev t3 r1: no output at
-            # 720 of 2400 s, "I've hit the task's usage budget"); tokens keep their own one-time soft note
+            # the reminder names steps / time only: with tokens in it, "Budget used: 50%" came at 25-45 % of the wall
+            # time and the model stopped with most of its time left (JB training_dev t3 r1: no output at 720 of 2400 s,
+            # "I've hit the task's usage budget"); tokens show up at the 85 % warning and the stop
             step = b.budget_reminder_interval
-            if step > 0 and hard < 0.85 and hard >= s.next_reminder:
-                s.next_reminder = (int(hard / step) + 1) * step
-                return Intervention("budget_note", prompts.BUDGET_NOTE.format(pct=int(hard * 100), basis="steps / time"),
+            soft_used = max(f_steps, f_wall)
+            if step > 0 and soft_used < 0.85 and soft_used >= s.next_reminder:
+                s.next_reminder = (int(soft_used / step) + 1) * step
+                return Intervention("budget_note", prompts.BUDGET_NOTE.format(pct=int(soft_used * 100), basis="steps / time"),
                                     "continue", meta=meta)
             return None
         if used > 1.0:
@@ -197,7 +202,7 @@ class Hooks:
         return None
 
     def soft_notes(self) -> List[Intervention]:
-        """fixes-v1 A: time notes (50/75 non-blocking, 90 % blocking) and the one-time soft token note. No control."""
+        """fixes-v1 A: time notes (50/75 non-blocking, 90 % blocking). No control."""
         s, b = self.s, self.b
         out: List[Intervention] = []
         if not b.budget_notes:
@@ -209,12 +214,8 @@ class Hooks:
             iv = Intervention("time_90" if frac >= 0.9 else "time_note", note, "continue", meta={"frac": frac, "wall": round(wall, 1)})
             s.interventions.append(iv)
             out.append(iv)
-        tok = s.tokens / b.max_total_tokens if b.max_total_tokens else 0.0
-        if tok >= 1.0 and not s.time.token_soft_sent:
-            s.time.token_soft_sent = True
-            iv = Intervention("token_soft", TOKEN_SOFT_NOTE.format(pct=int(tok * 100)), "continue", meta={"tokens": s.tokens})
-            s.interventions.append(iv)
-            out.append(iv)
+        # F10 (2026-11-07): the one-time "reminder only, no tool is removed" token note is gone; at 100 % before_step
+        # stops the run, and the two notes contradicted each other in the same step
         return out
 
     # -------- user message: pushback detection --------
@@ -316,6 +317,14 @@ class Hooks:
     def on_reasoning_chunk(self, window_text: str) -> bool:
         """Return True when the thinking stream is repeating itself (>=60% 5-gram overlap
         with the previous windows). The orchestrator can then cut thinking early."""
+        # 2026-11-07 (audit F17): a window that is mostly table rows or code is not analysed, as Gemini CLI's
+        # loopDetectionService skips code blocks and resets on table / list chunks (repetition.py does the same for
+        # the 50-char detector); rows such as "| 0 | 0 | 0 |" repeat their 5-grams legitimately
+        lines = [l for l in window_text.splitlines() if l.strip()]
+        structured = sum(1 for l in lines if l.lstrip().startswith(("|", "```", "    ", "\t", "- ", "* ")) or "|" in l)
+        if lines and structured / len(lines) >= 0.5:
+            self.s.last_reasoning_windows.append(set())
+            return False
         toks = window_text.split()
         total = max(0, len(toks) - 4)
         if total < 60:

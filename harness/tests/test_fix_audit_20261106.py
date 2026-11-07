@@ -49,7 +49,9 @@ class ReadOnlyCommands(unittest.TestCase):
     roots = ["/d/work/chat1", "/c/Temp/arcnave/t1/scratchpad"]
 
     def test_cases(self):
-        cases = [("ls -la", True), ("grep -i -E \"induc|flux|coil\" /d/x/glossary.csv", True),
+        # 2026-11-07 (audit F01): a path outside the roots is asked, so the glossary read now lives inside the folder
+        cases = [("ls -la", True), ("grep -i -E \"induc|flux|coil\" /d/work/chat1/glossary.csv", True),
+                 ("grep -i -E \"induc|flux|coil\" /d/x/glossary.csv", False),
                  ("grep -E 'a|b' f.csv | head -5", True), ("cat a.txt 2>/dev/null", True),
                  ("find . -name '*.py' 2>&1 | wc -l", True), ("ls > out.txt", False), ("cat < /c/secret", False),
                  ("uniq a.txt b.txt", False), ("uniq a.txt", True), ("sort -o out.txt in.txt", False),

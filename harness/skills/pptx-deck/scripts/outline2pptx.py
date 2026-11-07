@@ -120,6 +120,8 @@ def stdlib(title, subtitle, slides, out):
     print(f'wrote {out}: {n} slides, {sum(len(s["paras"]) for s in slides)} text paragraphs (stdlib; images listed as text)')
 
 if __name__=='__main__':
+    if len(sys.argv) < 3:
+        sys.exit('usage: outline2pptx.py OUTLINE.md OUT.pptx')
     title, subtitle, slides = parse(sys.argv[1])
     try: with_pptx(title, subtitle, slides, sys.argv[2])
     except ImportError: stdlib(title, subtitle, slides, sys.argv[2])

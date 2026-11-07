@@ -2,5 +2,8 @@
 Description=Arcnave nightly: memory consolidation
 [Service]
 Type=oneshot
+User=arcnave
 WorkingDirectory=/opt/arcnave-harness
-ExecStart=/usr/bin/curl -s -X POST http://127.0.0.1:8080/tasks -H 'Content-Type: application/json' -d '{"kind":"consolidate_memory","payload":{"user":"local"}}'
+# 2026-11-07 (audit F13): the API token from the same env file the harness uses, else the POST is refused (401)
+EnvironmentFile=-/etc/arcnave/harness.env
+ExecStart=/bin/bash -c '/usr/bin/curl -s -X POST http://127.0.0.1:8080/tasks -H "Content-Type: application/json" -H "Authorization: Bearer ${ARCNAVE_API_TOKEN:-}" -d "{\"kind\":\"consolidate_memory\",\"payload\":{\"user\":\"local\"}}"'

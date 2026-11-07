@@ -2,11 +2,17 @@
 Description=Arcnave harness API (:8080)
 After=arcnave-vllm.service
 [Service]
+# 2026-11-07 (audit F13): runs as its own user, not root (systemd.exec(5) User=, NoNewPrivileges=). The token goes
+# in /etc/arcnave/harness.env as ARCNAVE_API_TOKEN=<secret> (the API refuses a non-loopback host without one).
+User=arcnave
+Group=arcnave
 WorkingDirectory=/opt/arcnave-harness
 Environment=ARCNAVE_CONFIG=/opt/arcnave-harness/config.yaml
 Environment=ARCNAVE_DATA_DIR=/opt/arcnave-harness/data
+EnvironmentFile=-/etc/arcnave/harness.env
 ExecStart=/opt/arcnave-harness/run.sh
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target

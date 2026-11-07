@@ -10,4 +10,4 @@ python-docx
 openpyxl
 python-pptx
 matplotlib
-pymupdf
+# pymupdf removed 2026-11-07 (audit F28): AGPL, never imported by the harness or its skills; poppler + Pillow do the work

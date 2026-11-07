@@ -73,9 +73,53 @@ WEB_OFF_NOTE_NATIVE = ("[Web is off for this message: web_fetch is refused, and 
 QUEUED_NOTE = ("[harness] This chat is still answering. Your message was added to the running task: the model sees it at its "
                "next step, or answers it right after if the task ends first.")
 _run_tasks: Dict[str, asyncio.Task] = {}     # ARCNAVE-UI: running agent task per session (for cancel)
+_session_user: Dict[str, str] = {}           # session id -> the user who opened it (audit 2026-11-07 F22)
+_health_cache: Dict[str, Any] = {}           # sandbox self-test result, refreshed at most every HEALTH_TTL_S (F30)
+HEALTH_TTL_S = 60.0
+# 2026-11-07 (audit F05): a chat that nobody streams any more leaves memory after this long; its state file is on disk
+# and the next message reloads it (Claude Code keeps sessions on disk and resumes them; the process holds the live ones)
+SESSION_IDLE_EVICT_S = float(os.environ.get("ARCNAVE_SESSION_IDLE_S", "900"))
 _queue = Queue()
 _index = Index()
 _skills = SkillRegistry()
+
+
+def _owner_ok(req: Request, sid: str, body: Optional[Dict[str, Any]] = None) -> bool:
+    """A session belongs to the user who opened it in this process (X-User); another user gets 403. Unknown sessions
+    (opened before a restart) are not bound until their next message (Agent SDK secure deployment: per-user isolation)."""
+    user = _user_of(req, body or {})
+    owner = _session_user.get(sid)
+    return owner is None or owner == user
+
+
+def _forbidden() -> JSONResponse:
+    return JSONResponse({"error": {"message": "this session belongs to another user", "type": "forbidden"}}, status_code=403)
+
+
+async def _evict_later(sid: str) -> None:
+    """After a run ends: once the session has had no run and no event subscriber for SESSION_IDLE_EVICT_S, drop it from
+    memory (state is on disk), resolve any approval still waiting, and forget its event history."""
+    try:
+        await asyncio.sleep(SESSION_IDLE_EVICT_S)
+    except asyncio.CancelledError:
+        return
+    t = _run_tasks.get(sid)
+    if t is not None and not t.done():
+        return                                   # a new run started; its own eviction follows its end
+    if bus.subscribers(sid):
+        asyncio.create_task(_evict_later(sid))   # someone still watches: look again later
+        return
+    orch = _sessions.pop(sid, None)
+    _run_tasks.pop(sid, None)
+    _session_user.pop(sid, None)
+    if orch is not None:
+        try:
+            gate.cancel_session(sid)
+            orch.save_state()
+            orch.close()
+        except Exception:
+            pass
+    bus.drop(sid)
 
 
 # ids the harness makes are hex, "job-<hex>" or "<id>-sub<kind><n>"; a client id is used in file names (trajectories,
@@ -155,6 +199,8 @@ async def chat_completions(req: Request):
         ws = Workspace(user, body.get("workspace", "default"))
     mem = Memory(user)
     orch = _sessions.get(session_id)
+    if not _owner_ok(req, session_id, body):
+        return _forbidden()
     try:
         if orch is None:
             orch = Orchestrator(workdir=str(ws.path), effort=effort, llm=VLLMClient(),
@@ -165,6 +211,7 @@ async def chat_completions(req: Request):
             if orch.load_state():
                 bus.emit(session_id, "session_resumed", messages=len(orch.ctx.messages))
             _sessions[session_id] = orch
+        _session_user[session_id] = user
     except SandboxUnavailable as e:
         return JSONResponse({"error": {"message": f"sandbox unavailable (fail-closed): {e}", "type": "sandbox_unavailable"}}, status_code=503)
     except SessionStateError as e:       # the saved chat is unreadable: refuse the session, the file stays as it is (CC1-21-38)
@@ -218,12 +265,28 @@ async def chat_completions(req: Request):
         t = asyncio.create_task(orch.run_session(task))
         _run_tasks[session_id] = t                    # ARCNAVE-UI: POST /sessions/{id}/cancel
         # the stream ends on this event, so it ends however the run ended (result, error, stop)
-        t.add_done_callback(lambda _t: bus.emit(session_id, "run_end"))
+
+        def _done(_t):
+            bus.emit(session_id, "run_end")
+            gate.cancel_session(session_id)           # nothing of this run waits for an answer any more (F07)
+            asyncio.create_task(_evict_later(session_id))
+        t.add_done_callback(_done)
         return t
 
     if stream:
         async def gen():
             run_task = start_run()
+            try:
+                async for chunk in _chunks(run_task):
+                    yield chunk
+            finally:
+                # the client went away before the run ended (bridge crash, LibreChat tab closed): nobody can read the
+                # answer or approve anything, so the run stops instead of running on as an orphan (Agent SDK: an
+                # interrupted turn still ends with its message_stop, SDK-13-12; audit 2026-11-07 U02/U16)
+                if not run_task.done():
+                    run_task.cancel()
+
+        async def _chunks(run_task):
             async for ev in bus.subscribe(session_id, replay=False):
                 t = ev.get("type")
                 if t == "content":
@@ -301,6 +364,8 @@ async def events(req: Request):
     sid = req.path_params["session_id"]
     if not _valid_session_id(sid):
         return _bad_session_id()
+    if not _owner_ok(req, sid):
+        return _forbidden()
 
     async def gen():
         yield sse_format({"type": "hello", "session": sid, "ts": time.time()})
@@ -317,7 +382,11 @@ async def approve(req: Request):
     else:
         a = body.get("approved")
         val = a if isinstance(a, bool) else str(a).strip().lower() in ("1", "true", "yes")
-    ok = gate.resolve(rid, val)
+    # with session_id the answer must come from the chat that asked (its subagents count); F22
+    sid = body.get("session_id") or req.headers.get("x-session")
+    if sid is not None and not (_valid_session_id(sid) and _owner_ok(req, sid, body)):
+        return _forbidden()
+    ok = gate.resolve(rid, val, session_id=sid if isinstance(sid, str) else None)
     return JSONResponse({"ok": ok})
 
 
@@ -378,8 +447,18 @@ async def tasks(req: Request):
     if req.method == "GET":
         return JSONResponse({"jobs": _queue.list()})
     body = await req.json()
-    jid = _queue.add(body.get("kind", "agent_task"), body.get("payload", {}), body.get("run_at"), body.get("every_s"),
-                     owner=req.headers.get("x-user", "local"))
+    kind = body.get("kind", "agent_task")
+    payload = body.get("payload", {}) if isinstance(body.get("payload", {}), dict) else {}
+    if kind not in _queue.handlers:
+        return JSONResponse({"error": f"unknown job kind {kind!r}"}, status_code=400)
+    if kind == "ingest":
+        # 2026-11-07 (audit F22): a job payload named any file on the disk and the index then served its text through
+        # /search; only files already uploaded (the uploads folder) may be indexed this way
+        f = Path(str(payload.get("file", ""))).resolve()
+        if not f.is_relative_to(Path(settings().paths.uploads_dir).resolve()):
+            return JSONResponse({"error": "ingest jobs may only name files under the uploads folder"}, status_code=400)
+    payload.setdefault("user", _user_of(req, body))
+    jid = _queue.add(kind, payload, body.get("run_at"), body.get("every_s"), owner=_user_of(req, body))
     return JSONResponse({"id": jid})
 
 
@@ -458,8 +537,12 @@ async def session_rewind(req: Request):
 
 async def session_cancel(req: Request):
     """ARCNAVE-UI: stop the running agent task of a session (the UI's Stop button)."""
-    t = _run_tasks.get(req.path_params["session_id"])
+    sid = req.path_params["session_id"]
+    if not _owner_ok(req, sid):
+        return _forbidden()
+    t = _run_tasks.get(sid)
     if t and not t.done():
+        gate.cancel_session(sid)                 # a waiting approval ends with the run (F07)
         t.cancel()
         return JSONResponse({"ok": True})
     return JSONResponse({"ok": False})
@@ -478,6 +561,8 @@ async def session_detail(req: Request):
     sid = req.path_params["session_id"]
     if not _valid_session_id(sid):
         return _bad_session_id()
+    if not _owner_ok(req, sid):
+        return _forbidden()
     p = Path(settings().paths.trajectories_dir) / f"{sid}.jsonl"
     if not p.exists():
         return JSONResponse({"error": "not found"}, status_code=404)
@@ -507,14 +592,19 @@ async def pii_check(req: Request):
 async def health(req: Request):
     llm = VLLMClient()
     ok = await asyncio.to_thread(llm.healthy)
-    sb = "unknown"
-    try:
-        from .sandbox import Sandbox
-        s = Sandbox(str(Path(settings().paths.data_dir) / "_probe"))
-        s.self_test()
-        sb = s.reason
-    except Exception as e:
-        sb = f"error: {e}"
+    # the sandbox self-test spawns a shell and Python; the app polls /health every few seconds, so the result is kept
+    # for HEALTH_TTL_S (audit 2026-11-07 F30: health is a liveness check, not a self-test on every poll)
+    if time.time() - float(_health_cache.get("t", 0)) > HEALTH_TTL_S:
+        sb = "unknown"
+        try:
+            from .sandbox import Sandbox
+            s = Sandbox(str(Path(settings().paths.data_dir) / "_probe"))
+            await asyncio.to_thread(s.self_test)
+            sb = s.reason
+        except Exception as e:
+            sb = f"error: {e}"
+        _health_cache.update({"t": time.time(), "sandbox": sb})
+    sb = _health_cache.get("sandbox", "unknown")
     return JSONResponse({"ok": ok, "llm": settings().llm.base_url, "model": settings().llm.model, "sandbox": sb,
                          "skills": _skills.names(), "sessions": len(_sessions), "offline_mode": settings().offline_mode})
 
@@ -529,9 +619,12 @@ async def _h_agent_task(payload: Dict[str, Any]) -> Dict[str, Any]:
     user = payload.get("user", "scheduler")
     ws = Workspace(user, payload.get("workspace", "default"))
     sid = "job-" + uuid.uuid4().hex[:8]
+    # nobody watches a scheduled job, so an action that needs approval is denied instead of waiting forever (audit
+    # 2026-11-07 F23; approvals.py "deny_all: headless default when nobody can answer")
+    from .approvals import ApprovalGate
     orch = Orchestrator(workdir=str(ws.path), effort=payload.get("effort", "standard"), llm=VLLMClient(),
                         tools=default_registry, tool_allowlist=AGENT_TOOLS, skills=_skills,
-                        session_id=sid, user=user, approvals=gate)
+                        session_id=sid, user=user, approvals=ApprovalGate("deny_all"))
     r = await orch.run(payload.get("task", ""))
     orch.close()
     ws.commit(f"job {sid}")
@@ -614,6 +707,10 @@ app = _TokenGate(Starlette(routes=routes, lifespan=lifespan))
 def main():
     import uvicorn
     s = settings()
+    if s.host not in ("127.0.0.1", "localhost", "::1") and not s.api_token:
+        # 2026-11-07 (audit F22; Agent SDK secure deployment: never expose an unauthenticated agent endpoint): a
+        # harness reachable from other machines needs ARCNAVE_API_TOKEN
+        raise SystemExit(f"refusing to listen on {s.host} without ARCNAVE_API_TOKEN (set it, or use host 127.0.0.1)")
     uvicorn.run("harness.api:app", host=s.host, port=s.port, log_level="info")
 
 

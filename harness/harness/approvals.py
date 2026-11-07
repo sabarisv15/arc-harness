@@ -63,6 +63,10 @@ class ApprovalGate:
         # The run's Stop still ends a waiting request; a caller can pass a limit (tests, benchmarks).
         self.timeout_s = timeout_s
         self._pending: Dict[str, asyncio.Future] = {}
+        # request id -> (root session, kind): /approve may check that the answer comes from the session that asked
+        # (Agent SDK secure deployment: a permission answer belongs to its own session; audit 2026-11-07 F22), and a
+        # cancelled run resolves its waiting requests instead of leaving them pending forever (F07)
+        self._owner: Dict[str, tuple] = {}
         self._parent: Dict[str, str] = {}            # subagent session id -> the session that started it
         # ARCNAVE-DESKTOP: (session, kind) the user allowed for the rest of the chat. Claude Code's prompt offers "Yes,
         # and don't ask again" next to Yes / No; here the kinds are "bash" (commands) and "edit" (changing their files).
@@ -133,7 +137,13 @@ class ApprovalGate:
         rid = uuid.uuid4().hex[:10]
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        extra = {"allow_always": True} if always_key else {}
+        self._owner[rid] = (self._root(session_id), "confirm")
+        extra: Dict[str, Any] = {}
+        if always_key:
+            # the UI names what "always" would allow (Claude Code: "Yes, and don't ask again for: npm test *" names the
+            # command prefix the rule covers; permissions docs, "Permission system")
+            extra = {"allow_always": True,
+                     "always_keys": [always_key] if isinstance(always_key, str) else list(always_key)}
         self._emit(session_id, "approval_request", request_id=rid, action=action, details=details, kind="confirm",
                    **extra)
         try:
@@ -142,6 +152,7 @@ class ApprovalGate:
             ans = False
         finally:
             self._pending.pop(rid, None)
+            self._owner.pop(rid, None)
         ok = _approved(ans)
         if ok and always_key and isinstance(ans, str) and ans.strip().lower() == "always":
             for k in ([always_key] if isinstance(always_key, str) else list(always_key)):
@@ -158,6 +169,7 @@ class ApprovalGate:
         rid = uuid.uuid4().hex[:10]
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
+        self._owner[rid] = (self._root(session_id), "question")
         extra: Dict[str, Any] = {}
         if multi_select:
             extra["multi_select"] = True
@@ -171,15 +183,36 @@ class ApprovalGate:
             ans = None
         finally:
             self._pending.pop(rid, None)
+            self._owner.pop(rid, None)
         self._emit(session_id, "approval_result", request_id=rid, answer=ans)
         return ans
 
-    def resolve(self, request_id: str, value: Any) -> bool:
+    def resolve(self, request_id: str, value: Any, session_id: Optional[str] = None) -> bool:
+        """Answer a waiting request. With session_id, only the session that asked (or its parent chat) may answer."""
         fut = self._pending.get(request_id)
         if fut is None or fut.done():
             return False
+        if session_id is not None:
+            owner = self._owner.get(request_id)
+            if owner is not None and owner[0] != self._root(session_id):
+                return False
         fut.set_result(value)
         return True
+
+    def pending_for(self, session_id: str) -> List[str]:
+        root = self._root(session_id)
+        return [rid for rid, (own, _) in self._owner.items() if own == root and rid in self._pending]
+
+    def cancel_session(self, session_id: str) -> int:
+        """A stopped or evicted run: its waiting confirms become denials and its questions unanswered, so nothing waits
+        forever (Agent SDK: an interrupted turn ends; audit 2026-11-07 F07). Returns how many were resolved."""
+        n = 0
+        for rid in self.pending_for(session_id):
+            fut = self._pending.get(rid)
+            if fut is not None and not fut.done():
+                fut.set_result(False if self._owner[rid][1] == "confirm" else None)
+                n += 1
+        return n
 
 
 gate = ApprovalGate()

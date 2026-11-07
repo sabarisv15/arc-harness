@@ -1,5 +1,6 @@
 # ARCNAVE-DESKTOP: config.ui.yaml for the Windows desktop app (native backend, model on the VM through the tunnel).
-# Arcnave harness config for the chat UI (scripts/harness_bridge.py in the arcnave repo).
+# Arcnave harness config for the chat UI (the live bridge is D:\arcnave-local\bridge\harness_bridge.py; the copy in the
+# arcnave repo's scripts/ folder is the 2026-11-05 snapshot and the mock is scripts/harness_mock.py).
 # Start: ARCNAVE_CONFIG=config.ui.yaml ARCNAVE_API_TOKEN=<secret> python3 -m harness.api   (no ARCNAVE_FIXES_ALL:
 # the fixes are listed here, and env flags would override this file).
 # The benchmark runs (TB, ARC) keep config.yaml and their own flags; nothing here changes them.
@@ -90,8 +91,12 @@ ingest:
   auto_rotate: true               # turn sideways scanned pages upright
   # an attached PDF goes into the message as every page image + its text, up to Claude's 600-page request limit
   # (BUILD-25-01) while the pages fit in half the served window (BUILD-25-02); a bigger one keeps the view_pages route
-  attach_pdf_pages: 100           # 2026-11-06: PDF support docs cap a request at 100 pages for windows under 1M (served: 974,592); was 600
+  # 2026-11-07 (audit F03): 20 pages = Claude Read's per-call page cap, and at most 60K tokens of attached pages; a
+  # bigger PDF keeps the view_pages route. Was 100 pages / half the 974K window: ~356K tokens of base64 images in every
+  # request of the chat, tens of MB per step through the tunnel.
+  attach_pdf_pages: 20
   attach_max_window_frac: 0.5
+  attach_max_tokens: 60000
 web:
   fetch_enabled: true             # web_fetch while the message has Web on (no web_search)
 gates:
@@ -112,7 +117,7 @@ fixes:
   spill_steering: true
   clear_tool_results: true
   progress_draft: false
-  soft_budget: true
+  soft_budget: true               # time notes; since 2026-11-07 (audit F10) the 600K token budget is a hard stop again
   completion_gate: false
   bash_benign_exit1: true         # grep/find/diff exit 1 is not an error (Claude Bash)
   # 2026-10-29 round (eval/harness_fulltest/failure_classification_20261029.md in the arcnave repo); see FixesConfig
@@ -124,6 +129,7 @@ fixes:
   prompt_output_limit: true       # R  BUILD-36-15
   prompt_visual_explain: true     # owner 2026-11-05: picture rule in the system prompt (no study-visual skill); 2026-11-06 interactive: Lab or widget:html step player
   prompt_student_safety: true    # 2026-11-07 audit item 20: wellbeing, child dosing, a decline stands (Claude system prompt)
+  picture_job: true              # 2026-11-07 owner: explanation first, the picture drawn + browser-checked in the background (tools/picture.py)
   prompt_claim_check: false        # S  BUILD-37-03  (owner 2026-10-31: off, invited re-checks)
   # Y off (owner 2026-11-02): blocking a rewrite made the model delete the file (rm, an approval) and write it again
   patch_in_place: false           # Y  owner 2026-10-31: a file written in this message is patched with edit, not rewritten whole
@@ -134,7 +140,9 @@ fixes:
   keep_services: true             # V  F3
   bash_shell: true                # W  F4
   time_capped_calls: true         # X  F5
-  full_trace: true                #    logging only
+  full_trace: false               #    2026-11-07 (audit F02): on, every request body (page images included) went to
+                                  #    llm_requests.jsonl, which reached 4.39 GB; the trajectory keeps replies and tool
+                                  #    arguments cut at 2,000 / 4,000 characters. Turn on for a benchmark run only.
 port: 47900
 host: 127.0.0.1
 offline_mode: false               # the UI harness has internet (sandbox.network above); config.yaml (benchmarks) stays offline

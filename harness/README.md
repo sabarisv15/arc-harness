@@ -25,7 +25,7 @@ UI (bundled / LibreChat) ──► harness API :8080 ──► vLLM :8000 (Qwen3
 | `harness/hooks.py` | loop guard, verification cap, error hints, budget, pushback, reasoning-stall detector |
 | `harness/context.py` | observation masking → LLM summary → 100K hard cap; prefix-cache-stable layout |
 | `harness/sandbox.py` | bwrap / unshare / unsafe(dev) backends, self-test, **fail-closed** |
-| `harness/tools/` | `bash read write edit grep glob view_pages load_skill ask_user confirm_action` |
+| `harness/tools/` | `bash read write edit grep glob view_pages load_skill todo_write ask_user confirm_action run_subagent wide_research check_page web_fetch make_picture` (`transcribe_pages`, `render_animation` registered, not offered) |
 | `harness/subagents.py` | typed subagents (research/coding/asset/general), 2 levels, `wide_research` |
 | `harness/skills.py` + `skills/` | SKILL.md registry; docx, xlsx, pptx, pdf, chart, research, neet-solver, tamil-terms |
 | `harness/ingest.py` | PDF/office/image ingest: text layer first, VLM page batches for scans/Tamil; content-hash cache |
@@ -36,8 +36,8 @@ UI (bundled / LibreChat) ──► harness API :8080 ──► vLLM :8000 (Qwen3
 | `harness/queue.py` | SQLite durable queue, recurring jobs, folder-watch triggers (Automations-lite) |
 | `harness/api.py` | `/v1/chat/completions`, `/events/{sid}` SSE, `/approve`, `/ingest`, `/search`, `/verdict`, `/tasks`, `/sessions`, `/memory`, `/pii`, `/health` |
 | `ui/` | test console (trajectory panel, approvals, ingest) |
-| `eval/` | LKWB-style runner: 30 tasks, 3-trial scoring, 95% CI, overthinking + regressive-flip metrics |
-| `tests/` | mock vLLM with scripted failure modes; 21 unit tests (no GPU) |
+| `tests/` | mock vLLM with scripted failure modes; ~640 unit tests in 37 modules (no GPU): `tests/run_all.sh` |
+| `bench/tb/` | Terminal-Bench adapter (the benchmark runs live outside this tree; the old `eval/` runner is gone) |
 | `serve.sh` | vLLM launch: `mtp` (stable) · `dflash2` (fast, patched vLLM) · `plain` · `fast` (35B-A3B) |
 | `scripts/bench.py` | tok/s, TTFT, thinking tokens per effort; concurrency sweep |
 | `install.sh`, `run.sh`, `systemd/`, `docker-compose.yml`, `scripts/usb_bundle.sh` | deployment, offline bundles |
@@ -46,16 +46,15 @@ UI (bundled / LibreChat) ──► harness API :8080 ──► vLLM :8000 (Qwen3
 
 ```bash
 git clone <this repo> ~/arcnave-harness && cd ~/arcnave-harness
-./install.sh                       # apt: bubblewrap poppler wkhtmltopdf; venv; python deps; sandbox self-test
+./install.sh                       # apt: bubblewrap poppler LibreOffice; venv; python deps; sandbox self-test
 ./serve.sh mtp                     # terminal 1: vLLM, Qwen3.8-27B NVFP4 + MTP spec decode, :8000
-./run.sh                           # terminal 2: harness API + UI on :8080
-# open http://<host>:8080   (test console)
+ARCNAVE_API_TOKEN=<secret> ./run.sh   # terminal 2: harness API + UI on 127.0.0.1:8080 (another host needs the token)
+# open http://127.0.0.1:8080   (test console)
 python3 scripts/bench.py           # tok/s + TTFT per effort
-python3 -m eval.runner --trials 3  # the benchmark (writes eval/results.json)
 ```
 
-Offline tests without a GPU: `python3 -m unittest -v tests.test_harness` and
-`python3 -m eval.runner --mock --trials 1`.
+Offline tests without a GPU: `tests/run_all.sh` (every `tests/test_*.py` module; poppler-dependent cases skip when
+`pdftoppm` is missing).
 
 ### LibreChat
 
@@ -99,7 +98,6 @@ with a request id (answer them from the bundled UI or `POST /approve`).
 * `perplexity-ai/pplx-embed-v2-0.6b` → serve as `/v1/embeddings` and set `Index(embed_url=...)`.
 * `perplexity-ai/pplx-pii` (PII-Tracer) → `gates.pii_tracer_url`.
 * `perplexity-ai/pplx-decider-flash-v1.2` / `pplx-decider-v1.2` (SGLang `/v1/systemone`) → `gates.decider_url`.
-* Kiwix (`kiwix-serve` + Tamil/English Wikipedia ZIM) → `paths.kiwix_url`.
 
 ## Known limits (honest)
 * Benchmark numbers only mean something on the real GPU; the mock proves mechanics, not quality.

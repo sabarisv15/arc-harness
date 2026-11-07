@@ -89,8 +89,10 @@ class Queue:
             cur = self.conn.execute("SELECT id FROM jobs WHERE status='pending' AND run_at<=? ORDER BY run_at LIMIT ?", (now, concurrency))
             ids = [r[0] for r in cur.fetchall()]
             for jid in ids:
-                self.conn.execute("UPDATE jobs SET status='running', started=?, attempts=attempts+1 WHERE id=? AND status='pending'", (now, jid))
+                cur = self.conn.execute("UPDATE jobs SET status='running', started=?, attempts=attempts+1 WHERE id=? AND status='pending'", (now, jid))
                 self.conn.commit()
+                if cur.rowcount != 1:            # claimed by another poller already (audit 2026-11-07 F23)
+                    continue
                 asyncio.create_task(self._run_one(jid, sem))
             await asyncio.sleep(poll_s)
 

@@ -55,15 +55,20 @@ if not __import__('os').environ.get('ARCNAVE_STDLIB_ONLY') and not tamil and shu
 # goes to the Windows temp folder (there is no /tmp)
 _lo_prog = __import__('os').environ.get('LIBREOFFICE_PROGRAM') or ''
 _lo_exe = __import__('os').path.join(_lo_prog, 'soffice.exe') if _lo_prog else ''
-_lo_profile = (__import__('pathlib').Path(__import__('tempfile').gettempdir(), 'arcnave-lo').as_uri()
-               if __import__('os').name == 'nt' else 'file:///tmp/arcnave-lo')
+# one profile per run (tempfile.mkdtemp): parallel subagents collided on LibreOffice's profile lock (audit 2026-11-07 F29)
+_lo_profile = __import__('pathlib').Path(__import__('tempfile').mkdtemp(prefix='arcnave-lo-')).as_uri()
 for lo in [x for x in (shutil.which('libreoffice'), shutil.which('soffice'),
                        _lo_exe if _lo_exe and __import__('os').path.isfile(_lo_exe) else None) if x][:1]:
     # the default profile under HOME=/work crashes inside bwrap ("Unspecified Application Error"); keep it in /tmp
-    if not __import__('os').environ.get('ARCNAVE_STDLIB_ONLY') and try_cmd([lo,'-env:UserInstallation='+_lo_profile,'--headless','--convert-to','pdf','--outdir',str(__import__('pathlib').Path(dst).parent),src]):
-        import pathlib; p=pathlib.Path(src).with_suffix('.pdf')
-        if p.exists() and str(p)!=dst: p.replace(dst)
-        print('wrote', dst, '(libreoffice)'); sys.exit(0)
+    import pathlib
+    outdir = pathlib.Path(dst).parent
+    if not __import__('os').environ.get('ARCNAVE_STDLIB_ONLY') and try_cmd([lo,'-env:UserInstallation='+_lo_profile,'--headless','--convert-to','pdf','--outdir',str(outdir),src]):
+        # LibreOffice writes <outdir>/<src stem>.pdf; the old code looked in src's folder and reported a file that was not there
+        p = outdir / (pathlib.Path(src).stem + '.pdf')
+        if p.exists() and str(p) != dst: p.replace(dst)
+        if pathlib.Path(dst).exists() and pathlib.Path(dst).stat().st_size > 0:
+            print('wrote', dst, '(libreoffice)'); sys.exit(0)
+        print('libreoffice ran but wrote no PDF; falling back', file=sys.stderr)
 # stdlib fallback: text-only PDF (Latin glyphs via Helvetica)
 text=re.sub(r'<(script|style)[^>]*>.*?</\1>', '', open(src,encoding='utf-8').read(), flags=re.S)
 text=re.sub(r'</(p|h\d|li|tr|div)>', '\n', text); text=re.sub(r'<br\s*/?>', '\n', text); text=re.sub(r'<[^>]+>', '', text)

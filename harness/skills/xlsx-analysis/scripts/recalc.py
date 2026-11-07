@@ -89,7 +89,7 @@ def recalc(path, timeout):
     if ext not in FILTERS:
         fail(f"unsupported file type {ext}; recalc.py handles .xlsx and .xlsm")
     # own profile: the default one under HOME=/work fails inside the sandbox, and this one sets recalc-on-load
-    profile = Path(tempfile.gettempdir()) / "arcnave-lo-recalc"
+    profile = Path(tempfile.mkdtemp(prefix="arcnave-lo-recalc-"))   # one per run: no profile-lock clash (F29)
     (profile / "user").mkdir(parents=True, exist_ok=True)
     (profile / "user" / "registrymodifications.xcu").write_text(XCU, encoding="utf-8")
     out = Path(tempfile.mkdtemp(prefix="recalc-", dir=str(path.parent)))
@@ -117,6 +117,8 @@ def main(argv):
     timeout = 30
     if "--timeout" in argv:
         i = argv.index("--timeout")
+        if i + 1 >= len(argv) or not argv[i + 1].isdigit():
+            fail("--timeout needs a number of seconds, e.g. --timeout 120")
         timeout = int(argv[i + 1])
         args.remove(argv[i + 1])
     if not args:

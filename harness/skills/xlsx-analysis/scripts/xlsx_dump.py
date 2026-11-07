@@ -15,7 +15,8 @@ def dump(path, sheet=None, rows=20, formulas=False):
             print(f'== sheet {ws.title} ({ws.max_row}x{ws.max_column}) {kind}')
             w = csv.writer(sys.stdout)
             for i, r in enumerate(ws.iter_rows(values_only=True)):
-                if i >= rows: print(f'... ({ws.max_row - rows} more rows)'); break
+                if i >= rows:          # read_only workbooks may not know max_row (None)
+                    print(f'... ({ws.max_row - rows} more rows)' if isinstance(ws.max_row, int) else '... (more rows)'); break
                 w.writerow(['' if v is None else (getattr(v, 'text', None) or v) for v in r])
         return
     except ImportError:
@@ -42,6 +43,8 @@ def dump(path, sheet=None, rows=20, formulas=False):
                 if cnt>=rows: print('... (more rows)'); break
 if __name__=='__main__':
     a=sys.argv[1:]; sheet=None; rows=20
-    if '--sheet' in a: sheet=a[a.index('--sheet')+1]
-    if '--rows' in a: rows=int(a[a.index('--rows')+1])
-    dump(a[0], sheet, rows, '--formulas' in a)
+    if '--sheet' in a: i=a.index('--sheet'); sheet=a[i+1]; del a[i:i+2]
+    if '--rows' in a: i=a.index('--rows'); rows=int(a[i+1]); del a[i:i+2]
+    files=[x for x in a if not x.startswith('--')]
+    if not files: sys.exit(__doc__)
+    dump(files[0], sheet, rows, '--formulas' in a)

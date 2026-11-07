@@ -115,7 +115,9 @@ def decide(model: str, body: Dict[str, Any]) -> Dict[str, Any]:
     if model == "mock-overflow":
         if n_tools >= 3:
             return {"content": "Final: printed three blocks.", "reasoning": reasoning}
-        return {"tool_calls": [_tool_call("bash", {"cmd": "python3 -c \"print('ab ' * 10000)\""})], "reasoning": reasoning}
+        # portable 30K-char output (Linux and Git Bash alike; `python3` is the Store stub on Windows, so the old command
+        # printed an error and the overflow was never reached: audit 2026-11-07 F11)
+        return {"tool_calls": [_tool_call("bash", {"cmd": "yes ab | head -c 30000"})], "reasoning": reasoning}
     if model == "mock-overthink":
         if _has_note(msgs, "Thinking is disabled") or _has_note(msgs, "repeating itself"):
             return {"content": "Final answer: 7.", "reasoning": ""}

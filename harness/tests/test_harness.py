@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -185,7 +186,8 @@ class TestContext(unittest.TestCase):
 
 class TestGates(unittest.TestCase):
     def test_pii(self):
-        r = scan_pii("aadhaar 2345 6789 0123, phone 9876543210, mail a@b.com, pan ABCDE1234F")
+        # 2026-11-07 (audit F21): the Aadhaar must pass Verhoeff (2345 6789 0124 does), the phone has its context word
+        r = scan_pii("aadhaar 2345 6789 0124, phone 9876543210, mail a@b.com, pan ABCDE1234F")
         self.assertTrue(r.blocked)
         for k in ("aadhaar", "phone_in", "email", "pan"):
             self.assertIn(k, r.found)
@@ -422,6 +424,10 @@ def _tiny_pdf(page_texts):
     return out.encode("latin-1")
 
 
+_POPPLER = bool(shutil.which("pdftoppm") and shutil.which("pdfinfo"))
+
+
+@unittest.skipUnless(_POPPLER, "poppler (pdftoppm, pdfinfo) not installed")
 class TestParsers(unittest.TestCase):
     """Batch 3: pluggable ingest parser. Off by default; on, it replaces pages it parses and falls back per page."""
 
@@ -516,6 +522,7 @@ class FakeVLM:
         return LLMResult(content=content, finish_reason=finish)
 
 
+@unittest.skipUnless(_POPPLER, "poppler (pdftoppm, pdfinfo) not installed")
 class TestVlmIngest(unittest.TestCase):
     """Scanned pages: one page per VLM call, filed by position, cut-off pages retried, failures never cached."""
 

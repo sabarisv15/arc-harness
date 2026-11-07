@@ -362,6 +362,33 @@ class BackgroundJobs:
             return (head + "\n" if head else "") + f"[job {jid} running, {el:.0f}s elapsed]", True
         return (head + "\n" if head else "") + f"[job {jid} exit {rc}{' (killed)' if j.killed else ''} after {el:.0f}s]", False
 
+    async def apoll(self, jid: str, wait_s: float, hard_deadline: Optional[float] = None) -> Tuple[str, bool]:
+        """poll() for the event loop: waits with asyncio.sleep instead of holding a worker thread for up to 300 s
+        (audit 2026-11-07 F18: the default executor has min(32, cpus+4) threads shared with every model stream)."""
+        import asyncio
+        j = self.jobs.get(jid)
+        if j is None:
+            return f"[error] unknown job id {jid}. Known: {', '.join(self.jobs) or 'none'}", False
+        cap = float(settings().fixes.background_poll_max_s)
+        wait = max(0.0, min(float(wait_s or 0), cap))
+        if hard_deadline is not None:
+            wait = max(0.0, min(wait, hard_deadline - time.time()))
+        t_end = time.time() + wait
+        out = self._new_output(j)
+        while j.proc.poll() is None and not out and time.time() < t_end:
+            await asyncio.sleep(0.2)
+            out = self._new_output(j)
+        return self._poll_text(j, jid, out)
+
+    def _poll_text(self, j: Job, jid: str, out: str) -> Tuple[str, bool]:
+        out += self._new_output(j) if j.proc.poll() is not None else ""
+        rc = j.proc.poll()
+        el = time.time() - j.started
+        head = out.rstrip()
+        if rc is None:
+            return (head + "\n" if head else "") + f"[job {jid} running, {el:.0f}s elapsed]", True
+        return (head + "\n" if head else "") + f"[job {jid} exit {rc}{' (killed)' if j.killed else ''} after {el:.0f}s]", False
+
     def kill(self, jid: str) -> str:
         j = self.jobs.get(jid)
         if j is None:

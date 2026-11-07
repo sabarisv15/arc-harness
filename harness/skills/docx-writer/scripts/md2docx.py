@@ -215,6 +215,8 @@ def check(path, md_path=None):
     print(f'{head} — OK')
 
 if __name__ == '__main__':
+    if len(sys.argv) < 3:
+        sys.exit('usage: md2docx.py SOURCE.md OUT.docx   |   md2docx.py --check OUT.docx [SOURCE.md]')
     if sys.argv[1] == '--check':
         check(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
     else:

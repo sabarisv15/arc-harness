@@ -140,15 +140,19 @@ def _run_or_move(ctx: ToolContext, cmd: str, timeout_s: int):
     jobs.dir.mkdir(parents=True, exist_ok=True)
     out, err = jobs.dir / f"{jid}.out", jobs.dir / f"{jid}.err"
     t0 = time.time()
+    from ..fixes import Job
     proc = ctx.sandbox.popen(cmd, out, err)
+    # 2026-11-07 (audit F04): the process is in the job table from the start, so a Stop during the foreground wait
+    # kills it too (orchestrator._kill_jobs / kill_tree, as Claude Code's tree-kill ends a command's whole tree on
+    # stop); before, it was registered only after its timeout and a stopped run left it running in the user's folder
+    jobs.jobs[jid] = Job(jid, cmd, proc, out, t0)
     try:
         code = proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:                   # still running: it becomes a background job
-        from ..fixes import Job
-        jobs.jobs[jid] = Job(jid, cmd, proc, out, t0)
+    except subprocess.TimeoutExpired:                   # still running: it stays a background job
         return None, jid
     lim = int(getattr(ctx.sandbox, "max_output", 0) or 1_000_000)
     r = ExecResult(_read_capped(out, lim), _read_capped(err, lim // 4), code, time.time() - t0)
+    jobs.jobs.pop(jid, None)
     jobs.n -= 1                                         # finished in time: no job was made, the id is free again
     for f in (out, err):
         try:
@@ -168,7 +172,7 @@ async def bash(ctx: ToolContext, cmd: str = "", timeout_s: int = 120, run_in_bac
         if kill:
             return jobs.kill(str(kill))
         if poll:
-            text, _ = await asyncio.to_thread(jobs.poll, str(poll), wait_s, ctx.extra.get("wall_deadline"))
+            text, _ = await jobs.apoll(str(poll), wait_s, ctx.extra.get("wall_deadline"))
             return text
         if not cmd:
             return "[error] bash(run_in_background=true) needs cmd"

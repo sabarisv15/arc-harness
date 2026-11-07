@@ -36,7 +36,24 @@ from .base import tool, ToolContext
 MAX_DOWNLOAD_BYTES = 10_000_000          # safety cap on one response body
 MAX_REDIRECTS = 10
 EXTRACT_MAX_TOKENS = 4096
-USER_AGENT = "ArcNave-User/1.0 (web_fetch)"
+# A contact URL in the User-Agent (Wikimedia User-Agent policy, meta.wikimedia.org/wiki/User-Agent_policy): without
+# one, Wikipedia (en and ta) answered 403 "Please respect our robot policy" to every web_fetch (2026-11-05). Restored
+# 2026-11-07: commit 0c13d85 had reverted this and _tls_verify (audit F39).
+USER_AGENT = "ArcNave-User/1.0 (+https://github.com/sabarisv15/seva1stchallenge; web_fetch)"
+
+
+def _tls_verify():
+    """Verify certificates with the operating system's trust store (truststore, as pip does since 24.2), so sites that
+    send an incomplete chain still work the way they do in a browser or curl: ncert.nic.in and other nic.in sites
+    failed with CERTIFICATE_VERIFY_FAILED under httpx's own bundle. Falls back to httpx's default without truststore."""
+    try:
+        import ssl
+        import truststore
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except Exception:
+        return True
+
+
 ACCEPT = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.8, */*;q=0.5"
 _CACHE: Dict[str, Tuple[float, str, str]] = {}      # url -> (time, final url, page text)
 # tests only: hostname -> base URL of a local stub server ("http://127.0.0.1:PORT"). The host checks run on the
@@ -53,6 +70,20 @@ WEB_OFF = ("[error] web_fetch needs Web, and Web is off for this message. Ask th
 
 def _cfg():
     return getattr(settings(), "web", None)
+
+
+def _user_named(ctx: ToolContext, host: str) -> bool:
+    """True when the user's own messages (orchestrator: ctx.extra["user_texts"]) name this host or one of its parents
+    (a link to en.wikipedia.org also allows wikipedia.org, and the reverse)."""
+    texts = ctx.extra.get("user_texts") or []
+    if isinstance(texts, str):
+        texts = [texts]
+    blob = "\n".join(str(t) for t in texts).lower()
+    if not host or not blob:
+        return False
+    parts = host.split(".")
+    cands = {host} | {".".join(parts[i:]) for i in range(1, len(parts) - 1)}
+    return any(re.search(r"(?<![\w.-])" + re.escape(c) + r"(?![\w-])", blob) for c in cands)
 
 
 def _available() -> bool:
@@ -121,7 +152,8 @@ async def _download(url: str) -> Tuple[str, str, str, int, bytes, bool]:
     cut). A redirect to another host stops here with its target."""
     import httpx
     cur = url
-    async with httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(60.0, connect=20.0)) as client:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(60.0, connect=20.0),
+                                 verify=_tls_verify()) as client:
         for _ in range(MAX_REDIRECTS + 1):
             target, headers = _target(cur)
             async with client.stream("GET", target, headers=headers) as r:
@@ -373,7 +405,9 @@ async def _page(url: str) -> Tuple[str, str, str, bool]:
         return url, "", (f"[redirect] {url} redirects to {redirect}, a different host, so it was not followed. To read "
                          f"it, call web_fetch again with url='{redirect}'."), False
     if status >= 400:
-        return final, "", f"[error] web_fetch: {final} returned HTTP {status}.", False
+        hint = (" The site refuses automated readers (bot protection); use another source for the same facts."
+                if status in (401, 403, 429) else "")
+        return final, "", f"[error] web_fetch: {final} returned HTTP {status}.{hint}", False
     text, kind = _to_text(ctype, body, final)
     if text is None:
         return final, "", (f"[error] {final} is {kind or 'binary'} content, not a page web_fetch can read. With Web on, "
@@ -411,6 +445,27 @@ async def web_fetch(ctx: ToolContext, url: str, prompt: str, offset: int = 0) ->
         return err
     if not str(prompt or "").strip():
         return "[error] web_fetch needs a prompt: what to find or extract from the page"
+    # 2026-11-07 (audit F12; owner: ask, do not refuse): Claude's web fetch opens only URLs the user gave in the
+    # conversation; a host the user never named is a possible data-exfiltration path (a GET path can carry file
+    # contents), so it waits for the user's approval, as Claude Code's WebFetch permission prompt does per domain.
+    host = (urlsplit(norm).hostname or "").lower()
+    # the check applies when the orchestrator supplied the user's messages (ctx.extra["user_texts"]); a bare ToolContext
+    # (benchmark adapters, unit tests) has none and keeps the old behaviour
+    if "user_texts" in ctx.extra and not _user_named(ctx, host):
+        if ctx.approvals is None:
+            return f"[error] web_fetch: {host} is not a site the user named in this chat, and nobody can approve it."
+        allowed = ctx.extra.setdefault("web_hosts_allowed", set())
+        always = getattr(ctx.approvals, "always_allowed", None)
+        if host not in allowed and not (callable(always) and always(ctx.session_id, f"web:{host}")):
+            why, det = f"Open a web page the user did not name: {host}", f"url: {norm}\nprompt: {str(prompt)[:300]}"
+            try:
+                ok = await ctx.approvals.confirm(ctx.session_id, why, det, always_key=f"web:{host}")
+            except TypeError:                      # an approvals object with the original three arguments only
+                ok = await ctx.approvals.confirm(ctx.session_id, why, det)
+            if not ok:
+                return ("[denied by user] web_fetch: the user did not allow reading " + host +
+                        ". Do not try another way to reach that site; use the files here or another source the user named.")
+            allowed.add(host)
     final, text, err, cached = await _page(norm)
     if err:
         return err

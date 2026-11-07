@@ -433,6 +433,7 @@ class Orchestrator:
             text = self._inbox.pop(0)
             self.ctx.add_user(text)
             self._task_text += "\n" + text
+            self.tctx.extra.setdefault("user_texts", []).append(text)
             self.traj.record("steer", text=text[:2000])
             bus.emit(self.session_id, "steer", text=text[:500])
             n += 1
@@ -475,6 +476,9 @@ class Orchestrator:
         iv = self.hooks.on_user_message(task, self.had_answer)
         fx = self.settings.fixes
         self._task_text = task
+        self.tctx.extra["user_task"] = task             # make_picture's job draws for this question
+        self.tctx.extra.setdefault("user_texts", []).append(task)   # web_fetch: hosts the user named (F12)
+        self.tctx.extra.pop("picture_tasks", None)      # one picture per answer
         self._stop_blocks = 0
         self.tctx.extra["written_this_run"] = set()     # Y: files write made in this message (patch them with edit)
         self._scan_checked = False                      # Z: at most one scan note per message
@@ -513,6 +517,18 @@ class Orchestrator:
             # aborted_*; SDK-32-44, SDK-32-143, SDK-13-12)
             self._end_interrupted("cancelled", "Run stopped by the user before it finished.")
             raise
+        except CompactionThrashing as e:
+            # Claude Code: when compaction cannot free room it stops with a message that says so, instead of looping or
+            # dying with a stack trace (how-claude-code-works; audit 2026-11-07 F15). The chat keeps its state.
+            msg = ("This chat has grown too large to continue: the context could not be compacted enough. Start a new "
+                   "chat, or split the request into smaller parts. Files made so far are kept.")
+            self._end_interrupted("context_full", msg, error=str(e)[:300])
+            self.had_answer = True
+            self.save_state()
+            return RunResult(self.session_id, msg, self.hstate.steps, self._tool_calls_n, self._receipt(self._tool_calls_n),
+                             "context_full", sorted(self.tctx.extra.get("files_touched", set())),
+                             [i.name for i in self.hstate.interventions], self._usage["prompt"], self._usage["completion"],
+                             self._usage["reasoning"], time.time() - self.t0, self._usage["cached"])
         except Exception as e:
             # an error still ends with final + receipt (callers wait for them) and a saved state
             err = f"{type(e).__name__}: {e}"[:500]
@@ -520,6 +536,8 @@ class Orchestrator:
             raise
         finally:
             self._kill_jobs()
+            for t in self.tctx.extra.get("picture_tasks") or []:
+                t.cancel()                              # a stopped or failed run leaves no picture job behind
         self.had_answer = True
         self.save_state()
         return result
@@ -622,6 +640,10 @@ class Orchestrator:
             roots = [self.sandbox.bash_path()]
             if self.sandbox.scratch is not None:
                 roots.append(self.sandbox.bash_path(str(self.sandbox.scratch)))
+            try:
+                roots.append(self.sandbox.bash_path(str(self.sandbox.skills_root())))   # a skill's own reference files
+            except Exception:
+                pass
             if read_only_command(cmd, roots):
                 return None, None
             # 2026-11-06: "always" covers the command's prefixes, one per subcommand, not every later command
@@ -647,6 +669,28 @@ class Orchestrator:
     def _read_only(self, name: str) -> bool:
         t = self.tools.get(name)
         return bool(t is not None and t.read_only)
+
+    def _approval_details(self, tc: ToolCall) -> str:
+        """What the approval card shows. 2026-11-07 (audit F06): the arguments were cut at 500 characters and an edit
+        showed nothing, so the user approved what they could not see. Claude Code's permission prompt shows the whole
+        command and, for an edit, the diff (permissions docs, "Edit: shows a diff"). bash: the full command; edit: a
+        unified diff of the change; write: the new text (cut at 4,000 characters with a note); else the arguments."""
+        import difflib
+        a = tc.arguments if isinstance(tc.arguments, dict) else {}
+        if tc.name == "bash":
+            return str(a.get("cmd") or a.get("command") or "")
+        if tc.name == "edit":
+            old, new = str(a.get("old") or ""), str(a.get("new") or "")
+            diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), fromfile=str(a.get("path") or ""),
+                                                  tofile=str(a.get("path") or ""), lineterm="", n=2))
+            if a.get("replace_all"):
+                diff += "\n(every occurrence is replaced)"
+            return diff[:8000]
+        if tc.name == "write":
+            text = str(a.get("content") or "")
+            head = f"path: {a.get('path')}\n"
+            return head + (text if len(text) <= 4000 else text[:4000] + f"\n... ({len(text) - 4000} more characters)")
+        return json.dumps(a, ensure_ascii=False)[:4000]
 
     # ------------------------------------------------------------------ Claude Code replication helpers (docs/18)
     async def _exec_tool(self, tc: ToolCall, tctx: Optional[ToolContext] = None) -> Tuple[str, float, List[Dict[str, Any]]]:
@@ -703,8 +747,7 @@ class Orchestrator:
         if r.ask:
             why = f"hook asks before {tc.name}: {r.ask_reason or 'a PreToolUse hook wants your confirmation'}"[:300]
             self.traj.record("approval", why=why, hook=True)
-            ok = await self.approvals.confirm(self.session_id, why, json.dumps(tc.arguments, ensure_ascii=False)[:500],
-                                              force=True)
+            ok = await self.approvals.confirm(self.session_id, why, self._approval_details(tc), force=True)
             note = self._count_denial(not ok, why)
             if note:
                 pending_notes.append(note)
@@ -739,7 +782,10 @@ class Orchestrator:
         event = "SubagentStop" if int(self.tctx.extra.get("depth", 0) or 0) > 0 else "Stop"
         if not self.cmd_hooks.active(event):
             return None
-        r = await self.cmd_hooks.run(event, None, last_assistant_message=final_text, stop_hook_active=self._stop_blocks > 0)
+        # picture_pending: make_picture's job adds the picture after this answer (tools/picture.py), so a hook that
+        # looks for a picture in the answer lets it end
+        r = await self.cmd_hooks.run(event, None, last_assistant_message=final_text, stop_hook_active=self._stop_blocks > 0,
+                                     picture_pending=bool(self.tctx.extra.get("picture_tasks")))
         self._record_hook_runs(r)
         if not (r.blocked or r.context):
             return None
@@ -834,8 +880,13 @@ class Orchestrator:
         if cap <= 0:
             return done
         # BUILD-25-02: a dense PDF can fill the context before the page limit, so the pages must also fit in this share
-        # of the window (the rest is left for the work); a PDF that does not fit keeps the view_pages route
+        # of the window (the rest is left for the work); a PDF that does not fit keeps the view_pages route.
+        # 2026-11-07 (audit F03): and in ingest.attach_max_tokens, whatever the window: half of a 974K window let 100
+        # pages (~356K tokens, tens of MB of base64) into every request of the chat
         room = int(self.llm.context_window() * float(getattr(ing, "attach_max_window_frac", 0.5)))
+        cap_tokens = int(getattr(ing, "attach_max_tokens", 0) or 0)
+        if cap_tokens > 0:
+            room = min(room, cap_tokens)
         side = max(200, int(ing.agent_image_long_side_px))
         per_page = docs_tool.image_tokens(side, int(side / 1.414)) + 800          # A4 page image + its text, estimated
         for path in self._attached_paths(task):
@@ -943,11 +994,32 @@ class Orchestrator:
         self._probed = True
         args = {"cmd": PROBE_CMD}
         obs = await self.tools.call("bash", self.tctx, args)
-        cid = "probe_0"
-        self.ctx.add_assistant("", [{"id": cid, "type": "function", "function": {"name": "bash", "arguments": json.dumps(args)}}], "")
-        self.ctx.add_tool_result(cid, "bash", obs)
+        # the result goes in as a harness note, not as a tool call the model never made (audit 2026-11-07 F19; Claude
+        # Code states the environment as text in <env>; an append-only history holds only the model's own turns)
+        self.ctx.add_note("[Harness note] Environment probe run by the application (pwd, files, tools on PATH):\n" + obs[:6000])
         self.traj.record("probe", result=obs if self.settings.fixes.full_trace else obs[:2000])
         bus.emit(self.session_id, "probe", result=obs[:1500])
+
+    async def _add_picture(self, final_text: str) -> str:
+        """make_picture (tools/picture.py): wait for the background picture job and add its picture under the answer, as
+        content, so the stream and the app show it like any widget block."""
+        tasks = self.tctx.extra.get("picture_tasks") or []
+        if not tasks:
+            return final_text
+        bus.emit(self.session_id, "status", text="Drawing the picture")
+        t0 = time.time()
+        try:
+            r = await tasks[0]
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            r = {"text": "", "problems": [f"{type(e).__name__}: {e}"[:300]], "rounds": [], "shown": False, "s": 0}
+        self.traj.record("picture", waited_s=round(time.time() - t0, 1), job_s=r.get("s"), shown=r.get("shown"),
+                         problems=r.get("problems"), rounds=r.get("rounds"))
+        text = r.get("text") or ""
+        if text:
+            bus.emit(self.session_id, "content", text=text)
+        return (final_text or "") + text
 
     def _kill_jobs(self) -> None:
         """C: run end kills every background job (0 orphans). V: in a task container the jobs stay up, since a server
@@ -1000,7 +1072,11 @@ class Orchestrator:
     # ------------------------------------------------------------------ plan preview
     async def _plan_preview(self) -> None:
         msgs = self.ctx.build([prompts.PLAN_PREVIEW_REQUEST])
-        res = await self._llm_call(msgs, tools=None, effort_override=None, stage="plan")
+        # the same tools as every later step with tool_choice "none" (audit 2026-11-07 F19): the chat template renders
+        # the tools first, so a call without them put a different prefix in the cache (preserved-thinking edit table:
+        # changing tools is an invalid edit, tool_choice is a valid one)
+        res = await self._llm_call(msgs, tools=self.tools.schemas(self.tool_allow), effort_override=None, stage="plan",
+                                   tool_choice="none")
         plan = res.content.strip()
         if plan:
             self.ctx.add_assistant(plan, None, "")
@@ -1242,7 +1318,7 @@ class Orchestrator:
                         why, akey = self._native_approval(tc)
                     if why:
                         self.traj.record("approval", why=why)
-                        ok = await self.approvals.confirm(self.session_id, why, json.dumps(tc.arguments, ensure_ascii=False)[:500],
+                        ok = await self.approvals.confirm(self.session_id, why, self._approval_details(tc),
                                                           always_key=akey)
                         note = self._count_denial(not ok, why)
                         if note:
@@ -1297,6 +1373,7 @@ class Orchestrator:
                 self.traj.record("tool", name=tc.name, args=tc.arguments, result=obs if self.settings.fixes.full_trace else obs[:4000], duration_s=dt, files=files)
                 self.ctx.add_tool_result(tc.id, tc.name, obs)
                 self.log.add(self.hstate.steps, tc.name, tc.arguments, obs)           # B / M evidence, outside the model context
+                self.save_state()      # after every tool result, as Claude Code writes its transcript as it goes (audit F31)
                 if tc.name == "confirm_action":
                     note = self._count_denial(obs.startswith("[denied"), str(tc.arguments.get("action", ""))[:80])
                     if note:
@@ -1327,6 +1404,7 @@ class Orchestrator:
             for name, imgs in images_after:
                 self._add_images(name, imgs)
         # ---------------- wrap up
+        final_text = await self._add_picture(final_text)
         self._kill_jobs()
         wall = time.time() - self.t0
         files = sorted(self.tctx.extra.get("files_touched", set()) | self._changed_files())
@@ -1378,7 +1456,10 @@ class Orchestrator:
         if stage == "step" and tools and self.effort_name in ("standard", "high") and not self.hstate.pushback_active \
                 and not fx.medium_effort:
             kw["reasoning_effort"] = "low" if self.hstate.steps > 1 else eff.reasoning_effort
-        if fx.medium_effort:                      # G: one effort value on every request, replaces the override above
+        if fx.medium_effort and self.effort_name == "standard" and not effort_override:
+            # G: one effort value on every request of the standard mode, replacing the low-on-tool-steps override.
+            # 2026-11-07 (audit F09): it used to override every mode, so the app's light / ultra modes and the pushback
+            # override never reached the model (effort docs: the effort level is the user's cost / quality knob)
             kw["reasoning_effort"] = "medium"
         base = len(self.ctx.system_messages()) + len(self.ctx.messages)
         extra = msgs[base:]                       # this call's notes / requests, re-appended after any recovery
@@ -1529,18 +1610,40 @@ class Orchestrator:
         room = self.llm.context_window() - prompt - self.settings.budget.context_margin_tokens
         return max(1024, min(int(want), room))
 
+    _SKIP_DIRS = {"node_modules", "__pycache__", ".git", ".venv", "venv", ".cache", "site-packages", "dist", "build"}
+
     def _changed_files(self) -> set:
-        """Files in the workspace modified since this run started (catches script-written outputs)."""
-        out = set()
+        """Files in the workspace modified since this run started (catches script-written outputs). 2026-11-07 (audit
+        F25): one pruned os.walk per run end instead of two unpruned rglob passes (a user's folder can hold gigabytes);
+        hidden and dependency folders are not entered, at most 2,000 directories are visited, the result is cached."""
+        cached = getattr(self, "_changed_cache", None)
+        if cached is not None and cached[0] == self._run_t0:
+            return cached[1]
+        out: set = set()
         try:
-            for p in Path(self.workdir).rglob("*"):
-                rel = p.relative_to(self.workdir)
-                if p.is_file() and not any(part.startswith(".") for part in rel.parts) and p.stat().st_mtime >= self._run_t0 - 1:
-                    out.add("/work/" + str(rel))
+            root = Path(self.workdir)
+            visited = 0
+            for dp, dns, fns in os.walk(root):
+                visited += 1
+                if visited > 2000:
+                    break
+                dns[:] = [d for d in dns if not d.startswith(".") and d not in self._SKIP_DIRS]
+                for fn in fns:
+                    if fn.startswith("."):
+                        continue
+                    p = Path(dp) / fn
+                    try:
+                        if p.stat().st_mtime >= self._run_t0 - 1:
+                            out.add("/work/" + p.relative_to(root).as_posix())
+                    except OSError:
+                        continue
                     if len(out) > 50:
                         break
+                if len(out) > 50:
+                    break
         except Exception:
             pass
+        self._changed_cache = (self._run_t0, out)
         return out
 
     def _count_denial(self, denied: bool, why: str) -> Optional[str]:
@@ -1668,6 +1771,13 @@ def _write_form(words: List[str]) -> bool:
     w0, rest = words[0], words[1:]
     flags = [w for w in rest if w.startswith("-")]
     ops = [w for w in rest if not w.startswith("-")]
+    # 2026-11-07 (audit F01): flags that make a "read-only" program run another program or write a file are asked.
+    # Reproduced: `sort -S1k --compress-program=sh FILE` runs sh with the file's lines on stdin; `rg --pre CMD` runs
+    # CMD per file; `file -C -m X` writes X.mgc; `less -o F` writes F. Claude Code's read-only list is "commands that
+    # only read", a flag that executes or writes takes the command out of it (permissions docs).
+    if any(f.startswith(("--compress-program", "--pre", "--pre-glob", "--files-from", "--log-file", "--compile",
+                         "--output", "--outfile")) for f in flags):
+        return True
     if w0 == "find":
         return any(w in ("-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
                    for w in rest)
@@ -1680,6 +1790,32 @@ def _write_form(words: List[str]) -> bool:
         return "-o" in flags
     if w0 == "date":
         return any(f in ("-s", "--set") or f.startswith("--set=") for f in flags)
+    if w0 == "file":
+        return any(f in ("-C", "--compile") for f in flags)
+    if w0 == "less":
+        return any(f in ("-o", "-O", "--log-file", "--LOG-FILE") or f.startswith(("-o", "-O")) for f in flags)
+    if w0 in ("rg", "grep", "egrep", "fgrep"):
+        return any(f.startswith(("--pre", "--hostname-bin")) for f in flags)
+    return False
+
+
+def _outside_roots(words: List[str], roots: Optional[List[str]]) -> bool:
+    """True when a path argument points outside the user's folder, the scratch folder or the skill copies. 2026-11-07
+    (audit F01): `cat /c/Users/<me>/.ssh/id_rsa`, `find / -name '*.pem'` and `grep -r password /c/Users/<me>/AppData`
+    ran with no prompt. Claude Code's Read / Glob / Grep auto-approve inside the working directory and prompt for a
+    path outside it (permissions docs, "Working directory restrictions"); the bash forms follow the same rule here.
+    Relative paths that climb out with `..` count as outside too. Flags and option values are not paths."""
+    for w in words[1:]:
+        if w.startswith("-") or w in ("/dev/null", "/dev/stdin", "/dev/stdout", "-"):
+            continue
+        t = w.replace("\\", "/")
+        if t.startswith("~"):
+            return True
+        if t.startswith("/") or re.match(r"^[A-Za-z]:", t):
+            if not _cd_inside(t, roots):
+                return True
+        elif not _cd_inside(t, roots):             # a relative path: only `..` past the folder fails
+            return True
     return False
 
 
@@ -1724,6 +1860,8 @@ def read_only_command(cmd: str, roots: Optional[List[str]] = None) -> bool:
             return False
         if clean[0] == "cd" and len(clean) > 1 and not _cd_inside(clean[1], roots):
             return False
+        if clean[0] != "cd" and roots and _outside_roots(clean, roots):
+            return False                           # reads outside the folder are asked (F01)
     return True
 
 
@@ -1742,8 +1880,12 @@ def _cd_inside(target: str, roots: Optional[List[str]]) -> bool:
                 return False
         return True
     low = t.lower().rstrip("/")
+    if re.match(r"^[a-z]:", low):                    # D:/x -> /d/x, the Git Bash form the roots use
+        low = "/" + low[0] + low[2:]
     for r in roots or []:
         rr = str(r).replace("\\", "/").lower().rstrip("/")
+        if re.match(r"^[a-z]:", rr):
+            rr = "/" + rr[0] + rr[2:]
         if rr and (low == rr or low.startswith(rr + "/")):
             return ".." not in low.split("/")
     return False

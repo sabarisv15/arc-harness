@@ -119,12 +119,15 @@ class TestL(unittest.TestCase):
             mock_vllm.REQUESTS.clear()
             run(o.run("Write out.txt."))
             first = [r["body"] for r in mock_vllm.REQUESTS if r["model"] == "fx-l"][-1]
-            tools = [m for m in first["messages"] if m.get("role") == "tool"]
-            self.assertEqual(tools[0]["tool_call_id"], "probe_0")
-            self.assertIn("python3", tools[0]["content"])
-            self.assertIn("PATH=", tools[0]["content"])
+            # 2026-11-07 (audit F19): the probe is a harness note before the first model call, not a fabricated
+            # assistant tool call (an append-only history holds only the model's own turns)
+            notes = [m for m in first["messages"] if "Environment probe" in str(m.get("content", ""))]
+            self.assertEqual(len(notes), 1)
+            self.assertIn("python3", notes[0]["content"])
+            self.assertIn("PATH=", notes[0]["content"])
+            self.assertFalse(any(m.get("tool_call_id") == "probe_0" for m in first["messages"]))
             run(o.follow_up("Again."))
-            probes = [m for m in o.ctx.messages if m.get("tool_call_id") == "probe_0"]
+            probes = [m for m in o.ctx.messages if "Environment probe" in str(m.get("content", ""))]
             self.assertEqual(len(probes), 1)
 
     def test_off_no_probe(self):
@@ -497,15 +500,14 @@ class TestA(unittest.TestCase):
         self.assertIn("Finish the deliverable and verify now", notes[0].note)
         self.assertEqual(h.soft_notes(), [])
 
-    def test_tokens_give_notes_only(self):
-        st, h = self._hooks(True)
-        st.tokens = 10 * settings().budget.max_total_tokens
-        iv = h.before_step()
-        self.assertTrue(iv is None or iv.control == "continue")
-        self.assertEqual([n.name for n in h.soft_notes()], ["token_soft"])
-        st, h = self._hooks(False)
-        st.tokens = 10 * settings().budget.max_total_tokens
-        self.assertEqual(h.before_step().name, "budget_stop")                # unchanged when OFF
+    def test_tokens_stop_in_both_modes(self):
+        # audit 2026-11-07 F10: tokens were "notes only" in soft mode; now they stop in both modes (Agent SDK
+        # max_budget_usd), and the one-time "reminder only" token note is gone
+        for soft in (True, False):
+            st, h = self._hooks(soft)
+            st.tokens = 10 * settings().budget.max_total_tokens
+            self.assertEqual(h.before_step().name, "budget_stop")
+            self.assertEqual([n.name for n in h.soft_notes()], [])
 
     def test_hard_stop_stays_at_the_deadline_and_steps_cap(self):
         st, h = self._hooks(True, 1.2)

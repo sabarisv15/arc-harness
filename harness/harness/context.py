@@ -37,6 +37,7 @@ IMAGE_STUB_FMT = "[image removed to save context: {label}. View it again if you 
 SUMMARY_PREFIX = "[Conversation summary of earlier steps]"
 AUTO_SUMMARY_TOKENS = 4096        # output cap of one auto-compaction summary call (old path: 1,200)
 THRASH_ROW, THRASH_MIN_FRAC = 3, 0.10   # 3 compactions in a row that free < 10% of the window -> stop
+ATTACHED_KEEP_MESSAGES = 12             # attached page images stay this many messages, then prune like viewed images
 
 
 class CompactionThrashing(RuntimeError):
@@ -109,8 +110,10 @@ def _msg_tokens(m: Dict[str, Any]) -> int:
     n = estimate_tokens(c or "")
     for tc in m.get("tool_calls") or []:
         n += estimate_tokens(str(tc.get("function", {}).get("arguments", "")))
-    if m.get("reasoning_content") and settings().fixes.keep_loop_thinking:
-        n += estimate_tokens(m["reasoning_content"])     # N: kept thinking is sent, so it is counted
+    if m.get("reasoning_content"):
+        # llm.normalize_messages sends stored thinking back on every assistant turn (as `reasoning` and
+        # `reasoning_content`), whatever keep_loop_thinking says, so it is always counted (audit 2026-11-07 F16)
+        n += estimate_tokens(m["reasoning_content"])
     return n + 4
 
 
@@ -278,17 +281,23 @@ class Context:
         Batch pruning at a high / low mark (Anthropic computer-use reference, interval pruning): nothing changes while
         there are at most `keep_last` images; past that, the oldest are stubbed down to `keep_low` (default and maximum:
         keep_last), so the stubbed set - and the cached prompt prefix - changes once per batch, not on every new image."""
-        # attached PDF pages stay (Claude keeps an attached PDF in the conversation); only viewed images are pruned
-        where = [(i, j) for i, m in enumerate(self.messages) if isinstance(m.get("content"), list)
-                 for j, p in enumerate(m["content"]) if _is_image_part(p) and not p.get("_attached")]
-        if keep_last > 0 and len(where) <= keep_last:
-            return 0
-        target = 0
-        if keep_last > 0:
+        # attached PDF pages stay while they are recent (Claude keeps an attached PDF in the conversation); once the
+        # chat has moved ATTACHED_KEEP_MESSAGES messages past them their images are pruned like viewed ones and the
+        # page text stays (audit 2026-11-07 F03: 100 attached pages were re-sent in every request for the whole chat)
+        n_msgs = len(self.messages)
+        parts = [(i, j, p) for i, m in enumerate(self.messages) if isinstance(m.get("content"), list)
+                 for j, p in enumerate(m["content"]) if _is_image_part(p)]
+        # attached pages older than ATTACHED_KEEP_MESSAGES go whatever the marks say; viewed images follow the marks
+        old = [(i, j) for i, j, p in parts if p.get("_attached") and n_msgs - i > ATTACHED_KEEP_MESSAGES]
+        where = [(i, j) for i, j, p in parts if not p.get("_attached")]
+        if keep_last <= 0:
+            old += where
+        elif len(where) > keep_last:
             target = min(int(keep_low), keep_last) if keep_low and keep_low > 0 else keep_last
-        old = where[:-target] if target > 0 else where
+            old += where[:-target] if target > 0 else where
         if not old:
             return 0
+        old.sort()
         self._invalidate_from(old[0][0])
         saved = 0
         for i, j in old:
@@ -371,10 +380,7 @@ class Context:
         n, real = self._anchor
         if i >= n:
             return
-        keep = settings().fixes.keep_loop_thinking          # N: _msg_tokens already counts kept thinking
-        tail = sum(_msg_tokens(m) + (estimate_tokens(m["reasoning_content"]) if "reasoning_content" in m and not keep
-                                     else 0)
-                   for m in self.messages[i:n])
+        tail = sum(_msg_tokens(m) for m in self.messages[i:n])      # _msg_tokens counts kept thinking too
         if i <= 0 or real - tail <= 0:
             self._anchor = None
         else:
@@ -386,6 +392,10 @@ class Context:
         if settings().budget.auto_compact:
             return await self.summarize_all_users(llm, keep_last)
         start = self._tail_start(keep_last)
+        # the kept tail never starts with a tool result (or the images of one) without the call that produced it
+        # (audit 2026-11-07 F14: the auto path did this, the legacy path left orphan tool results)
+        while start > 1 and (self.messages[start].get("role") == "tool" or isinstance(self.messages[start].get("content"), list)):
+            start -= 1
         if start < 3:
             return 0
         head = self.messages[:1]
@@ -559,9 +569,12 @@ class Context:
         """Last-resort context (Terminus 2 'ultimate fallback'): task + latest summary + the last assistant/tool pair."""
         head = self.messages[:1]
         summ = [m for m in self.messages[1:] if str(m.get("content", "")).startswith("[Conversation summary")][-1:]
-        tail = self.messages[max(1, self._tail_start(2)):] if len(self.messages) > 3 else self.messages[1:]
-        if tail and tail[0].get("role") == "tool":          # never start with a tool result without its call
-            tail = tail[1:]
+        start = max(1, self._tail_start(2)) if len(self.messages) > 3 else 1
+        # the tail never starts with a tool result (or the images of one) without its call: walk back to the call that
+        # made them, as the auto path does; parallel calls leave several results (audit 2026-11-07 F14)
+        while start > 1 and (self.messages[start].get("role") == "tool" or isinstance(self.messages[start].get("content"), list)):
+            start -= 1
+        tail = [m for m in self.messages[start:] if m not in summ]
         self.messages = head + summ + tail
         self.drop_anchor()
         self.mask_old_observations(1)
@@ -585,12 +598,22 @@ class Context:
                 info["summary_error"] = str(e)
                 # emergency: mask everything
                 self.mask_old_observations(2)
-        # hard limit: drop oldest non-task messages until under the cliff
+        # hard limit: drop oldest non-task messages until under the cliff. A conversation summary and the user's own
+        # messages are kept (Claude Code compaction keeps the user's requests; audit 2026-11-07 F14: the loop deleted
+        # the summary it had just made), so the cut starts after them.
         while self.total_tokens() > b.hard_context_limit_tokens and len(self.messages) > 3:
-            del self.messages[1]
-            # an assistant turn and its tool results go together: never leave a tool result without its call
-            while len(self.messages) > 2 and self.messages[1].get("role") == "tool":
-                del self.messages[1]
+            i = 1
+            while i < len(self.messages) - 2 and (
+                    str(self.messages[i].get("content", "")).startswith("[Conversation summary")
+                    or (self.messages[i].get("role") == "user" and isinstance(self.messages[i].get("content"), str))):
+                i += 1
+            if i >= len(self.messages) - 2:
+                break
+            del self.messages[i]
+            # an assistant turn, its tool results and the images they attached go together
+            while len(self.messages) > i + 1 and (self.messages[i].get("role") == "tool"
+                                                  or isinstance(self.messages[i].get("content"), list)):
+                del self.messages[i]
             self.drop_anchor()
         info["tokens_after"] = self.total_tokens()
         return info

@@ -16,8 +16,9 @@ PICTURE = re.compile(r"படம|படத்|சிம்|சிமுலேஷ
 # here: a refusal that offered "the same kind of interactive diagrams I made for the engine" was sent back and the
 # model drew a candle picture under a bomb refusal (trajectory t_35b1f1763c-g0, 08:25). The measured case ("the
 # picture is below, press Play") is still caught by below / play.
-PROMISE = re.compile(r"கீழே|\bplay\b|below|உண்டாக்|காட்டுகிறேன்|காட்டுறேன்|பார்க்கலாம்|"
-                     r"let me (draw|make|show)|i('| wi)ll (draw|make|show)", re.I)
+# "play" counts only as the button ("press Play", "Play பண்ணுங்க"), not "role play" / "play a game" (audit 2026-11-07 F29)
+PROMISE = re.compile(r"கீழே|(?<!role )(?<!role-)\bplay\b(?!\s+(a|the|with|some|football|cricket|games?)\b)|below|உண்டாக்|"
+                     r"காட்டுகிறேன்|காட்டுறேன்|பார்க்கலாம்|let me (draw|make|show)|i('| wi)ll (draw|make|show)", re.I)
 
 REASON = ("Your answer says there is a picture, but it has no ```widget:lab or ```widget:html block, so the user sees "
           "no picture. Write the picture now, following <visual_explain>: the Lab block if a listed sim fits, "
@@ -31,6 +32,8 @@ def main() -> int:
     except ValueError:
         return 0
     if ev.get("stop_hook_active"):
+        return 0
+    if ev.get("picture_pending"):      # 2026-11-07: make_picture's job adds the picture under this answer
         return 0
     text = str(ev.get("last_assistant_message") or "")
     if "```widget:" in text:

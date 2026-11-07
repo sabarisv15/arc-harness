@@ -55,7 +55,7 @@ def main(argv):
         if not exe:
             fail("LibreOffice (soffice) not found; cannot convert to PDF")
         # own profile: the default one under HOME=/work fails inside the sandbox
-        profile = (Path(tempfile.gettempdir()) / "arcnave-lo-render").as_uri()
+        profile = Path(tempfile.mkdtemp(prefix="arcnave-lo-render-")).as_uri()   # one per run: no profile-lock clash (F29)
         try:
             r = subprocess.run([exe, f"-env:UserInstallation={profile}", "--headless", "--norestore",
                                 "--convert-to", "pdf", "--outdir", str(out), str(src)],

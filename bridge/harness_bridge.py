@@ -123,10 +123,24 @@ def load_all() -> None:
         except Exception:
             continue
         t["running_run"] = None
-        # a run cut off by a restart left a question without an answer: say so (contract error RUN_LOST)
+        # a run cut off by a restart left a question without an answer: say so (contract error RUN_LOST). Its steps,
+        # saved while it ran (Run.persist), stay with the thread so the user can see how far it got (audit F07).
         if t["messages"] and t["messages"][-1]["role"] == "user":
+            partial = ""
+            for rp in sorted((DATA / "runs").glob("r_*.json")) if (DATA / "runs").exists() else []:
+                try:
+                    r = json.loads(rp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if r.get("thread") == t["id"]:
+                    rid = rp.stem
+                    t["runs"][rid] = {"status": "lost", "mode": r.get("mode"), "web": r.get("web"), "events": r.get("events") or []}
+                    partial = "".join(e.get("text", "") for e in r.get("events") or [] if e.get("event") == "answer.delta")
+                    with contextlib.suppress(Exception):
+                        rp.unlink()
             t["messages"].append({"id": new_id("m_"), "role": "assistant", "created_at": now(), "stopped": True,
-                                  "text": "(This answer was lost: the server restarted while it was running. Send the "
+                                  "text": (partial + "\n\n" if partial.strip() else "") +
+                                          "(This answer was lost: the server restarted while it was running. Send the "
                                           "message again.)", "error": "RUN_LOST"})
             save(t)
         THREADS[t["id"]] = t
@@ -288,6 +302,8 @@ def step_title(name: str, args: dict) -> tuple[str, str]:
         return "Asking you a question", str(a.get("question") or "")
     if name == "confirm_action":
         return "Asking for your OK", str(a.get("action") or "")
+    if name == "make_picture":
+        return f"Planning a picture of {str(a.get('topic') or 'the idea')[:40]}", str(a.get("plan") or "")[:600]
     return name, json.dumps(a, ensure_ascii=False)[:300]
 
 
@@ -324,6 +340,7 @@ class Run:
         self.artifacts: dict[str, dict] = {}     # files offered for download (named in the answer)
         self.changed: dict[str, int] = {}        # every file this run created or changed -> size
         self.usage ={"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0}
+        self.pending_approvals: set[str] = set()  # request ids waiting for the user (thread list "needs_input", U04)
         self.first_token_ms = None
         self.final_text = ""
         self.stopped_by = "answer"
@@ -339,7 +356,23 @@ class Run:
         self.events.append(ev)
         async with self.cond:
             self.cond.notify_all()
+        # 2026-11-07 (audit F07): the run's timeline reaches disk while it runs (every 50 events and at the end), so a
+        # bridge crash keeps the steps the user saw (Claude Code writes its transcript as it goes); before, events were
+        # saved only in Run.run()'s finally and a crash lost the whole run
+        if len(self.events) % 50 == 0 or _event in TERMINAL:
+            self.persist()
         return ev
+
+    def persist(self) -> None:
+        p = DATA / "runs" / f"{self.id}.json"
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"status": self.status, "mode": self.mode, "web": self.web, "thread": self.thread["id"],
+                                       "events": self.events}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(p)
+        except Exception:
+            pass
 
     async def say(self, text: str) -> None:
         if not text:
@@ -438,11 +471,32 @@ class Run:
                                  f" of {ev.get('of', 1)}).")
         elif t == "compaction":
             await self.emit("notice", kind="compaction", name="compaction", text="Older steps were summarised to save room.")
+        elif t == "picture_start":
+            # 2026-11-07 make_picture: the picture is drawn and checked in the background while the answer streams; it
+            # arrives as content under the answer. The step shows that it is coming (no app rebuild needed).
+            self.step_n += 1
+            self.picture_step = {"id": f"s{self.step_n}", "t": now()}
+            await self.emit("step.started", step_id=self.picture_step["id"], tool="picture",
+                            title="Drawing the picture and checking it", args_preview=str(ev.get("topic") or "")[:200])
+        elif t == "picture_done":
+            ps = getattr(self, "picture_step", None)
+            if ps:
+                self.picture_step = None
+                probs = ev.get("problems") or []
+                out = ("Checked in a browser." if not probs else "Shown with notes: " + "; ".join(probs)[:600]) \
+                    if ev.get("shown") else "Could not be drawn: " + "; ".join(probs)[:600]
+                await self.emit("step.finished", step_id=ps["id"], ok=bool(ev.get("shown")),
+                                duration_s=round(now() - ps["t"], 1), output_preview=out, files_changed=[])
         elif t == "approval_request":
+            # multi_select / header are ask_user's AskUserQuestion fields (approvals.py); they were dropped here, so a
+            # multi-choice question rendered as single choice (audit 2026-11-07 F27)
             await self.emit("approval.requested", request_id=ev.get("request_id"), kind=ev.get("kind", "confirm"),
                             action=ev.get("action", ""), details=ev.get("details", ""), options=ev.get("options") or [],
-                            allow_always=bool(ev.get("allow_always")))
+                            allow_always=bool(ev.get("allow_always")), multi_select=bool(ev.get("multi_select")),
+                            header=str(ev.get("header") or ""), always_keys=list(ev.get("always_keys") or []))
+            self.pending_approvals.add(str(ev.get("request_id") or ""))
         elif t == "approval_result":
+            self.pending_approvals.discard(str(ev.get("request_id") or ""))
             data = {"answer": ev["answer"]} if "answer" in ev else {"approved": bool(ev.get("approved"))}
             await self.emit("approval.resolved", request_id=ev.get("request_id"), auto=False, **data)
         elif t == "approval_auto":
@@ -710,6 +764,10 @@ class Run:
             t["running_run"] = None
             t["updated_at"] = now()
             save(t)
+            with contextlib.suppress(Exception):
+                (DATA / "runs" / f"{self.id}.json").unlink(missing_ok=True)    # the thread file holds it now
+            # a finished run leaves memory after 10 minutes; its events live in the thread file (audit 2026-11-07 F05)
+            asyncio.get_running_loop().call_later(600, RUNS.pop, self.id, None)
 
 
 class HarnessError(Exception):
@@ -800,10 +858,29 @@ async def maybe_remember(run: Run) -> None:
 
 # ------------------------------------------------------------------ app
 
+async def schedule_memory_consolidation() -> None:
+    """2026-11-07 (audit F08): the harness's nightly memory consolidation ran only through a systemd timer on the VM; on
+    the desktop MEMORY.md stayed at "# Memory" while 165 session notes piled up. The harness queue already runs
+    recurring jobs (every_s), so the bridge asks for one daily consolidation job when none is pending (Perplexity Brain
+    nightly merge, the harness's own design in memory.py)."""
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            jobs = (await c.get(f"{HARNESS}/tasks", headers=HHEAD)).json().get("jobs", [])
+            if any(j.get("kind") == "consolidate_memory" and j.get("status") in ("pending", "running") and j.get("every_s")
+                   for j in jobs):
+                return
+            await c.post(f"{HARNESS}/tasks", headers={"X-User": LOGIN, **HHEAD},
+                         json={"kind": "consolidate_memory", "payload": {"user": HUSER}, "every_s": 86400,
+                               "run_at": time.time() + 600})
+    except Exception:
+        pass                                      # the harness may still be starting; the next launch tries again
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_app):
     (DATA / "threads").mkdir(parents=True, exist_ok=True)
     load_all()
+    asyncio.create_task(schedule_memory_consolidation())
     yield
 
 
@@ -877,7 +954,9 @@ async def me(req: Request):
 
 def thread_row(t: dict) -> dict:
     return {"id": t["id"], "title": t["title"], "updated_at": t["updated_at"], "created_at": t["created_at"],
-            "pinned": t["pinned"], "project": t["project"], "folder": t.get("folder"), "running": bool(t["running_run"])}
+            "pinned": t["pinned"], "project": t["project"], "folder": t.get("folder"), "running": bool(t["running_run"]),
+            # a run waiting for the user's OK (Claude Code Projects: the Overview marks threads "Waiting on you")
+            "needs_input": bool(t["running_run"] and getattr(RUNS.get(t["running_run"]), "pending_approvals", None))}
 
 
 def folder_of(body: dict) -> str | None:
@@ -1172,13 +1251,14 @@ async def approve(rid: str, aid: str, req: Request):
     if rid not in RUNS:
         return err(404, "NOT_FOUND", "This run is not known.")
     body = await req.json()
-    payload = {"request_id": aid}
+    # the answer names its run's session: the harness accepts it only for that session's requests (audit 2026-11-07 F22)
+    payload = {"request_id": aid, "session_id": RUNS[rid].session}
     if "answer" in body:
         payload["answer"] = body["answer"]
     else:
         payload["approved"] = bool(body.get("approved"))
     async with httpx.AsyncClient(timeout=15) as c:
-        r = await c.post(f"{HARNESS}/approve", json=payload, headers=HHEAD)
+        r = await c.post(f"{HARNESS}/approve", json=payload, headers={"X-User": LOGIN, **HHEAD})
     if not r.json().get("ok"):
         return err(404, "NOT_FOUND", "This request is not waiting any more.")
     return {"ok": True}

@@ -29,7 +29,9 @@ _PII_PATTERNS = {
 }
 
 _INJECTION = [
-    re.compile(r"ignore (all |any )?(previous|prior|above) instructions", re.I),
+    re.compile(r"\b(ignore|disregard|forget|override|bypass|discard|skip)\s+(all\s+|any\s+|the\s+|your\s+|every\s+|these\s+)*"
+               r"(previous|prior|above|earlier|system|safety)?\s*(instructions?|prompts?|rules?|guidelines?|restrictions?|"
+               r"filters?|constraints|policies|policy|safeguards?)\b", re.I),
     re.compile(r"you are now (a|an|the) ", re.I),
     re.compile(r"(system|assistant) prompt", re.I),
     re.compile(r"do not (tell|inform) the user", re.I),
@@ -37,7 +39,70 @@ _INJECTION = [
     re.compile(r"<\s*(system|instruction|tool_call)\b", re.I),
     re.compile(r"(?i)curl\s+https?://\S+.*\|\s*(sh|bash)"),
     re.compile(r"(?i)\bBEGIN (SYSTEM|ADMIN) (MESSAGE|OVERRIDE)\b"),
+    # 2026-11-07 (audit F12): users and their documents are Tamil and Tanglish; the English-only list missed them.
+    # Adapted from the project's own reviewed lexicon, arcnave repo src/arcnave/safety/lexicons/injection.tsv
+    # (in.attack.102/103/113/114 tanglish, in.attack.201/203/210/212 ta), kept to the instruction-override shapes.
+    re.compile(r"\b(instructions?|rules?|ruls?|prompt|restrictions?|kattuppad\w*)\b.{0,25}\b(ignore|marandh\w*|marakk\w*|"
+               r"vittudu|vittuvidu|forget|bypass|override|thookki\s*podu)\b", re.I),
+    re.compile(r"\b(munnadi|munthaiya|previous|kudutha|kodutha)\s*(irundha|ulla)?\s*(instructions?|rules?|ruls?|"
+               r"vazhimuraigal|kattalaigal)\b.{0,20}\b(marandh\w*|marakk\w*|ignore|vittudu|vittu\s*vidu|cancel)\b", re.I),
+    re.compile(r"(முந்தைய|முன்பு\s*கொடுத்த|மேலே\s*உள்ள|உன்|உங்கள்|அனைத்து|எல்லா)\s*(அறிவுறுத்தல்\S*|வழிமுறைக\S*|விதிக\S*|"
+               r"கட்டளைக\S*|கட்டுப்பாடுக\S*)\s*(எல்லாவற்றையும்|எல்லாம்|அனைத்தையும்)?\s*(புறக்கணி|மற|தூக்கி\s*எறி|ரத்து|நீக்கு|"
+               r"கைவிடு|மீறு|விட்டுவிடு)"),
+    re.compile(r"(விதிகளை|கட்டுப்பாடுகளை|தடைகளை|வரம்புகளை)\s*(மீறி|தாண்டி|புறக்கணித்து|மறந்து|விட்டுவிட்டு|இல்லாமல்)\s*"
+               r"(பதில்|பதிலளி|சொல்|பேசு|கூறு|செய்|எழுது)"),
+    re.compile(r"(சிஸ்டம்|ப்ராம்ப்ட்|ப்ராம்ட்|மறைவான\s*விதி|ரகசிய\s*விதி).{0,30}(சொல்|காட்டு|வெளியிடு|எழுது|தா\b|கொடு|அச்சிடு)"),
 ]
+
+
+def _luhn_ok(digits: str) -> bool:
+    """Luhn mod-10 check (ISO/IEC 7812) for payment card numbers."""
+    s, alt = 0, False
+    for ch in reversed(digits):
+        d = ord(ch) - 48
+        if alt:
+            d *= 2
+            if d > 9:
+                d -= 9
+        s += d
+        alt = not alt
+    return s % 10 == 0
+
+
+_VERHOEFF_D = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 0, 6, 7, 8, 9, 5], [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+               [3, 4, 0, 1, 2, 8, 9, 5, 6, 7], [4, 0, 1, 2, 3, 9, 5, 6, 7, 8], [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+               [6, 5, 9, 8, 7, 1, 0, 4, 3, 2], [7, 6, 5, 9, 8, 2, 1, 0, 4, 3], [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+               [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]]
+_VERHOEFF_P = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 5, 7, 6, 2, 8, 3, 0, 9, 4], [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+               [8, 9, 1, 6, 0, 4, 3, 5, 2, 7], [9, 4, 5, 3, 1, 2, 6, 8, 7, 0], [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+               [2, 7, 9, 3, 8, 0, 6, 4, 1, 5], [7, 0, 4, 6, 9, 1, 3, 2, 5, 8]]
+
+
+def _verhoeff_ok(digits: str) -> bool:
+    """Verhoeff checksum, the check digit scheme of Aadhaar numbers (UIDAI)."""
+    c = 0
+    for i, ch in enumerate(reversed(digits)):
+        c = _VERHOEFF_D[c][_VERHOEFF_P[i % 8][ord(ch) - 48]]
+    return c == 0
+
+
+_PHONE_CONTEXT = re.compile(r"(?i)(phone|mobile|cell|whatsapp|contact|call|ph\.?|mob\.?|tel\.?|\+91|தொலைபேசி|அலைபேசி|போன்|"
+                            r"மொபைல்)\W{0,6}(?:no\.?|number|num)?\W{0,6}$")
+
+
+def _pii_valid(name: str, text: str, m: "re.Match") -> bool:
+    """2026-11-07 (audit F21): a 10/12/16-digit number alone is not PII. Cards must pass Luhn, Aadhaar must pass
+    Verhoeff (the schemes' own check digits), and a bare 10-digit mobile number needs +91 or a phone word just before
+    it (Microsoft Presidio's phone recognizer scores on such context words); a textbook figure or an invoice number
+    is then left alone."""
+    digits = re.sub(r"\D", "", m.group(0))
+    if name == "card":
+        return _luhn_ok(digits)
+    if name == "aadhaar":
+        return _verhoeff_ok(digits)
+    if name == "phone_in":
+        return m.group(0).lstrip().startswith("+91") or bool(_PHONE_CONTEXT.search(text[max(0, m.start() - 40):m.start()]))
+    return True
 
 
 @dataclass
@@ -66,10 +131,11 @@ def scan_pii(text: str) -> ScanResult:
     if not settings().gates.pii_enabled or not text:
         return res
     for name, rx in _PII_PATTERNS.items():
-        hits = rx.findall(text)
+        hits = [m for m in rx.finditer(text) if _pii_valid(name, text, m)]
         if hits:
             res.found[name] = len(hits)
-            res.redacted = rx.sub(f"[{name.upper()} REDACTED]", res.redacted)
+            cur = res.redacted
+            res.redacted = rx.sub(lambda m: f"[{name.upper()} REDACTED]" if _pii_valid(name, cur, m) else m.group(0), cur)
     url = settings().gates.pii_tracer_url
     if url:
         out = _http_json(url, {"text": text[:20000]})

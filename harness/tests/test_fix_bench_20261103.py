@@ -123,8 +123,9 @@ class TestHttpxDeclared(unittest.TestCase):
     def test_dependency_lists_name_httpx(self):
         self.assertIn("httpx", (ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertIn("httpx", (ROOT / "requirements.txt").read_text(encoding="utf-8"))
-        self.assertIn("httpx", (ROOT / "install.sh").read_text(encoding="utf-8"))
-        self.assertIn("httpx", (ROOT / "Dockerfile").read_text(encoding="utf-8"))
+        # 2026-11-07: the installer and the image install requirements.txt (which names httpx) instead of a second list
+        self.assertIn("requirements.txt", (ROOT / "install.sh").read_text(encoding="utf-8"))
+        self.assertIn("requirements.txt", (ROOT / "Dockerfile").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

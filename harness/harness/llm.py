@@ -11,6 +11,8 @@ Per-step controls (the anti-overthinking levers):
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import functools
 import http.client
 import json
 import os
@@ -119,14 +121,47 @@ def _has_image(messages: List[Dict[str, Any]]) -> bool:
     return False
 
 
+LOG_ROTATE_BYTES = 200 * 1024 * 1024      # llm_requests.jsonl is rotated to .1 past this size (one older file kept)
+
+
+def _log_body(body: Dict[str, Any]) -> Dict[str, Any]:
+    """The request body for the log with image parts replaced by their size. 2026-11-07 (audit F02): a 100-page attached
+    PDF put ~40 MB of base64 into every request, and the desktop log reached 4.39 GB. Standard practice: a rotating log
+    (Python logging.handlers.RotatingFileHandler) that never stores binary payloads; the trajectory keeps the labels."""
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        return body
+    out = []
+    for m in msgs:
+        c = m.get("content") if isinstance(m, dict) else None
+        if isinstance(c, list):
+            parts = []
+            for p in c:
+                if isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image"):
+                    url = str((p.get("image_url") or {}).get("url") or "") if isinstance(p.get("image_url"), dict) else ""
+                    parts.append({"type": p.get("type"), "omitted_bytes": len(url)})
+                else:
+                    parts.append(p)
+            m = {**m, "content": parts}
+        out.append(m)
+    return {**body, "messages": out}
+
+
 def _log_request(path: str, body: Dict[str, Any]) -> None:
-    """fixes.full_trace: append one request body to <data_dir>/llm_requests.jsonl; a logging failure never fails a call."""
+    """fixes.full_trace: append one request body (images as their size) to <data_dir>/llm_requests.jsonl, rotated at
+    LOG_ROTATE_BYTES; a logging failure never fails a call."""
     try:
         import os
         d = settings().paths.data_dir
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "llm_requests.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"ts": time.time(), "path": path, "body": body}, ensure_ascii=False) + "\n")
+        p = os.path.join(d, "llm_requests.jsonl")
+        try:
+            if os.path.getsize(p) > LOG_ROTATE_BYTES:
+                os.replace(p, p + ".1")
+        except OSError:
+            pass
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.time(), "path": path, "body": _log_body(body)}, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -154,6 +189,19 @@ def _parse_url(base_url: str):
 _POOL_MAX_IDLE = 20                       # = subagents_allowed: 20 model calls can run at once
 _pool: Dict[tuple, List[http.client.HTTPConnection]] = {}
 _pool_lock = threading.Lock()
+# 2026-11-07 (audit F18): model calls get their own thread pool. asyncio's default executor has min(32, cpus + 4)
+# workers (12 on an 8-core laptop), shared with every asyncio.to_thread (tool runs, pdftoppm, hooks); 20 concurrent
+# subagent streams filled it and the rest queued. Python's documented pattern: loop.run_in_executor with a dedicated
+# concurrent.futures.ThreadPoolExecutor. Size = the largest subagents_allowed + room for summaries and probes.
+_IO_WORKERS = 32
+_io_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+
+def _io_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _io_pool
+    if _io_pool is None:
+        _io_pool = concurrent.futures.ThreadPoolExecutor(max_workers=_IO_WORKERS, thread_name_prefix="arcnave-llm")
+    return _io_pool
 
 
 def _keepalive(conn: http.client.HTTPConnection) -> None:
@@ -449,7 +497,8 @@ class VLLMClient:
         return self._result_from_payload(payload, t0)
 
     async def chat(self, messages: List[Dict[str, Any]], **kw) -> LLMResult:
-        return await asyncio.to_thread(self.chat_sync, messages, **kw)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_io_executor(), functools.partial(self.chat_sync, messages, **kw))
 
     def _result_from_payload(self, payload: Dict[str, Any], t0: float) -> LLMResult:
         ch = (payload.get("choices") or [{}])[0]
@@ -574,7 +623,7 @@ class VLLMClient:
             finally:
                 loop.call_soon_threadsafe(q.put_nowait, None)
 
-        fut = loop.run_in_executor(None, runner)
+        fut = loop.run_in_executor(_io_executor(), runner)
         while True:
             ev = await q.get()
             if ev is None:
