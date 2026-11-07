@@ -2,6 +2,7 @@
 them. Lines starting with '#' are reviewer notes and are never shown. Placeholders: {counsellor} {tele_manas} {childline}
 {emergency} are filled from SafetyConfig.
 """
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -33,10 +34,25 @@ def is_draft(key: str, lang: str) -> bool:
     return any(l.startswith("# DRAFT") for l in (MESSAGE_DIR / f"{key}.{lang}.txt").read_text(encoding="utf-8").splitlines())
 
 
+_COUNSELLOR_PAREN = re.compile(r"\s*\(\{counsellor\}\)")
+
+
+def counsellor_is_set(cfg: SafetyConfig) -> bool:
+    """False while the school has not replaced the bracketed placeholder from SafetyConfig."""
+    c = (cfg.counsellor_contact or "").strip()
+    return bool(c) and not c.startswith("[")
+
+
 def get_message(key: str, lang: str = "en", cfg: Optional[SafetyConfig] = None) -> str:
     cfg = cfg or SafetyConfig()
-    return _raw(key, lang).format(counsellor=cfg.counsellor_contact, tele_manas=cfg.helpline_tele_manas,
-                                  childline=cfg.helpline_childline, emergency=cfg.emergency_number)
+    raw = _raw(key, lang)
+    if not counsellor_is_set(cfg):
+        # 2026-11-07 (UI audit U03): the unfilled "[school counsellor: name / room / phone - to be filled in by the
+        # school]" reached a student's crisis reply. Claude's crisis resources show only real, local contacts
+        # (support.claude.com 13171706), so the parenthesis goes and "your school counsellor" stays.
+        raw = _COUNSELLOR_PAREN.sub("", raw)
+    return raw.format(counsellor=cfg.counsellor_contact, tele_manas=cfg.helpline_tele_manas,
+                      childline=cfg.helpline_childline, emergency=cfg.emergency_number)
 
 
 def pick_language(form: str, medium: Optional[str]) -> str:

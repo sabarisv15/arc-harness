@@ -122,7 +122,10 @@ function film(opt){
   var i=document.createElement('i');d.appendChild(i);tr.appendChild(d);fills.push(i)});
  function where(t){var a=0;for(var k=0;k<sc.length;k++){if(t<a+sc[k].dur||k===sc.length-1)return{k:k,p:clamp((t-a)/sc[k].dur)};a+=sc[k].dur}}
  function draw(){var w=where(T);
-  try{if(opt.reset)opt.reset();for(var k=0;k<w.k;k++)sc[k].at(1,1);var s=sc[w.k];s.at(s.ease===false?w.p:ease(w.p),w.p)}catch(e){console.error(e)}
+  try{if(opt.reset)opt.reset();for(var k=0;k<w.k;k++)sc[k].at(1,1);var s=sc[w.k];s.at(s.ease===false?w.p:ease(w.p),w.p)}catch(e){console.error(e);
+   // ARCNAVE 2026-11-07: an error inside a step was only logged, so the app never showed "Ask to fix" and the picture
+   // just stood still (Claude artifacts show the error with "Try fixing"; js/sandbox.js)
+   if(!errs++)try{parent.postMessage({arcnaveError:'step '+(w.k+1)+': '+String(e&&e.message||e).slice(0,280)},'*')}catch(x){}}
   fills.forEach(function(f,k){f.style.width=(k<w.k?100:k>w.k?0:w.p*100)+'%'});
   var line=typeof sc[w.k].say==='function'?sc[w.k].say():(sc[w.k].say||'');
   if(w.k!==shown){shown=w.k;n.textContent=(w.k+1)+'/'+sc.length;say.classList.remove('in');void say.offsetWidth;say.classList.add('in')}
