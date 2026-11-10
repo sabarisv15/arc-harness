@@ -7,7 +7,7 @@ One page, rewritten (not appended) when things change. History: `D:\Testing arcn
 |---|---|---|
 | Working folder | `D:\arcnave` (harness, bridge, tools, data) | renamed from `D:\arcnave-local` 2026-11-10; app pointed here |
 | Sandbox | WSL2 `Ubuntu-24.04` in `D:\wsl\arcnave`; bash under `srt` 0.0.82 (seccomp, allow-only proxy) | working; ~1 s per command |
-| Desktop app | `C:\Program Files\Arcnave` (2026-11-10 13:43 build); `%APPDATA%\Arcnave\config.json` `local.root = D:\arcnave` | restarted after the move (see below) |
+| Desktop app | `C:\Program Files\Arcnave` (2026-11-10 13:43 build); `%APPDATA%\Arcnave\config.json` `local.root = D:\arcnave` | restarted 2026-11-10 ~22:35 from `D:\arcnave`: bridge "model up", harness up. Side check from this folder: bash ran in WSL2, web_search + web_fetch answered, 0 cards |
 | Model VM | `arcnave-train-v4`, project `arcnave-train-5959`, zone us-central1-c, SPOT g4-standard-48 + RTX PRO 6000, ~$1.68/h | RUNNING since 2026-11-10 ~13:30 IST. Stop it when not testing |
 | Model | `Qwen3.8-Flash-Next` (NVFP4, docker `qwen38-tp1`), 974,592-token window (YaRN) | serving |
 | Reach the model | IAP tunnel `127.0.0.1:18000` → VM `:8000` (the app opens it) | — |
@@ -27,7 +27,10 @@ One page, rewritten (not appended) when things change. History: `D:\Testing arcn
   totals; Sarvam (sarvam-105b on Sarvam Vision text) looped and gave no answer. Files in
   `D:\Testing arcnaves\_moved-20261110\D-drive\arcnave-compare\t20_*`.
 - Cleanup: everything except this folder and the sandbox moved to `D:\Testing arcnaves` (`_moved-20261110\`);
-  Downloads sorted (`Downloads\garbage`); GitHub pushed (`backend-platform` d66926d, `harness-local`).
+  Downloads sorted (`Downloads\garbage`); Docker emptied (containers, images, volumes, build cache; disk file
+  100 GB → 3.9 GB); old Claude data of other projects deleted; memory trimmed to 22 current notes. GitHub pushed
+  (`backend-platform` 48d44d4, `harness-local`). `D:\seva1stchallenge` is an empty folder left only because the
+  Claude Code session held it; delete it after closing that session.
 
 ## Open items
 1. Qwen's scanned-statement accuracy: it computes balances instead of copying them and forces totals. Proposed (not
