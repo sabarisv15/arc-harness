@@ -97,7 +97,7 @@ class Job(unittest.TestCase):
         self.assertIn("one picture per answer", out)
 
 
-BROWSER_PY = picture.Path("D:/arcnave-local/.venv-browser/Scripts/python.exe")
+BROWSER_PY = picture.Path("D:/arcnave/.venv-browser/Scripts/python.exe")
 
 
 @unittest.skipUnless(BROWSER_PY.exists(), "browser venv (Playwright) not installed here")

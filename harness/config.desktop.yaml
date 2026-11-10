@@ -1,5 +1,5 @@
 # ARCNAVE-DESKTOP: config.ui.yaml for the Windows desktop app (native backend, model on the VM through the tunnel).
-# Arcnave harness config for the chat UI (the live bridge is D:\arcnave-local\bridge\harness_bridge.py; the copy in the
+# Arcnave harness config for the chat UI (the live bridge is D:\arcnave\bridge\harness_bridge.py; the copy in the
 # arcnave repo's scripts/ folder is the 2026-11-05 snapshot and the mock is scripts/harness_mock.py).
 # Start: ARCNAVE_CONFIG=config.ui.yaml ARCNAVE_API_TOKEN=<secret> python3 -m harness.api   (no ARCNAVE_FIXES_ALL:
 # the fixes are listed here, and env flags would override this file).
@@ -44,12 +44,12 @@ sandbox:
 browser:
   # ARCNAVE-DESKTOP 2026-11-02: Playwright 1.64.1 + Chromium 1248 in their own venv (check_page was off on the desktop:
   # no browser.python, so the agent could not open or see the pages it made)
-  python: D:/arcnave-local/.venv-browser/Scripts/python.exe
+  python: D:/arcnave/.venv-browser/Scripts/python.exe
   allowed_domains: ["*"]          # check_page pages may load from any public site (loopback, link-local, private: blocked)
 manim:
   # 2026-11-05 owner: study doubts get a Manim explainer video (render_animation, tools/animation.py); Manim
   # Community 0.22.1 in its own venv (PyAV brings ffmpeg; no LaTeX: scenes use Text)
-  python: ""   # OFF 2026-11-05 owner: "manim vendam, just interactive HD animation" (was D:/arcnave-local/.venv-manim/Scripts/python.exe)
+  python: ""   # OFF 2026-11-05 owner: "manim vendam, just interactive HD animation" (was D:/arcnave/.venv-manim/Scripts/python.exe)
 budget:
   # owner 2026-11-02: no step cap (Claude Code has none; the junction run stopped at step 36 of 40 with tokens at ~65%).
   # The 600K token budget, stuck/loop detectors and the stop button stay. Was 80 here and 40/40/60/80 per effort.
@@ -162,4 +162,4 @@ workspace_files: true             # exact /work paths + files made earlier, unde
 hooks:
   Stop:
     - hooks:
-        - {type: command, command: "D:/arcnave-local/.venv/Scripts/python.exe D:/arcnave-local/harness/scripts/picture_stop_hook.py", timeout: 15}
+        - {type: command, command: "D:/arcnave/.venv/Scripts/python.exe D:/arcnave/harness/scripts/picture_stop_hook.py", timeout: 15}

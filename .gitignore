@@ -11,3 +11,6 @@ tools/libreoffice/
 
 # local backups
 data-backup-*/
+
+# reference docs copied from the app repo and the raw Anthropic docs cache (kept locally, not in this repo)
+docs/reference/

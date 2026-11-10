@@ -1,6 +1,0 @@
-# v0.1.3 (Day-3 fixes)
-- eval s01–s06 verifiers accept Tamil keywords (s05 false fail fixed)
-- glossary: moon நிலவு, dew பனித்துளி, runoff வழிந்தோடுதல், infiltration ஊடுருவல், precipitation மழைப்பொழிவு; spelling guard ஒடுங்குதல் (never ஓடுங்குதல்)
-- ingest: printed page label also read from line end/start (odd pages)
-- student/tutor: Cyrillic/Arabic/CJK/Thai leak filter on Tamil answers; 120 s timeout; degenerate-repeat stop ("from from from…")
-- speed: stay on MTP (DFlash2 corrupted 2 outputs + 1 hang)

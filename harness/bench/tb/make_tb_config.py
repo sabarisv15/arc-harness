@@ -1,4 +1,4 @@
-# TB container lane config = the desktop app config (owner's latest decisions, D:\arcnave-local\harness\config.desktop.yaml)
+# TB container lane config = the desktop app config (owner's latest decisions, D:\arcnave\harness\config.desktop.yaml)
 # with only what the container needs changed. Usage: make_tb_config.py <config.desktop.yaml> <out config_bench.yaml>
 import sys, yaml
 d = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))

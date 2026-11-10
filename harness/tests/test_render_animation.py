@@ -19,7 +19,7 @@ class Bus(Scene):
         self.wait(0.5)
 '''
 
-MANIM_PY = Path(r"D:/arcnave-local/.venv-manim/Scripts/python.exe")
+MANIM_PY = Path(r"D:/arcnave/.venv-manim/Scripts/python.exe")
 
 
 class Guard(unittest.TestCase):
