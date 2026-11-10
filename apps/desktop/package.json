@@ -1,0 +1,39 @@
+{
+  "name": "arcnave-desktop",
+  "productName": "Arcnave",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Arcnave desktop app: the harness UI (web/harness) in a native window, with local folders as workspaces",
+  "author": "sabarisv15",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "mock": "electron . --mock",
+    "icon": "electron build/make-icon.cjs",
+    "dist": "electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron": "44.10.1",
+    "electron-builder": "26.17.0"
+  },
+  "build": {
+    "appId": "in.arcnave.desktop",
+    "productName": "Arcnave",
+    "directories": { "output": "dist", "buildResources": "build" },
+    "files": ["main.cjs", "preload.cjs", "vm.cjs", "local.cjs", "serve.cjs", "start.html", "assets/**", "package.json"],
+    "extraResources": [
+      { "from": "../web", "to": "web", "filter": ["**/*", "!**/*.map"] }
+    ],
+    "asar": true,
+    "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "build/icon.png" },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Arcnave",
+      "artifactName": "Arcnave-Setup-${version}.exe"
+    }
+  }
+}

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>Arcnave</title>
+<link rel="icon" type="image/svg+xml" href="../brand/logo.svg">
+<script>
+  // theme before first paint (same key as brand/js/theme.js), so there is no light flash in dark mode
+  (function () {
+    var p = 'system'; try { p = localStorage.getItem('arcnave.theme') || 'system'; } catch (e) {}
+    var dark = p === 'dark' || (p === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  })();
+</script>
+<link rel="stylesheet" href="../brand/tokens.css">
+<link rel="stylesheet" href="../brand/fonts.css">
+<link rel="stylesheet" href="../brand/logo.css">
+<link rel="stylesheet" href="../brand/base.css">
+<link rel="stylesheet" href="../vendor/katex/katex.min.css">
+<link rel="stylesheet" href="../widgets-brand.css">
+<link rel="stylesheet" href="harness.css">
+</head>
+<body>
+<div id="root">
+  <div class="boot"><img src="../brand/logo.svg" width="44" height="44" alt="Arcnave is loading"></div>
+</div>
+<noscript>Arcnave needs JavaScript.</noscript>
+<script charset="utf-8" src="../vendor/marked.umd.js"></script>
+<script charset="utf-8" src="../vendor/katex/katex.min.js"></script>
+<script charset="utf-8" src="../vendor/widgets.js"></script>
+<script type="module" charset="utf-8" src="js/main.js"></script>
+</body>
+</html>

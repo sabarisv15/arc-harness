@@ -1,0 +1,1255 @@
+// Arcnave harness UI: sign-in, app shell, routing (#/ and #/c/<id>), chat controller (send, stream, stop, edit,
+// regenerate, retry, feedback), citations hover card, health banner, keyboard shortcuts, drag and drop.
+import { api, streamRun, setCsrf, onSignedOut, TERMINAL } from './api.js';
+import { newRun, reduce, runFromEvents } from './reducer.js';
+import { UserTurn, RunView } from './runview.js';
+import { Composer } from './composer.js';
+import { Sidebar } from './sidebar.js';
+import { Panel } from './panel.js';
+import { openMemory, openSettings, openShortcuts, confirmDialog, applyMotion, projectDialog, openArtifacts } from './dialogs.js';
+import { el, iconBtn, toast, initTooltips, menu, closeMenu, greeting, store, spinner, fmtTokens, fileKind, fileTile, fmtBytes } from './util.js';
+import { icon, logo, wordmark } from './icons.js';
+import { desktop, initDesktop, pickFolder, forgetFolder, folderName, vmSwitch } from './desktop.js';
+import { gatherBurst } from './fx.js';
+
+const $root = document.getElementById('root');
+const S = {
+  user: null, threads: [], tid: null, title: '', pinned: false,
+  folder: null,                   // the open chat's folder, or the folder a new chat will work in (desktop app)
+  projects: [], project: null,    // Claude-style projects; the open chat's project, or the one a new chat goes in
+  turns: [],                      // [{kind:'user', view:UserTurn} | {kind:'ai', view:RunView}]
+  live: null,                     // {view, run, abort:AbortController, tid}
+  stick: true, loadSeq: 0,
+};
+let ui = null;
+
+/* ================================================================== boot */
+async function boot() {
+  initDesktop();
+  applyMotion();
+  initTooltips();
+  onSignedOut(() => { if (S.user) { toast('Your session ended. Please sign in again.'); } signOutLocal(); });
+  try {
+    const me = await api('/api/me');
+    setCsrf(me.csrf);
+    startApp(me);
+  } catch (e) {
+    if (e.status === 401) showLogin();
+    else showFatal(e);
+  }
+}
+
+function showFatal(e) {
+  $root.textContent = '';
+  const box = el('main', 'login');
+  const card = el('div', 'login-card');
+  card.append(logo(44, 'rich'), el('h1', 'login-title', 'Cannot reach the harness'),
+    el('p', 'login-sub', e.message || 'The server did not answer.'));
+  const b = el('button', 'an-btn an-btn--primary an-btn--lg an-btn--block', 'Try again'); b.type = 'button';
+  b.addEventListener('click', () => location.reload());
+  card.appendChild(b);
+  box.appendChild(card);
+  $root.appendChild(box);
+}
+
+/* ================================================================== sign in */
+let localLoginTried = false;
+async function tryLocalLogin() {
+  // ARCNAVE 2026-11-07 (audit F24): in the desktop app the local bridge has a per-launch password that the app hands
+  // to this page (desktop/main.cjs auth:local); sign in with it instead of asking. Anything else shows the form.
+  // Tried once per page load, so a 401 after a successful sign-in cannot loop back here.
+  const d = window.arcnaveDesktop;
+  if (localLoginTried || !d || typeof d.localLogin !== 'function') return false;
+  localLoginTried = true;
+  try {
+    const cred = await d.localLogin();
+    if (!cred || !cred.password) return false;
+    const r = await api('/api/auth/login', { method: 'POST', body: { login: cred.login, password: cred.password } });
+    setCsrf(r.csrf);
+    const me = await api('/api/me');
+    setCsrf(me.csrf);
+    startApp(me);
+    return true;
+  } catch { return false; }
+}
+
+async function showLogin() {
+  S.user = null;
+  ui = null;
+  if (await tryLocalLogin()) return;
+  document.title = 'Sign in · Arcnave';
+  $root.textContent = '';
+  const page = el('main', 'login');
+  const card = el('div', 'login-card');
+  const brand = el('div', 'login-brand');
+  brand.append(logo(48, 'rich'), wordmark('en', 132));
+  const h = el('h1', 'login-title', 'Welcome back');
+  const sub = el('p', 'login-sub', 'Sign in to your Arcnave workspace.');
+  const form = el('form', 'login-form'); form.noValidate = true;
+  const f1 = field('Username', 'text', 'username');
+  const f2 = field('Password', 'password', 'current-password');
+  const eye = iconBtn('eye', 'Show password', { size: 18, cls: 'ib pw-eye' });
+  eye.addEventListener('click', () => {
+    const show = f2.input.type === 'password';
+    f2.input.type = show ? 'text' : 'password';
+    eye.replaceChildren(icon(show ? 'eyeOff' : 'eye', { size: 18 }));
+    eye.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    eye.dataset.tip = show ? 'Hide password' : 'Show password';     // the hover tip read "Show password" while shown
+  });
+  f2.wrap.querySelector('.field-box').appendChild(eye);
+  const errEl = el('p', 'an-banner an-banner--err login-err'); errEl.setAttribute('role', 'alert'); errEl.hidden = true;
+  const btn = el('button', 'an-btn an-btn--primary an-btn--lg an-btn--block login-btn'); btn.type = 'submit';
+  btn.append(el('span', '', 'Sign in'));
+  form.append(f1.wrap, f2.wrap, errEl, btn);
+  card.append(brand, h, sub, form);
+  const foot = el('p', 'login-foot');
+  foot.append(icon('lock', { size: 14 }), el('span', '', 'Runs on your own machine. Your chats and files stay here.'));
+  page.append(card, foot);
+  $root.appendChild(page);
+  f1.input.focus();
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const login = f1.input.value.trim(), password = f2.input.value;
+    errEl.hidden = true;
+    if (!login || !password) { errEl.textContent = 'Enter your username and password.'; errEl.hidden = false; (login ? f2 : f1).input.focus(); return; }
+    btn.disabled = true; btn.classList.add('busy');
+    btn.replaceChildren(spinner(16), el('span', '', 'Signing in…'));
+    try {
+      const d = await api('/api/auth/login', { method: 'POST', body: { login, password } });
+      setCsrf(d.csrf);
+      const me = await api('/api/me');
+      setCsrf(me.csrf);
+      startApp(me);
+    } catch (er) {
+      errEl.textContent = er.status === 401 ? 'That username and password do not match.' : (er.message || 'Could not sign in.');
+      errEl.hidden = false;
+      btn.disabled = false; btn.classList.remove('busy');
+      btn.replaceChildren(el('span', '', 'Sign in'));
+      f2.input.select();
+    }
+  });
+}
+
+function field(label, type, autocomplete) {
+  const wrap = el('div', 'an-field');
+  const id = 'f-' + autocomplete;
+  const l = el('label', 'an-label', label); l.htmlFor = id;
+  const box = el('div', 'field-box');
+  const input = el('input', 'an-input'); input.id = id; input.type = type; input.autocomplete = autocomplete;
+  input.autocapitalize = 'none'; input.spellcheck = false;
+  box.appendChild(input);
+  wrap.append(l, box);
+  return { wrap, input };
+}
+
+async function signOut() {
+  try { await api('/api/auth/logout', { method: 'POST' }); } catch (e) { /* already gone */ }
+  signOutLocal();
+}
+
+function signOutLocal() {
+  if (S.live) { S.live.abort.abort(); S.live = null; }
+  S.turns.forEach((t) => t.view.destroy && t.view.destroy());
+  S.turns = []; S.tid = null;
+  history.replaceState(null, '', '#/');
+  showLogin();
+}
+
+/* ================================================================== shell */
+function startApp(me) {
+  S.user = me;
+  $root.textContent = '';
+  const shell = el('div', 'shell');
+  shell.dataset.sb = innerWidth < 900 ? 'closed' : (store.get('sidebar', 'open'));
+
+  const sidebar = new Sidebar({
+    user: me,
+    onNew: () => newChat(null),
+    onFolder: (p) => newChat(p),
+    onProject: (id) => { const pr = S.projects.find((x) => x.id === id); if (pr) newChat(pr.folder || null, id); },
+    onNewProject: () => editProject(null),
+    onArtifacts: () => { if (innerWidth < 900) setSidebar(false); openArtifacts({ onOpenChat: (id) => { location.hash = '#/c/' + id; }, fileKind, fileTile, fmtBytes }); },
+    onEditProject: (id) => editProject(S.projects.find((x) => x.id === id)),
+    onDeleteProject: async (id) => {
+      const pr = S.projects.find((x) => x.id === id);
+      if (!pr || !await confirmDialog({ title: 'Delete project?', text: `“${pr.name}” and its instructions are deleted. Its chats stay, outside any project.` })) return;
+      try { await api(`/api/projects/${id}`, { method: 'DELETE' }); } catch (e) { toast('Could not delete the project: ' + e.message); return; }
+      if (S.project === id && !S.tid) newChat(null);
+      await refreshThreads();
+    },
+    onOpenFolder: async () => { const f = await pickFolder(); if (f) { ui.sidebar.render(); newChat(f.path); } },
+    onRevealFolder: async (p) => { if (!(desktop && await desktop.revealFolder(p))) toast('Could not open that folder on this computer.'); },
+    onForgetFolder: (p) => { forgetFolder(p); ui.sidebar.render(); if (!S.tid && S.folder === p) newChat(null); },
+    onCollapse: () => setSidebar(false),
+    search: async (q) => (await api('/api/threads?q=' + encodeURIComponent(q))).threads,
+    onRename: (id, title) => renameThread(id, title),
+    onPin: (id, pinned) => pinThread(id, pinned),
+    onDelete: (id, title) => deleteThread(id, title),
+    onMemory: () => { if (innerWidth < 900) setSidebar(false); openMemory(); },
+    onSettings: () => { if (innerWidth < 900) setSidebar(false); openSettings({ onChange: () => {} }); },
+    onShortcuts: () => { if (innerWidth < 900) setSidebar(false); openShortcuts(); },
+    onSignOut: () => signOut(),
+  });
+  const scrim = el('div', 'sb-scrim');
+  scrim.addEventListener('click', () => setSidebar(false));
+
+  const main = el('main', 'main');
+  main.id = 'main';
+  const top = el('header', 'topbar');
+  const openSb = iconBtn('panelLeft', 'Open sidebar', { size: 18, cls: 'ib tb-sb' });
+  openSb.addEventListener('click', () => setSidebar(true));
+  const newBtn = iconBtn('squarePen', 'New chat', { size: 18, cls: 'ib tb-new' });
+  newBtn.addEventListener('click', () => newChat(null));
+  const backBtn = iconBtn('arrowLeft', 'Back', { size: 18, cls: 'ib tb-back' });
+  backBtn.addEventListener('click', () => (history.length > 1 ? history.back() : newChat(null)));
+  const crumb = el('button', 'tb-crumb'); crumb.type = 'button'; crumb.hidden = true;
+  crumb.addEventListener('click', () => { if (S.project) newChat(S.folder, S.project); else if (S.folder) newChat(S.folder); });
+  const titleBtn = el('button', 'tb-title'); titleBtn.type = 'button';
+  titleBtn.setAttribute('aria-haspopup', 'menu');
+  titleBtn.addEventListener('click', () => renameInTopbar());
+  titleBtn.dataset.tip = 'Rename';
+  const spacer = el('span', 'tb-spacer');
+  // "…" on the right (Perplexity: the chat's details, then Pin / Rename / folder / Delete)
+  const moreBtn = iconBtn('more', 'Chat options', { size: 18, cls: 'ib tb-more' });
+  moreBtn.setAttribute('aria-haspopup', 'menu');
+  moreBtn.addEventListener('click', () => titleMenu());
+  const panelBtn = el('button', 'ib tb-panel'); panelBtn.type = 'button';
+  panelBtn.setAttribute('aria-label', 'Sources and files'); panelBtn.dataset.tip = 'Sources & files';
+  panelBtn.setAttribute('aria-controls', 'panel');
+  panelBtn.append(icon('panelRight', { size: 18 }), el('span', 'tb-badge'));
+  panelBtn.addEventListener('click', () => {
+    // a folded summary card comes back first (wide screens); otherwise the side panel
+    // wide: the button shows or hides the summary card beside the chat (owner 2026-11-01: no second, bigger panel
+    // with the same Sources / Files); narrow (no room for the card): the side panel
+    if (ui.main.clientWidth >= 960) {
+      if (ui.panel.isOpen) togglePanel(false);
+      store.set('asideFolded', !store.get('asideFolded', false)); renderAside(); return;
+    }
+    togglePanel();
+  });
+  top.append(openSb, newBtn, backBtn, crumb, titleBtn, spacer, moreBtn, panelBtn);
+  // the VM switch lives in the window's own bar, next to the window controls, on every page (owner 2026-11-01: it moved
+  // into the chat header on chat pages)
+  const vmBtn = vmSwitch();
+  if (vmBtn) { const bar = el('div', 'winbar'); bar.appendChild(vmBtn); document.body.appendChild(bar); }
+
+  const banner = el('div', 'banner-slot');
+  const scroller = el('div', 'scroller');
+  scroller.id = 'scroller';
+  const column = el('div', 'column');
+  const landing = el('section', 'landing');
+  const thread = el('div', 'thread');
+  thread.setAttribute('role', 'log');
+  thread.setAttribute('aria-label', 'Conversation');
+  // the chat and, on wide screens, a summary card on the right (Perplexity desktop: Artifacts / Sources / Usage)
+  const body = el('div', 't-body');
+  const aside = el('aside', 't-aside'); aside.hidden = true;
+  aside.setAttribute('aria-label', 'This chat');
+  body.append(thread, aside);
+  column.append(landing, body);
+  scroller.appendChild(column);
+  const jump = el('button', 'jump'); jump.type = 'button'; jump.setAttribute('aria-label', 'Jump to the latest');
+  jump.appendChild(icon('arrowDown', { size: 18 }));
+  jump.hidden = true;
+  jump.addEventListener('click', () => { S.stick = true; scrollToEnd(true); });
+  const dock = el('div', 'dock');
+  const composer = new Composer({
+    onSubmit: (m) => send(m), onStop: () => stop(),
+    onFolder: (p) => { S.folder = p; ui.sidebar.setActive(null, p); if (!S.tid) ui.landing.querySelector('.hero-title').textContent = heroText(); },
+  });
+  dock.append(jump, composer.el);
+  const drop = el('div', 'drop');
+  const dropCard = el('div', 'drop-card');
+  dropCard.append(icon('upload', { size: 28 }), el('strong', '', 'Drop files to add them'), el('span', '', 'PDF, images, Office files, text and code · up to 25 MB each'));
+  drop.appendChild(dropCard);
+  drop.hidden = true;
+  main.append(top, banner, scroller, dock, drop);
+
+  const panel = new Panel({ onClose: () => togglePanel(false) });
+  const panelScrim = el('div', 'pn-scrim');
+  panelScrim.addEventListener('click', () => togglePanel(false));
+
+  shell.append(sidebar.el, scrim, main, panelScrim, panel.el);
+  $root.appendChild(shell);
+  ui = { shell, sidebar, main, top, backBtn, moreBtn, crumb, titleBtn, panelBtn, banner, scroller, column, landing, thread, aside, jump, dock, composer, panel, drop };
+  // Agent mode (Perplexity: Computer): the home question changes and the glyphs gather into the logo
+  composer.onKind = (k) => {
+    main.classList.toggle('is-agent', k === 'agent');
+    if (S.tid) return;
+    landing.querySelector('.hero-title').textContent = heroText();
+    if (k === 'agent') gatherBurst(landing, landing.querySelector('.hero-logo'));
+  };
+  main.classList.toggle('is-agent', composer.kind() === 'agent');
+
+  scroller.addEventListener('scroll', () => {
+    const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    S.stick = gap < 80;
+    ui.jump.hidden = S.stick || !S.tid;
+  }, { passive: true });
+  new ResizeObserver(() => { if (S.stick) scrollToEnd(); }).observe(thread);
+
+  setupDrop(main);
+  setupKeys();
+  setupHealth();
+  buildLanding();
+  refreshThreads();
+  addEventListener('hashchange', route);
+  route();
+}
+
+function setSidebar(open) {
+  ui.shell.dataset.sb = open ? 'open' : 'closed';
+  if (innerWidth >= 900) store.set('sidebar', open ? 'open' : 'closed');
+  if (open && innerWidth < 900) ui.sidebar.el.querySelector('.sb-new').focus();
+}
+
+function togglePanel(force) {
+  const open = force ?? !ui.panel.isOpen;
+  if (open) ui.panel.show({}); else ui.panel.hide();
+  ui.shell.classList.toggle('panel-open', open);
+  ui.panelBtn.setAttribute('aria-expanded', String(open));
+  ui.panelBtn.classList.toggle('on', open);
+  if (!open) ui.composer.focus();
+}
+
+function openPanelWith(opts) {
+  ui.panel.show(opts);
+  ui.shell.classList.add('panel-open');
+  ui.panelBtn.setAttribute('aria-expanded', 'true');
+  ui.panelBtn.classList.add('on');
+}
+
+/* ================================================================== landing */
+// ARCNAVE Claude-style home (owner 2026-11-07): the mark beside a serif greeting by time of day ("Good evening, Owner"),
+// the box under it. In a project or folder the greeting names the work instead.
+const heroText = () => {
+  const pr = S.project && S.projects.find((x) => x.id === S.project);
+  const f = pr ? pr.name : S.folder ? folderName(S.folder) : '';
+  if (f) return `Let's work on ${f}`;
+  const h = new Date().getHours();
+  const part = h < 5 ? 'Up late' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+  const name = (S.user && S.user.name || '').trim().split(/\s+/)[0];
+  return name ? `${part}, ${name}` : part;
+};
+
+function buildLanding() {
+  const l = ui.landing;
+  l.textContent = '';
+  const hero = el('div', 'hero');
+  const mark = logo(36, 'rich');
+  mark.classList.add('hero-logo');
+  hero.append(mark, el('h1', 'hero-title', heroText()));
+  l.append(hero, el('div', 'hero-composer'));
+}
+
+function showLanding() {
+  ui.main.classList.add('is-landing');
+  ui.landing.hidden = false;
+  ui.thread.hidden = true;
+  ui.aside.hidden = true;
+  ui.landing.querySelector('.hero-title').textContent = heroText();
+  ui.landing.querySelector('.hero-composer').appendChild(ui.composer.el);
+  ui.composer.setPlaceholder('landing');
+  ui.jump.hidden = true;
+}
+
+function showThread() {
+  ui.main.classList.remove('is-landing');
+  ui.landing.hidden = true;
+  ui.thread.hidden = false;
+  ui.dock.appendChild(ui.composer.el);
+  ui.composer.setPlaceholder('thread');
+}
+
+function setTitle(t, pinned = S.pinned) {
+  S.title = t || ''; S.pinned = pinned;
+  ui.titleBtn.textContent = '';
+  ui.crumb.textContent = '';
+  const pr = S.project && S.projects.find((x) => x.id === S.project);
+  ui.crumb.hidden = !(S.tid && (S.folder || pr));
+  if (!ui.crumb.hidden) {
+    if (pr) {
+      ui.crumb.append(icon('briefcase', { size: 15 }), el('span', 'tb-crumb-text', pr.name), el('span', 'tb-crumb-sep', '/'));
+      ui.crumb.dataset.tip = `${pr.name} · new chat in this project`;
+    } else {
+      ui.crumb.append(icon('folder', { size: 15 }), el('span', 'tb-crumb-text', folderName(S.folder)), el('span', 'tb-crumb-sep', '/'));
+      ui.crumb.dataset.tip = `${S.folder} · new chat in this folder`;
+    }
+  }
+  ui.backBtn.hidden = ui.moreBtn.hidden = !S.tid;
+  if (!S.tid) { ui.titleBtn.hidden = true; document.title = 'Arcnave'; return; }
+  ui.titleBtn.hidden = false;
+  if (pinned) ui.titleBtn.appendChild(icon('pin', { size: 14 }));
+  ui.titleBtn.append(el('span', 'tb-title-text', t || 'New chat'));
+  document.title = (t || 'New chat') + ' · Arcnave';
+}
+
+function titleMenu() {
+  if (!S.tid) return;
+  const th = S.threads.find((x) => x.id === S.tid) || {};
+  const day = (ts) => (ts ? new Date(ts * 1000).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }) : '–');
+  menu(ui.moreBtn, [
+    { info: { title: S.title || 'New chat', rows: [['Created by', `${S.user.name} (You)`], ['Last updated', day(th.updated_at || th.created_at)],
+      ...(S.folder ? [['Folder', folderName(S.folder)]] : [])] } },
+    '-',
+    { label: S.pinned ? 'Unpin' : 'Pin', icon: 'pin', onClick: () => pinThread(S.tid, !S.pinned) },
+    { label: 'Rename', icon: 'pencil', onClick: () => renameInTopbar() },
+    ...(desktop && S.folder ? [{ label: desktop.platform === 'darwin' ? 'Show folder in Finder' : 'Show folder in Explorer', icon: 'folderOpen',
+      onClick: async () => { if (!await desktop.revealFolder(S.folder)) toast('Could not open that folder on this computer.'); } }] : []),
+    '-',
+    { label: 'Delete', icon: 'trash', danger: true, onClick: () => deleteThread(S.tid, S.title) },
+  ], { align: 'end' });
+}
+
+function renameInTopbar() {
+  const inp = el('input', 'tb-rename'); inp.value = S.title; inp.setAttribute('aria-label', 'Chat name');
+  ui.titleBtn.hidden = true;
+  ui.titleBtn.after(inp);
+  inp.focus(); inp.select();
+  let done = false;
+  const fin = (save) => {
+    if (done) return; done = true;
+    inp.remove(); ui.titleBtn.hidden = false;
+    const v = inp.value.trim();
+    if (save && v && v !== S.title) renameThread(S.tid, v);
+  };
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); fin(true); } if (e.key === 'Escape') { e.preventDefault(); fin(false); } });
+  inp.addEventListener('blur', () => fin(true));
+}
+
+/* ================================================================== threads */
+/** Claude-style projects (bridge /api/projects); an older bridge without them leaves the list empty. */
+async function refreshProjects() {
+  try { S.projects = (await api('/api/projects')).projects || []; } catch (e) { S.projects = []; }
+  ui.sidebar.setProjects(S.projects);
+}
+
+async function editProject(pr) {
+  const v = await projectDialog({ project: pr, pickFolder: desktop ? pickFolder : null, folderName });
+  if (!v) return;
+  try {
+    const saved = await api(pr ? `/api/projects/${pr.id}` : '/api/projects', { method: pr ? 'PATCH' : 'POST', body: v });
+    await refreshProjects();
+    if (!pr) newChat(saved.folder || null, saved.id);
+  } catch (e) { toast('Could not save the project: ' + e.message); }
+}
+
+async function refreshThreads() {
+  refreshProjects();
+  try {
+    const d = await api('/api/threads');
+    S.threads = d.threads;
+    ui.sidebar.setThreads(S.threads);
+    ui.sidebar.setActive(S.tid);
+  } catch (e) { if (e.status !== 401) toast('Could not load your chats: ' + e.message); }
+}
+
+async function renameThread(id, title) {
+  try {
+    const t = await api(`/api/threads/${id}`, { method: 'PATCH', body: { title } });
+    ui.sidebar.upsert(t);
+    if (id === S.tid) setTitle(t.title, t.pinned);
+  } catch (e) { toast('Could not rename: ' + e.message); ui.sidebar.render(); }
+}
+
+async function pinThread(id, pinned) {
+  try {
+    const t = await api(`/api/threads/${id}`, { method: 'PATCH', body: { pinned } });
+    ui.sidebar.upsert(t);
+    if (id === S.tid) setTitle(t.title, t.pinned);
+    toast(pinned ? 'Pinned' : 'Unpinned');
+  } catch (e) { toast('Could not change the pin: ' + e.message); }
+}
+
+async function deleteThread(id, title) {
+  const ok = await confirmDialog({ title: 'Delete this chat?', text: `“${title || 'New chat'}” will be removed from your list. Its files stay on the machine.`, confirm: 'Delete' });
+  if (!ok) return;
+  try {
+    await api(`/api/threads/${id}`, { method: 'DELETE' });
+    ui.sidebar.remove(id);
+    S.threads = S.threads.filter((t) => t.id !== id);
+    if (id === S.tid) newChat();
+    toast('Chat deleted');
+  } catch (e) { toast('Could not delete: ' + e.message); }
+}
+
+/* ================================================================== routing */
+function route() {
+  const m = location.hash.match(/^#\/c\/([\w-]+)/);
+  closeMenu(); hideCite();
+  if (innerWidth < 900) setSidebar(false);
+  if (m) openThread(m[1]); else openNew();
+}
+
+function newChat(folder = null, project = null) {
+  // synchronous (no hashchange round trip), so the box has focus before the next key press
+  if (location.hash !== '#/' && location.hash !== '') history.pushState(null, '', '#/');
+  closeMenu(); hideCite();
+  if (innerWidth < 900) setSidebar(false);
+  openNew(folder, project);
+}
+
+// unsent drafts per chat ('new' = the new-chat page), kept while the app is open (Claude apps: a draft stays with its chat)
+const drafts = new Map();
+
+function detach() {
+  if (S.live) { S.live.abort.abort(); S.live = null; }
+  S.turns.forEach((t) => t.view.destroy && t.view.destroy());
+  S.turns = [];
+  ui.thread.textContent = '';
+  ui.composer.setBusy(false);
+  // leaving the chat: Ctrl+Enter messages not sent yet go back into its draft (Enter ones are already with the run)
+  const later = S.pending.filter((x) => x.tid === S.tid && x.kind === 'later').map((x) => x.payload.text);
+  S.pending = S.pending.filter((x) => x.tid !== S.tid);
+  if (later.length) ui.composer.input.value = [ui.composer.input.value, ...later].filter((s) => s.trim()).join('\n\n');
+  const d = ui.composer.takeDraft();
+  if (d.text.trim() || d.atts.length) drafts.set(S.tid || 'new', d); else drafts.delete(S.tid || 'new');
+}
+
+function restoreDraft(key) {
+  ui.composer.putDraft(drafts.get(key));
+  drafts.delete(key);
+}
+
+function openNew(folder = null, project = null) {
+  detach();
+  S.tid = null; S.loadSeq++;
+  S.folder = folder;
+  S.project = project; ui.sidebar.activeProject = project;
+  if (ui.landing.querySelector('.hero-title')) ui.landing.querySelector('.hero-title').textContent = heroText();
+  ui.composer.setFolder(folder);
+  restoreDraft('new');
+  ui.sidebar.setActive(null, folder);
+  setTitle('');
+  ui.panel.setSources([]); ui.panel.setFiles(null, []);
+  updatePanelBadge();
+  togglePanel(false);
+  showLanding();
+  ui.composer.focus();
+}
+
+async function openThread(id) {
+  if (S.tid === id && S.turns.length) return;
+  detach();
+  S.tid = id;
+  const seq = ++S.loadSeq;
+  ui.sidebar.setActive(id);
+  const known = S.threads.find((t) => t.id === id);
+  S.folder = known?.folder || null;
+  S.project = known && S.projects.some((x) => x.id === known.project) ? known.project : null;
+  ui.composer.setFolder(S.folder, { locked: true });
+  restoreDraft(id);
+  showThread();
+  setTitle(known?.title || '');
+  ui.thread.appendChild(skeleton());
+  let d;
+  try { d = await api(`/api/threads/${id}`); }
+  catch (e) {
+    if (seq !== S.loadSeq) return;
+    ui.thread.textContent = '';
+    ui.thread.appendChild(notFound(e));
+    return;
+  }
+  if (seq !== S.loadSeq) return;
+  ui.thread.textContent = '';
+  S.folder = d.thread.folder || null;
+  ui.composer.setFolder(S.folder, { locked: true });
+  setTitle(d.thread.title, d.thread.pinned);
+  const showThinking = store.get('showThinking', false);
+  for (const m of d.messages) {
+    if (m.role === 'user') addUser(m);
+    else {
+      const run = m.run ? runFromEvents(m.run.events, { mode: m.run.mode }) : legacyRun(m);
+      run.answerMsgId = m.id;
+      const v = addAi(run, { live: false, showThinking });
+      if (m.rating) v.rating = m.rating;
+    }
+  }
+  if (d.live_run) {
+    const lr = d.live_run;
+    const run = runFromEvents(lr.events, { mode: lr.mode });
+    const v = addAi(run, { live: true, showThinking });
+    v.shown = run.answer.length;
+    attach(v, run, { runId: lr.id, lastSeq: run.lastSeq });
+  }
+  refreshPanel();
+  S.stick = true;
+  scrollToEnd(true);
+  requestAnimationFrame(() => scrollToEnd(true));
+  ui.composer.focus();
+}
+
+function legacyRun(m) {
+  const r = newRun();
+  r.status = 'done'; r.answer = m.text || ''; r.endedAt = r.startedAt;
+  return r;
+}
+
+function skeleton() {
+  const s = el('div', 'thread-skel');
+  s.append(el('div', 'an-skeleton sk-user'), el('div', 'an-skeleton sk-line'), el('div', 'an-skeleton sk-line'), el('div', 'an-skeleton sk-line short'));
+  return s;
+}
+
+function notFound(e) {
+  const d = el('div', 'empty-state');
+  d.append(icon('messageSquare', { size: 28 }), el('h2', '', e.status === 404 ? 'This chat is not here' : 'Could not open this chat'),
+    el('p', '', e.status === 404 ? 'It may have been deleted.' : e.message));
+  const b = el('button', 'an-btn an-btn--primary', 'Start a new chat'); b.type = 'button';
+  b.addEventListener('click', () => newChat());
+  d.appendChild(b);
+  return d;
+}
+
+/* ================================================================== turns */
+const turnCtx = {
+  isBusy: () => !!S.live,
+  onEdit: (turn, text) => editFrom(turn, text),
+  onSendNow: (turn) => sendNow(turn),
+};
+
+function addUser(msg) {
+  const v = new UserTurn(msg, turnCtx);
+  // date line only after a real pause (Perplexity shows it between turns far apart, never on the first one)
+  const prev = [...S.turns].reverse().find((t) => t.kind === 'user');
+  const at = (m) => m.created_at || Date.now() / 1000;
+  v.showDate = !!prev && at(msg) - at(prev.view.msg) >= 30 * 60;
+  v.render();
+  S.turns.push({ kind: 'user', view: v });
+  ui.thread.appendChild(v.el);
+  return v;
+}
+
+function aiCtx(live, showThinking) {
+  return {
+    live, showThinking,
+    isLast: (view) => { const ai = S.turns.filter((t) => t.kind === 'ai'); return ai.length && ai[ai.length - 1].view === view; },
+    onCite: (view, n, anchor, how) => onCite(view, n, anchor, how),
+    openSource: (s, view) => { ui.panel.setSources(view.run.sources); openPanelWith(s ? { source: s } : { tab: 'sources' }); },
+    openFile: (path) => openFile(path),
+    showSources: (view) => showSources(view),
+    onApprove: (view, a, payload) => approve(view, a, payload),
+    onRegenerate: (view) => regenerate(view),
+    onRetry: (view) => retry(view),
+    onFeedback: (view, rating, btn) => feedback(view, rating, btn),
+    openMemory: () => openMemory(),
+    onGrow: () => { if (S.stick) scrollToEnd(); },
+  };
+}
+
+function addAi(run, { live, showThinking }) {
+  const v = new RunView(run, aiCtx(live, showThinking));
+  S.turns.push({ kind: 'ai', view: v });
+  ui.thread.appendChild(v.el);
+  refreshLastFlags();
+  return v;
+}
+
+function refreshLastFlags() {
+  S.turns.forEach((t) => { if (t.kind === 'ai') { t.view.actionsEl.dataset.sig = ''; t.view.renderActions(); } });
+}
+
+function removeTurnsFrom(index) {
+  const gone = S.turns.splice(index);
+  gone.forEach((t) => { t.view.destroy && t.view.destroy(); t.view.el.remove(); });
+  refreshLastFlags();
+}
+
+function scrollToEnd(force) {
+  const s = ui.scroller;
+  if (force || S.stick) s.scrollTop = s.scrollHeight;
+}
+
+/* ================================================================== sending */
+function send({ text, mode, attachments, web = ui.composer.web, folder = null, later = false }, extra = {}) {
+  if (S.live && S.tid && S.live.tid === S.tid && !extra.edit_of) {
+    return later ? queueLater({ text, mode, attachments, web }) : steer({ text, mode, attachments, web });
+  }
+  if (S.live) { toast('Wait for this answer to finish, or stop it first.'); return false; }
+  if (!navigator.onLine) { toast('You are offline.'); return false; }
+  const first = !S.tid;
+  if (first) showThread();
+  const userMsg = { id: null, text, attachments: attachments || [] };
+  const uv = addUser(userMsg);
+  uv.el.classList.add('enter');
+  const run = newRun({ mode });
+  const view = addAi(run, { live: true, showThinking: store.get('showThinking', false) });
+  S.stick = true;
+  scrollToEnd(true);
+  // the folder is fixed when the chat is made; later messages in the chat do not send it
+  if (first) { S.folder = folder; ui.composer.setFolder(folder, { locked: true }); }
+  const body = { text, mode, web, attachments: (attachments || []).map((a) => a.hash), ...(first && folder ? { folder } : {}),
+    ...(first && S.project ? { project: S.project } : {}), ...extra };
+  attach(view, run, { path: `/api/threads/${S.tid || 'new'}/runs`, body, userTurn: uv, first });
+  return true;
+}
+
+// A message typed while the chat is answering joins the running task (Claude Code: queued, seen at the next step);
+// the bridge screens it and hands it to the harness session. Shown at once; put back in the box if refused.
+// Claude desktop while it answers: Enter sends (the model gets it at its next step, "Send now" gives it at once);
+// Ctrl+Enter queues it for after the answer. S.pending holds those bubbles until they are delivered or sent.
+S.pending = [];
+
+function steer({ text, mode, attachments, web }, uv = null) {
+  if (!navigator.onLine) { toast('You are offline.'); return false; }
+  if (!uv) {
+    uv = addUser({ id: null, text, attachments: attachments || [], pending: 'next' });
+    uv.el.classList.add('enter');
+    S.stick = true; scrollToEnd(true);
+  }
+  const item = { uv, kind: 'next', tid: S.tid, payload: { text, mode, attachments, web } };
+  S.pending.push(item);
+  return api(`/api/threads/${S.tid}/runs`, { method: 'POST', body: { text, mode, web, attachments: (attachments || []).map((a) => a.hash) } })
+    .then((r) => { uv.msg.id = r && r.user_msg_id; uv.msg.pending = uv.msg.pending && 'next'; uv.render(); return true; })
+    .catch((e) => {
+      dropPending(item, true);
+      ui.composer.setText(text);
+      toast(e.message || 'Could not send.');
+      return false;
+    });
+}
+
+function queueLater(payload) {
+  const uv = addUser({ id: null, text: payload.text, attachments: payload.attachments || [], pending: 'later' });
+  uv.el.classList.add('enter');
+  S.stick = true; scrollToEnd(true);
+  S.pending.push({ uv, kind: 'later', tid: S.tid, payload });
+  return true;
+}
+
+function dropPending(item, removeBubble) {
+  S.pending = S.pending.filter((x) => x !== item);
+  if (removeBubble) {
+    const i = S.turns.findIndex((t) => t.view === item.uv);
+    if (i >= 0) S.turns.splice(i, 1);
+    item.uv.el.remove();
+  } else { delete item.uv.msg.pending; delete item.uv.msg.sending; item.uv.render(); }
+}
+
+async function sendNow(uv) {
+  const item = S.pending.find((x) => x.uv === uv);
+  if (!item) return;
+  const live = S.live && S.live.tid === item.tid ? S.live : null;
+  if (!live) {                                   // the answer has ended: send it as a normal message
+    dropPending(item, true);
+    send(item.payload);
+    return;
+  }
+  uv.msg.sending = true; uv.render();
+  if (item.kind === 'later') {                   // join the running task first, then ask for it at once
+    S.pending = S.pending.filter((x) => x !== item);
+    uv.msg.pending = 'next';
+    if (!(await steer(item.payload, uv))) return;
+  }
+  try {
+    const r = await api(`/api/runs/${live.run.id}/send_now`, { method: 'POST' });
+    if (!r || !r.ok) { uv.msg.sending = false; uv.render(); toast('It will reach the model at its next step.'); }
+  } catch (e) { uv.msg.sending = false; uv.render(); toast(e.message || 'Could not send now.'); }
+}
+
+// the model has a queued message (bridge event message.delivered): the oldest "next" bubble of that chat is done
+function delivered(tid) {
+  const item = S.pending.find((x) => x.tid === tid && x.kind === 'next');
+  if (!item) return;
+  dropPending(item, false);
+  // the answer now covers this message too: the bubble goes above that answer (where a reload shows it, since the
+  // bridge saved it before the answer), not below it where it looks unanswered (2026-11-02 owner)
+  const live = S.live && S.live.tid === tid ? S.live : null;
+  if (!live) return;
+  const ui_ = S.turns.findIndex((t) => t.view === item.uv), ai = S.turns.findIndex((t) => t.view === live.view);
+  if (ui_ < 0 || ai < 0 || ui_ < ai) return;
+  const [turn] = S.turns.splice(ui_, 1);
+  S.turns.splice(ai, 0, turn);
+  live.view.el.before(item.uv.el);
+}
+
+// the answer has ended (finished or stopped): what was sent with Enter is in it; the first Ctrl+Enter one goes next
+// (Claude Code: after Esc or the end of the turn, queued messages are sent; CC1-01-46, CC1-13-18)
+function afterAnswer(tid) {
+  S.pending.filter((x) => x.tid === tid && x.kind === 'next').forEach((x) => dropPending(x, false));
+  const next = S.pending.find((x) => x.tid === tid && x.kind === 'later');
+  if (next && tid === S.tid) { dropPending(next, true); setTimeout(() => send(next.payload), 0); }
+}
+
+function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
+  const abort = new AbortController();
+  const live = { view, run, abort, tid: S.tid };
+  S.live = live;
+  ui.composer.setBusy(true);
+  refreshLastFlags();
+  const tidAtStart = S.tid;
+  streamRun({
+    path, body, runId, lastSeq, signal: abort.signal,
+    onReconnect: () => view.setConn('reconnecting'),
+    onConnected: () => view.setConn(null),
+    onEvent: (ev) => {
+      reduce(run, ev);
+      if (ev.event === 'run.started') {
+        if (userTurn && ev.user_msg_id) { userTurn.msg.id = ev.user_msg_id; userTurn.render(); }
+        if (!S.tid || first) {
+          S.tid = ev.thread_id; live.tid = ev.thread_id;
+          if (location.hash !== '#/c/' + ev.thread_id) history.replaceState(null, '', '#/c/' + ev.thread_id);
+          ui.sidebar.upsert({ id: ev.thread_id, title: 'New chat', updated_at: Date.now() / 1000, pinned: false, running: true, folder: S.folder, project: S.project || 'default' });
+          ui.sidebar.setActive(ev.thread_id);
+          setTitle('New chat', false);
+        } else ui.sidebar.upsert({ id: S.tid, updated_at: Date.now() / 1000, running: true });
+      }
+      if (ev.event === 'thread.title') { ui.sidebar.upsert({ id: live.tid, title: ev.title }); if (live.tid === S.tid) setTitle(ev.title); }
+      if (ev.event === 'approval.requested') approvalWaiting(live.tid, ev);
+      if (ev.event === 'approval.resolved' || TERMINAL.has(ev.event)) approvalCleared(live.tid);
+      if (ev.event === 'message.delivered') delivered(live.tid);
+      if (ev.event === 'artifact') refreshPanel();
+      if (/^(plan|todos|step\.|source)/.test(ev.event) && live.tid === S.tid) asideSoon();
+      if (ev.event === 'source' && ui.panel.isOpen) ui.panel.setSources(run.sources);
+      if (ev.event === 'memory.updated') toast('Saved to memory', { action: 'View', onAction: () => openMemory() });
+      view.update();
+    },
+  }).then((term) => {
+    if (S.live === live) finishLive(live, term);
+  }).catch((e) => {
+    if (e.name === 'AbortError') return;                       // detached (new chat, other thread, sign out)
+    if (S.live !== live) return;
+    if (e.code === 'THREAD_BUSY') {
+      toast('This chat is still answering in another tab.');
+    }
+    if (!run.id && userTurn && e.status && e.status < 500 && e.code !== 'NETWORK') {
+      // rejected before the run started: put the text back in the box
+      const i = S.turns.findIndex((t) => t.view === userTurn);
+      if (i >= 0) removeTurnsFrom(i);
+      ui.composer.setText(userTurn.msg.text);
+      if (e.code !== 'THREAD_BUSY') toast(e.message || 'Could not send.');
+      S.live = null; ui.composer.setBusy(false);
+      if (!S.turns.length && !tidAtStart) { ui.composer.setFolder(S.folder); showLanding(); }
+      return;
+    }
+    reduce(run, { event: 'error', code: e.code, message: e.message, retryable: e.retryable, ts: Date.now() / 1000 });
+    view.setConn(null);
+    finishLive(live, null);
+  });
+}
+
+function finishLive(live, term) {
+  S.live = null;
+  ui.composer.setBusy(false);
+  live.view.setConn(null);
+  live.view.update();
+  if (live.tid) ui.sidebar.upsert({ id: live.tid, running: false, needs_input: false, updated_at: Date.now() / 1000 });
+  refreshLastFlags();
+  refreshPanel();
+  if (term && term.event === 'run.completed' && document.hidden) {
+    document.title = '✓ ' + (S.title || 'Answer ready') + ' · Arcnave';
+    // Settings > Permissions > Notifications (Perplexity: notice when a task finishes in the background)
+    notify('Answer ready', S.title || 'Arcnave finished your answer.');
+  }
+  if (live.tid === S.tid) ui.composer.focus();
+  afterAnswer(live.tid);
+}
+
+/** OS notification, only when the user turned it on in Settings and the browser granted it. */
+function notify(title, body) {
+  if (!(store.get('notify', false) && 'Notification' in window && Notification.permission === 'granted')) return;
+  try {
+    const n = new Notification(title, { body, silent: false });
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch (e) { /* no notification support */ }
+}
+
+/* An approval that waits must not be missed (audit 2026-11-07 U04). Claude Code fires its `permission_prompt`
+   notification when "Claude needs you to approve a tool use … and the prompt has waited about six seconds" (hooks guide),
+   and Projects marks such threads "Waiting on you" with a dot on the Overview button (claude-projects docs). Here: the
+   window title, the sidebar pill, and the opt-in OS notification after the same six seconds, unless answered by then. */
+const approvalTimers = new Map();
+function approvalWaiting(tid, ev) {
+  if (!tid) return;
+  ui.sidebar.upsert({ id: tid, needs_input: true });
+  const what = ev.kind === 'question' ? 'Question for you' : 'Needs your OK';
+  if (document.hidden || tid !== S.tid) document.title = '⚠ ' + what + ' · Arcnave';
+  clearTimeout(approvalTimers.get(tid));
+  approvalTimers.set(tid, setTimeout(() => {
+    approvalTimers.delete(tid);
+    const t = S.threads.find((x) => x.id === tid) || ui.sidebar.threads.find((x) => x.id === tid);
+    if (document.hidden || tid !== S.tid) notify(what, (ev.action || '').slice(0, 120) || 'Arcnave is waiting for your answer.');
+    else if (!t || t.needs_input) { /* on screen: the card itself is the notice */ }
+  }, 6000));
+}
+function approvalCleared(tid) {
+  if (!tid) return;
+  clearTimeout(approvalTimers.get(tid)); approvalTimers.delete(tid);
+  ui.sidebar.upsert({ id: tid, needs_input: false });
+  if (document.title.startsWith('⚠ ')) document.title = (S.tid ? (S.title || 'New chat') : 'Arcnave') + (S.tid ? ' · Arcnave' : '');
+}
+
+/* A run the user walked away from (another chat open) is not streamed here, so the sidebar asks the bridge: while any
+   thread is running and not the open one, re-read the list every 10 s and raise the same notice when one starts
+   waiting (the bridge's thread row carries `needs_input`). */
+function setupRunWatch() {
+  const seen = new Set();
+  setInterval(async () => {
+    // the sidebar's list is the live one (attach/finishLive upsert `running` there; S.threads is the last server read)
+    const away = (ui.sidebar.threads || S.threads).some((t) => (t.running || t.needs_input) && t.id !== S.tid);
+    if (!away) return;
+    try {
+      const d = await api('/api/threads');
+      S.threads = d.threads;
+      ui.sidebar.setThreads(S.threads);
+      ui.sidebar.setActive(S.tid);
+    } catch (e) { return; }
+    for (const t of S.threads) {
+      if (t.needs_input && t.id !== S.tid && !seen.has(t.id)) { seen.add(t.id); approvalWaiting(t.id, { kind: 'confirm', action: t.title || '' }); }
+      if (!t.needs_input) seen.delete(t.id);
+    }
+  }, 10000);
+}
+
+async function stop() {
+  const live = S.live;
+  if (!live) return;
+  if (!live.run.id) { live.abort.abort(); reduce(live.run, { event: 'run.cancelled', ts: Date.now() / 1000 }); finishLive(live, null); return; }
+  ui.composer.stop.disabled = true;
+  try { await api(`/api/runs/${live.run.id}/cancel`, { method: 'POST' }); }
+  catch (e) { toast('Could not stop: ' + e.message); }
+  finally { ui.composer.stop.disabled = false; }
+}
+
+async function approve(view, a, payload) {
+  try { await api(`/api/runs/${view.run.id}/approvals/${a.id}`, { method: 'POST', body: payload }); }
+  catch (e) { toast('Could not send your answer: ' + e.message); throw e; }
+}
+
+function regenerate(view) {
+  if (S.live) return;
+  const i = S.turns.findIndex((t) => t.view === view);
+  const msgId = view.run.answerMsgId;
+  if (!msgId) { retry(view); return; }
+  removeTurnsFrom(i);
+  const run = newRun({ mode: view.run.mode });
+  const v = addAi(run, { live: true, showThinking: store.get('showThinking', false) });
+  S.stick = true; scrollToEnd(true);
+  attach(v, run, { path: `/api/threads/${S.tid}/runs`, body: { regenerate_of: msgId, mode: ui.composer.mode, web: ui.composer.web } });
+}
+
+function retry(view) {
+  if (S.live) return;
+  const i = S.turns.findIndex((t) => t.view === view);
+  const u = S.turns.slice(0, i).reverse().find((t) => t.kind === 'user');
+  if (!u) return;
+  editFrom(u.view, u.view.msg.text, view.run.mode);
+}
+
+function editFrom(userTurn, text, mode) {
+  if (S.live) { toast('Wait for this answer to finish, or stop it first.'); return; }
+  const i = S.turns.findIndex((t) => t.view === userTurn);
+  const msg = userTurn.msg;
+  removeTurnsFrom(i);
+  send({ text, mode: mode || ui.composer.mode, attachments: msg.attachments || [] }, msg.id ? { edit_of: msg.id } : {});
+}
+
+async function feedback(view, rating, btn) {
+  const id = view.run.answerMsgId;
+  view.rating = rating; view.update();
+  if (!id) return;
+  try {
+    await api(`/api/messages/${id}/feedback`, { method: 'POST', body: { rating } });
+    if (rating === 'down') {
+      menu(btn, [
+        { label: 'Wrong or made up', onClick: () => reason(id, 'wrong') },
+        { label: 'Did not do what I asked', onClick: () => reason(id, 'off_task') },
+        { label: 'Too slow or too long', onClick: () => reason(id, 'slow_long') },
+        { label: 'Something else', onClick: () => reason(id, 'other') },
+      ], { cls: 'menu-reasons' });
+    } else if (rating === 'up') toast('Thanks for the feedback');
+  } catch (e) { toast('Could not save feedback: ' + e.message); }
+}
+
+async function reason(id, r) {
+  try { await api(`/api/messages/${id}/feedback`, { method: 'POST', body: { rating: 'down', reason: r } }); toast('Thanks, that helps us improve'); }
+  catch (e) { toast(e.message); }
+}
+
+/* ================================================================== panel data */
+async function refreshPanel() {
+  const ai = S.turns.filter((t) => t.kind === 'ai');
+  const last = ai[ai.length - 1];
+  ui.panel.setSources(last ? last.view.run.sources : []);
+  if (!S.tid) { ui.panel.setFiles(null, []); updatePanelBadge(); return; }
+  const tid = S.tid;
+  try {
+    const d = await api(`/api/threads/${tid}/files`);
+    if (tid === S.tid) ui.panel.setFiles(tid, d.files);
+  } catch (e) { /* keep the old list */ }
+  updatePanelBadge();
+}
+
+function updatePanelBadge() {
+  const n = ui.panel.files.length;
+  const b = ui.panelBtn.querySelector('.tb-badge');
+  b.textContent = n ? String(n) : '';
+  b.hidden = !n;
+  ui.panelBtn.hidden = false;      // always there in a chat: it brings the folded summary card back (CSS hides it on the home page)
+  renderAside();
+}
+
+/** Summary card beside the chat, laid out like Perplexity's: one card, each section opens in place (Files lists the
+ *  files; Sources splits into Books / Your files, each opening to its passages; Usage lists tokens per answer).
+ *  "»" folds the whole card away. */
+const asideOpen = new Set(store.get('asideOpen', ['progress', 'agents']));   // Perplexity opens Agents and Progress
+const HINTS = {
+  files: 'Files the agent makes will appear here.',
+  sources: 'Cited passages from your books and files will appear here.',
+  usage: 'Tokens and time for each answer will appear here.',
+};
+const kindLabel = (k) => (k === 'upload' ? 'Your files' : 'Books');
+const kindIcon = (k) => (k === 'upload' ? 'fileText' : 'bookOpen');
+
+function renderAside() {
+  const a = ui.aside;
+  a.textContent = '';
+  const runs = S.turns.filter((t) => t.kind === 'ai').map((t) => t.view.run);
+  const files = ui.panel.files;
+  const seen = new Set(), sources = [];
+  for (const r of runs) for (const s of r.sources) { const k = s.doc + '|' + s.page; if (!seen.has(k)) { seen.add(k); sources.push(s); } }
+  const used = runs.filter((r) => r.usage);
+  a.hidden = !S.tid;                                  // always there in a chat (Perplexity), empty sections say what will come
+  ui.shell.classList.toggle('aside-folded', store.get('asideFolded', false));
+  if (a.hidden) return;
+  const toggle = (key) => { if (asideOpen.has(key)) asideOpen.delete(key); else asideOpen.add(key); store.set('asideOpen', [...asideOpen]); renderAside(); };
+
+  const fold = iconBtn('chevronsRight', 'Hide this panel', { size: 16, cls: 'ib t-fold' });
+  fold.addEventListener('click', () => { store.set('asideFolded', true); renderAside(); });
+  const card = el('div', 't-card');
+  const section = (key, label, value, extra, body) => {
+    const hint = HINTS[key];
+    if (!body) body = (box) => box.appendChild(el('p', 't-hint', hint));
+    const open = asideOpen.has(key);
+    const b = el('button', 't-row' + (open ? ' open' : '')); b.type = 'button';
+    b.setAttribute('aria-expanded', String(!!open));
+    b.append(el('span', 't-row-label', label), ...(extra ? [extra] : []), el('span', 't-row-value', value), icon(open ? 'chevronDown' : 'chevronRight', { size: 15 }));
+    b.addEventListener('click', () => toggle(key));
+    card.appendChild(b);
+    if (open) { const box = el('div', 't-sec'); body(box); card.appendChild(box); }
+  };
+
+  // Agents and Progress come first, as in Perplexity: the sub-agents the harness ran, and the newest plan as a checklist.
+  // Plan items are ticked only when the run has finished: the harness does not say which step finished which item.
+  const agents = runs.flatMap((r) => Object.values(r.steps).filter((s) => /subagent|wide_research/.test(s.tool || '')));
+  if (agents.length) section('agents', 'Agents', String(agents.length), null, (box) => {
+    for (const s of agents) {
+      const r = el('div', 't-agent');
+      const st = s.status === 'running' ? 'Running' : s.status === 'failed' ? 'Failed' : 'Completed';
+      r.append(icon('agent', { size: 16 }), el('span', 't-agent-text'));
+      r.lastChild.append(el('span', 't-item-title', s.title), el('span', 't-agent-state t-' + st.toLowerCase(), st));
+      box.appendChild(r);
+    }
+  });
+  // Progress = the agent's task list (todo_write, as Claude Code shows its todos): each item ticks as the agent marks it
+  // done. Without one, the list items of the agent's plan, ticked when the answer is done.
+  const todoRun = [...runs].reverse().find((r) => r.todos && r.todos.length);
+  const planned = todoRun ? null : [...runs].reverse().find((r) => r.plan && r.plan.steps && r.plan.steps.length);
+  if (todoRun) section('progress', 'Progress', `${todoRun.todos.filter((t) => t.status === 'completed').length}/${todoRun.todos.length}`, null, (box) => {
+    const running = todoRun.status === 'running';
+    for (const t of todoRun.todos) {
+      const st = t.status === 'completed' || todoRun.status === 'done' ? 'done' : t.status === 'in_progress' && running ? 'now' : 'todo';
+      const r = el('div', 't-step t-todo ' + st);
+      r.append(st === 'done' ? icon('check', { size: 15 }) : st === 'now' ? spinner(14) : el('span', 't-todo-dot'),
+        el('span', '', t.content.replace(/\*\*|__|`/g, '')));
+      box.appendChild(r);
+    }
+  });
+  else if (planned) section('progress', 'Progress', '', null, (box) => {
+    const done = planned.status === 'done';
+    for (const p of planned.plan.steps) {
+      const r = el('div', 't-step' + (done ? ' done' : ''));
+      // plan steps are {n, text} (reducer parsePlan) or plain strings from the harness
+      const text = typeof p === 'string' ? p : (p && (p.text || p.title)) || '';
+      // the step is plain text here: drop the list number and markdown marks (**bold**, `code`)
+      const plain = text.replace(/^\s*\d+[.)]\s*/, '').replace(/\*\*|__|`/g, '');
+      r.append(icon(done ? 'check' : 'chevronRight', { size: 15 }), el('span', '', plain));
+      box.appendChild(r);
+    }
+  });
+
+  section('files', 'Files', files.length ? String(files.length) : '', null, files.length ? (box) => {
+    for (const f of files) {
+      const r = el('button', 't-item'); r.type = 'button';
+      r.append(icon('fileText', { size: 15 }), el('span', 't-item-title', f.path));
+      r.addEventListener('click', () => openPanelWith({ file: f.path }));
+      box.appendChild(r);
+    }
+  } : null);
+
+  const kinds = [...new Set(sources.map((s) => s.kind))];
+  const stack = el('span', 't-row-kinds');
+  for (const k of kinds.slice(0, 3)) { const d = el('span', 'src-kind src-kind-' + k); d.appendChild(icon(kindIcon(k), { size: 11 })); stack.appendChild(d); }
+  section('sources', 'Sources', sources.length ? String(sources.length) : '', sources.length ? stack : null, sources.length ? (box) => {
+    for (const k of kinds) {
+      const list = sources.filter((s) => s.kind === k);
+      const key = 'sources:' + k, open = asideOpen.has(key);
+      const g = el('button', 't-group' + (open ? ' open' : '')); g.type = 'button';
+      g.append(icon(kindIcon(k), { size: 15 }), el('span', 't-row-label', kindLabel(k)), el('span', 't-row-value', String(list.length)),
+        icon(open ? 'chevronDown' : 'chevronRight', { size: 15 }));
+      g.addEventListener('click', () => toggle(key));
+      box.appendChild(g);
+      if (!open) continue;
+      for (const s of list) {
+        const r = el('button', 't-src'); r.type = 'button';
+        const meta = el('span', 't-src-meta');
+        meta.append(el('span', '', s.doc), el('span', 't-src-page', `p. ${s.page}`));
+        r.append(meta, el('span', 't-src-title', s.snippet || s.doc));
+        r.addEventListener('click', () => { ui.panel.setSources(sources); openPanelWith({ source: s }); });
+        box.appendChild(r);
+      }
+    }
+  } : null);
+
+  const total = used.reduce((n, r) => n + (r.usage.prompt_tokens || 0) + (r.usage.completion_tokens || 0), 0);
+  section('usage', 'Usage', used.length ? fmtTokens(total) + ' tokens' : '', null, used.length ? (box) => {
+    used.forEach((r, i) => {
+      const row = el('div', 't-use');
+      row.append(el('span', '', `Answer ${i + 1}`), el('span', 't-row-value',
+        `${fmtTokens(r.usage.prompt_tokens)} in · ${fmtTokens(r.usage.completion_tokens)} out` + (r.endedAt ? ` · ${Math.max(1, Math.round(r.endedAt - r.startedAt))} s` : '')));
+      box.appendChild(row);
+    });
+  } : null);
+  a.append(fold, card);
+}
+
+let asideRaf = 0;
+function asideSoon() { if (!asideRaf) asideRaf = requestAnimationFrame(() => { asideRaf = 0; renderAside(); }); }
+
+/** Opens the summary card at its Sources section (the "N sources" chip under an answer). */
+function showSources(view) {
+  if (ui.main.clientWidth >= 960 && !ui.aside.hidden) {
+    store.set('asideFolded', false); asideOpen.add('sources');
+    for (const s of view.run.sources) asideOpen.add('sources:' + s.kind);
+    store.set('asideOpen', [...asideOpen]); renderAside();
+  } else { ui.panel.setSources(view.run.sources); openPanelWith({ tab: 'sources' }); }
+}
+
+async function openFile(path) {
+  if (!ui.panel.files.some((f) => f.path === path)) await refreshPanel();
+  openPanelWith({ file: path });
+}
+
+/* ================================================================== citation hover card */
+let citeCard = null, citeHide = 0, citeFor = null;
+function onCite(view, n, anchor, how) {
+  const s = view.run.sources.find((x) => x.n === n);
+  if (!s) return;
+  if (how === 'click') { hideCite(); ui.panel.setSources(view.run.sources); openPanelWith({ source: s }); return; }
+  clearTimeout(citeHide);
+  if (!citeCard) {
+    citeCard = el('div', 'cite-card');
+    citeCard.setAttribute('role', 'tooltip');
+    citeCard.addEventListener('pointerenter', () => clearTimeout(citeHide));
+    citeCard.addEventListener('pointerleave', () => { citeHide = setTimeout(hideCite, 180); });
+    document.body.appendChild(citeCard);
+  }
+  citeFor = anchor;
+  citeCard.textContent = '';
+  const head = el('div', 'cc-head');
+  const kind = el('span', 'cc-kind');
+  kind.append(icon(s.kind === 'upload' ? 'fileText' : 'bookOpen', { size: 13 }), el('span', '', s.kind === 'upload' ? 'Your file' : 'Textbook'));
+  head.append(el('span', 'cc-n', String(s.n)), kind);
+  const doc = el('div', 'cc-doc', `${s.doc} · p. ${s.page}`);
+  const snip = el('p', 'cc-snip', s.snippet);
+  const open = el('button', 'cc-open'); open.type = 'button';
+  open.append(el('span', '', 'Open page'), icon('chevronRight', { size: 14 }));
+  open.addEventListener('click', () => { hideCite(); ui.panel.setSources(view.run.sources); openPanelWith({ source: s }); });
+  citeCard.append(head, doc, snip, open);
+  const r = anchor.getBoundingClientRect();
+  citeCard.classList.add('in');
+  const w = citeCard.offsetWidth, h = citeCard.offsetHeight;
+  let x = r.left + r.width / 2 - w / 2; x = Math.max(12, Math.min(x, innerWidth - w - 12));
+  let y = r.bottom + 8; if (y + h > innerHeight - 12) y = r.top - h - 8;
+  citeCard.style.left = Math.round(x) + 'px'; citeCard.style.top = Math.round(y) + 'px';
+  anchor.addEventListener('pointerleave', () => { citeHide = setTimeout(hideCite, 220); }, { once: true });
+}
+function hideCite() { if (citeCard) citeCard.classList.remove('in'); citeFor = null; }
+
+/* ================================================================== drag and drop */
+function setupDrop(main) {
+  let depth = 0;
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  main.addEventListener('dragenter', (e) => { if (!hasFiles(e)) return; e.preventDefault(); depth++; ui.drop.hidden = false; });
+  main.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+  main.addEventListener('dragleave', () => { depth = Math.max(0, depth - 1); if (!depth) ui.drop.hidden = true; });
+  main.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); depth = 0; ui.drop.hidden = true;
+    ui.composer.addFiles([...e.dataTransfer.files]);
+  });
+}
+
+/* ================================================================== keyboard */
+function setupKeys() {
+  document.addEventListener('keydown', (e) => {
+    if (!ui) return;
+    const mod = e.ctrlKey || e.metaKey;
+    const k = e.key.toLowerCase();
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
+    if (document.querySelector('dialog[open]')) return;
+    if (mod && e.shiftKey && k === 'o') { e.preventDefault(); newChat(S.folder); }
+    else if (mod && !e.shiftKey && k === 'k') { e.preventDefault(); if (ui.shell.dataset.sb !== 'open') setSidebar(true); ui.sidebar.focusSearch(); }
+    else if (mod && !e.shiftKey && e.key === ',') { e.preventDefault(); openSettings({ onChange: () => {} }); }
+    // Perplexity: Ctrl+M switches Search / Computer, Ctrl+1 / Ctrl+2 pick one (Arcnave: Quick / Agent)
+    else if (mod && !e.shiftKey && k === 'm') { e.preventDefault(); ui.composer.setMode(ui.composer.kind() === 'quick' ? store.get('effort', 'think') : 'quick'); ui.composer.focus(); }
+    else if (mod && !e.shiftKey && e.key === '1') { e.preventDefault(); ui.composer.setMode('quick'); ui.composer.focus(); }
+    else if (mod && !e.shiftKey && e.key === '2') { e.preventDefault(); ui.composer.setMode(store.get('effort', 'think')); ui.composer.focus(); }
+    else if (mod && e.shiftKey && k === 's') { e.preventDefault(); setSidebar(ui.shell.dataset.sb !== 'open'); }
+    else if (mod && e.shiftKey && k === 'f') { e.preventDefault(); if (S.tid) togglePanel(); }
+    else if (mod && k === '/') { e.preventDefault(); openShortcuts(); }
+    else if (e.key === 'Escape') {
+      if (document.querySelector('.menu')) return;
+      if (citeFor) { hideCite(); return; }
+      if (S.live && !typing) { e.preventDefault(); stop(); }
+      else if (ui.panel.isOpen && innerWidth < 1200) togglePanel(false);
+      else if (ui.shell.dataset.sb === 'open' && innerWidth < 900) setSidebar(false);
+    } else if (e.key === '/' && !typing && !mod) { e.preventDefault(); ui.composer.focus(); }
+  });
+  // crossing the 900 px line: phones close the drawer; back on a wide screen the saved choice returns
+  let small = innerWidth < 900;
+  addEventListener('resize', () => {
+    hideCite();
+    if (!ui || (innerWidth < 900) === small) return;
+    small = innerWidth < 900;
+    ui.shell.dataset.sb = small ? 'closed' : store.get('sidebar', 'open');
+  });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.tid) document.title = (S.title || 'New chat') + ' · Arcnave'; });
+}
+
+/* ================================================================== health */
+function setupHealth() {
+  let state = 'ok';
+  const show = (kind, text, retry) => {
+    ui.banner.textContent = '';
+    if (!kind) return;
+    const b = el('div', 'banner banner-' + kind);
+    b.setAttribute('role', 'status');
+    b.append(icon(kind === 'offline' ? 'wifiOff' : 'alert', { size: 16 }), el('span', '', text));
+    if (retry) { const r = el('button', 'banner-btn', 'Check again'); r.type = 'button'; r.addEventListener('click', check); b.appendChild(r); }
+    ui.banner.appendChild(b);
+  };
+  // one failed check is not an outage: the bridge's health call times out while the model is busy with a long answer
+  // (seen 2026-11-01 in the desktop app mid-run), so the banner needs two failures in a row, and none while answering
+  let misses = 0;
+  const check = async () => {
+    if (!navigator.onLine) { state = 'offline'; show('offline', 'You are offline. Answers will continue when the connection is back.'); return; }
+    let bad = null;
+    try {
+      const h = await api('/api/health');
+      if (h.model !== 'up') bad = ['warn', 'The model server is not answering. New messages will fail until it is back.'];
+    } catch (e) { bad = ['warn', 'Cannot reach the harness right now.']; }
+    if (!bad) { misses = 0; if (state !== 'ok') toast('Connected again'); state = 'ok'; show(null); return; }
+    misses++;
+    if (misses < 2 || S.live) { setTimeout(check, 5000); return; }
+    state = 'down'; show(bad[0], bad[1], true);
+  };
+  check();
+  setInterval(() => { if (!document.hidden) check(); }, 30000);
+  addEventListener('online', check);
+  addEventListener('offline', check);
+  addEventListener('focus', () => { if (state !== 'ok') check(); });
+  setupRunWatch();
+}
+
+boot();

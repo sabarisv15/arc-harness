@@ -1,7 +1,8 @@
 # D:\arcnave — the Arcnave working folder
 
-The one working copy of Arcnave on this laptop: the harness the desktop app runs, its bridge, and the tools they need.
-Everything else (old iterations, the app/source repo, benchmarks, comparisons) lives in `D:\Testing arcnaves`.
+The one working copy of Arcnave on this laptop: the harness the desktop app runs, its bridge, the tools they need, and
+the apps (`apps/`). Everything else (old iterations, the rest of the old app repo, benchmarks, comparisons) lives in
+`D:\Testing arcnaves`.
 Current state: `STATUS.md`. Rules for Claude Code sessions here: `CLAUDE.md`.
 
 ## What is here
@@ -13,6 +14,10 @@ Current state: `STATUS.md`. Rules for Claude Code sessions here: `CLAUDE.md`.
 | `.venv/` | Python 3.12 for harness and bridge; `.venv-browser/` Playwright for `check_page` / pictures |
 | `tools/poppler/`, `tools/libreoffice/` | Windows PDF tools and LibreOffice (picture extraction at upload) |
 | `data/` | Chats, uploads, trajectories, logs (`harness.log`, `bridge.log`). Not in git |
+| `apps/desktop/` | Windows app (Electron). Build: `cd apps\desktop; npm run dist` → `dist\Arcnave-Setup-0.1.0.exe`; ships `apps/web` |
+| `apps/android/` | Phone app (`app/`, Gradle; ships `apps/web`) and the VM switch Cloud Run function (`vm-switch/`) |
+| `apps/web/` | The UI both apps ship (`web/harness` = the chat UI) |
+| `apps/docs/` | Project docs history (numbered docs 01–27, audits, research, Anthropic rule ledgers) |
 | `docs/reference/` | Anthropic rule ledgers (`anthropic-rules/`) and the raw docs they cite (`anthropic-raw/inv/raw`). Check these before any web search for a "proven fix" |
 
 Sandbox: WSL2 distro `Ubuntu-24.04` stored in `D:\wsl\arcnave` (setup scripts in `D:\wsl`). Bash runs there under
@@ -36,5 +41,5 @@ Tests: `cd D:\arcnave\harness; ..\.venv\Scripts\python.exe -m unittest discover 
 
 ## Git
 This folder is a git repo: branch `master` pushes to `harness-local` of the private GitHub repo
-`sabarisv15/seva1stchallenge`. The app source, web UI and project docs are branch `backend-platform` of the same repo
-(local copy now in `D:\Testing arcnaves\seva1stchallenge`).
+`sabarisv15/seva1stchallenge`. `apps/` was moved here on 2026-11-10 from branch `backend-platform` of the same repo
+(local copy `D:\Testing arcnaves\seva1stchallenge`, which keeps their git history and the rest of that repo).

@@ -1,0 +1,56 @@
+/* Brand colours for the 8 widget types without touching vendor/widgets.js (it stays byte-identical to format/renderer/widgets.js).
+   The renderer sets colours as SVG presentation attributes (fill="#2563eb"); a CSS rule beats a presentation attribute, so attribute
+   selectors re-map them to the brand tokens. Series colours follow ADR-0057: chart-1..6 in the board's fixed order, repeating after six.
+   Everything is scoped under .widget-slot (higher specificity than the renderer's own injected <style>). */
+.widget-slot .arn-widget {
+  background: var(--color-surface); color: var(--color-text); border: 1px solid var(--color-line-strong); border-radius: var(--radius-card);
+  font-family: var(--font-ui); box-shadow: var(--shadow-1);
+}
+.widget-slot .arn-svg text { fill: var(--color-text); }
+.widget-slot .arn-caption, .widget-slot .arn-readout { color: var(--color-text-2); }
+.widget-slot .arn-hint { color: var(--color-muted); }
+.widget-slot .arn-unavail { color: var(--color-muted); }
+.widget-slot .arn-note { background: var(--color-soft); color: var(--color-text-2); }
+.widget-slot .arn-btn { border-color: var(--color-brand); background: var(--color-cite-bg); color: var(--color-link); font-weight: var(--weight-label); border-radius: var(--radius-control); }
+.widget-slot .arn-btn:hover:not(:disabled) { background: var(--color-selected); }
+.widget-slot .arn-range { accent-color: var(--color-brand); }
+
+/* series: COLORS[0..11] -> chart-1..6 */
+.widget-slot .arn-svg [fill="#2563eb"], .widget-slot .arn-svg [fill="#db2777"] { fill: var(--chart-1); }
+.widget-slot .arn-svg [stroke="#2563eb"], .widget-slot .arn-svg [stroke="#db2777"] { stroke: var(--chart-1); }
+.widget-slot .arn-svg [fill="#dc2626"], .widget-slot .arn-svg [fill="#65a30d"] { fill: var(--chart-2); }
+.widget-slot .arn-svg [stroke="#dc2626"], .widget-slot .arn-svg [stroke="#65a30d"] { stroke: var(--chart-2); }
+.widget-slot .arn-svg [fill="#16a34a"], .widget-slot .arn-svg [fill="#ea580c"] { fill: var(--chart-3); }
+.widget-slot .arn-svg [stroke="#16a34a"], .widget-slot .arn-svg [stroke="#ea580c"] { stroke: var(--chart-3); }
+.widget-slot .arn-svg [fill="#d97706"], .widget-slot .arn-svg [fill="#4f46e5"] { fill: var(--chart-4); }
+.widget-slot .arn-svg [stroke="#d97706"], .widget-slot .arn-svg [stroke="#4f46e5"] { stroke: var(--chart-4); }
+.widget-slot .arn-svg [fill="#7c3aed"], .widget-slot .arn-svg [fill="#0d9488"] { fill: var(--chart-5); }
+.widget-slot .arn-svg [stroke="#7c3aed"], .widget-slot .arn-svg [stroke="#0d9488"] { stroke: var(--chart-5); }
+.widget-slot .arn-svg [fill="#0891b2"], .widget-slot .arn-svg [fill="#a16207"] { fill: var(--chart-6); }
+.widget-slot .arn-svg [stroke="#0891b2"], .widget-slot .arn-svg [stroke="#a16207"] { stroke: var(--chart-6); }
+
+/* darker label / state variants */
+.widget-slot .arn-svg [fill="#15803d"] { fill: var(--color-ok); }
+.widget-slot .arn-svg [fill="#b91c1c"] { fill: var(--color-err); }
+.widget-slot .arn-svg [fill="#b45309"] { fill: var(--color-warn); }
+.widget-slot .arn-svg [fill="#1d4ed8"] { fill: var(--color-info); }
+.widget-slot .arn-svg [fill="#f59e0b"] { fill: var(--chart-4); }
+.widget-slot .arn-svg [fill="#fef9c3"] { fill: var(--color-warn-bg); }
+.widget-slot .arn-svg [fill="#fecaca"] { fill: var(--color-err-bg); }
+
+/* neutrals */
+.widget-slot .arn-svg [fill="#1f2937"] { fill: var(--color-text); }
+.widget-slot .arn-svg [stroke="#1f2937"] { stroke: var(--color-text); }
+.widget-slot .arn-svg [fill="#374151"], .widget-slot .arn-svg [fill="#4b5563"] { fill: var(--color-text-2); }
+.widget-slot .arn-svg [stroke="#374151"], .widget-slot .arn-svg [stroke="#4b5563"] { stroke: var(--chart-axis); }
+.widget-slot .arn-svg [fill="#6b7280"] { fill: var(--color-muted); }
+.widget-slot .arn-svg [stroke="#6b7280"] { stroke: var(--color-muted); }
+.widget-slot .arn-svg [fill="#9ca3af"] { fill: var(--color-muted); }
+.widget-slot .arn-svg [stroke="#9ca3af"] { stroke: var(--color-field); }
+.widget-slot .arn-svg [stroke="#d1d5db"], .widget-slot .arn-svg [stroke="#e5e7eb"] { stroke: var(--chart-grid); }
+.widget-slot .arn-svg [fill="#d1d5db"], .widget-slot .arn-svg [fill="#e5e7eb"] { fill: var(--chart-grid); }
+.widget-slot .arn-svg [fill="#f8fafc"], .widget-slot .arn-svg [fill="#f3f4f6"], .widget-slot .arn-svg [fill="#eff6ff"] { fill: var(--color-soft); }
+.widget-slot .arn-svg [fill="#fff"], .widget-slot .arn-svg [fill="#ffffff"] { fill: var(--color-surface); }
+.widget-slot .arn-svg [stroke="#fff"], .widget-slot .arn-svg [stroke="#ffffff"] { stroke: var(--color-surface); }
+.widget-slot .arn-svg text[fill] { fill: var(--color-text); }
+/* note: the renderer's own CSS (.arn-svg text{fill:#1f2937}) already beats a text element's fill attribute, so all SVG text is ink; the rule at the top keeps that, in brand ink. */

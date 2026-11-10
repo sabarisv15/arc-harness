@@ -1,0 +1,203 @@
+// Answer text -> DOM, incrementally. Markdown + KaTeX + ArcNave widgets (shared web/js/markdown.js and vendor/widgets.js),
+// plus what the harness UI adds: citation pills [n], code blocks with a language label, copy button and light syntax colour.
+// Segments that did not change keep their DOM nodes; widgets are drawn once.
+import { splitSegments, streamSafeText, renderTextInto, hasTamil } from '../../js/markdown.js';
+import { el, copyText, toast, spinner } from './util.js';
+import { icon } from './icons.js';
+import { drawSvgPicture } from '../../js/svgpicture.js';   // ARCNAVE: animated picture (```widget:svg)
+import { drawSandbox } from '../../js/sandbox.js';         // ARCNAVE: interactive picture (```widget:html), locked iframe
+import { drawLab } from '../../js/labpicture.js';         // ARCNAVE: hand-built simulation (```widget:lab), same sandbox
+
+const CITE_RE = /\[(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\]/g;
+
+export class AnswerView {
+  constructor(root, { onCite } = {}) {
+    this.root = root;
+    this.segs = [];
+    this.onCite = onCite;
+    this.sourceNs = new Set(); this.sourceBy = new Map();
+  }
+
+  setSources(sources) { this.sourceNs = new Set(sources.map((s) => s.n)); this.sourceBy = new Map(sources.map((s) => [s.n, s])); }
+
+  /** streaming=true: only the safe prefix (no half-typed math, table or widget) is shown. */
+  set(text, streaming) {
+    let segs = splitSegments(text || '', streaming);
+    if (streaming) {
+      const last = segs[segs.length - 1];
+      if (last && last.kind === 'text') {
+        const safe = streamSafeText(last.src);
+        if (safe) last.src = safe; else segs.pop();
+      }
+    }
+    segs = segs.filter((s) => s.kind !== 'text' || s.src.trim());
+    segs.forEach((seg, i) => {
+      const key = seg.kind + '|' + (seg.type || '') + '|' + (seg.src || '') + '|' + (streaming && i === segs.length - 1 ? 's' : 'f');
+      const old = this.segs[i];
+      if (old && old.key === key) return;
+      let node;
+      if (seg.kind === 'text') {
+        node = old && old.kind === 'text' ? old.node : el('div', 'md');
+        renderTextInto(node, seg.src);
+        if (hasTamil(seg.src)) node.lang = 'ta'; else node.removeAttribute('lang');
+        this.decorate(node, !(streaming && i === segs.length - 1));
+      } else if (seg.kind === 'widget') {
+        node = old && old.kind === 'widget' && old.src === seg.src ? old.node : drawWidget(seg);
+      } else {
+        node = old && old.kind === 'pending' ? old.node : pendingNode(seg.type);
+      }
+      if (old) { if (old.node !== node) old.node.replaceWith(node); } else this.root.appendChild(node);
+      this.segs[i] = { key, kind: seg.kind, node, src: seg.src };
+    });
+    while (this.segs.length > segs.length) this.segs.pop().node.remove();
+    this.placeDot(streaming);
+  }
+
+  /** The soft "still writing" dot at the end of the text while the answer streams. */
+  placeDot(streaming) {
+    if (!this.dot) { this.dot = el('span', 'stream-dot'); this.dot.setAttribute('aria-hidden', 'true'); }
+    if (!streaming) { this.dot.remove(); return; }
+    const last = this.segs[this.segs.length - 1];
+    let host = last ? last.node : this.root;
+    if (last && last.kind === 'text') {
+      // deepest last block that holds text (p, li, heading); never inside maths, code or tables
+      let n = host;
+      for (;;) {
+        const c = [...n.children].filter((x) => !x.matches('.katex, .math-block, .code-block, pre, .table-scroll, .stream-dot')).pop();
+        if (!c || !/^(P|LI|UL|OL|BLOCKQUOTE|H[1-6])$/.test(c.tagName) || n.lastChild !== c) break;
+        n = c;
+      }
+      host = n;
+    }
+    if (this.dot.parentNode !== host || host.lastChild !== this.dot) host.appendChild(this.dot);
+  }
+
+  decorate(node, final) {
+    // citation pills (not inside code or maths)
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => (n.parentElement.closest('pre, code, .katex, .math-block, .math-inline, a') ? NodeFilter.FILTER_REJECT
+        : /\[\d{1,2}\s*[\],–-]/.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP),
+    });
+    const hits = [];
+    while (walker.nextNode()) hits.push(walker.currentNode);
+    for (const t of hits) {
+      const text = t.nodeValue, frag = document.createDocumentFragment();
+      let last = 0, m;
+      CITE_RE.lastIndex = 0;
+      while ((m = CITE_RE.exec(text))) {
+        const nums = expand(m[1]).filter((n) => this.sourceNs.has(n));
+        if (!nums.length) continue;
+        if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+        // Perplexity-style pill: the first source's name and printed page, "+N" for the others in the same group
+        const n = nums[0], s = this.sourceBy.get(n);
+        const b = el('button', 'cite cite-pill'); b.type = 'button'; b.dataset.n = n;
+        b.appendChild(icon(s && s.kind === 'upload' ? 'fileText' : 'bookOpen', { size: 11 }));
+        b.appendChild(el('span', 'cite-name', s ? shortDoc(s.doc) : String(n)));
+        if (s && s.page != null) b.appendChild(el('span', 'cite-page', `p.${s.page}`));
+        if (nums.length > 1) b.appendChild(el('span', 'cite-more', `+${nums.length - 1}`));
+        b.setAttribute('aria-label', nums.map((x) => { const y = this.sourceBy.get(x); return y ? `Source ${x}: ${y.doc}, page ${y.page}` : `Source ${x}`; }).join('; '));
+        b.addEventListener('click', (e) => { e.stopPropagation(); this.onCite && this.onCite(n, b, 'click'); });
+        b.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') this.onCite && this.onCite(n, b, 'hover'); });
+        frag.appendChild(b);
+        last = m.index + m[0].length;
+      }
+      if (last === 0) continue;
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      t.parentNode.replaceChild(frag, t);
+    }
+    // code blocks: header with language + copy, light syntax colour once the block is complete
+    node.querySelectorAll('pre').forEach((pre) => {
+      if (pre.parentElement.classList.contains('code-block')) return;
+      const code = pre.querySelector('code');
+      const lang = ((code && code.className.match(/language-([\w+-]+)/)) || [])[1] || '';
+      const wrap = el('div', 'code-block');
+      const head = el('div', 'code-head');
+      head.appendChild(el('span', 'code-lang', lang || 'text'));
+      const btn = el('button', 'code-copy'); btn.type = 'button';
+      btn.append(icon('copy', { size: 14 }), el('span', '', 'Copy'));
+      btn.addEventListener('click', async () => {
+        if (await copyText(code ? code.textContent : pre.textContent)) {
+          btn.lastChild.textContent = 'Copied'; btn.classList.add('ok');
+          setTimeout(() => { btn.lastChild.textContent = 'Copy'; btn.classList.remove('ok'); }, 1600);
+        } else toast('Could not copy');
+      });
+      head.appendChild(btn);
+      pre.replaceWith(wrap);
+      wrap.append(head, pre);
+      if (final && code) highlight(code, lang);
+    });
+    // links open outside the app
+    node.querySelectorAll('a[href]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
+  }
+}
+
+/** "11th Physics Vol I (EM)" -> "11th Physics Vol I": short enough for an inline pill */
+function shortDoc(d) {
+  const s = String(d).replace(/\s*\((EM|TM)\)\s*$/, '').replace(/\.(pdf|docx?|pptx?|xlsx?|txt|md|csv)$/i, '');
+  return s.length > 22 ? s.slice(0, 21) + '…' : s;
+}
+
+function expand(s) {
+  const out = [];
+  for (const part of s.split(',')) {
+    const r = part.split(/[–-]/).map((x) => parseInt(x, 10));
+    if (r.length === 2 && r[1] >= r[0] && r[1] - r[0] < 10) { for (let i = r[0]; i <= r[1]; i++) out.push(i); }
+    else if (!isNaN(r[0])) out.push(r[0]);
+  }
+  return [...new Set(out)];
+}
+
+function pendingNode(type) {
+  const n = el('div', 'widget-pending');
+  n.appendChild(spinner(16));
+  n.appendChild(el('span', 'shimmer', type === 'graph' ? 'Drawing the graph…' : 'Drawing the picture…'));
+  return n;
+}
+
+function drawWidget(seg) {
+  const slot = el('div', 'widget-slot');
+  if (seg.type === 'svg') return drawSvgPicture(slot, seg.src);   // shown as an <img>: no scripts, no network
+  if (seg.type === 'html') return drawSandbox(slot, seg.src, { label: true });   // study-visual skill; see js/sandbox.js
+  if (seg.type === 'lab') return drawLab(slot, seg.src);         // study-visual skill: {"sim", "lang", "set"}
+  let spec = seg.src;
+  try {
+    const parsed = JSON.parse(seg.src);
+    spec = parsed && typeof parsed === 'object' && parsed.type === seg.type ? parsed : { caption: parsed && parsed.caption };
+  } catch (e) { /* the renderer shows its fallback */ }
+  try { window.ArcNaveWidgets.render(slot, spec); }
+  catch (e) { slot.textContent = ''; slot.appendChild(el('p', 'widget-missing', 'This picture could not be drawn.')); }
+  return slot;
+}
+
+/* ------------------------------------------------------------------ syntax colour (tiny, offline) */
+const KW = {
+  python: 'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield print self',
+  js: 'async await break case catch class const continue default delete do else export extends false finally for from function if import in instanceof let new null of return super switch this throw true try typeof undefined var void while yield',
+  bash: 'if then else elif fi for in do done while case esac function return export local echo cd ls rm cp mv mkdir python3 pip sudo',
+};
+const ALIAS = { py: 'python', python3: 'python', javascript: 'js', ts: 'js', typescript: 'js', json: 'js', sh: 'bash', shell: 'bash', zsh: 'bash', console: 'bash' };
+
+export function highlight(codeEl, lang) {
+  const l = ALIAS[lang] || lang;
+  const kw = KW[l] ? new Set(KW[l].split(' ')) : null;
+  const src = codeEl.textContent;
+  if (!kw || src.length > 40000) return;
+  const comment = l === 'js' ? /\/\/[^\n]*|\/\*[\s\S]*?\*\// : /#[^\n]*/;
+  const re = new RegExp(`(${comment.source})|("""[\\s\\S]*?"""|'''[\\s\\S]*?'''|"(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\`)|(\\b\\d+(?:\\.\\d+)?(?:e[+-]?\\d+)?\\b)|([A-Za-z_][\\w]*)`, 'g');
+  const frag = document.createDocumentFragment();
+  let last = 0, m;
+  const span = (cls, t) => { const s = document.createElement('span'); s.className = cls; s.textContent = t; return s; };
+  while ((m = re.exec(src))) {
+    if (m.index > last) frag.appendChild(document.createTextNode(src.slice(last, m.index)));
+    if (m[1]) frag.appendChild(span('tk-com', m[1]));
+    else if (m[2]) frag.appendChild(span('tk-str', m[2]));
+    else if (m[3]) frag.appendChild(span('tk-num', m[3]));
+    else if (m[4] && kw.has(m[4])) frag.appendChild(span('tk-key', m[4]));
+    else if (m[4] && src[re.lastIndex] === '(') frag.appendChild(span('tk-fn', m[4]));
+    else frag.appendChild(document.createTextNode(m[0]));
+    last = re.lastIndex;
+  }
+  if (last < src.length) frag.appendChild(document.createTextNode(src.slice(last)));
+  codeEl.textContent = '';
+  codeEl.appendChild(frag);
+}

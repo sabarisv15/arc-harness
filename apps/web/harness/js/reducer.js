@@ -1,0 +1,175 @@
+// Run events (docs/16 §5) -> one run view-model. Pure apart from mutating the run object it is given, so the same code
+// rebuilds a finished run from stored events and follows a live one. Unknown events are ignored.
+
+export function newRun(init = {}) {
+  return {
+    id: null, mode: init.mode || 'think', status: 'running', phase: 'starting',
+    startedAt: init.startedAt || Date.now() / 1000, endedAt: null,
+    title: null,
+    items: [],                 // activity timeline, arrival order: {type:'thinking'|'plan'|'step'|'notice'|'ingest'|'approval'|'memory', key}
+    thinking: '', thinkingStart: null, thinkingEnd: null,
+    plan: null,
+    todos: null,               // the agent's task list (todo_write, Claude Code's TodoWrite): [{content, status}]
+    steps: {},                 // step_id -> step
+    ingest: {},                // file -> progress
+    approvals: {},             // request_id -> approval
+    notices: [], memory: [],
+    sources: [],
+    artifacts: [],
+    answer: '', answerStart: null,
+    usage: null, receipt: null,
+    error: null, blocked: null,
+    answerMsgId: null, userMsgId: init.userMsgId || null,
+    lastSeq: 0,
+  };
+}
+
+const addItem = (run, type, key) => {
+  if (!run.items.some((i) => i.type === type && i.key === key)) run.items.push({ type, key });
+};
+
+export function reduce(run, ev) {
+  if (ev.seq) run.lastSeq = Math.max(run.lastSeq, ev.seq);
+  const ts = ev.ts || Date.now() / 1000;
+  switch (ev.event) {
+    case 'run.started':
+      run.id = ev.run_id; run.mode = ev.mode || run.mode; run.startedAt = ts; run.userMsgId = ev.user_msg_id || run.userMsgId;
+      break;
+    case 'thread.title': run.title = ev.title; break;
+    case 'run.status': run.phase = ev.phase; break;
+    case 'thinking.delta':
+      if (run.thinkingStart == null) run.thinkingStart = ts;
+      run.thinking += ev.text || '';
+      run.thinkingEnd = ts;
+      addItem(run, 'thinking', 'thinking');
+      break;
+    case 'todos':
+      run.todos = (ev.todos || []).filter((t) => t && t.content);
+      break;
+    case 'plan':
+      run.plan = { text: ev.text || '', steps: ev.steps && ev.steps.length ? ev.steps : parsePlan(ev.text || '') };
+      addItem(run, 'plan', 'plan');
+      break;
+    case 'step.started':
+      run.steps[ev.step_id] = { id: ev.step_id, tool: ev.tool, title: ev.title || ev.tool, args: ev.args_preview || '',
+        status: 'running', start: ts, duration: null, output: '', files: [] };
+      addItem(run, 'step', ev.step_id);
+      break;
+    case 'step.finished': {
+      const s = run.steps[ev.step_id] || (run.steps[ev.step_id] = { id: ev.step_id, tool: '', title: 'Step', args: '', start: ts });
+      s.status = ev.ok === false ? 'failed' : 'done';
+      s.duration = ev.duration_s ?? (ts - s.start);
+      s.output = ev.output_preview || '';
+      s.files = ev.files_changed || [];
+      addItem(run, 'step', ev.step_id);
+      break;
+    }
+    case 'approval.requested':
+      run.approvals[ev.request_id] = { id: ev.request_id, kind: ev.kind || 'confirm', action: ev.action || '',
+        details: ev.details || '', options: ev.options || [], allowAlways: !!ev.allow_always, alwaysKeys: ev.always_keys || [],
+        status: 'pending', answer: null };
+      addItem(run, 'approval', ev.request_id);
+      break;
+    case 'approval.resolved': {
+      const a = run.approvals[ev.request_id];
+      if (a) {
+        a.status = a.kind === 'question' ? 'answered' : (ev.approved ? 'approved' : 'denied');
+        a.answer = ev.answer ?? null; a.auto = !!ev.auto;
+      }
+      break;
+    }
+    case 'ingest.progress': {
+      const f = ev.file || 'file';
+      run.ingest[f] = { file: f, status: ev.status, done: ev.done ?? 0, total: ev.total ?? ev.pages ?? 0, pages: ev.pages ?? ev.total };
+      addItem(run, 'ingest', f);
+      break;
+    }
+    case 'source':
+      if (!run.sources.some((s) => s.n === ev.n)) run.sources.push({ n: ev.n, id: ev.source_id, doc: ev.doc, docId: ev.doc_id,
+        page: ev.page_label, pdfPage: ev.pdf_page, snippet: ev.snippet || '', kind: ev.kind || 'textbook', url: ev.url || null });
+      run.sources.sort((a, b) => a.n - b.n);
+      break;
+    case 'answer.delta':
+      if (run.answerStart == null) run.answerStart = ts;
+      run.answer += ev.text || '';
+      break;
+    case 'answer.retract': {
+      // the model's words before a tool call are narration, not the answer: move them to the timeline
+      const t = ev.text || '';
+      if (t && run.answer.endsWith(t)) run.answer = run.answer.slice(0, run.answer.length - t.length);
+      if (ev.narration && t.trim()) {
+        run.notices.push({ kind: 'narration', name: 'narration', text: t.trim() });
+        addItem(run, 'notice', String(run.notices.length - 1));
+      }
+      break;
+    }
+    case 'notice':
+      run.notices.push({ kind: ev.kind, name: ev.name, text: ev.text || '' });
+      addItem(run, 'notice', String(run.notices.length - 1));
+      break;
+    case 'memory.updated':
+      run.memory.push({ action: ev.action, id: ev.id, text: ev.text || '' });
+      addItem(run, 'memory', String(run.memory.length - 1));
+      break;
+    case 'usage': run.usage = { ...ev }; break;
+    case 'artifact': {
+      const i = run.artifacts.findIndex((a) => a.path === ev.path);
+      const a = { path: ev.path, size: ev.size, mime: ev.mime || '', url: ev.url };
+      if (i >= 0) run.artifacts[i] = a; else run.artifacts.push(a);
+      break;
+    }
+    case 'run.completed':
+      run.status = 'done'; run.endedAt = ts; run.receipt = ev.receipt || null; run.answerMsgId = ev.answer_msg_id || null;
+      if (ev.usage) run.usage = ev.usage;
+      closeRunning(run, ts);
+      break;
+    case 'run.cancelled':
+      run.status = 'cancelled'; run.endedAt = ts; run.answerMsgId = ev.answer_msg_id || null;
+      if (ev.partial && ev.partial.length > run.answer.length) run.answer = ev.partial;
+      closeRunning(run, ts);
+      break;
+    case 'run.blocked':
+      run.status = 'blocked'; run.endedAt = ts; run.blocked = { reply: ev.reply || '', category: ev.category || '' };
+      break;
+    case 'error':
+      run.status = 'error'; run.endedAt = ts;
+      run.error = { code: ev.code || 'ERROR', message: ev.message || '', retryable: !!ev.retryable };
+      closeRunning(run, ts);
+      break;
+    default: break;
+  }
+  return run;
+}
+
+/** A run that ended leaves no step spinning and no approval waiting. */
+function closeRunning(run, ts) {
+  for (const s of Object.values(run.steps)) if (s.status === 'running') { s.status = 'stopped'; s.duration = ts - s.start; }
+  for (const a of Object.values(run.approvals)) if (a.status === 'pending') a.status = 'expired';
+}
+
+export function parsePlan(text) {
+  // only the list lines (numbered or bulleted), not the sentences around them
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  // numbered steps when there are any (the plan asks for 3-5 of them); bullets otherwise (file lists stay out)
+  const num = lines.filter((l) => /^\d+[.)]\s+/.test(l));
+  const items = num.length ? num : lines.filter((l) => /^[-*•]\s+/.test(l));
+  return (items.length ? items : lines).map((l, i) => ({ n: i + 1, text: l.replace(/^(\d+[.)]|[-*•])\s*/, '') }));
+}
+
+export function runFromEvents(events, init) {
+  const r = newRun(init);
+  for (const ev of events || []) reduce(r, ev);
+  return r;
+}
+
+export const isLive = (run) => run.status === 'running';
+
+/** The step that is running now, if any (last started). */
+export function currentStep(run) {
+  const running = run.items.filter((i) => i.type === 'step').map((i) => run.steps[i.key]).filter((s) => s && s.status === 'running');
+  return running[running.length - 1] || null;
+}
+
+export function pendingApproval(run) {
+  return Object.values(run.approvals).find((a) => a.status === 'pending') || null;
+}

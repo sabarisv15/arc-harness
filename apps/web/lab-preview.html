@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ta"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lab preview</title>
+<link rel="stylesheet" href="brand/base.css"><link rel="stylesheet" href="harness/harness.css">
+<style>body{background:#f3f5f4;margin:0;padding:16px;font-family:system-ui,sans-serif}
+.card{max-width:720px;margin:0 auto 26px}h2{font-size:15px;margin:0 0 6px;color:#455}
+#bar{max-width:720px;margin:0 auto 14px;display:flex;gap:8px;align-items:center}</style></head>
+<body>
+<!-- ARCNAVE dev page: every Lab simulation through the real renderer (js/labpicture.js). ?sim=<id>&lang=en -->
+<div id="bar"><b>Lab preview</b><a href="?lang=ta">தமிழ்</a><a href="?lang=en">English</a></div>
+<div id="list"></div>
+<script type="module">
+import { drawLab } from './js/labpicture.js';
+const q = new URLSearchParams(location.search), lang = q.get('lang') || 'ta';
+const ids = q.get('sim') ? [q.get('sim')] : ['inertia_bus', 'photosynthesis', 'sky_colour', 'water_cycle', 'heart_flow',
+  'ohms_law', 'moon_phases', 'sea_breeze', 'circle_area', 'demand_price'];
+if (q.get('direct')) {            // debug: run one sim in this page (no sandbox) so its errors reach the console
+  const load = (u) => new Promise((ok) => { const s = document.createElement('script'); s.src = u; s.onload = ok; document.head.appendChild(s); });
+  await load('js/lab/lab.js'); await load('js/lab/sims.js');
+  const d = document.createElement('div'); d.id = 'lab'; d.className = 'card'; document.getElementById('list').appendChild(d);
+  window.ArcnaveLab.run({ sim: ids[0], lang }, window.ARCNAVE_SIMS);
+} else for (const id of ids) {
+  const c = document.createElement('div'); c.className = 'card'; c.id = 'card-' + id;
+  const h = document.createElement('h2'); h.textContent = id; c.appendChild(h);
+  const slot = document.createElement('div'); slot.className = 'widget-slot'; c.appendChild(slot);
+  document.getElementById('list').appendChild(c);
+  drawLab(slot, JSON.stringify({ sim: id, lang }));
+}
+</script></body></html>

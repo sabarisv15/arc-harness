@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>ArcNave</title>
+<link rel="icon" type="image/svg+xml" href="brand/logo.svg">
+<link rel="stylesheet" href="brand/tokens.css">
+<link rel="stylesheet" href="brand/fonts.css">
+<link rel="stylesheet" href="brand/logo.css">
+<link rel="stylesheet" href="brand/base.css">
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="widgets-brand.css">
+</head>
+<body>
+<a class="skip" href="#input" data-i18n="skipToChat">Skip to the chat</a>
+<div id="app" data-screen="boot">
+
+  <!-- boot -->
+  <section id="screen-boot" class="center-screen" aria-live="polite">
+    <span data-logo="rich" data-size="64"></span>
+    <p class="boot-text" data-i18n="signingIn" hidden></p>
+  </section>
+
+  <!-- sign in (board SI4: text in Source Serif; wordmark; one point) -->
+  <section id="screen-login" class="auth-screen" hidden>
+    <div class="auth-card">
+      <div class="auth-brand"><span data-logo="rich" data-size="44"></span><span data-wordmark="both" data-width="150"></span></div>
+      <h1 data-i18n="loginTitle"></h1>
+      <p class="auth-help" data-i18n="loginHelp"></p>
+      <form id="login-form" class="auth-form" autocomplete="on" novalidate>
+        <div class="an-field" id="f-school">
+          <label class="an-label" for="login-school" data-i18n="schoolCode"></label>
+          <input class="an-input" id="login-school" name="school" autocomplete="organization" autocapitalize="none" spellcheck="false" maxlength="40">
+          <span class="an-help" data-i18n="schoolCodeHelp"></span>
+        </div>
+        <div class="an-field">
+          <label class="an-label" for="login-id" data-i18n="loginId"></label>
+          <input class="an-input" id="login-id" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" inputmode="text" maxlength="64">
+        </div>
+        <div class="an-field">
+          <label class="an-label" for="login-pin" data-i18n="pin"></label>
+          <div class="pin-row">
+            <input class="an-input" id="login-pin" name="password" type="password" autocomplete="current-password" inputmode="numeric" maxlength="128">
+            <button type="button" class="an-iconbtn pin-eye" data-target="login-pin" data-i18n-attr="aria-label:showPin;title:showPin"><i data-icon="eye"></i></button>
+          </div>
+        </div>
+        <p id="login-error" class="an-banner an-banner--err" role="alert" hidden></p>
+        <button type="submit" id="login-submit" class="an-btn an-btn--primary an-btn--lg an-btn--block" data-i18n="signIn"></button>
+      </form>
+      <p class="auth-foot" data-i18n="forgotPin"></p>
+      <p class="auth-foot"><a href="teacher/" data-i18n="staffLink"></a></p>
+      <div class="auth-tools"><button type="button" class="an-btn an-btn--ghost an-btn--sm btn-lang" data-i18n="uiLang" data-i18n-attr="aria-label:uiLangLabel">தமிழ்</button></div>
+    </div>
+  </section>
+
+  <!-- forced PIN change on first login -->
+  <section id="screen-pinchange" class="auth-screen" hidden>
+    <div class="auth-card">
+      <div class="auth-brand"><span data-logo="rich" data-size="44"></span></div>
+      <h1 data-i18n="pcTitle"></h1>
+      <p class="auth-help" data-i18n="pcHelp"></p>
+      <form id="pin-form" class="auth-form" novalidate>
+        <input type="text" name="username" id="pc-username" autocomplete="username" hidden aria-hidden="true" tabindex="-1">
+        <div class="an-field"><label class="an-label" for="pc-old" data-i18n="oldPin"></label>
+          <input class="an-input" id="pc-old" type="password" autocomplete="current-password" inputmode="numeric" maxlength="128"></div>
+        <div class="an-field"><label class="an-label" for="pc-new" data-i18n="newPin"></label>
+          <input class="an-input" id="pc-new" type="password" autocomplete="new-password" inputmode="numeric" maxlength="128"></div>
+        <div class="an-field"><label class="an-label" for="pc-new2" data-i18n="newPin2"></label>
+          <input class="an-input" id="pc-new2" type="password" autocomplete="new-password" inputmode="numeric" maxlength="128"></div>
+        <p id="pin-error" class="an-banner an-banner--err" role="alert" hidden></p>
+        <button type="submit" id="pin-submit" class="an-btn an-btn--primary an-btn--lg an-btn--block" data-i18n="savePin"></button>
+      </form>
+      <div class="auth-tools"><button type="button" class="an-btn an-btn--ghost an-btn--sm btn-signout" data-i18n="signOut"></button>
+        <button type="button" class="an-btn an-btn--ghost an-btn--sm btn-lang" data-i18n="uiLang" data-i18n-attr="aria-label:uiLangLabel">தமிழ்</button></div>
+    </div>
+  </section>
+
+  <!-- consent: notices (+ guardian consent waiting) -->
+  <section id="screen-consent" class="auth-screen" hidden>
+    <div class="auth-card auth-card--wide">
+      <div class="auth-brand"><span data-logo="rich" data-size="44"></span></div>
+      <h1 id="consent-title" data-i18n="consentTitle"></h1>
+      <p class="auth-help" id="consent-help" data-i18n="consentHelp"></p>
+      <div id="consent-notices" class="notices"></div>
+      <div id="consent-guardian" class="guardian" hidden>
+        <span data-icon="clock" data-size="22"></span>
+        <p data-i18n="guardianHelp"></p>
+        <p id="guardian-status" class="an-help" role="status"></p>
+        <button type="button" id="guardian-check" class="an-btn an-btn--primary" data-i18n="checkAgain"></button>
+      </div>
+      <p id="consent-error" class="an-banner an-banner--err" role="alert" hidden></p>
+      <div class="auth-tools"><button type="button" class="an-btn an-btn--ghost an-btn--sm btn-signout" data-i18n="signOut"></button>
+        <button type="button" class="an-btn an-btn--ghost an-btn--sm btn-lang" data-i18n="uiLang" data-i18n-attr="aria-label:uiLangLabel">தமிழ்</button></div>
+    </div>
+  </section>
+
+  <!-- signed out page (board S7-SignedOut) -->
+  <section id="screen-signedout" class="auth-screen" hidden>
+    <div class="auth-card auth-card--center">
+      <span data-logo="rich" data-size="56"></span>
+      <h1 data-i18n="signedOutTitle"></h1>
+      <p class="auth-help" data-i18n="signedOutHelp"></p>
+      <button type="button" id="signedout-signin" class="an-btn an-btn--primary an-btn--lg" data-i18n="signIn"></button>
+      <div class="auth-tools"><button type="button" class="an-btn an-btn--ghost an-btn--sm btn-lang" data-i18n="uiLang" data-i18n-attr="aria-label:uiLangLabel">தமிழ்</button></div>
+    </div>
+  </section>
+
+  <!-- main shell: M2 icon rail + sheet -->
+  <div id="shell" class="shell" hidden>
+    <nav class="rail" aria-label="ArcNave">
+      <span class="rail-logo" data-logo="flat" data-size="32"></span>
+      <button type="button" class="rail-new" id="rail-new" data-i18n-attr="aria-label:newChat;title:newChat"><i data-icon="plus" data-size="20"></i></button>
+      <button type="button" class="rbtn" id="rail-profile" data-i18n-attr="aria-label:changeProfile;title:changeProfile"><i data-icon="bookOpen" data-size="20"></i></button>
+      <span class="rail-spacer"></span>
+      <button type="button" class="rbtn btn-lang" data-i18n-attr="aria-label:uiLangLabel;title:uiLangLabel"><i data-icon="languages" data-size="20"></i></button>
+      <button type="button" class="rbtn" id="rail-theme" data-i18n-attr="aria-label:theme;title:theme"><i data-icon="sun" data-size="20"></i></button>
+      <button type="button" class="rail-avatar an-avatar" id="rail-account" aria-haspopup="dialog" data-i18n-attr="aria-label:account;title:account">A</button>
+    </nav>
+
+    <div class="sheet">
+      <!-- Screen: profile picker -->
+      <section id="screen-picker" class="screen" hidden>
+        <header class="topbar">
+          <span class="topbar-brand" data-wordmark="en" data-width="104"></span>
+          <button type="button" class="an-iconbtn menu-btn" data-i18n-attr="aria-label:menu;title:menu"><i data-icon="menu" data-size="20"></i></button>
+        </header>
+        <div class="picker-scroll">
+          <div class="picker">
+            <p class="tagline" data-i18n="tagline"></p>
+            <h1 data-i18n="pickerTitle"></h1>
+            <p class="help" data-i18n="pickerHelp"></p>
+
+            <fieldset class="field">
+              <legend data-i18n="class"></legend>
+              <div id="pick-class" class="seg-row" role="radiogroup"></div>
+            </fieldset>
+
+            <div class="field">
+              <label for="pick-subject" class="legend" data-i18n="subject"></label>
+              <select id="pick-subject" class="an-select"></select>
+            </div>
+
+            <fieldset class="field">
+              <legend data-i18n="medium"></legend>
+              <div id="pick-medium" class="seg-row" role="radiogroup"></div>
+            </fieldset>
+
+            <button type="button" id="pick-start" class="an-btn an-btn--primary an-btn--lg" data-i18n="start"></button>
+            <button type="button" id="pick-cancel" class="an-btn an-btn--ghost an-btn--lg" data-i18n="cancel" hidden></button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Screen: chat -->
+      <section id="screen-chat" class="screen" hidden>
+        <header class="topbar">
+          <span class="topbar-brand" data-wordmark="en" data-width="104"></span>
+          <button type="button" id="btn-profile" class="profile-btn" data-i18n-attr="title:change;aria-label:change"></button>
+          <div class="topbar-actions">
+            <button type="button" id="btn-new" class="an-iconbtn only-mobile" data-i18n-attr="aria-label:newChat;title:newChat"><i data-icon="plus" data-size="20"></i></button>
+            <button type="button" class="an-iconbtn menu-btn" data-i18n-attr="aria-label:menu;title:menu"><i data-icon="menu" data-size="20"></i></button>
+          </div>
+        </header>
+
+        <main id="messages" tabindex="-1">
+          <div class="column">
+            <div id="empty" class="empty">
+              <span class="empty-logo" data-logo="idle" data-size="56"></span>
+              <h2 class="greet" data-i18n="emptyTitle"></h2>
+              <p class="help" data-i18n="emptyHelp"></p>
+              <div id="suggestions" class="suggestions"></div>
+              <p class="help-line"><i data-icon="heartHandshake" data-size="16"></i> <span data-i18n="helpText"></span> <a href="tel:14416" class="help-tel">14416</a></p>
+            </div>
+            <div id="list" class="list" aria-live="polite" aria-relevant="additions"></div>
+          </div>
+        </main>
+
+        <form id="composer" class="composer" autocomplete="off">
+          <div class="composer-card">
+            <div id="attachments" class="attachments" hidden></div>
+            <p id="att-note" class="att-note" role="status" hidden></p>
+            <div class="input-wrap">
+              <textarea id="input" rows="1" enterkeyhint="send" data-i18n-attr="placeholder:placeholder;aria-label:placeholder"></textarea>
+              <button type="submit" id="btn-send" class="send" data-i18n-attr="aria-label:send;title:send" disabled><i data-icon="arrowUp" data-size="20"></i></button>
+              <button type="button" id="btn-stop" class="send stop" data-i18n-attr="aria-label:stop;title:stop" hidden><i data-icon="square" data-size="16"></i></button>
+            </div>
+            <div class="tools">
+              <button type="button" id="btn-photo" class="tool" data-i18n-attr="aria-label:attachPhoto;title:attachPhoto"><i data-icon="image" data-size="20"></i></button>
+              <button type="button" id="btn-doc" class="tool" data-i18n-attr="aria-label:attachDoc;title:attachDoc"><i data-icon="fileText" data-size="20"></i></button>
+              <label class="hard" data-i18n-attr="title:hardHint">
+                <input type="checkbox" id="hard">
+                <span class="switch" aria-hidden="true"></span>
+                <span class="hard-text" data-i18n="hard"></span>
+              </label>
+            </div>
+          </div>
+          <p class="ai-hint" data-i18n="aiHint"></p>
+          <input type="file" id="file-photo" accept="image/jpeg,image/png,image/webp,image/*" hidden>
+          <input type="file" id="file-doc" accept=".pdf,.docx,.txt,application/pdf,text/plain" hidden>
+        </form>
+      </section>
+    </div>
+  </div>
+
+  <!-- account / settings menu (rail avatar on desktop, menu button on phones) -->
+  <div id="menu" class="menu-layer" hidden>
+    <div class="menu-backdrop" data-close="1"></div>
+    <div class="menu-card an-dialog" role="dialog" aria-modal="true" aria-labelledby="menu-title">
+      <div class="menu-head">
+        <span class="an-avatar" id="menu-avatar">A</span>
+        <div class="menu-who"><strong id="menu-title"></strong><span id="menu-sub" class="an-help"></span></div>
+        <button type="button" class="an-iconbtn" data-close="1" data-i18n-attr="aria-label:closeMenu;title:closeMenu"><i data-icon="x" data-size="18"></i></button>
+      </div>
+      <div class="menu-row"><span class="an-label" data-i18n="language"></span>
+        <div class="an-seg" id="seg-lang" role="group"><button type="button" data-lang="ta" lang="ta">தமிழ்</button><button type="button" data-lang="en" lang="en">English</button></div></div>
+      <div class="menu-row"><span class="an-label" data-i18n="theme"></span>
+        <div class="an-seg" id="seg-theme" role="group"><button type="button" data-theme-pref="system" data-i18n="themeAuto"></button><button type="button" data-theme-pref="light" data-i18n="themeLight"></button><button type="button" data-theme-pref="dark" data-i18n="themeDark"></button></div></div>
+      <div class="menu-help" role="note"><i data-icon="heartHandshake" data-size="20"></i><div><strong data-i18n="helpTitle"></strong><p><span data-i18n="helpText"></span> <a href="tel:14416" class="help-tel">14416</a></p></div></div>
+      <label class="menu-row menu-check"><span class="an-label" data-i18n="reduceMotion"></span><input type="checkbox" class="an-toggle" id="opt-motion"></label>
+      <button type="button" class="an-btn an-btn--secondary" id="menu-profile"><i data-icon="bookOpen" data-size="18"></i><span data-i18n="changeProfile"></span></button>
+      <button type="button" class="an-btn an-btn--secondary btn-signout"><i data-icon="logOut" data-size="18"></i><span data-i18n="signOut"></span></button>
+    </div>
+  </div>
+
+  <!-- session ended over the chat (board S7-Expired) -->
+  <div id="expired" class="menu-layer" hidden>
+    <div class="menu-backdrop"></div>
+    <div class="menu-card an-dialog expired-card" role="alertdialog" aria-modal="true" aria-labelledby="expired-title" aria-describedby="expired-help">
+      <span data-logo="idle" data-size="40"></span>
+      <h2 id="expired-title" data-i18n="expiredTitle"></h2>
+      <p id="expired-help" data-i18n="expiredHelp"></p>
+      <p class="an-help" id="expired-keep" data-i18n="expiredKeep" hidden></p>
+      <button type="button" id="expired-signin" class="an-btn an-btn--primary an-btn--lg" data-i18n="signInAgain"></button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast-host" role="status" aria-live="polite"></div>
+</div>
+
+<noscript>ArcNave needs JavaScript.</noscript>
+<script charset="utf-8" src="config.js"></script>
+<script charset="utf-8" src="vendor/marked.umd.js"></script>
+<script charset="utf-8" src="vendor/katex/katex.min.js"></script>
+<script charset="utf-8" src="vendor/widgets.js"></script>
+<script type="module" charset="utf-8" src="js/app.js"></script>
+</body>
+</html>

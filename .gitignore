@@ -14,3 +14,12 @@ data-backup-*/
 
 # reference docs copied from the app repo and the raw Anthropic docs cache (kept locally, not in this repo)
 docs/reference/
+
+# apps/ (moved from the app repo 2026-11-10): build outputs and local config stay out of git
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/config.json
+apps/android/app/.gradle/
+apps/android/app/local.properties
+apps/android/app/**/build/
+apps/android/**/*.apk

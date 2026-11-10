@@ -1,0 +1,21 @@
+// The only bridge between the page and the desktop process. The UI checks for window.arcnaveDesktop and falls back to
+// browser behaviour when it is missing, so the same web/harness files serve both the browser and the app.
+'use strict';
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('arcnaveDesktop', {
+  platform: process.platform,
+  pickFolder: () => ipcRenderer.invoke('folder:pick'),            // -> {path, name} | null
+  revealFolder: (p) => ipcRenderer.invoke('folder:reveal', p),    // only folders picked above
+  folderExists: (p) => ipcRenderer.invoke('folder:exists', p),
+  setTheme: (t) => ipcRenderer.send('theme:set', t),              // title bar buttons follow the app theme
+  setKeepAwake: (on) => ipcRenderer.send('power:keep-awake', !!on), // Settings > General > Keep computer awake
+  localLogin: () => ipcRenderer.invoke('auth:local'),              // {login, password} of the local bridge, else null
+  // VM switch: state = 'none' (no VM backend) | 'off' | 'starting' | 'on' | 'stopping' | 'error', step = what is happening
+  vm: {
+    status: () => ipcRenderer.invoke('vm:status'),
+    start: () => ipcRenderer.invoke('vm:start'),
+    stop: (mode) => ipcRenderer.invoke('vm:stop', mode),            // 'tunnel' (default) | 'vm' (asks first)
+    onState: (cb) => { const f = (_e, s) => cb(s); ipcRenderer.on('vm:state', f); return () => ipcRenderer.removeListener('vm:state', f); },
+  },
+});

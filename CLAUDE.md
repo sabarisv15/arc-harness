@@ -4,10 +4,11 @@ ARCNAVE is "The Super Intelligent Library": offline, textbook-grounded learning 
 (Classes 8–12, Tamil and English medium), delivered through the Arcnave desktop app and its agent harness.
 
 ## Layout
-- `D:\arcnave` is the only working copy: `harness/` (agent), `bridge/` (UI API), `safety/`, `tools/`, `data/`.
+- `D:\arcnave` is the only working copy: `harness/` (agent), `bridge/` (UI API), `safety/`, `tools/`, `data/`, and
+  `apps/` (`desktop/` Windows app, `android/` phone app, `web/` the UI both ship, `docs/` project docs history).
   See `README.md`. Current state: `STATUS.md` — keep it rewritten, not appended.
 - Sandbox: WSL2 distro `Ubuntu-24.04` in `D:\wsl\arcnave` (setup scripts in `D:\wsl`).
-- Everything else (app/source repo `seva1stchallenge`, old iterations, benchmarks, comparisons) is in
+- Everything else (rest of the old app repo `seva1stchallenge`, old iterations, benchmarks, comparisons) is in
   `D:\Testing arcnaves`. Do not put new projects or experiments in `D:\arcnave`; test runs go to `D:\Testing arcnaves`.
 - Reference for proven fixes: `docs/reference/anthropic-rules` (rule ledgers) and `docs/reference/anthropic-raw`.
 

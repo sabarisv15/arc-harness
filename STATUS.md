@@ -1,17 +1,18 @@
 # Arcnave — current status (2026-11-10)
 
-One page, rewritten (not appended) when things change. History: `D:\Testing arcnaves\seva1stchallenge\docs`.
+One page, rewritten (not appended) when things change. History: `apps\docs`.
 
 ## Where things run
 | What | Where | State |
 |---|---|---|
-| Working folder | `D:\arcnave` (harness, bridge, tools, data) | renamed from `D:\arcnave-local` 2026-11-10; app pointed here |
+| Working folder | `D:\arcnave` (harness, bridge, tools, data, `apps\`) | renamed from `D:\arcnave-local` 2026-11-10; app pointed here |
+| Apps | `apps\desktop` (Windows), `apps\android` (phone), `apps\web` (UI both ship), `apps\docs` (history) | moved here from the old app repo 2026-11-10 22:53; Windows app test build from here OK; Android build not run |
 | Sandbox | WSL2 `Ubuntu-24.04` in `D:\wsl\arcnave`; bash under `srt` 0.0.82 (seccomp, allow-only proxy) | working; ~1 s per command |
 | Desktop app | `C:\Program Files\Arcnave` (2026-11-10 13:43 build); `%APPDATA%\Arcnave\config.json` `local.root = D:\arcnave` | restarted 2026-11-10 ~22:35 from `D:\arcnave`: bridge "model up", harness up. Side check from this folder: bash ran in WSL2, web_search + web_fetch answered, 0 cards |
 | Model VM | `arcnave-train-v4`, project `arcnave-train-5959`, zone us-central1-c, SPOT g4-standard-48 + RTX PRO 6000, ~$1.68/h | RUNNING since 2026-11-10 ~13:30 IST. Stop it when not testing |
 | Model | `Qwen3.8-Flash-Next` (NVFP4, docker `qwen38-tp1`), 974,592-token window (YaRN) | serving |
 | Reach the model | IAP tunnel `127.0.0.1:18000` → VM `:8000` (the app opens it) | — |
-| Phone app | source in the repo `android/`; VM switch Cloud Run function (link + key in `~\.arcnave\vm_switch.txt`) | deployed; start/stop not tested |
+| Phone app | source in `apps\android`; VM switch Cloud Run function (link + key in `~\.arcnave\vm_switch.txt`) | deployed; start/stop not tested |
 | Billed while idle | VM disk + static IP (~$57/month stopped), bucket `gs://arcnave-train-5959-data` | — |
 
 ## Last changes (2026-11-10)
