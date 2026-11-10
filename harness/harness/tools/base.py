@@ -5,6 +5,7 @@ import difflib
 import inspect
 import json
 import logging
+import os
 import re
 import traceback
 from dataclasses import dataclass, field
@@ -208,8 +209,14 @@ def _coerce(value: Any, spec: Any):
     if t == "string":
         if isinstance(value, str):
             return value, True
-        # a number for a string parameter is made a string; any other value is left to the tool (read takes pages as a list)
-        return (str(value), True) if isinstance(value, (int, float)) and not isinstance(value, bool) else (value, True)
+        if isinstance(value, bool):
+            return value, False
+        if isinstance(value, (int, float)):          # a number for a string parameter is made a string
+            return str(value), True
+        # a list of whole numbers is a page list ([1, 3] for read's pages, which its own error text suggests): "1,3"
+        if isinstance(value, list) and value and all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+            return ",".join(str(v) for v in value), True
+        return value, False                          # any other list, or an object: the tool would fail on it
     if t in ("array", "object"):
         want = list if t == "array" else dict
         if isinstance(value, str) and value.strip()[:1] == ("[" if t == "array" else "{"):
@@ -237,12 +244,12 @@ def check_args(name: str, schema: Dict[str, Any], args: Dict[str, Any]):
     props = schema.get("properties") if isinstance(schema, dict) else None
     if not isinstance(props, dict) or not props:
         return args, None
-    out = dict(args)
+    out = {k: v for k, v in args.items() if v is not None}      # null = not given, so the tool's default applies
     for alias, target in ARG_ALIASES:
         if alias in out and alias not in props and target in props and out.get(target) is None:
             out[target] = out.pop(alias)
     for k, v in list(out.items()):
-        if k not in props or v is None:
+        if k not in props:
             continue
         fixed, ok = _coerce(v, props[k])
         if not ok:
@@ -256,12 +263,49 @@ def check_args(name: str, schema: Dict[str, Any], args: Dict[str, Any]):
     return out, None
 
 
+def spill_root() -> Path:
+    from ..config import settings
+    return (Path(settings().paths.data_dir) / "spill").resolve()
+
+
+_SUB_ID = r"-sub[A-Za-z_]{0,3}\d+"                   # subagents.py: "<parent id>-sub<kind[:3]><n>"
+
+
+def own_spill(ctx: ToolContext, hp: Path) -> bool:
+    """True when hp is in a spill folder of this chat: its own (cap_output, hook output and bash job files are saved
+    under spill/<session id>), its parent's when it is a subagent, or one of its own subagents'."""
+    try:
+        parts = hp.relative_to(spill_root()).parts
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    name, sid = os.path.normcase(parts[0]), os.path.normcase(str(ctx.session_id))
+    m = re.fullmatch("(.+)" + _SUB_ID, sid)
+    return (name == sid or (m is not None and name == m.group(1))
+            or re.fullmatch(re.escape(sid) + _SUB_ID, name) is not None)
+
+
+def tool_path(ctx: ToolContext, path: str) -> Path:
+    """sandbox.host_path for a tool that reads, with /spill limited to this chat's folders: the spill root is shared by
+    every chat on the machine, and one chat must not read another's saved outputs."""
+    hp = ctx.sandbox.host_path(path)
+    try:
+        spill = Path(hp).is_relative_to(spill_root())
+    except Exception:
+        spill = False
+    if spill and not own_spill(ctx, Path(hp)):
+        raise PermissionError(f"{path} is not one of this chat's saved outputs. Each chat can open only its own files, "
+                              f"which are under /spill/{ctx.session_id}/")
+    return hp
+
+
 def existing_path(ctx: ToolContext, path: str) -> Tuple[Optional[Path], str]:
     """Host path of an existing file for a read-only tool, and a note for the model ("" when the path exists).
     Models retype unusual names from memory ("kvbfederal.pdf" for "kvbfedral.pdf") and repeat the same name after a
     "did you mean" hint, so the one close name in that folder is opened, with a note naming it (shell-style
     autocorrect: git help.autocorrect, zsh CORRECT). No close name, or several: an error listing the folder."""
-    p = ctx.sandbox.host_path(path)
+    p = tool_path(ctx, path)
     if p.exists():
         return p, ""
     folder = PurePosixPath(path).parent
@@ -269,8 +313,17 @@ def existing_path(ctx: ToolContext, path: str) -> Tuple[Optional[Path], str]:
     digits = re.findall(r"\d+", p.name)              # report_v2.pdf never opens report_v1.pdf
     close = [n for n in difflib.get_close_matches(p.name, names, n=3, cutoff=CLOSE_NAME) if re.findall(r"\d+", n) == digits]
     if len(close) == 1:
-        return p.parent / close[0], (f"[note] {path} does not exist; opened {folder / close[0]} (the only close name). "
-                                     "Copy that exact path next time.\n")
+        # the corrected name goes through the same resolve + containment check as a typed path: a link or junction
+        # with a near-miss name must not open a file outside the workspace
+        typed = str(path).rstrip("/\\")
+        cut = max(typed.rfind("/"), typed.rfind("\\")) + 1
+        try:
+            found = tool_path(ctx, typed[:cut] + close[0])
+        except (PermissionError, ValueError, OSError):
+            found = None
+        if found is not None and found.exists():
+            return found, (f"[note] {path} does not exist; opened {folder / close[0]} (the only close name). "
+                           "Copy that exact path next time.\n")
     shown = ", ".join(names[:40]) + (" ..." if len(names) > 40 else "") if names else "(this folder does not exist)"
     return None, f"[error] not found: {path}. Files in {folder}: {shown}"
 
@@ -314,10 +367,23 @@ def cap_output(ctx: ToolContext, name: str, out: str) -> str:
         where = f"could not be saved ({type(e).__name__}); re-run with a narrower command"
     lines = out.splitlines()
     head = _take_lines(lines, cap // 2)
-    tail = _take_lines(lines[len(head):], cap // 2 - 200, from_end=True)
-    omitted = len(lines) - len(head) - len(tail)
-    note = (f"[output capped: {len(lines)} lines, ~{total} tokens; showing the first {len(head)} and last {len(tail)} "
-            f"lines, {omitted} lines omitted. Full output {where}]")
+    rest = lines[len(head):]
+    cut = bool(head) and len(head[-1]) < len(lines[len(head) - 1])   # the head ends inside a line too long to show whole
+    if cut:                                                  # what is left of that line can still be the tail
+        rest = [lines[len(head) - 1][len(head[-1]):]] + rest
+    tail_budget = cap // 2 - 200
+    tail = _take_lines(rest, tail_budget, from_end=True) if tail_budget > 0 else []
+    cut = cut or (len(tail) == 1 and len(tail[0]) < len(rest[-1]))
+    if cut:
+        # a very long line (minified JSON, a one-line error): its end is kept too, and the cut is stated in characters
+        nh, nt = len("\n".join(head)), len("\n".join(tail))
+        note = (f"[output capped: {len(lines)} line{'s' if len(lines) != 1 else ''}, {len(out)} characters, ~{total} "
+                f"tokens; a line too long to show whole was cut: showing the first {nh} and last {nt} characters, "
+                f"about {max(0, len(out) - nh - nt)} characters omitted. Full output {where}]")
+    else:
+        omitted = len(lines) - len(head) - len(tail)
+        note = (f"[output capped: {len(lines)} lines, ~{total} tokens; showing the first {len(head)} and last {len(tail)} "
+                f"lines, {omitted} lines omitted. Full output {where}]")
     if settings().fixes.spill_steering:                      # fixes-v1 D
         from ..fixes import STEERING_NOTE
         note = note[:-1] + " " + STEERING_NOTE + "]"

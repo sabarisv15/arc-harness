@@ -9,6 +9,8 @@ Solve one exam question with short, checkable working, solve a whole paper secti
 without looping.
 
 ## Steps
+- [ ] If the question refers to a figure, diagram or circuit, look at its page with view_pages first: the text layer
+  loses figures and lists labels drawn inside them in reading order, not in their drawn positions.
 - [ ] Restate the givens with units, and name the concept or formula in one line.
 - [ ] When numbers matter, compute them in a single call, `python3 -c "..."`, with all steps in that one script. Round only at the end, to the precision of the options.
 - [ ] Match the result to an option. If none matches, recheck units and the formula once, then name the closest option and say why it is not exact.

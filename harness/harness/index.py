@@ -13,6 +13,7 @@ import json
 import math
 import re
 import sqlite3
+import threading
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,11 +41,22 @@ class Index:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.embed_url = embed_url
         self.embed_model = embed_model
+        # one connection, used from the event loop and from worker threads (ingest indexes in asyncio.to_thread):
+        # every method takes this lock, so a search never runs inside another thread's half-written transaction
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("""CREATE TABLE IF NOT EXISTS labels(scope TEXT, doc TEXT, page INTEGER, label TEXT, PRIMARY KEY(scope, doc, page))""")
         self.conn.execute("""CREATE TABLE IF NOT EXISTS docs(
-            id INTEGER PRIMARY KEY, scope TEXT, doc TEXT, page INTEGER, chunk INTEGER, text TEXT, hash TEXT, emb BLOB)""")
+            id INTEGER PRIMARY KEY, scope TEXT, doc TEXT, page INTEGER, chunk INTEGER, text TEXT, hash TEXT, emb BLOB,
+            src TEXT, label TEXT)""")
+        # 2026-11-10: src = content hash of the file the rows come from, label = the printed page number. Rows were
+        # keyed by (scope, file name) only, so two different files with one name replaced each other. An index made
+        # before this gets the columns added; its rows keep src NULL ("source unknown") and their labels table.
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(docs)").fetchall()}
+        for col in ("src", "label"):
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE docs ADD COLUMN {col} TEXT")
         self.conn.execute("CREATE INDEX IF NOT EXISTS docs_scope ON docs(scope, doc)")
         self.conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, scope UNINDEXED, doc UNINDEXED, page UNINDEXED, chunk UNINDEXED, content='docs', content_rowid='id', tokenize='unicode61 remove_diacritics 0')")
         self.conn.execute("""CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN
@@ -54,50 +66,81 @@ class Index:
         self.conn.commit()
 
     # ---------------- write ----------------
-    def add_document(self, scope: str, doc: str, pages: List[str], replace: bool = True, labels: Optional[List[str]] = None) -> int:
-        """pages: list of page texts (index = page-1). labels: printed page numbers (optional). Returns number of chunks."""
-        if replace:
-            self.conn.execute("DELETE FROM docs WHERE scope=? AND doc=?", (scope, doc))
-        n = 0
-        rows = []
-        for pi, ptxt in enumerate(pages, 1):
-            for ci, ch in enumerate(chunk_text(ptxt)):
-                h = hashlib.md5(ch.encode()).hexdigest()
-                rows.append((scope, doc, pi, ci, ch, h, None))
-                n += 1
-        self.conn.executemany("INSERT INTO docs(scope, doc, page, chunk, text, hash, emb) VALUES (?,?,?,?,?,?,?)", rows)
-        if labels and len(labels) == len(pages):
-            self.conn.execute("DELETE FROM labels WHERE scope=? AND doc=?", (scope, doc))
-            self.conn.executemany("INSERT INTO labels(scope, doc, page, label) VALUES (?,?,?,?)",
-                                  [(scope, doc, i, lab) for i, lab in enumerate(labels, 1)])
-        self.conn.commit()
-        if self.embed_url and rows:
-            self._embed_missing(scope, doc)
+    def add_document(self, scope: str, doc: str, pages: List[str], replace: bool = True, labels: Optional[List[str]] = None,
+                     src: str = "") -> int:
+        """pages: list of page texts (index = page-1). labels: printed page numbers (optional). src: the file's content
+        hash. replace removes the earlier rows of this file (same scope, name and src) and rows of that name whose
+        source is unknown; rows of another file with the same name stay. Returns number of chunks."""
+        src = src or ""
+        with self._lock:
+            if replace:
+                self._delete(scope, doc, src)
+            n = 0
+            rows = []
+            use_labels = bool(labels) and len(labels) == len(pages)
+            for pi, ptxt in enumerate(pages, 1):
+                lab = str(labels[pi - 1]) if use_labels else None
+                for ci, ch in enumerate(chunk_text(ptxt)):
+                    h = hashlib.md5(ch.encode()).hexdigest()
+                    rows.append((scope, doc, pi, ci, ch, h, None, src, lab))
+                    n += 1
+            self.conn.executemany("INSERT INTO docs(scope, doc, page, chunk, text, hash, emb, src, label) VALUES (?,?,?,?,?,?,?,?,?)", rows)
+            self.conn.commit()
+            if self.embed_url and rows:
+                self._embed_missing(scope, doc)
         return n
 
-    def remove_document(self, scope: str, doc: str) -> None:
-        self.conn.execute("DELETE FROM docs WHERE scope=? AND doc=?", (scope, doc))
-        self.conn.commit()
+    def _delete(self, scope: str, doc: str, src: Optional[str]) -> None:
+        """src None: every file of that name. Otherwise that file's rows and the rows of unknown source."""
+        if src is None:
+            self.conn.execute("DELETE FROM docs WHERE scope=? AND doc=?", (scope, doc))
+        else:
+            self.conn.execute("DELETE FROM docs WHERE scope=? AND doc=? AND COALESCE(src,'') IN (?, '')", (scope, doc, src))
+        # the old labels table belongs to the rows of unknown source, which are gone now
+        self.conn.execute("DELETE FROM labels WHERE scope=? AND doc=?", (scope, doc))
+
+    def remove_document(self, scope: str, doc: str, src: Optional[str] = None) -> None:
+        """Without src: every file of that name in the scope. With src: only the file with that content hash."""
+        with self._lock:
+            if src:
+                self.conn.execute("DELETE FROM docs WHERE scope=? AND doc=? AND src=?", (scope, doc, src))
+            else:
+                self._delete(scope, doc, None)
+            self.conn.commit()
+
+    def has_document(self, scope: str, doc: str, src: str) -> bool:
+        """True when the file with this name and content hash is indexed in the scope."""
+        with self._lock:
+            return self.conn.execute("SELECT 1 FROM docs WHERE scope=? AND doc=? AND src=? LIMIT 1",
+                                     (scope, doc, src or "")).fetchone() is not None
 
     def list_documents(self, scope: str) -> List[Tuple[str, int]]:
-        cur = self.conn.execute("SELECT doc, COUNT(*) FROM docs WHERE scope=? GROUP BY doc ORDER BY doc", (scope,))
-        return [(r[0], r[1]) for r in cur.fetchall()]
+        """(name, chunks) per indexed file; two files with one name are two entries."""
+        with self._lock:
+            cur = self.conn.execute("SELECT doc, COUNT(*) FROM docs WHERE scope=? GROUP BY doc, COALESCE(src,'') "
+                                    "ORDER BY doc, COALESCE(src,'')", (scope,))
+            return [(r[0], r[1]) for r in cur.fetchall()]
 
     # ---------------- read ----------------
     def search(self, scope: str, query: str, k: int = 8, use_embeddings: bool = True) -> List[Dict[str, Any]]:
         q = _fts_query(query)
         if not q:
             return []
+        with self._lock:
+            return self._search(scope, query, q, k, use_embeddings)
+
+    def _search(self, scope: str, query: str, q: str, k: int, use_embeddings: bool) -> List[Dict[str, Any]]:
+        keys = ["id", "doc", "page", "chunk", "text", "src", "label", "bm25"]
         cur = self.conn.execute(
-            "SELECT d.id, d.doc, d.page, d.chunk, d.text, bm25(fts) AS score FROM fts JOIN docs d ON d.id = fts.rowid "
+            "SELECT d.id, d.doc, d.page, d.chunk, d.text, d.src, d.label, bm25(fts) AS score FROM fts JOIN docs d ON d.id = fts.rowid "
             "WHERE fts MATCH ? AND d.scope=? ORDER BY score LIMIT ?", (q, scope, max(k * 4, 20)))
-        rows = [{"id": r[0], "doc": r[1], "page": r[2], "chunk": r[3], "text": r[4], "bm25": r[5]} for r in cur.fetchall()]
+        rows = [dict(zip(keys, r)) for r in cur.fetchall()]
         if not rows:
             # fallback: substring LIKE on the longest query word (Tamil/typos)
             words = [w for w in sorted(re.findall(r"\w+", query), key=len, reverse=True) if len(w) >= 3][:2]
             for w in words:        # a full scan of the scope's rows: short words are left out (audit 2026-11-07 F36)
-                cur = self.conn.execute("SELECT id, doc, page, chunk, text FROM docs WHERE scope=? AND text LIKE ? LIMIT ?", (scope, f"%{w}%", k))
-                rows += [{"id": r[0], "doc": r[1], "page": r[2], "chunk": r[3], "text": r[4], "bm25": 0.0} for r in cur.fetchall()]
+                cur = self.conn.execute("SELECT id, doc, page, chunk, text, src, label, 0.0 FROM docs WHERE scope=? AND text LIKE ? LIMIT ?", (scope, f"%{w}%", k))
+                rows += [dict(zip(keys, r)) for r in cur.fetchall()]
                 if rows:
                     break
         if use_embeddings and self.embed_url and rows:
@@ -110,8 +153,12 @@ class Index:
                 rows.sort(key=lambda r: (-(r.get("cos", 0.0)), r["bm25"]))
         out = rows[:k]
         for r in out:
-            lab = self.conn.execute("SELECT label FROM labels WHERE scope=? AND doc=? AND page=?", (scope, r["doc"], r["page"])).fetchone()
-            r["label"] = lab[0] if lab else str(r["page"])
+            r["src"] = r["src"] or ""
+            if r["label"] is None:      # no printed number stored with the row: the old labels table, else the PDF page
+                lab = None
+                if not r["src"]:
+                    lab = self.conn.execute("SELECT label FROM labels WHERE scope=? AND doc=? AND page=?", (scope, r["doc"], r["page"])).fetchone()
+                r["label"] = lab[0] if lab else str(r["page"])
         return out
 
     # ---------------- embeddings (optional) ----------------

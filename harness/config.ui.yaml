@@ -63,7 +63,6 @@ efforts:
 ingest:
   vlm_parallel: 6
   vlm_long_side_px: 2800
-  page_dpi: 110
   scan_route: image               # Claude PDF design: no transcription at upload; the agent sees page image + text
   layout_text: true               # pages/NNN.layout.txt (pdftotext -layout) keeps table columns
   auto_rotate: true               # turn sideways scanned pages upright

@@ -104,7 +104,7 @@ class TestClearWarning(unittest.TestCase):
             self.assertTrue(again.get("clear_warning"))             # re-armed by the clear
 
     def test_note_text_names_files(self):
-        self.assertIn("write it to a file in /work", prompts.CLEAR_WARNING_NOTE.format(keep=3))
+        self.assertIn("write it to a file now", prompts.CLEAR_WARNING_NOTE.format(keep=3))
 
 
 class CutOnceLLM(ScriptLLM):

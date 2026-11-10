@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 
 from .approvals import gate as default_gate
 from .config import settings
+from .events import bus
 from .gates import clean_untrusted
 from .tools.base import Tool, ToolContext, ToolRegistry, default_registry
 from . import prompts
@@ -38,7 +39,8 @@ READ_ONLY_TOOLS = ["read", "grep", "glob", "view_pages", "load_skill"]
 # per-kind tool lists (Claude subagent `tools` field); every list is a subset of the subagent tools
 KIND_TOOLS: Dict[str, List[str]] = {"research": SUB_TOOLS, "coding": SUB_TOOLS, "asset": SUB_TOOLS,
                                     "general": SUB_TOOLS, "checker": READ_ONLY_TOOLS}
-WEB_TOOLS = ["web_fetch"]                  # added while the message has Web on (they refuse otherwise)
+WEB_TOOLS = ["web_fetch", "web_search"]    # added while the message has Web on (they refuse otherwise); Claude Code
+                                           # subagents keep WebFetch and WebSearch (CC2-02-78)
 READ_ONLY_KINDS = ("checker",)
 _STOP_WHY = {"budget_stop": "its step or time limit", "budget": "its step or time limit",
              "loop_stop": "the repeated-call guard", "verify_cap": "the re-check limit", "error": "an error"}
@@ -61,15 +63,53 @@ def _tools_for(ctx: ToolContext, kind: str) -> List[str]:
     return names
 
 
-def _bill_parent(ctx: ToolContext, o) -> None:
-    """Add the subagent's spend (already weighted for cache hits) to the parent's budget (Agent SDK: the budget cap
-    covers subagents). add_usage(prompt=n) adds exactly n."""
-    add = ctx.extra.get("add_usage")
+def _share_budget(ctx: ToolContext, o) -> None:
+    """One token budget for the chat and its subagents (Agent SDK: the budget cap covers subagents). Before 2026-11-10
+    a subagent counted from zero against the whole budget and the parent was billed only after it returned (never
+    when it was stopped), so parallel subagents could spend the "hard stop" budget several times over. Now:
+      * every usage the subagent records is added to the parent's counter at once (add_usage(n, 0, 0) adds exactly n,
+        the amount already weighted for cache hits), so nothing is billed afterwards;
+      * before each step the subagent's own counter is set to the parent's, which holds the parent's spend, this
+        subagent's and its siblings', so its budget warning and stop follow the shared total."""
+    add, left = ctx.extra.get("add_usage"), ctx.extra.get("budget_left")
+    cap = o.settings.budget.max_total_tokens
+
+    def parent_used() -> int:
+        try:
+            return max(0, int(cap - left())) if cap and callable(left) else 0
+        except Exception:
+            return 0
+
+    own_add, own_before = o.hooks.add_usage, o.hooks.before_step
+
+    def add_usage(prompt: int, completion: int, cached: int = 0) -> int:
+        n = own_add(prompt, completion, cached)
+        if callable(add):
+            try:
+                add(n, 0, 0)
+            except Exception:
+                pass
+        return n
+
+    def before_step():
+        o.hstate.tokens = max(o.hstate.tokens, parent_used())
+        return own_before()
+
+    o.hooks.add_usage = add_usage
+    o.hooks.before_step = before_step
+    o.tctx.extra["add_usage"] = add_usage
+    o.hstate.tokens = parent_used()
+
+
+def _end_sub(o, sid: str) -> None:
+    """Close the subagent's session and free its event history (up to 2000 events were kept for every subagent)."""
+    if o is None:
+        return
     try:
-        if callable(add) and o is not None:
-            add(int(o.hstate.tokens), 0, 0)
+        o.close()
     except Exception:
         pass
+    bus.drop(sid)
 
 
 async def _run_sub(ctx: ToolContext, kind: str, task: str, output_file: str, effort: str, resume: str = "") -> str:
@@ -103,6 +143,7 @@ async def _run_sub(ctx: ToolContext, kind: str, task: str, output_file: str, eff
                          system_prompt=SUBAGENT_PROMPTS.get(kind, SUBAGENT_PROMPTS["general"]),
                          session_id=sid, approvals=approvals, sandbox=ctx.sandbox,
                          stream_content=False)
+        _share_budget(ctx, o)
         o.tctx.extra["depth"] = depth + 1
         if "web" in ctx.extra:
             o.tctx.extra["web"] = ctx.extra["web"]
@@ -113,19 +154,17 @@ async def _run_sub(ctx: ToolContext, kind: str, task: str, output_file: str, eff
     except Exception as e:
         # a rate limit, server error or dropped stream: keep what the subagent did, return it as PARTIAL with the
         # resume handle (Claude Code 2.1.199/2.1.257: a cut-off subagent returns its partial work instead of failing)
-        _bill_parent(ctx, o)
         if o is not None:
             try:
                 o.save_state()
-                o.close()
             except Exception:
                 pass
         p = ctx.sandbox.host_path(output_file)
         note = f" (output file written: {output_file})" if p.exists() else " (WARNING: output file missing)"
         return (f"[subagent {kind} stopped by an error ({type(e).__name__}: {str(e)[:200]}): PARTIAL result, the task is "
                 f"not finished]{note}\n[Whatever it saved is in the shared /work folder. {_resume_hint(kind, sid)}]")
-    _bill_parent(ctx, o)
-    o.close()
+    finally:
+        _end_sub(o, sid)                   # also when the run was stopped (CancelledError)
     p = ctx.sandbox.host_path(output_file)
     if read_only and r.final.strip():      # it cannot write: the harness saves its report to output_file
         p.parent.mkdir(parents=True, exist_ok=True)

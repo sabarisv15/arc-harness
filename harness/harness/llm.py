@@ -20,6 +20,7 @@ import select
 import socket
 import threading
 import time
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -535,6 +536,7 @@ class VLLMClient:
         res = LLMResult()
         tool_buf: Dict[int, Dict[str, Any]] = {}
         first = True
+        ended = False                    # the server said the reply is complete ([DONE] or a finish_reason)
         buf = b""
         try:
             while True:
@@ -552,6 +554,7 @@ class VLLMClient:
                         continue
                     data = line[5:].strip()
                     if data == b"[DONE]":
+                        ended = True
                         continue
                     try:
                         ev = json.loads(data)
@@ -584,7 +587,16 @@ class VLLMClient:
                             res.content += c
                             yield {"type": "content", "text": c}
                         for tc in d.get("tool_calls") or []:
-                            idx = tc.get("index", 0)
+                            idx = tc.get("index")
+                            if idx is None:
+                                # a server that sends each call whole, without "index": a new id (or a name when the
+                                # current call already has one) starts the next call. Reading every delta as index 0
+                                # merged two calls into one with the names and arguments run together.
+                                last = max(tool_buf) if tool_buf else -1
+                                cur = tool_buf.get(last)
+                                fresh = cur is None or (tc.get("id") and tc["id"] != cur["id"]) or \
+                                    (not tc.get("id") and (tc.get("function") or {}).get("name") and cur["name"])
+                                idx = last + 1 if fresh else last
                             slot = tool_buf.setdefault(idx, {"id": tc.get("id") or f"call_{idx}", "name": "", "args": ""})
                             if tc.get("id"):
                                 slot["id"] = tc["id"]
@@ -595,13 +607,18 @@ class VLLMClient:
                                 slot["args"] += fn["arguments"]
                         if ch.get("finish_reason"):
                             res.finish_reason = ch["finish_reason"]
+                            ended = True
+            if not aborted and not ended:
+                # the body ended with neither: a connection closed mid-reply on a non-chunked path (a proxy). It was
+                # returned as a complete answer, half a sentence long.
+                raise http.client.IncompleteRead(b"")
         except (http.client.HTTPException, ConnectionError, TimeoutError, OSError) as e:
             # the connection broke after the reply began (IncompleteRead, reset): marked so the loop can resend once
             conn.close()
             raise LLMError(f"{STREAM_CUT} {type(e).__name__}: {e}") from e
         finally:
             # read to the end: back to the pool; stopped early (stall detector, error): closed, never reused half-read
-            self._release(conn, resp, not aborted)
+            self._release(conn, resp, ended and not aborted)
         for idx in sorted(tool_buf):
             slot = tool_buf[idx]
             res.tool_calls.append(ToolCall(slot["id"], slot["name"], _parse_tool_args(slot["args"])))
@@ -614,22 +631,39 @@ class VLLMClient:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
 
+        # Set when the consumer goes away (Stop cancels the run task, or an error inside its `async for`): without
+        # it the worker thread kept reading until the model finished on its own, so the server went on generating up
+        # to max_tokens and an I/O thread and the GPU slot stayed busy after the user pressed Stop.
+        gone = threading.Event()
+
+        def stop() -> bool:
+            return gone.is_set() or (should_stop is not None and should_stop())
+
+        def put(ev) -> None:
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, ev)
+            except RuntimeError:                     # the loop is closed: nobody is listening
+                gone.set()
+
         def runner():
             try:
-                for ev in self.stream_sync(messages, should_stop=should_stop, **kw):
-                    loop.call_soon_threadsafe(q.put_nowait, ev)
+                for ev in self.stream_sync(messages, should_stop=stop, **kw):
+                    put(ev)
             except Exception as e:  # pragma: no cover
-                loop.call_soon_threadsafe(q.put_nowait, {"type": "error", "error": str(e)})
+                put({"type": "error", "error": str(e)})
             finally:
-                loop.call_soon_threadsafe(q.put_nowait, None)
+                put(None)
 
         fut = loop.run_in_executor(_io_executor(), runner)
-        while True:
-            ev = await q.get()
-            if ev is None:
-                break
-            yield ev
-        await fut
+        try:
+            while True:
+                ev = await q.get()
+                if ev is None:
+                    break
+                yield ev
+            await fut
+        finally:
+            gone.set()
 
     # ---------------- helpers ----------------
     def models_sync(self) -> List[str]:
@@ -643,14 +677,25 @@ class VLLMClient:
             try:
                 conn.request("GET", base + "/models", headers={"Authorization": f"Bearer {self.api_key}"})
                 resp = conn.getresponse()
-                payload = json.loads(resp.read().decode("utf-8"))
+                raw = resp.read()
             except (ConnectionError, http.client.HTTPException, OSError):
                 conn.close()
                 if reused:
                     continue
                 raise
+            # a 401 or 500 with a JSON body used to read as "healthy, no models", and the context window then fell
+            # back to the config default without a word; an HTML error page raised past the handler and leaked the
+            # connection
+            if resp.status >= 400:
+                conn.close()
+                raise LLMError(f"GET /models returned HTTP {resp.status}: {raw[:200].decode('utf-8', 'replace')}")
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except ValueError as e:
+                conn.close()
+                raise LLMError(f"GET /models did not return JSON: {raw[:200].decode('utf-8', 'replace')}") from e
             _give_conn(secure, host, port, conn, resp)
-            return payload.get("data", []) or []
+            return (payload.get("data", []) or []) if isinstance(payload, dict) else []
         return []
 
     def context_window(self) -> int:
@@ -684,23 +729,36 @@ class VLLMClient:
 
 
 def estimate_tokens(text: str) -> int:
-    """Cheap token estimate for the Qwen3.8 tokenizer.
+    """Cheap token estimate for the served (Qwen) tokenizer, by character class.
 
-    Qwen splits numbers into single digits, so digit-heavy text (CSV, logs, G-code, JSON) costs ~1 token per digit;
-    the old flat 4 chars/token under-counted such output 2-2.6x (db01: a "8K" CSV page was 18.6K real tokens).
-    Per-class weights fitted against vLLM /tokenize on 150 ARC-Bench files (real/estimate 0.79-1.26, was 0.71-2.58).
-    """
+    Qwen splits numbers into single digits, so digit-heavy text (CSV, logs, JSON) costs about one token per digit; a
+    flat 4 chars/token under-counted such output 2-2.6x. Weights for digits, Latin letters, punctuation and spaces
+    were fitted against vLLM /tokenize on 150 files. The other scripts were measured against /tokenize on 2026-11-10:
+    Indic scripts (Tamil, Hindi) cost about 0.75 token per character, CJK / kana / Hangul about 0.45, Cyrillic and
+    Arabic about 0.25-0.3. Before that Tamil was counted at 0.5 (1.5x too low) and every other script as a Latin
+    letter at 0.16 (Hindi 4x, Chinese 3x too low), so the caps built on this estimate (tool-output cap, summariser
+    chunks, compaction trigger) let through far more than they said. Each weight sits a little above the measurement:
+    a low estimate overflows the window, a high one only compacts early."""
     if not text:
         return 0
-    digits = tamil = letters = spaces = 0
+    digits = letters = spaces = indic = wide = other = 0
     for ch in text:
-        if ch.isdigit():
-            digits += 1
-        elif "஀" <= ch <= "௿":
-            tamil += 1
-        elif ch.isalpha():
-            letters += 1
+        o = ord(ch)
+        if o < 0x250:                                 # Latin (ASCII, Latin-1, Extended-A/B)
+            if ch.isdigit():
+                digits += 1
+            elif ch.isalpha():
+                letters += 1
+            elif ch.isspace():
+                spaces += 1
         elif ch.isspace():
             spaces += 1
-    punct = len(text) - digits - tamil - letters - spaces
-    return int(digits + tamil / 2 + letters * 0.16 + punct * 1.1 + spaces * 0.17) + 1
+        elif 0x0900 <= o <= 0x109F:                   # Devanagari ... Malayalam, Sinhala, Thai, Lao, Tibetan, Myanmar
+            indic += 1
+        elif 0x2E80 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF or 0xF900 <= o <= 0xFAFF or 0xFF00 <= o <= 0xFFEF \
+                or o >= 0x20000:
+            wide += 1                                 # CJK, kana, Hangul, full-width forms
+        elif ch.isalpha() or ch.isdigit() or unicodedata.category(ch).startswith("M"):
+            other += 1                                # Cyrillic, Greek, Arabic, Hebrew ...
+    punct = len(text) - digits - letters - spaces - indic - wide - other
+    return int(digits + letters * 0.16 + indic * 0.8 + wide * 0.5 + other * 0.3 + punct * 1.1 + spaces * 0.17) + 1

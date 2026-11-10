@@ -177,13 +177,13 @@ class TestNotesStayInHistory(unittest.TestCase):
         self.assertEqual(sum(1 for m in sent if m.get("content") == "[Harness note] one"), 1)
 
     def test_which_notes_are_transient(self):
-        for name in ("budget_note", "budget_warn", "budget_stop", "time_note", "time_90", "token_soft", "verify_cap", "loop_stop"):
+        for name in ("budget_note", "budget_warn", "budget_stop", "time_note", "time_90", "verify_cap", "loop_stop"):
             self.assertIsInstance(_note(name, "x"), _Transient)
         for name in ("loop_warn", "error_hint", "length_recovery", "completion_gate", "denials", "pushback", "hook_stop",
                      "compacted", "progress"):
             self.assertNotIsInstance(_note(name, "x"), _Transient)
         self.assertEqual(set(TRANSIENT_NOTES), {"budget_note", "budget_warn", "budget_stop", "time_note", "time_90",
-                                                "token_soft", "verify_cap", "loop_stop"})
+                                                "verify_cap", "loop_stop"})
 
 
 class TestNotesDoNotCostTailSlots(unittest.TestCase):

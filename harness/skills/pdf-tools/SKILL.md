@@ -1,8 +1,8 @@
 ---
 name: pdf-tools
-description: Reads and rearranges existing PDF files with pdfplumber and poppler command-line tools - tables (including ruled grids, stacked cells and records over several rows), bank statements with column layout kept, text with page ranges, page counts, splitting pages out, merging files, and page images for scanned or visual pages. Use this skill whenever the user shares, uploads or mentions a PDF and wants anything from it - text, numbers, tables, lists or totals - or wants pages split, extracted or merged, even if they do not say "PDF". Do not use for creating a new PDF; use pdf-report. Do not use for Word, Excel or PowerPoint files.
+description: Reads and rearranges existing PDF files with pdfplumber and poppler command-line tools - tables (including ruled grids, stacked cells and records over several rows), bank statements with column layout kept, text with page ranges, page counts, splitting, merging, rotating or unlocking files, OCR, and page images for scanned or visual pages. Use this skill whenever the user shares, uploads or mentions a PDF and wants anything from it - text, numbers, tables, lists or totals - or wants pages split, extracted or merged, even if they do not say "PDF". Do not use for creating a new PDF; use pdf-report. Do not use for Word, Excel or PowerPoint files.
 paths: "docs/**/*.pdf"
-compatibility: poppler-utils (pdfinfo, pdftotext, pdftoppm, pdfseparate, pdfunite); pdfplumber for table_rows.py (the script says so when it is missing). No pypdf, qpdf or OCR engine in the sandbox, so no form filling, encryption or real page rotation
+compatibility: poppler-utils (pdfinfo, pdftotext, pdftoppm, pdfseparate, pdfunite); pdfplumber for table_rows.py; qpdf and pypdf for rotation, decryption, encryption and repair; tesseract (eng, tam) for OCR. The desktop sandbox (WSL2) has all of them; another sandbox may lack some, so check with `command -v` first
 ---
 # pdf-tools
 
@@ -25,7 +25,11 @@ One default per kind of input; use the alternative only when the default fails i
 | Scanned page, chart, stamp, handwriting, or text that comes out empty or garbled | If the pages are attached in the conversation (`[Attached pages]`), read them there and use `view_pages` only with `region` and `zoom`. Otherwise `view_pages(path="/work/f.pdf", pages=[3], question="...")`, or `read(path="/work/f.pdf", pages=[3])` when it shows page images |
 | A page as a PNG (to look at closely or embed) | `pdftoppm -f 3 -l 3 -r 150 -png /work/f.pdf /work/f_page` (writes `f_page-3.png`, zero-padded in longer files) |
 | Split into single pages | `mkdir -p /work/split && pdfseparate -f 1 -l 10 /work/f.pdf /work/split/page-%d.pdf` |
-| Merge files, or keep some pages | `pdfunite /work/a.pdf /work/b.pdf /work/merged.pdf`; for pages 3-5 only, split them first and unite `page-3.pdf page-4.pdf page-5.pdf` |
+| Merge files, or keep some pages | `pdfunite /work/a.pdf /work/b.pdf /work/merged.pdf`; for pages 3-5 only: `qpdf /work/f.pdf --pages . 3-5 -- /work/f_p3-5.pdf` |
+| Rotate pages in the file | `qpdf /work/f.pdf --rotate=+90:2,4 /work/f_rotated.pdf` (pages 2 and 4 clockwise; `--rotate=+90` alone turns every page) |
+| Password-protected PDF (`Encrypted: yes`) | `qpdf --password=PASS --decrypt /work/f.pdf /work/f_open.pdf` with the password the user gave; if you do not have it, ask the user for it. To protect a file: `qpdf --encrypt USERPW OWNERPW 256 -- /work/f.pdf /work/f_locked.pdf` |
+| PDF that tools refuse or report as damaged | `qpdf --check /work/f.pdf`; repair with `qpdf /work/f.pdf /work/f_fixed.pdf` and use the fixed copy |
+| Searchable text from scanned pages (to grep many pages; the page image stays the source for numbers) | `pdftoppm -f 3 -l 3 -r 300 -png /work/f.pdf /work/ocr_p` then `tesseract /work/ocr_p-3.png /work/ocr_p3 -l eng+tam` (writes `ocr_p3.txt`) |
 | Create a PDF | Use the pdf-report skill |
 
 ## Steps
@@ -47,7 +51,7 @@ One default per kind of input; use the alternative only when the default fails i
 
 ## Gotchas
 - Without `-layout`, `pdftotext` follows reading order, which can scramble table columns (a debit lands in the balance column). With `-layout`, two-column prose comes out side by side on each line; use plain mode for prose.
-- `pdftotext` gives an empty or near-empty file for a scanned page: it reads the text layer only, and there is no OCR engine here. Look at the page image instead.
+- `pdftotext` gives an empty or near-empty file for a scanned page: it reads the text layer only. Fall back to OCR (tesseract route) to get searchable text, and check every number you report from it against the page image (Verify 3).
 - A row that wraps onto a second line in the PDF wraps in the `-layout` text too; join continuation lines (no date or amount in the first column) to the row above in your script.
 - In `-layout` text a cell with two stacked words (`Absent` above `RA`) lands on two lines, and a name can sit on the line above its row number. Use `table_rows.py` for ruled tables instead of guessing which line a word belongs to.
 - Amounts keep their thousands separators and may carry `Cr`/`Dr` or a trailing `-`; strip these in Python, not by hand.
@@ -55,7 +59,8 @@ One default per kind of input; use the alternative only when the default fails i
 - Figures that disagree (two totals, a table against its caption, one page against another) are reported apart, each with its page and source. Never merge, average or pick one silently; keep the basis or definition each one states. When one side of the disagreement is your own reading of a scan, re-read it first (Verify 5).
 - A bbox line is built from y positions: words of a wrapped cell sit on different lines, so join continuation lines by x range, as with `-layout`. Superscripts and small print can land a few points off; raise `--y-tol` (default 3) or lower it if two close lines merge.
 - `pdfseparate` needs `%d` in the output name, and it overwrites existing files with the same names.
-- Pages cannot be rotated in place here. To read a sideways scan, render it with `pdftoppm` and turn the PNG with PIL (`Image.open(p).rotate(90, expand=True).save(p)`) before looking at it.
+- To read a sideways scan you only need the image turned: render it with `pdftoppm` and turn the PNG with PIL (`Image.open(p).rotate(90, expand=True).save(p)`). Use the qpdf rotate route only when the user wants the PDF file itself fixed.
+- qpdf writes a new file and never changes the input; `--pages . 3-5 --` means "pages 3 to 5 of the input file".
 - `pdftoppm` pads page numbers with zeros to the width of the document's page count (`f_page-07.png` in a 10-page or longer file), so list the folder rather than guessing names.
 
 ## Verify

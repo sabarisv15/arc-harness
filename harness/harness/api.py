@@ -23,6 +23,7 @@ import asyncio
 import datetime
 import hmac
 import json
+import math
 import os
 import re
 import time
@@ -49,7 +50,7 @@ from .memory import Memory
 from .index import Index
 from .ingest import Ingestor, UnsupportedFormat
 from .verdict import Verdict, extract_key
-from .queue import Queue
+from .queue import MIN_EVERY_S, Queue
 from .trajectory import Trajectory, summarize_session
 from .gates import neutralise_markers, scan_pii
 from .sandbox import SandboxUnavailable
@@ -84,31 +85,97 @@ _index = Index()
 _skills = SkillRegistry()
 
 
-def _owner_ok(req: Request, sid: str, body: Optional[Dict[str, Any]] = None) -> bool:
-    """A session belongs to the user who opened it in this process (X-User); another user gets 403. Unknown sessions
-    (opened before a restart) are not bound until their next message (Agent SDK secure deployment: per-user isolation)."""
-    user = _user_of(req, body or {})
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024         # POST /ingest refuses a larger file with 413
+STREAM_CLAIM_S = 30.0                        # a stream=true run whose response body never started is stopped after this
+_idle_since: Dict[str, float] = {}           # session id -> when its last run ended (the eviction timer checks it)
+_evict_timers: Dict[str, asyncio.Task] = {}  # session id -> its one waiting eviction timer
+# "<chat id>-sub<kind><n>": a subagent's session (subagents._run_sub); it belongs to the user of its chat
+_SUB_ID = re.compile(r"(.+)-sub[a-z]{1,3}\d+")
+
+
+def _disk_owner(sid: str) -> Optional[str]:
+    """The user who opened a session that is not bound in this process: the `user` of the first session_start record
+    of its trajectory file (Trajectory writes one whenever the session is opened; the first is the creator's). None
+    when the session has no trajectory (a new session)."""
+    if not _valid_session_id(sid):
+        return None
+    m = _SUB_ID.fullmatch(sid)
+    if m:
+        parent = _owner_of(m.group(1))
+        if parent is not None:
+            return parent
+    try:
+        with open(Path(settings().paths.trajectories_dir) / f"{sid}.jsonl", "r", encoding="utf-8") as f:
+            for _ in range(5):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("kind") == "session_start":
+                    return str(rec.get("user") or "") or None
+    except OSError:
+        pass
+    return None
+
+
+def _owner_of(sid: str) -> Optional[str]:
     owner = _session_user.get(sid)
-    return owner is None or owner == user
+    return owner if owner is not None else _disk_owner(sid)
+
+
+def _owner_ok(req: Request, sid: str, body: Optional[Dict[str, Any]] = None) -> bool:
+    """A session belongs to the user who opened it (X-User); another user gets 403 (Agent SDK secure deployment:
+    per-user isolation). A session this process has not bound (after a restart, or evicted from memory) is checked
+    against the user recorded in its trajectory file; before 2026-11-10 such a session was open to every user. Only a
+    session nobody has opened yet has no owner."""
+    owner = _owner_of(sid)
+    return owner is None or owner == _user_of(req, body or {})
 
 
 def _forbidden() -> JSONResponse:
     return JSONResponse({"error": {"message": "this session belongs to another user", "type": "forbidden"}}, status_code=403)
 
 
-async def _evict_later(sid: str) -> None:
+def _cancel_evict_timer(sid: str) -> None:
+    t = _evict_timers.pop(sid, None)
+    if t is not None and not t.done():
+        try:
+            t.cancel()
+        except RuntimeError:                     # its event loop has closed (tests): the timer is dead already
+            pass
+
+
+def _arm_evict(sid: str) -> None:
+    """One eviction timer per session, started when a run ends. Every run end used to add a timer and none was
+    cancelled, so the timer of an earlier answer evicted the session shortly after a later one."""
+    _cancel_evict_timer(sid)
+    stamp = _idle_since[sid] = time.time()
+    _evict_timers[sid] = asyncio.create_task(_evict_later(sid, stamp))
+
+
+async def _evict_later(sid: str, stamp: Optional[float] = None) -> None:
     """After a run ends: once the session has had no run and no event subscriber for SESSION_IDLE_EVICT_S, drop it from
-    memory (state is on disk), resolve any approval still waiting, and forget its event history."""
+    memory (state is on disk), resolve any approval still waiting, and forget its event history. `stamp` is the run
+    end this timer belongs to; a later run start or end makes it stale and it does nothing."""
+    me = asyncio.current_task()
     try:
         await asyncio.sleep(SESSION_IDLE_EVICT_S)
     except asyncio.CancelledError:
         return
+    if stamp is not None and _idle_since.get(sid) != stamp:
+        return                                   # a later run started or ended: that run's timer decides
     t = _run_tasks.get(sid)
     if t is not None and not t.done():
         return                                   # a new run started; its own eviction follows its end
     if bus.subscribers(sid):
-        asyncio.create_task(_evict_later(sid))   # someone still watches: look again later
+        _evict_timers[sid] = asyncio.create_task(_evict_later(sid, stamp))   # someone still watches: look again later
         return
+    if _evict_timers.get(sid) is me:
+        _evict_timers.pop(sid, None)
+    _idle_since.pop(sid, None)
     orch = _sessions.pop(sid, None)
     _run_tasks.pop(sid, None)
     _session_user.pop(sid, None)
@@ -188,24 +255,29 @@ async def chat_completions(req: Request):
     created = int(time.time())
     cid = "chatcmpl-" + uuid.uuid4().hex[:12]
 
-    # ARCNAVE-DESKTOP: "folder" = the user's own folder (desktop app, native backend only); the chat works in it
-    folder = body.get("folder")
-    if folder:
-        if settings().sandbox.backend != "native" or not isinstance(folder, str) or not Path(folder).is_dir():
-            return JSONResponse({"error": {"message": f"this harness cannot work in the folder {str(folder)[:200]}",
-                                           "type": "bad_folder"}}, status_code=400)
-        ws = FolderWorkspace(folder)
-    else:
-        ws = Workspace(user, body.get("workspace", "default"))
-    mem = Memory(user)
-    orch = _sessions.get(session_id)
     if not _owner_ok(req, session_id, body):
         return _forbidden()
+    # "queue_only": the message is meant for the run that is going (the bridge's steer). With no run going it is
+    # refused instead of starting a second, unwatched run whose answer nobody would see (2026-11-10).
+    queue_only = bool(body.get("queue_only"))
+    if queue_only and not _busy(session_id):
+        return _not_busy(session_id)
+    # "memory": false = the user has turned memory off: nothing is injected and no session note is written
+    use_memory = body.get("memory", True) is not False
+    # ARCNAVE-DESKTOP: "folder" = the user's own folder (desktop app, native backend only); the chat works in it
+    ws, bad = await _workspace_of(body, user)
+    if bad is not None:
+        return bad
+    try:
+        mem = Memory(user)
+    except ValueError as e:
+        return JSONResponse({"error": {"message": str(e), "type": "bad_user"}}, status_code=400)
+    orch = _sessions.get(session_id)
     try:
         if orch is None:
             orch = Orchestrator(workdir=str(ws.path), effort=effort, llm=VLLMClient(),
                                 tools=default_registry, tool_allowlist=AGENT_TOOLS, skills=_skills,
-                                memory_text=mem.inject_text(), session_id=session_id,
+                                memory_text=mem.inject_text() if use_memory else "", session_id=session_id,
                                 user=user, approvals=gate)
             orch.tctx.extra["effort_name"] = effort
             if orch.load_state():
@@ -218,9 +290,10 @@ async def chat_completions(req: Request):
         return JSONResponse({"error": {"message": str(e), "type": "session_state_unreadable", "session_id": session_id}}, status_code=409)
     if orch.set_effort(effort_req):      # an effort sent with a later message applies from that message on (APP-08-03, SDK-05-22)
         bus.emit(session_id, "effort_changed", effort=effort_req)
-    running = _run_tasks.get(session_id)
-    busy = running is not None and not running.done()
-    ws.checkpoint(session_id)            # files as before this user message (POST /sessions/{id}/rewind restores them)
+    # 2026-11-10: git (checkpoint, commit) and the copy of attached documents run in worker threads; inline they
+    # blocked the event loop, and with it every other chat's stream, for as long as they took
+    # files as before this user message (POST /sessions/{id}/rewind restores them)
+    turn = await asyncio.to_thread(ws.checkpoint, session_id)
     # Claude Code user-invoked skills: "/name rest" loads the skill and the rest is the request (CC1-03-4, CC2-01-120);
     # a client can also send the names in body["skills"]
     invoked, text = split_skill_command(text, _skills.names())
@@ -240,11 +313,22 @@ async def chat_completions(req: Request):
     for h in body.get("attachments", []) or []:
         m = _manifest(h)
         if m:
-            Ingestor(index=_index).link_into_workspace(m, str(ws.path))
-            docs.append("[Attached] " + Ingestor(index=_index).manifest_summary(m))
+            ing = Ingestor(index=_index)
+            await asyncio.to_thread(ing.link_into_workspace, m, str(ws.path))
+            docs.append("[Attached] " + ing.manifest_summary(m))
     if docs:
         task = "\n\n".join(docs) + "\n\n" + task
 
+    # Whether a run is going is decided here, after the last await above, and the new run is registered below before
+    # this handler awaits again: two requests a few ms apart cannot both see "not busy" and start two runs on one
+    # session (before 2026-11-10 a stream=true run was registered only when the response body started).
+    if _sessions.get(session_id) is not orch:        # evicted while the files were prepared: it is live again
+        _sessions[session_id] = orch
+        _session_user[session_id] = user
+    busy = _busy(session_id)
+    if queue_only and not busy:                      # the run ended while the files were prepared
+        await asyncio.to_thread(ws.mark_rewind, session_id, turn)   # the checkpoint above stands for no message
+        return _not_busy(session_id)
     if busy:
         # a message for a chat whose run is still going: no second loop on the same session. The running loop takes it at its
         # next step boundary (or runs it next if it ends first); Claude Code queues a mid-run message the same way
@@ -262,6 +346,8 @@ async def chat_completions(req: Request):
 
     def start_run() -> asyncio.Task:
         orch.invoked_skills = invoked
+        _cancel_evict_timer(session_id)               # the idle timer of the previous answer no longer applies
+        _idle_since.pop(session_id, None)
         t = asyncio.create_task(orch.run_session(task))
         _run_tasks[session_id] = t                    # ARCNAVE-UI: POST /sessions/{id}/cancel
         # the stream ends on this event, so it ends however the run ended (result, error, stop)
@@ -269,17 +355,33 @@ async def chat_completions(req: Request):
         def _done(_t):
             bus.emit(session_id, "run_end")
             gate.cancel_session(session_id)           # nothing of this run waits for an answer any more (F07)
-            asyncio.create_task(_evict_later(session_id))
+            _arm_evict(session_id)
         t.add_done_callback(_done)
         return t
 
     if stream:
+        # the subscription and the run both start here, in the handler: the run is registered at once (see above) and
+        # its first events wait in the queue until the response body reads them
+        q = bus.attach(session_id)
+        run_task = start_run()
+        claimed = [False]
+
+        def _unclaimed() -> None:
+            # the response body never started (the client was gone before the headers went out): nobody will read
+            # this run or end it, so it stops here
+            if not claimed[0]:
+                bus.detach(session_id, q)
+                if not run_task.done():
+                    run_task.cancel()
+        asyncio.get_running_loop().call_later(STREAM_CLAIM_S, _unclaimed)
+
         async def gen():
-            run_task = start_run()
+            claimed[0] = True
             try:
                 async for chunk in _chunks(run_task):
                     yield chunk
             finally:
+                bus.detach(session_id, q)
                 # the client went away before the run ended (bridge crash, LibreChat tab closed): nobody can read the
                 # answer or approve anything, so the run stops instead of running on as an orphan (Agent SDK: an
                 # interrupted turn still ends with its message_stop, SDK-13-12; audit 2026-11-07 U02/U16)
@@ -287,7 +389,8 @@ async def chat_completions(req: Request):
                     run_task.cancel()
 
         async def _chunks(run_task):
-            async for ev in bus.subscribe(session_id, replay=False):
+            sub = bus.subscribe(session_id, replay=False, queue=q)
+            async for ev in sub:
                 t = ev.get("type")
                 if t == "content":
                     yield _chunk(cid, created, model, {"content": ev["text"]})
@@ -305,6 +408,7 @@ async def chat_completions(req: Request):
                     yield _chunk(cid, created, model, {"reasoning_content": "\n" + ev["text"]})
                 elif t == "run_end":
                     break
+            await sub.aclose()                   # ends the subscription now, not when the generator is collected
             # however the run ended, the stream ends with its text, a stop chunk and [DONE] (Agent SDK: a cut-off message
             # still gets its message_stop; SDK-13-12), so the UI never stays "in progress"
             await asyncio.wait({run_task})
@@ -318,19 +422,47 @@ async def chat_completions(req: Request):
                 r = run_task.result()
                 if not r.final:
                     yield _chunk(cid, created, model, {"content": "(no final answer; see receipt)"})
-            ws.commit(f"session {session_id}: {task[:60]}")
-            if r is not None:
-                mem.note_session(session_id, task, r.final, r.files)
+            await asyncio.to_thread(ws.commit, f"session {session_id}: {task[:60]}")
+            if r is not None and use_memory:
+                await asyncio.to_thread(mem.note_session, session_id, task, r.final, r.files)
             yield _chunk(cid, created, model, {}, finish="stop")
             yield "data: [DONE]\n\n"
         return StreamingResponse(gen(), media_type="text/event-stream")
     r = await start_run()
-    ws.commit(f"session {session_id}: {task[:60]}")
-    mem.note_session(session_id, task, r.final, r.files)
+    await asyncio.to_thread(ws.commit, f"session {session_id}: {task[:60]}")
+    if use_memory:
+        await asyncio.to_thread(mem.note_session, session_id, task, r.final, r.files)
     out = _completion(cid, created, model, r.final + "\n\n" + r.receipt, r.prompt_tokens, r.completion_tokens,
                       cached=getattr(r, "cached_tokens", None))
     out["arcnave"] = {"session_id": session_id, "steps": r.steps, "tool_calls": r.tool_calls, "interventions": r.interventions, "files": r.files}
     return JSONResponse(out)
+
+
+def _busy(session_id: str) -> bool:
+    t = _run_tasks.get(session_id)
+    return t is not None and not t.done()
+
+
+def _not_busy(session_id: str) -> JSONResponse:
+    return JSONResponse({"error": {"message": "no run is going in this session, so the message was not added to one; "
+                                              "send it as a normal message (without queue_only)",
+                                   "type": "not_busy", "session_id": session_id}}, status_code=409)
+
+
+async def _workspace_of(body: Dict[str, Any], user: str):
+    """(workspace, None) for a request: the user's own folder when the body names one ("folder", desktop app, native
+    backend only), else the user's workspace body["workspace"]. (None, a 400 response) when the folder or a name
+    cannot be used. A new workspace runs git init, so it is made in a worker thread."""
+    folder = body.get("folder")
+    if folder:
+        if settings().sandbox.backend != "native" or not isinstance(folder, str) or not Path(folder).is_dir():
+            return None, JSONResponse({"error": {"message": f"this harness cannot work in the folder {str(folder)[:200]}",
+                                                 "type": "bad_folder"}}, status_code=400)
+        return FolderWorkspace(folder), None
+    try:
+        return await asyncio.to_thread(Workspace, user, str(body.get("workspace") or "default")), None
+    except ValueError as e:
+        return None, JSONResponse({"error": {"message": str(e), "type": "bad_workspace"}}, status_code=400)
 
 
 def _content_text(c) -> str:
@@ -367,9 +499,16 @@ async def events(req: Request):
     if not _owner_ok(req, sid):
         return _forbidden()
 
+    # every event carries its sequence number as the SSE id; a client that reconnects sends the last one it saw
+    # (Last-Event-ID, the SSE standard) and gets only the newer events of the kept history, not all of it again
+    try:
+        after = max(0, int(req.headers.get("last-event-id") or 0))
+    except ValueError:
+        after = 0
+
     async def gen():
         yield sse_format({"type": "hello", "session": sid, "ts": time.time()})
-        async for ev in bus.subscribe(sid, replay=True):
+        async for ev in bus.subscribe(sid, replay=True, after=after):
             yield sse_format(ev)
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
@@ -386,11 +525,21 @@ async def approve(req: Request):
     sid = body.get("session_id") or req.headers.get("x-session")
     if sid is not None and not (_valid_session_id(sid) and _owner_ok(req, sid, body)):
         return _forbidden()
+    # without session_id the owner check was skipped: any user could answer any waiting request. The gate knows which
+    # chat asked (request id -> root session), so that chat's owner is checked whenever the request is known.
+    asked_by = getattr(gate, "_owner", {}).get(rid) if isinstance(rid, str) else None
+    if asked_by and not _owner_ok(req, asked_by[0], body):
+        return _forbidden()
     ok = gate.resolve(rid, val, session_id=sid if isinstance(sid, str) else None)
     return JSONResponse({"ok": ok})
 
 
 async def ingest(req: Request):
+    # the declared size is checked before the body is read (the multipart envelope adds a little to the file's size)
+    clen = req.headers.get("content-length") or ""
+    if clen.isdigit() and int(clen) > MAX_UPLOAD_BYTES + (1 << 20):
+        return JSONResponse({"error": f"the upload is larger than the limit of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB "
+                                      "and was not ingested"}, status_code=413)
     form = await req.form()
     up = form.get("file")
     scope = form.get("scope") or req.headers.get("x-user") or "local"
@@ -398,20 +547,49 @@ async def ingest(req: Request):
     if not _valid_session_id(session_id):
         return _bad_session_id()
     force = str(form.get("force_vlm", "")).lower() in ("1", "true")
-    if up is None:
+    if up is None or not hasattr(up, "file"):           # absent, or a plain text field named "file"
         return JSONResponse({"error": "file missing"}, status_code=400)
     if scope in settings().gates.protected_scopes:      # the syllabus is loaded with scripts/ingest_folder.py only
         return JSONResponse({"error": f"scope '{scope}' cannot be written through the API"}, status_code=403)
+    too_large = JSONResponse({"error": f"the file is larger than the upload limit of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB "
+                                       "and was not ingested"}, status_code=413)
+    if isinstance(getattr(up, "size", None), int) and up.size > MAX_UPLOAD_BYTES:
+        return too_large
     tmp = Path(settings().paths.uploads_dir) / "incoming"
     tmp.mkdir(parents=True, exist_ok=True)
-    dst = tmp / (uuid.uuid4().hex[:6] + "_" + Path(up.filename).name)
-    with open(dst, "wb") as f:
-        f.write(await up.read())
+    dst = tmp / (uuid.uuid4().hex[:6] + "_" + (Path(up.filename or "").name or "file"))
     try:
+        if not await asyncio.to_thread(_save_upload, up.file, dst, MAX_UPLOAD_BYTES):
+            return too_large
         m = await Ingestor(index=_index).ingest(dst, scope, session_id, force_vlm=force)
     except UnsupportedFormat as e:                      # a type nothing here can read: the user's file, not a server fault
         return JSONResponse({"error": str(e)}, status_code=415)
+    finally:
+        # ingest keeps its own copy under uploads/<hash>/; this one stayed for ever, a second copy of every upload
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            await up.close()                            # the server's own spooled copy of the upload
+        except Exception:
+            pass
     return JSONResponse(m)
+
+
+def _save_upload(src, dst: Path, cap: int) -> bool:
+    """Copy an uploaded file to dst in 1 MB pieces. False (dst removed by the caller) when it is larger than cap."""
+    n = 0
+    src.seek(0)
+    with open(dst, "wb") as f:
+        while True:
+            chunk = src.read(1 << 20)
+            if not chunk:
+                return True
+            n += len(chunk)
+            if n > cap:
+                return False
+            f.write(chunk)
 
 
 def _manifest(h: str) -> Optional[Dict[str, Any]]:
@@ -444,38 +622,62 @@ async def verdict(req: Request):
 
 
 async def tasks(req: Request):
+    # 2026-11-10: jobs belong to the user who added them. GET lists the caller's jobs only, a job always runs as the
+    # caller (payload.user could name another user), and cancel takes the caller's jobs only.
     if req.method == "GET":
-        return JSONResponse({"jobs": _queue.list()})
+        return JSONResponse({"jobs": _queue.list(owner=_user_of(req, dict(req.query_params)))})
     body = await req.json()
     kind = body.get("kind", "agent_task")
     payload = body.get("payload", {}) if isinstance(body.get("payload", {}), dict) else {}
     if kind not in _queue.handlers:
         return JSONResponse({"error": f"unknown job kind {kind!r}"}, status_code=400)
+    run_at, every_s = body.get("run_at"), body.get("every_s")
+    for name, v in (("run_at", run_at), ("every_s", every_s)):
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0):
+            what = "a Unix time in seconds" if name == "run_at" else "a number of seconds"
+            return JSONResponse({"error": f"{name} must be {what} (a JSON number), got {v!r}"}, status_code=400)
+    if every_s is not None and every_s < MIN_EVERY_S:
+        return JSONResponse({"error": f"every_s must be at least {int(MIN_EVERY_S)} seconds, got {every_s!r}"},
+                            status_code=400)
     if kind == "ingest":
         # 2026-11-07 (audit F22): a job payload named any file on the disk and the index then served its text through
         # /search; only files already uploaded (the uploads folder) may be indexed this way
         f = Path(str(payload.get("file", ""))).resolve()
         if not f.is_relative_to(Path(settings().paths.uploads_dir).resolve()):
             return JSONResponse({"error": "ingest jobs may only name files under the uploads folder"}, status_code=400)
-    payload.setdefault("user", _user_of(req, body))
-    jid = _queue.add(kind, payload, body.get("run_at"), body.get("every_s"), owner=_user_of(req, body))
+    user = _user_of(req, body)
+    payload["user"] = user
+    jid = _queue.add(kind, payload, run_at, every_s, owner=user)
     return JSONResponse({"id": jid})
 
 
 async def task_cancel(req: Request):
-    return JSONResponse({"ok": _queue.cancel(req.path_params["job_id"])})
+    """Cancel a waiting job of the caller; for a recurring job any occurrence's id stops the whole series."""
+    return JSONResponse({"ok": _queue.cancel(req.path_params["job_id"], owner=_user_of(req, {}))})
 
 
-async def sessions(req: Request):
-    out = []
-    for p in Trajectory.list_sessions()[:100]:
+def _sessions_of(user: str, limit: int = 100) -> List[Dict[str, Any]]:
+    """The newest `limit` sessions of this user, summarised. The owner comes from the first line of each trajectory,
+    so other users' files are not parsed at all."""
+    out: List[Dict[str, Any]] = []
+    for p in Trajectory.list_sessions():
+        if len(out) >= limit:
+            break
+        if _owner_of(p.stem) != user:
+            continue
         try:
             s = summarize_session(str(p))
             s["id"] = p.stem
             out.append(s)
         except Exception:
             continue
-    return JSONResponse({"sessions": out})
+    return out
+
+
+async def sessions(req: Request):
+    # only the caller's sessions (every user's were listed), parsed in a worker thread (up to 100 trajectory files)
+    user = _user_of(req, dict(req.query_params))
+    return JSONResponse({"sessions": await asyncio.to_thread(_sessions_of, user)})
 
 
 async def session_rewind(req: Request):
@@ -490,47 +692,61 @@ async def session_rewind(req: Request):
         body = await req.json()
     except Exception:
         body = {}
+    if not _owner_ok(req, sid, body):      # first: another user's request gets 403 whatever else is wrong with it
+        return _forbidden()
     try:
         turn = int(body.get("user_turn"))
     except (TypeError, ValueError):
         return JSONResponse({"error": "user_turn (1-based number of a user message) is required"}, status_code=400)
     if turn < 1:
         return JSONResponse({"error": "user_turn starts at 1"}, status_code=400)
-    t = _run_tasks.get(sid)
-    if t and not t.done():
+    if _busy(sid):
         return JSONResponse({"error": "a run is in progress in this session; stop it first"}, status_code=409)
     user = _user_of(req, body)
-    ws = Workspace(user, body.get("workspace", "default"))
+    ws, bad = await _workspace_of(body, user)      # "folder" as in the chat request: a folder chat has no checkpoints
+    if bad is not None:
+        return bad
     out: Dict[str, Any] = {"session_id": sid, "user_turn": turn}
     if body.get("files", True) is not False:
-        out["files"] = ws.rewind_files(sid, turn)
+        out["files"] = await asyncio.to_thread(ws.rewind_files, sid, turn)
     if body.get("conversation", True) is not False:
         orch = _sessions.get(sid)
+        # A session that is not in memory is loaded only for this rewind (which saves the cut state) and closed again.
+        # It used to be kept in _sessions, built with the default workspace, no memory text and no effort, so the
+        # chat's next messages ran in the wrong folder; now the next message loads the saved state the normal way.
+        temp = None
         try:
             if orch is None:
-                orch = Orchestrator(workdir=str(ws.path), effort=body.get("effort", "standard"), llm=VLLMClient(),
-                                    tools=default_registry, tool_allowlist=AGENT_TOOLS, skills=_skills,
-                                    session_id=sid, user=user, approvals=gate)
-                if orch.load_state():
-                    _sessions[sid] = orch
+                orch = temp = Orchestrator(workdir=str(ws.path), effort=body.get("effort", "standard"), llm=VLLMClient(),
+                                           tools=default_registry, tool_allowlist=AGENT_TOOLS, skills=_skills,
+                                           session_id=sid, user=user, approvals=gate)
+                orch.load_state()
+            fn = getattr(orch, "rewind", None)
+            if fn is None:
+                out["conversation"] = {"ok": False, "error": "this harness cannot rewind the conversation (no Orchestrator.rewind)"}
+            else:
+                try:
+                    r = fn(turn - 1)           # API: 1-based user message; Orchestrator.rewind: 0-based
+                    if asyncio.iscoroutine(r) or isinstance(r, asyncio.Future):
+                        r = await r
+                    out["conversation"] = r if isinstance(r, dict) else {"ok": r is not False, "result": r}
+                except Exception as e:
+                    out["conversation"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         except SandboxUnavailable as e:
             return JSONResponse({"error": {"message": f"sandbox unavailable (fail-closed): {e}", "type": "sandbox_unavailable"}}, status_code=503)
         except SessionStateError as e:
             return JSONResponse({"error": {"message": str(e), "type": "session_state_unreadable", "session_id": sid}}, status_code=409)
-        fn = getattr(orch, "rewind", None)
-        if fn is None:
-            out["conversation"] = {"ok": False, "error": "this harness cannot rewind the conversation (no Orchestrator.rewind)"}
-        else:
-            try:
-                r = fn(turn - 1)           # API: 1-based user message; Orchestrator.rewind: 0-based
-                if asyncio.iscoroutine(r) or isinstance(r, asyncio.Future):
-                    r = await r
-                out["conversation"] = r if isinstance(r, dict) else {"ok": r is not False, "result": r}
-            except Exception as e:
-                out["conversation"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        finally:
+            if temp is not None:
+                try:
+                    temp.close()
+                except Exception:
+                    pass
+                if sid not in _sessions and not bus.subscribers(sid):
+                    bus.drop(sid)          # the events of this short-lived load
     done = [k for k in ("files", "conversation") if isinstance(out.get(k), dict) and out[k].get("ok")]
     if done:
-        ws.mark_rewind(sid, turn)          # the next message of this session is number `turn` again
+        await asyncio.to_thread(ws.mark_rewind, sid, turn)   # the next message of this session is number `turn` again
     out["ok"] = bool(done)
     return JSONResponse(out, status_code=200 if done else 409)
 
@@ -552,6 +768,8 @@ async def session_send_now(req: Request):
     """ARCNAVE-DESKTOP: "Send now" on a queued message (Claude desktop): the running loop takes its queued messages at
     once instead of after the current step (Orchestrator.send_now). ok false when nothing is queued or no run is going."""
     sid = req.path_params["session_id"]
+    if not _owner_ok(req, sid):                  # 2026-11-10: any user could cut another user's model call
+        return _forbidden()
     t, orch = _run_tasks.get(sid), _sessions.get(sid)
     ok = bool(t and not t.done() and orch is not None and orch.send_now())
     return JSONResponse({"ok": ok})
@@ -570,13 +788,15 @@ async def session_detail(req: Request):
 
 
 async def memory_get(req: Request):
-    user = req.query_params.get("user", "local")
+    # 2026-11-10: the memory is the caller's (X-User first, as on every route); `user` in the query or body used to
+    # win, so one user could read and change another's memory
+    user = _user_of(req, dict(req.query_params))
     return PlainTextResponse(Memory(user).inject_text())
 
 
 async def memory_post(req: Request):
     body = await req.json()
-    m = Memory(body.get("user", "local"))
+    m = Memory(_user_of(req, body if isinstance(body, dict) else {}))
     if body.get("forget"):
         return JSONResponse({"removed": m.forget(body["forget"])})
     m.remember(body.get("fact", ""), bool(body.get("user_claim", True)))
@@ -617,7 +837,7 @@ async def ui_index(req: Request):
 # ------------------------------------------------------------------ queue handlers
 async def _h_agent_task(payload: Dict[str, Any]) -> Dict[str, Any]:
     user = payload.get("user", "scheduler")
-    ws = Workspace(user, payload.get("workspace", "default"))
+    ws = await asyncio.to_thread(Workspace, user, str(payload.get("workspace") or "default"))
     sid = "job-" + uuid.uuid4().hex[:8]
     # nobody watches a scheduled job, so an action that needs approval is denied instead of waiting forever (audit
     # 2026-11-07 F23; approvals.py "deny_all: headless default when nobody can answer")
@@ -625,9 +845,12 @@ async def _h_agent_task(payload: Dict[str, Any]) -> Dict[str, Any]:
     orch = Orchestrator(workdir=str(ws.path), effort=payload.get("effort", "standard"), llm=VLLMClient(),
                         tools=default_registry, tool_allowlist=AGENT_TOOLS, skills=_skills,
                         session_id=sid, user=user, approvals=ApprovalGate("deny_all"))
-    r = await orch.run(payload.get("task", ""))
-    orch.close()
-    ws.commit(f"job {sid}")
+    try:
+        r = await orch.run(payload.get("task", ""))
+    finally:
+        orch.close()
+        bus.drop(sid)        # nobody replays a job's events; its history (up to 2000 events) was kept for ever
+    await asyncio.to_thread(ws.commit, f"job {sid}")
     return {"session": sid, "final": r.final[:2000], "steps": r.steps, "files": r.files}
 
 
@@ -656,6 +879,8 @@ async def lifespan(app):
     _queue.stop()
     if task:
         task.cancel()
+    from .tools import search as _search_tool        # web_search: stop the SearXNG service this harness started
+    await asyncio.to_thread(_search_tool.stop_backend)
 
 
 routes = [

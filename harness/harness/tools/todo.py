@@ -23,7 +23,7 @@ def render(todos: List[Dict[str, str]]) -> str:
       "Use it for work with three or more steps, so you and the user can see what is done and what is left; skip it "
       "for a simple question, a greeting or plain conversation. Keep exactly one item in_progress while you work, mark an item completed as soon as "
       "it is done (not in a batch at the end), and add items you discover on the way. Items are short imperative "
-      "phrases, e.g. 'Extract KVB rows to transactions.xlsx'.",
+      "phrases, e.g. 'Extract the table rows to rows.csv'.",
       {"type": "object", "properties": {"todos": {"type": "array", "description": "the complete task list", "items": {
           "type": "object", "properties": {"content": {"type": "string", "description": "the task, a short phrase"},
                                            "status": {"type": "string", "enum": list(STATUSES)}},

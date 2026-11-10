@@ -92,6 +92,8 @@ def _schema():
 
 
 def _track(ctx: ToolContext, cmd: str) -> None:
+    """File names in the command, for the run receipt only (files_touched). A name in a command is not a read or a
+    write of that file, so fs._known (read before write / edit) does not look at files_touched."""
     for m in re.findall(r"(?:>|>>|-o\s+|open\(['\"])\s*(/work/[^\s'\")]+|[\w./-]+\.(?:md|csv|xlsx|docx|pptx|pdf|png|json|txt|py))", cmd):
         ctx.extra.setdefault("files_touched", set()).add(m)
 

@@ -25,10 +25,12 @@ def add(msg):
         problems.append(msg)
 
 
-# ids the script names, in getElementById('x') and '#x' selectors
+# ids the script names, in getElementById('x') and '#x' selectors. A quoted part followed by + is only the start of
+# an id built at run time ('#d' + i -> #d3), not an element (2026-11-07: the Bernoulli picture had #d1..#d8 and was
+# rejected for "#d"; the fix rounds went to a problem that did not exist).
 script = "\n".join(re.findall(r"<script[^>]*>(.*?)</script>", body, re.S | re.I))
-named = set(re.findall(r"getElementById\(\s*['\"]([\w-]+)['\"]", script))
-named |= set(re.findall(r"['\"]#([A-Za-z_][\w-]*)['\"]", script))
+named = set(re.findall(r"getElementById\(\s*['\"]([\w-]+)['\"](?!\s*\+)", script))
+named |= set(re.findall(r"['\"]#([A-Za-z_][\w-]*)['\"](?!\s*\+)", script))
 
 MEASURE = """() => {
   const svg = document.querySelector('svg'); if (!svg) return null;

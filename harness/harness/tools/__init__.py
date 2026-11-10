@@ -5,7 +5,7 @@ returning a string observation. Tools never raise to the model; errors are
 returned as text so the loop stays deterministic.
 """
 from .base import Tool, ToolContext, ToolRegistry, default_registry  # noqa: F401
-from . import fs, shell, docs, skill, user, browser, todo, web, transcribe, animation, picture  # noqa: F401
+from . import fs, shell, docs, skill, user, browser, todo, web, search, transcribe, animation, picture  # noqa: F401
 
 # ARCNAVE-DESKTOP 2026-11-01: transcribe_pages is not offered (the module stays registered). Claude reads PDF pages
 # as images and has no transcription tool (BUILD-25); on the E-waste register it took ~14 min against 2-3 min for the
@@ -14,5 +14,6 @@ AGENT_TOOLS = ["bash", "read", "write", "edit", "grep", "glob", "view_pages", "l
                "todo_write", "ask_user",
                "confirm_action", "run_subagent", "wide_research", "check_page",     # check_page: only with settings.browser.python
                "web_fetch",                                                          # web_fetch: only with settings.web.fetch_enabled
+               "web_search",                                                         # web_search: only with settings.web.search_url
                "render_animation",                                                   # render_animation: only with settings.manim.python
                "make_picture"]                                                       # make_picture: only with fixes.picture_job + browser

@@ -97,5 +97,34 @@ class Job(unittest.TestCase):
         self.assertIn("one picture per answer", out)
 
 
+BROWSER_PY = picture.Path("D:/arcnave-local/.venv-browser/Scripts/python.exe")
+
+
+@unittest.skipUnless(BROWSER_PY.exists(), "browser venv (Playwright) not installed here")
+class ProbeIds(unittest.TestCase):
+    """2026-11-07: '#d' + i (ids built at run time) was reported as a missing element #d; a real missing id still counts."""
+
+    def run_probe(self, script):
+        import json, subprocess, tempfile
+        from harness.tools.browser import KIT_HEAD
+        body = ('<svg viewBox="0 0 200 100"><circle id="d1" cx="20" cy="50" r="5"/><circle id="d2" cx="60" cy="50" r="5"/>'
+                f"</svg><script>{script}</script>")
+        with tempfile.TemporaryDirectory() as td:
+            p = picture.Path(td) / "b.html"
+            p.write_text(body, encoding="utf-8")
+            out = subprocess.run([str(BROWSER_PY), str(picture.PROBE), json.dumps({"head": str(KIT_HEAD), "body": str(p)})],
+                                 capture_output=True, text=True, timeout=120).stdout
+        return " | ".join(json.loads(out.strip().splitlines()[-1])["problems"])
+
+    def test_built_up_ids_are_not_missing(self):
+        probs = self.run_probe("for (let i = 1; i <= 2; i++) { document.querySelector('#d' + i); "
+                               "document.getElementById('d' + i); }")
+        self.assertNotIn("uses #d,", probs)
+
+    def test_real_missing_id_still_reported(self):
+        probs = self.run_probe("document.querySelector('#d' + 1); document.querySelector(\"#dot\");")
+        self.assertIn("uses #dot,", probs)
+
+
 if __name__ == "__main__":
     unittest.main()

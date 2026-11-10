@@ -70,7 +70,15 @@ DATA = Path(os.environ.get("BRIDGE_DATA", "~/arcnave-ui/bridge-data")).expanduse
 WEB = Path(os.environ.get("BRIDGE_WEB", str(HERE.parent / "web"))).expanduser()
 LOGIN = os.environ.get("BRIDGE_USER", "owner")
 PASSWORD = os.environ.get("BRIDGE_PASSWORD", "arcnave-test")
-HUSER = re.sub(r"[^A-Za-z0-9_.-]", "_", LOGIN)[:64] or "x"     # the harness's user folder name (memory, workspaces)
+def _huser(login: str) -> str:
+    """The harness's folder name for a user (harness/memory.py _safe): only dots -> "x", a leading dot -> "_"."""
+    out = re.sub(r"[^A-Za-z0-9_.-]", "_", login)[:64]
+    if not out.strip("."):
+        return "x"
+    return "_" + out[1:] if out.startswith(".") else out
+
+
+HUSER = _huser(LOGIN)                                          # the harness's user folder name (memory, workspaces)
 EFFORT = {"quick": "light", "think": "standard", "deep": "high"}
 # The reply format (chat answer in the user's language, LaTeX, a closing "Files:" line naming only the deliverables)
 # is in the harness system prompt's <final_answer> section since 2026-10-28; the bridge no longer adds a note to
@@ -116,6 +124,32 @@ def save(t: dict) -> None:
     tmp.replace(p)
 
 
+def read_run_file(rp: Path) -> dict | None:
+    """A running run's timeline as Run.persist left it: {"thread", "mode", "web", "events"}. runs/<id>.jsonl holds a
+    header line and then one event per line; a last line cut off by the crash is skipped, and an event written twice
+    (a flush that failed half way and was repeated) is kept once. runs/<id>.json is the older single-JSON form."""
+    try:
+        if rp.suffix == ".json":
+            r = json.loads(rp.read_text(encoding="utf-8"))
+            return r if isinstance(r, dict) else None
+        head, events, seen = {}, [], set()
+        for line in rp.read_text(encoding="utf-8").splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            if d.get("run_header"):
+                head = d
+            elif d.get("seq") not in seen:
+                seen.add(d.get("seq"))
+                events.append(d)
+        return {"thread": head.get("thread"), "mode": head.get("mode"), "web": head.get("web"), "events": events}
+    except Exception:
+        return None
+
+
 def load_all() -> None:
     for p in sorted((DATA / "threads").glob("*.json")):
         try:
@@ -127,10 +161,9 @@ def load_all() -> None:
         # saved while it ran (Run.persist), stay with the thread so the user can see how far it got (audit F07).
         if t["messages"] and t["messages"][-1]["role"] == "user":
             partial = ""
-            for rp in sorted((DATA / "runs").glob("r_*.json")) if (DATA / "runs").exists() else []:
-                try:
-                    r = json.loads(rp.read_text(encoding="utf-8"))
-                except Exception:
+            for rp in sorted((DATA / "runs").glob("r_*.json*")) if (DATA / "runs").exists() else []:
+                r = read_run_file(rp)
+                if r is None:
                     continue
                 if r.get("thread") == t["id"]:
                     rid = rp.stem
@@ -350,6 +383,8 @@ class Run:
         self.expect_plan = False
         self.verify: dict | None = None   # fixes-v1 completion_gate pass: {"id", "buf", "tools"}
         self.saw_receipt = asyncio.Event()
+        self.saved_n = 0             # events already appended to runs/<id>.jsonl (persist)
+        self.after: list[dict] = []  # messages sent during this run that the harness could not queue: run next
 
     async def emit(self, _event: str, **data) -> dict:
         ev = {"event": _event, "run_id": self.id, "seq": len(self.events) + 1, "ts": now(), **data}
@@ -364,13 +399,21 @@ class Run:
         return ev
 
     def persist(self) -> None:
-        p = DATA / "runs" / f"{self.id}.json"
+        """Append the events not yet on disk to runs/<id>.jsonl (a header line first). Before 2026-11-10 every call
+        rewrote the whole event list, so a long run wrote its timeline again every 50 events (quadratic) on the event
+        loop. read_run_file() reads the file back; a reloaded chat shows the same steps as before."""
+        p = DATA / "runs" / f"{self.id}.jsonl"
         try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"status": self.status, "mode": self.mode, "web": self.web, "thread": self.thread["id"],
-                                       "events": self.events}, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(p)
+            new = self.events[self.saved_n:]
+            lines = [json.dumps(ev, ensure_ascii=False) for ev in new]
+            if self.saved_n == 0:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                lines.insert(0, json.dumps({"run_header": True, "mode": self.mode, "web": self.web,
+                                            "thread": self.thread["id"]}, ensure_ascii=False))
+            if lines:
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+            self.saved_n += len(new)
         except Exception:
             pass
 
@@ -587,19 +630,28 @@ class Run:
         if self.status == "running":
             await self.emit("thread.title", title=title)
 
-    async def steer(self, text: str, attachments: list[str]) -> None:
+    async def steer(self, text: str, attachments: list[str]) -> bool:
         """A message the user sent while this run works: posted to the same harness session, which queues it for the
-        running loop's next step (harness api.py, busy session -> orch.queue_message). Raises when the harness says no."""
+        running loop's next step (harness api.py, busy session -> orch.queue_message). True when it was queued.
+        False when the harness has no run going in the session at this moment: this run has not reached the harness
+        yet (screening, file snapshot) or the harness finished while this run is still closing. "queue_only" makes
+        the harness answer 409 then; without it the harness started a second, complete run whose answer nobody saw
+        (2026-11-10). The caller then runs the message after this run. Raises when the harness says no otherwise."""
         body = {"model": "arcnave", "stream": False, "session_id": self.session, "effort": EFFORT[self.mode],
                 "workspace": self.thread["id"], "messages": [{"role": "user", "content": text}],
-                "attachments": attachments, "web": self.web,
+                "attachments": attachments, "web": self.web, "queue_only": True, "memory": mem_enabled(),
                 **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=120, write=60, pool=10)) as c:
             r = await c.post(f"{HARNESS}/v1/chat/completions", json=body, headers={"X-User": LOGIN, **HHEAD})
+        if r.status_code == 409:
+            with contextlib.suppress(Exception):
+                if (r.json().get("error") or {}).get("type") == "not_busy":
+                    return False
         if r.status_code != 200:
             raise RuntimeError(f"harness HTTP {r.status_code}: {r.text[:200]}")
         if not (r.json().get("arcnave") or {}).get("queued"):
             raise RuntimeError("the harness did not queue the message (the run may have just ended)")
+        return True
 
     def unseen_chat(self) -> list[dict]:
         """Direct-chat turns since the last harness turn: the harness session never saw them."""
@@ -654,15 +706,20 @@ class Run:
                 "skills": skills,
                 "workspace": tid, "messages": [{"role": "user", "content": task}], "attachments": self.attachments,
                 "include_reasoning": True, "web": self.web,
+                # memory off: the harness injects no memory and writes no session note for this message
+                "memory": mem_enabled(),
                 **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
         headers = {"X-User": LOGIN, **HHEAD}
         await self.emit("run.status", phase="reading_files" if self.attachments else "thinking")
         async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=None, write=60, pool=10)) as c:
             started = asyncio.Event()
             bus_task = asyncio.create_task(self.follow_bus(c, started))
-            try:
-                await asyncio.wait_for(started.wait(), 15)
-            except asyncio.TimeoutError:
+            opened = asyncio.create_task(started.wait())
+            await asyncio.wait({opened, bus_task}, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+            if not started.is_set():
+                opened.cancel()
+                if bus_task.done() and bus_task.exception() is not None:
+                    raise bus_task.exception()      # e.g. the harness refused the stream: show that cause
                 bus_task.cancel()
                 raise HarnessDown("The harness event stream did not open.")
             t_post = now()
@@ -706,7 +763,11 @@ class Run:
         await self.finish()
 
     async def follow_bus(self, c: httpx.AsyncClient, started: asyncio.Event) -> None:
-        async with c.stream("GET", f"{HARNESS}/events/{self.session}", headers=HHEAD) as r:
+        # 2026-11-07: X-User on every session call; without it the harness (F22 owner check) saw user "local" and gave the
+        # second message of each chat 403 -> "event stream did not open" -> "model stopped answering" (bridge/harness log)
+        async with c.stream("GET", f"{HARNESS}/events/{self.session}", headers={"X-User": LOGIN, **HHEAD}) as r:
+            if r.status_code != 200:            # say why instead of a silent 15 s wait
+                raise HarnessError(f"UPSTREAM_{r.status_code}", f"The harness refused the event stream (HTTP {r.status_code}).")
             data = []
             async for line in r.aiter_lines():
                 if line.startswith("data:"):
@@ -743,7 +804,7 @@ class Run:
             self.status = "cancelled"
             with contextlib.suppress(Exception):
                 async with httpx.AsyncClient(timeout=10) as c:
-                    await c.post(f"{HARNESS}/sessions/{self.session}/cancel", headers=HHEAD)
+                    await c.post(f"{HARNESS}/sessions/{self.session}/cancel", headers={"X-User": LOGIN, **HHEAD})
             await self.emit("run.cancelled", answer_msg_id=None, partial=self.answer)
         except HarnessError as e:
             self.status = "error"
@@ -765,9 +826,31 @@ class Run:
             t["updated_at"] = now()
             save(t)
             with contextlib.suppress(Exception):
-                (DATA / "runs" / f"{self.id}.json").unlink(missing_ok=True)    # the thread file holds it now
+                (DATA / "runs" / f"{self.id}.jsonl").unlink(missing_ok=True)   # the thread file holds it now
             # a finished run leaves memory after 10 minutes; its events live in the thread file (audit 2026-11-07 F05)
             asyncio.get_running_loop().call_later(600, RUNS.pop, self.id, None)
+            if self.after:
+                # messages sent during this run that the harness could not add to it: the first runs now as a normal
+                # message, the others wait behind it
+                start_followup(t, self.after[0], self.after[1:])
+
+
+def start_followup(t: dict, item: dict, rest: list[dict]) -> "Run | None":
+    """Start a normal run for a message that was sent while a run worked but could not join it (Run.steer False).
+    item: {"text", "attachments", "user_msg_id", "mode", "web"}; its user message is in the thread already."""
+    if t.get("deleted") or t.get("running_run"):
+        return None
+    for m in t["messages"]:
+        if m["id"] == item["user_msg_id"]:
+            m.pop("queued", None)
+    run = Run(t, item["mode"], item["text"], item["user_msg_id"], item["attachments"], "", web=item["web"])
+    run.after = list(rest)
+    RUNS[run.id] = run
+    t["running_run"] = run.id
+    t["updated_at"] = now()
+    save(t)
+    run.task = asyncio.create_task(run.run())
+    return run
 
 
 class HarnessError(Exception):
@@ -823,11 +906,25 @@ def mem_enabled() -> bool:
     return not mem_off_file().exists()
 
 
-def mem_write(items: list[dict]) -> None:
+def mem_change(old_line: str | None, new_line: str | None) -> bool:
+    """Change one line of the memory file and leave the rest of its text as it is: old_line None appends new_line,
+    new_line None removes old_line, both replace it. Before 2026-11-10 every edit rebuilt the file from its "- "
+    lines only, which deleted the headings, sub-bullets and prose the harness's consolidation writes. False when
+    old_line is not in the file."""
     p = mem_off_file() if not mem_enabled() else mem_file()
+    lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else ["# Memory"]
+    if old_line is None:
+        lines.append(new_line or "")
+    elif old_line in lines:
+        i = lines.index(old_line)
+        lines[i:i + 1] = [] if new_line is None else [new_line]
+    else:
+        return False
     p.parent.mkdir(parents=True, exist_ok=True)
-    head = "# Memory\n"
-    p.write_text(head + "".join(i["_line"] + "\n" for i in items), encoding="utf-8")
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(p)
+    return True
 
 
 def mem_payload() -> dict:
@@ -837,11 +934,9 @@ def mem_payload() -> dict:
 
 
 def mem_add(text: str) -> dict:
-    items = mem_items()
     line = "- " + text.strip().replace("\n", " ")[:300] + " (user claim)"
-    items.append({"_line": line, "id": hashlib.sha1(line.encode()).hexdigest()[:10], "text": text})
-    mem_write(items)
-    return items[-1]
+    mem_change(None, line)
+    return {"_line": line, "id": hashlib.sha1(line.encode()).hexdigest()[:10], "text": text}
 
 
 REMEMBER_RX = re.compile(r"^\s*(?:please\s+)?remember\s+(?:that\s+)?(.{3,300}?)[.!]?\s*$", re.I)
@@ -862,12 +957,20 @@ async def schedule_memory_consolidation() -> None:
     """2026-11-07 (audit F08): the harness's nightly memory consolidation ran only through a systemd timer on the VM; on
     the desktop MEMORY.md stayed at "# Memory" while 165 session notes piled up. The harness queue already runs
     recurring jobs (every_s), so the bridge asks for one daily consolidation job when none is pending (Perplexity Brain
-    nightly merge, the harness's own design in memory.py)."""
+    nightly merge, the harness's own design in memory.py).
+    2026-11-10: not while memory is off. The job rebuilt MEMORY.md from the session notes and the harness injected it
+    again although the user had turned memory off; turning it off (and a start with it off) now cancels the job."""
     try:
         async with httpx.AsyncClient(timeout=10) as c:
-            jobs = (await c.get(f"{HARNESS}/tasks", headers=HHEAD)).json().get("jobs", [])
-            if any(j.get("kind") == "consolidate_memory" and j.get("status") in ("pending", "running") and j.get("every_s")
-                   for j in jobs):
+            # X-User: the harness lists and cancels only the caller's jobs
+            jobs = (await c.get(f"{HARNESS}/tasks", headers={"X-User": LOGIN, **HHEAD})).json().get("jobs", [])
+            mine = [j for j in jobs if j.get("kind") == "consolidate_memory" and j.get("status") in ("pending", "running")
+                    and j.get("every_s")]
+            if not mem_enabled():
+                for j in mine:           # any occurrence's id stops the whole daily series
+                    await c.post(f"{HARNESS}/tasks/{j['id']}/cancel", headers={"X-User": LOGIN, **HHEAD})
+                return
+            if mine:
                 return
             await c.post(f"{HARNESS}/tasks", headers={"X-User": LOGIN, **HHEAD},
                          json={"kind": "consolidate_memory", "payload": {"user": HUSER}, "every_s": 86400,
@@ -1165,7 +1268,7 @@ async def start_run(tid: str, req: Request):
             return err(400, "BLOCKED", reply_text(decision))
         atts = [h for h in body.get("attachments") or [] if h in UPLOADS]
         try:
-            await run.steer(text, atts)
+            joined = await run.steer(text, atts)
         except Exception as e:
             return err(502, "HARNESS_DOWN", f"Could not add the message to the running task: {e}")
         user_msg = {"id": new_id("m_"), "role": "user", "text": text[:20000], "created_at": now(), "queued": True,
@@ -1175,7 +1278,19 @@ async def start_run(tid: str, req: Request):
         t["messages"].append(user_msg)
         t["updated_at"] = now()
         save(t)
-        return JSONResponse({"queued": True, "user_msg_id": user_msg["id"], "run_id": run.id})
+        next_run = None
+        if not joined:
+            # the harness had no run going for this chat at that moment: the message runs as a normal message right
+            # after the current run ("after_run"), or now when that run ended while the harness was asked
+            item = {"text": text, "attachments": atts, "user_msg_id": user_msg["id"], "mode": mode,
+                    "web": bool(body.get("web")) if "web" in body else run.web}
+            cur = RUNS.get(t["running_run"]) if t["running_run"] else None
+            if cur is not None:
+                cur.after.append(item)
+            else:
+                next_run = start_followup(t, item, [])
+        return JSONResponse({"queued": True, "user_msg_id": user_msg["id"], "run_id": next_run.id if next_run else run.id,
+                             "after_run": not joined})
     context = ""
     if body.get("regenerate_of"):
         idx = next((i for i, m in enumerate(t["messages"]) if m["id"] == body["regenerate_of"]), None)
@@ -1241,7 +1356,7 @@ async def send_now(rid: str):
     if not run or run.status != "running":
         return err(409, "NOT_RUNNING", "This answer has already finished.")
     async with httpx.AsyncClient(timeout=httpx.Timeout(10)) as c:
-        r = await c.post(f"{HARNESS}/sessions/{run.session}/send_now", headers=HHEAD)
+        r = await c.post(f"{HARNESS}/sessions/{run.session}/send_now", headers={"X-User": LOGIN, **HHEAD})
     ok = r.status_code == 200 and bool(r.json().get("ok"))
     return JSONResponse({"ok": ok})
 
@@ -1337,23 +1452,20 @@ async def memory_add(req: Request):
 @app.patch("/api/memory/{mid}")
 async def memory_edit(mid: str, req: Request):
     text = str((await req.json()).get("text") or "").strip()
-    items = mem_items()
-    for i in items:
+    for i in mem_items():
         if i["id"] == mid and text:
-            i["_line"] = "- " + text.replace("\n", " ")[:300] + (" (user claim)" if i["user_claim"] else "")
-            mem_write(items)
-            return mem_payload()
+            new = "- " + text.replace("\n", " ")[:300] + (" (user claim)" if i["user_claim"] else "")
+            if mem_change(i["_line"], new):
+                return mem_payload()
     return err(404, "NOT_FOUND", "Memory item not found.")
 
 
 @app.delete("/api/memory/{mid}")
 async def memory_delete(mid: str):
-    items = mem_items()
-    keep = [i for i in items if i["id"] != mid]
-    if len(keep) == len(items):
-        return err(404, "NOT_FOUND", "Memory item not found.")
-    mem_write(keep)
-    return mem_payload()
+    for i in mem_items():
+        if i["id"] == mid and mem_change(i["_line"], None):
+            return mem_payload()
+    return err(404, "NOT_FOUND", "Memory item not found.")
 
 
 @app.put("/api/memory/settings")
@@ -1368,6 +1480,8 @@ async def memory_settings(req: Request):
         mem_off_file().write_text(mem_file().read_text(encoding="utf-8") if mem_file().exists() else "# Memory\n", encoding="utf-8")
         mem_file().parent.mkdir(parents=True, exist_ok=True)
         mem_file().write_text("# Memory\n", encoding="utf-8")
+    # off: the daily consolidation job is cancelled (it rebuilt MEMORY.md from session notes); on: it is scheduled
+    asyncio.create_task(schedule_memory_consolidation())
     return mem_payload()
 
 

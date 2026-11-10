@@ -19,6 +19,7 @@ Backends
 from __future__ import annotations
 
 import os
+import re
 try:
     import resource
 except ImportError:  # Windows dev box (eval --mock only); Linux always has it
@@ -74,6 +75,11 @@ class Sandbox:
         self.ok = False
         self.reason = ""
         self.scratch: Optional[Path] = None      # native: the chat's scratch folder outside the user's folder
+        # native + WSL2/bubblewrap isolation (config sandbox.native_isolation); isolated only after its self-test passed
+        self.isolation = (getattr(cfg, "native_isolation", "") or "") if self.backend == "native" else ""
+        self.isolated = False
+        self.isolation_reason = ""
+        self.web_hosts: set = set()              # hosts web_fetch may read in this chat (the orchestrator shares the set)
 
     @property
     def proxy(self):
@@ -138,7 +144,187 @@ class Sandbox:
             self.ok, self.reason = False, f"self-test output unexpected: {r.stdout[:200]} {r.stderr[:200]}"
             return False
         self.ok, self.reason = True, "native ok"
+        if self.isolation == "wsl":
+            self._wsl_self_test()
         return True
+
+    # ------------------------------------------------------------ native + WSL2 / bubblewrap isolation
+    def _wsl_self_test(self) -> bool:
+        """Probe the WSL2 sandbox once: canary, Linux system read-only, no network with Web off, no other drives, not
+        root, no Windows interop, Unix sockets blocked (the runtime's seccomp filter, CC2-17-92; on WSL2 that also
+        closes the interop socket, CC2-22-24) and no new user namespace (the runtime's namespace limit). Any failure
+        leaves isolated False: commands then go through the normal approval flow (Claude Code: commands that cannot be
+        sandboxed use the normal permission flow, CC2-17-57), and the reason is kept for the log."""
+        self.isolated, self.isolation_reason = False, ""
+        if os.name != "nt" or not shutil.which("wsl.exe"):
+            self.isolation_reason = "wsl.exe not found"
+            return False
+        if _wsl_path(self.workdir) is None:
+            self.isolation_reason = f"folder is not on a drive letter: {self.workdir}"
+            return False
+        probe = ("echo CANARY_OK; python3 -c 'print(1+1)'\n"
+                 "touch /usr/arcnave_probe 2>/dev/null && echo USR_WRITABLE || echo USR_DENIED\n"
+                 "[ -e /mnt/c/Windows ] && echo MNT_VISIBLE || echo MNT_HIDDEN\n"
+                 "[ \"$(id -u)\" = 0 ] && echo IS_ROOT || echo NOT_ROOT\n"
+                 "[ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && echo INTEROP_ON || echo INTEROP_OFF\n"
+                 "python3 -c \"import socket;s=socket.socket();s.settimeout(2)\ntry:\n  s.connect(('1.1.1.1',53));"
+                 "print('NET_OPEN')\nexcept Exception: print('NET_CLOSED')\"\n"
+                 "python3 -c \"import socket\ntry:\n  socket.socket(socket.AF_UNIX); print('UNIX_OPEN')\n"
+                 "except Exception: print('UNIX_BLOCKED')\"\n"
+                 "unshare -U true 2>/dev/null && echo USERNS_OPEN || echo USERNS_BLOCKED\n")
+        self.isolated = True                          # let _prepare build the WSL argv for the probe
+        try:
+            argv, cwd, penv, cleanup = self._wsl_prepare(probe, {}, network=False)
+            try:
+                out, err, code = _run_nt(argv, cwd, penv, 60)
+            finally:
+                cleanup()
+        except Exception as e:
+            self.isolated, self.isolation_reason = False, f"WSL sandbox probe failed: {e}"
+            return False
+        want = ("CANARY_OK", "USR_DENIED", "MNT_HIDDEN", "NOT_ROOT", "INTEROP_OFF", "NET_CLOSED", "UNIX_BLOCKED",
+                "USERNS_BLOCKED")
+        missing = [w for w in want if w not in out]
+        if missing or "\n2" not in "\n" + out.replace("\r", ""):
+            self.isolated = False
+            self.isolation_reason = f"WSL sandbox probe: missing {missing or ['python3']}: {out[-300:]} {err[-300:]}"
+            return False
+        self.isolation_reason = "wsl ok"
+        return True
+
+    # Windows programs cannot run inside the Linux sandbox; a command that runs one goes unsandboxed and is asked first
+    # (Claude Code: "commands that cannot be sandboxed use the normal flow", CC2-17-57). Matched like Claude Code's
+    # sandbox.excludedCommands: by the program each subcommand runs, every subcommand checked (CC2-17-58), never by
+    # words anywhere in the text: a `# start counting` comment in a heredoc sent a Python run outside (2026-11-10,
+    # t_f501c94ea0). soffice is not here: the distro has LibreOffice (Anthropic's office skills run it inside their
+    # sandbox, GH1-03-35, GH1-04-39).
+    _WIN_PROGRAMS = {"powershell", "pwsh", "cmd", "start", "explorer", "winget", "choco", "clip", "where", "wsl"}
+    _WIN_EXT = (".exe", ".bat", ".cmd", ".ps1", ".com")
+
+    def runs_isolated(self, cmd: str) -> bool:
+        """True when this bash command will run inside the WSL2 sandbox (approval not needed, CC2-17-57)."""
+        if not (self.backend == "native" and self.isolated and self.isolation == "wsl"):
+            return False
+        from .orchestrator import _segments, _strip_heredocs    # the approval parser (heredoc bodies are stdin)
+        raw = _strip_heredocs(cmd or "")
+        segs = _segments(raw if raw is not None else (cmd or ""))
+        if not segs:
+            return True                          # unparsable: the sandbox is the safe side (a Windows program fails)
+        for words in segs:
+            words = [w for w in words if not re.match(r"^\w+=", w)]          # VAR=value prefixes
+            if not words:
+                continue
+            prog = words[0].replace("\\", "/")
+            base = prog.rsplit("/", 1)[-1].lower()
+            if base in self._WIN_PROGRAMS or base.endswith(self._WIN_EXT) or re.match(r"^[A-Za-z]:/", prog):
+                return False
+            # a Windows path as an argument (C:\x, C:/x; unquoted, the shell turns C:\x into C:x) names a file the
+            # sandbox cannot see; a one-letter scheme is a drive letter, not a URL
+            if any(re.match(r"^[A-Za-z]:(?!//)", w) for w in words[1:]):
+                return False
+        return True
+
+    # programs and skill scripts that start LibreOffice (render.py: docx-writer and pptx-deck; recalc.py: xlsx-analysis;
+    # html2pdf.py: pdf-report's LibreOffice route)
+    _LO_PROGRAMS = {"soffice", "libreoffice", "soffice.bin", "lowriter", "localc", "loimpress"}
+    _LO_SCRIPTS = ("docx-writer/scripts/render.py", "pptx-deck/scripts/render.py", "xlsx-analysis/scripts/recalc.py",
+                   "pdf-report/scripts/html2pdf.py")
+
+    def _runs_libreoffice(self, cmd: str) -> bool:
+        from .orchestrator import _segments, _strip_heredocs
+        raw = _strip_heredocs(cmd or "")
+        for words in _segments(raw if raw is not None else (cmd or "")) or []:
+            words = [w for w in words if not re.match(r"^\w+=", w)]
+            if not words:
+                continue
+            if words[0].rsplit("/", 1)[-1] in self._LO_PROGRAMS:
+                return True
+            if any(w.replace("\\", "/").endswith(self._LO_SCRIPTS) for w in words[1:]):
+                return True
+        return False
+
+    def _wsl_prepare(self, cmd: str, env: Dict[str, str], network: Optional[bool] = None):
+        """(argv, cwd, env, cleanup) running cmd inside the WSL2 distro under Anthropic's sandbox runtime (`srt`,
+        @anthropic-ai/sandbox-runtime; Claude Code's Linux/WSL2 sandbox, CC2-22-4, CC2-22-21): bubblewrap, the seccomp
+        filter that blocks Unix sockets (CC2-17-92), no new user namespaces, and network only through its allow-only
+        proxy (ENG2-08-09). The settings follow the runtime's own model (its README): reads deny-then-allow (Windows
+        drives and home folders denied, the chat's folder, scratch folder, skill copies and this command's files
+        re-allowed), writes only to the folder and the scratch folder (the folder's .git/hooks and .git/config denied,
+        as in the bwrap backend), domains: none with Web off; with Web on sandbox.wsl_web_domains plus every host
+        web_fetch may read in this chat (CC2-17-89). The model's /d/... paths resolve through the distro's /d -> /mnt/d
+        links. The command text and the settings go in files (a newline-safe hand-over through wsl.exe)."""
+        import json as _json
+        import uuid
+        cfg = settings().sandbox
+        root = Path(settings().paths.data_dir) / "wslcmd"
+        root.mkdir(parents=True, exist_ok=True)
+        _prune(root, 86400)
+        d = root / uuid.uuid4().hex
+        d.mkdir()
+        # temp files: the chat's scratch folder (writable, per chat); srt's own /tmp/claude does not exist in the
+        # distro (pip failed: "cd: /tmp/claude: No such file or directory", 2026-11-10); the command's folder otherwise
+        tmp_host = (self.scratch / ".tmp") if self.scratch is not None else (d / "tmp")
+        tmp_host.mkdir(parents=True, exist_ok=True)
+        tmp = self.bash_path(str(tmp_host)) if self.scratch is not None else _wsl_path(str(tmp_host))
+        # /opt/arcnave/bin: the soffice wrapper (headless VCL plugin, as Anthropic's soffice wrapper sets, GH1-03-42)
+        lin = {"PATH": "/opt/arcnave/bin:/opt/arcnave/venv/bin:/usr/local/bin:/usr/bin:/bin", "HOME": tmp,
+               "LANG": "C.UTF-8",
+               "TMPDIR": tmp, "MPLCONFIGDIR": tmp + "/mpl", "PYTHONUTF8": "1",
+               "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
+               # Anthropic's soffice wrapper forces the headless VCL plugin so LibreOffice runs in a sandbox (GH1-03-42)
+               "SAL_USE_VCLPLUGIN": "svp", "NODE_PATH": "/usr/local/lib/node_modules",
+               # matplotlib font fallback list (matplotlib docs, "Font fallback", 3.6+): Tamil labels drew as boxes with
+               # DejaVu Sans alone (reproduced 2026-11-10, "Glyph 2997 missing from font(s) DejaVu Sans")
+               "MATPLOTLIBRC": "/opt/arcnave/matplotlibrc"}
+        nl = chr(10)
+        exports = "".join(f"export {k}={shlex.quote(str(v))}{nl}" for k, v in {**env, **lin}.items()
+                          if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k) and chr(0) not in str(v))
+        (d / "cmd.sh").write_text(exports
+                                  + f"cd {shlex.quote(self.bash_path())} || exit 1{nl}" + cmd + nl,
+                                  encoding="utf-8", newline=nl)
+        folder = _wsl_path(self.workdir)
+        # /var/tmp (the distro's, never Windows files): LibreOffice's launcher puts its pipe in /tmp or /var/tmp and
+        # stops with "no valid pipe path found" when neither is writable (oosplash, reproduced 2026-11-10); Anthropic's
+        # office skills run LibreOffice where a temp folder is writable. /tmp stays read-only and TMPDIR is per chat.
+        reads, writes = [folder, _wsl_path(str(d))], [folder, "/var/tmp"]
+        if self.scratch is None:
+            writes.append(_wsl_path(str(tmp_host)))
+        if self.scratch is not None and _wsl_path(str(self.scratch)):
+            reads.append(_wsl_path(str(self.scratch)))
+            writes.append(_wsl_path(str(self.scratch)))
+        try:
+            sk = self.skills_root()
+            if sk.exists() and _wsl_path(str(sk)):
+                reads.append(_wsl_path(str(sk)))
+        except Exception:
+            pass
+        deny_w = [folder + "/" + rel for rel in (".git/hooks", ".git/config") if (Path(self.workdir) / rel).exists()]
+        net = self.network if network is None else network
+        domains: List[str] = []
+        if net:
+            domains = list(dict.fromkeys(list(cfg.wsl_web_domains) + sorted(self.web_hosts)))
+        conf = {"network": {"allowedDomains": domains, "deniedDomains": []},
+                "filesystem": {"denyRead": ["/mnt", "/home", "/root"], "allowRead": reads,
+                               "allowWrite": writes, "denyWrite": deny_w}}
+        if self._runs_libreoffice(cmd):
+            # LibreOffice cannot start under the runtime's Unix-socket filter: it binds its pipe and connects to it
+            # (strace, 2026-11-10: connect ECONNREFUSED, exit 0, no PDF), so a socket shim does not carry it. The
+            # runtime's own switch lifts only that filter for this command (allowAllUnixSockets, CC2-17-92); files,
+            # network and namespaces stay as above. The switch would reopen WSL2's interop socket, which this distro
+            # has turned off (/etc/wsl.conf [interop] enabled=false).
+            conf["network"]["allowAllUnixSockets"] = True
+        (d / "settings.json").write_text(_json.dumps(conf), encoding="utf-8")
+        # rlimits as on the bwrap backend (memory, CPU seconds, file size); prlimit is util-linux
+        argv = ["wsl.exe", "-d", cfg.wsl_distro, "--cd", folder, "--exec", "/usr/local/bin/srt",
+                "--settings", _wsl_path(str(d / "settings.json")), "--",
+                "/usr/bin/prlimit", f"--as={self.memory_mb * 1024 * 1024}", f"--cpu={self.cpu_seconds}",
+                f"--fsize={self.max_file_mb * 1024 * 1024}", "/bin/bash", _wsl_path(str(d / "cmd.sh"))]
+        penv = {k: v for k, v in os.environ.items()
+                if not k.upper().startswith(("ARCNAVE_", "BRIDGE_", "WSLENV"))}
+
+        def cleanup():
+            shutil.rmtree(d, ignore_errors=True)
+        return argv, None, penv, cleanup
 
     def _native_env(self, extra: Dict[str, str]) -> Dict[str, str]:
         """The user's own environment (Claude Code's commands inherit it), minus the harness's secrets and config."""
@@ -255,6 +441,10 @@ class Sandbox:
             argv = self._bwrap_cmd(cmd, base_env)
             cwd = None
             penv = None
+        elif self.backend == "native" and self.runs_isolated(cmd):
+            # the command file stays until _prune (a background job reads it after this returns)
+            argv, cwd, penv, _ = self._wsl_prepare(cmd, {k: v for k, v in base_env.items()
+                                                         if k not in ("PATH", "HOME", "TMPDIR", "MPLCONFIGDIR")})
         elif self.backend == "native":
             argv = [git_bash(), "-lc", cmd]
             cwd = self.workdir
@@ -279,9 +469,7 @@ class Sandbox:
             if os.name == "nt":
                 out, err, code = _run_nt(argv, cwd, penv, timeout_s or self.timeout_s)
             else:
-                p = subprocess.run(argv, cwd=cwd, env=penv, capture_output=True, stdin=subprocess.DEVNULL, text=True,
-                                   timeout=timeout_s or self.timeout_s, preexec_fn=self._limits())
-                out, err, code = p.stdout, p.stderr, p.returncode
+                out, err, code = _run_posix(argv, cwd, penv, timeout_s or self.timeout_s, self._limits())
         except subprocess.TimeoutExpired as e:
             out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
             err = (e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
@@ -419,6 +607,25 @@ def git_bash() -> str:
     return ""
 
 
+def _wsl_path(p: str) -> Optional[str]:
+    """D:\\a b -> /mnt/d/a b (the WSL2 automount of a Windows drive); None for a path with no drive letter."""
+    s = str(Path(p).resolve()).replace("\\", "/")
+    if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+        return "/mnt/" + s[0].lower() + s[2:]
+    return None
+
+
+def _prune(folder: Path, max_age_s: float) -> None:
+    """Remove command folders (and old single .sh files) older than max_age_s (the WSL command files)."""
+    cut = time.time() - max_age_s
+    for f in folder.iterdir():
+        try:
+            if f.stat().st_mtime < cut:
+                shutil.rmtree(f, ignore_errors=True) if f.is_dir() else f.unlink()
+        except OSError:
+            pass
+
+
 def to_bash(p: str) -> str:
     """D:\\a b -> /d/a b (Git Bash form)."""
     s = str(p).replace("\\", "/")
@@ -428,8 +635,11 @@ def to_bash(p: str) -> str:
 
 
 def from_bash(p: str) -> str:
-    """/d/x -> D:/x; other paths unchanged."""
+    """/d/x -> D:/x; other paths unchanged. /mnt/d/x too: in the WSL2 sandbox /d is a link to the drive's automount
+    /mnt/d, and a script that resolves its paths prints /mnt/d/... (render.py's output paths, 2026-11-10)."""
     s = str(p)
+    if os.name == "nt" and re.match(r"^/mnt/[A-Za-z](/|$)", s):
+        s = s[4:]
     if os.name == "nt" and len(s) >= 2 and s[0] == "/" and s[1].isalpha() and (len(s) == 2 or s[2] == "/"):
         return s[1].upper() + ":/" + s[3:]
     return s
@@ -454,7 +664,22 @@ def _shim_dir() -> Path:
 def kill_tree(proc: subprocess.Popen) -> None:
     """ARCNAVE-DESKTOP: stop a command and every process it started. On Windows terminate() ends only bash.exe and its
     python/node children keep running; Claude Code stops a command's tree with tree-kill, which on Windows runs
-    `taskkill /pid <pid> /T /F`. Elsewhere the caller's process-group kill already covers the tree."""
+    `taskkill /pid <pid> /T /F`. Elsewhere the caller's process-group kill already covers the tree.
+    A command in the WSL2 sandbox gets SIGTERM inside the distro first: srt covers protected files that do not exist
+    yet with empty read-only placeholders in the folder and removes them in cleanupAfterCommand() (its README,
+    "Mandatory Deny Paths"); a force-killed wsl.exe left all 12 in the user's folder (reproduced 2026-11-10), a TERM
+    let srt exit in 0.2 s with the folder clean."""
+    args = proc.args if isinstance(getattr(proc, "args", None), list) else []
+    if os.name == "nt" and len(args) > 4 and args[0] == "wsl.exe" and "/usr/local/bin/srt" in args:
+        tag = next((a.split("/")[-2] for a in args if a.endswith("/settings.json")), "")
+        if re.fullmatch(r"[0-9a-f]{32}", tag or ""):
+            subprocess.run(["wsl.exe", "-d", args[2], "--exec", "pkill", "-TERM", "-f", tag], capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=20)
+            try:
+                proc.wait(timeout=5)
+                return
+            except subprocess.TimeoutExpired:
+                pass
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, stdin=subprocess.DEVNULL)
         try:
@@ -476,6 +701,31 @@ def _run_nt(argv: List[str], cwd: Optional[str], env: Dict[str, str], timeout_s:
     except subprocess.TimeoutExpired:
         kill_tree(p)
         out, err = p.communicate()
+        raise subprocess.TimeoutExpired(argv, timeout_s, output=out, stderr=err)
+    return out, err, p.returncode
+
+
+def _run_posix(argv: List[str], cwd: Optional[str], env: Optional[Dict[str, str]], timeout_s: int,
+               preexec) -> Tuple[str, str, int]:
+    """subprocess.run(timeout=) kills only the direct child. The command is a session leader (preexec calls
+    os.setsid()), so on the unshare and unsafe backends everything it started is in its process group and would keep
+    running, holding the output pipes: at the timeout the whole group is killed. bwrap: killing the bwrap process
+    ends the sandbox (--die-with-parent, its pid namespace)."""
+    import signal
+    p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, encoding="utf-8", errors="replace", preexec_fn=preexec)
+    try:
+        out, err = p.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)           # pid == process group id after setsid
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.kill()
+        try:
+            out, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:              # a process that left the group still holds a pipe
+            out, err = "", ""
         raise subprocess.TimeoutExpired(argv, timeout_s, output=out, stderr=err)
     return out, err, p.returncode
 

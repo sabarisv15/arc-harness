@@ -418,29 +418,24 @@ class Ingestor:
     async def ingest(self, src: Path, scope: str, session_id: str = "ingest", force_vlm: bool = False) -> Dict[str, Any]:
         src = Path(src)
         display = re.sub(r"^[0-9a-f]{6}_", "", src.name)
-        h = file_hash(src)
+        # 2026-11-10: hashing, pdftotext (one process per page), Office parsing, file copies and the index inserts ran
+        # on the event loop and froze every chat while a book was ingested; they run in worker threads now
+        # (asyncio.to_thread). The index serialises its own connection (Index._lock).
+        h = await asyncio.to_thread(file_hash, src)
         out = self.root / h
         manifest = out / "manifest.json"
-        if manifest.exists() and not force_vlm and _cache_ok(json.loads(manifest.read_text())):
-            m = json.loads(manifest.read_text())
+        m = None if force_vlm else await asyncio.to_thread(self._cached, manifest, scope, display, h)
+        if m is not None:
             bus.emit(session_id, "ingest_progress", file=display, status="cached", pages=m.get("pages"))
-            # make sure index has it for this scope (a kept binary file has no text to index)
-            if not m.get("binary") and (scope, display) not in {(scope, d) for d, _ in self.index.list_documents(scope)}:
-                pages = [(out / "pages" / f"{i:03d}.md").read_text(encoding="utf-8") for i in range(1, m["pages"] + 1)]
-                self.index.add_document(scope, display, pages, labels=m.get("page_labels"))
             return m
         ext = src.suffix.lower()
         try:
-            plain = read_plain_text(src) if ext not in READABLE_EXTS else ""
+            plain = await asyncio.to_thread(read_plain_text, src) if ext not in READABLE_EXTS else ""
         except UnsupportedFormat as e:
             if ext in _OFFICE_HINT:          # an old Office file: the error says which format to save it as
                 raise
-            return self._keep_binary(src, out, display, h, str(e))
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "pages").mkdir(exist_ok=True)
-        for old in (out / "pages").glob("*.layout.txt"):   # a re-ingest with layout_text off must not leave stale ones
-            old.unlink()
-        shutil.copy2(src, out / src.name)
+            return await asyncio.to_thread(self._keep_binary, src, out, display, h, str(e))
+        await asyncio.to_thread(self._prepare_out, src, out)
         t0 = time.time()
         pages: List[str] = []
         route: List[str] = []
@@ -453,7 +448,7 @@ class Ingestor:
         layout_pages: List[int] = []                     # layout_text: pages with pages/NNN.layout.txt
         orig = f"/work/docs/{h}/{src.name}"
         if ext == ".pdf":
-            text_pages = pdf_text_pages(src)
+            text_pages = await asyncio.to_thread(pdf_text_pages, src)
             n = len(text_pages)
             bus.emit(session_id, "ingest_progress", file=src.name, status="start", pages=n)
             need_vlm = [i for i, t in enumerate(text_pages, 1)
@@ -476,7 +471,7 @@ class Ingestor:
                     if len(t.strip()) >= self.cfg.min_text_chars_for_text_route:
                         lt = await asyncio.to_thread(pdf_page_text, src, i, True)
                         if lt.strip():
-                            (out / "pages" / f"{i:03d}.layout.txt").write_text(lt, encoding="utf-8")
+                            await asyncio.to_thread((out / "pages" / f"{i:03d}.layout.txt").write_text, lt, "utf-8")
                             layout_pages.append(i)
             if self.cfg.auto_rotate and need_vlm:
                 rotation = await self._detect_rotations(src, need_vlm, session_id)
@@ -504,7 +499,7 @@ class Ingestor:
             warnings.sort(key=lambda w: w["page"])
         elif ext in IMAGE_EXTS:
             mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
-            data = src.read_bytes()
+            data = await asyncio.to_thread(src.read_bytes)
             if ext == ".gif" and not (image_route and not self.cfg.auto_rotate):
                 data = await asyncio.to_thread(gif_to_png, data)       # the vision model takes PNG/JPEG/WebP (APP-06-03)
                 if data is None:
@@ -526,14 +521,14 @@ class Ingestor:
                 if issue:
                     warnings.append({"page": 1, "issue": issue})
         elif ext == ".docx":
-            pages, route = extract_docx(src), ["text"]
+            pages, route = await asyncio.to_thread(extract_docx, src), ["text"]
             pdf_copy = await asyncio.to_thread(_office_pdf_copy, src, out)
         elif ext == ".pptx":
-            pages = extract_pptx(src)
+            pages = await asyncio.to_thread(extract_pptx, src)
             route = ["text"] * len(pages)
             pdf_copy = await asyncio.to_thread(_office_pdf_copy, src, out)
         elif ext == ".xlsx":
-            pages = extract_xlsx(src)
+            pages = await asyncio.to_thread(extract_xlsx, src)
             route = ["text"] * len(pages)
         else:
             pages, route = [plain], ["text"]
@@ -542,12 +537,6 @@ class Ingestor:
         if scan_notes:
             pages = [((p or "").rstrip() + "\n" if (p or "").strip() else "") + scan_notes[i] if i in scan_notes else p
                      for i, p in enumerate(pages, 1)]
-        for i, p in enumerate(pages, 1):
-            (out / "pages" / f"{i:03d}.md").write_text(p or "", encoding="utf-8")
-        for i, blocks in layouts.items():
-            (out / "pages" / f"{i:03d}.layout.json").write_text(json.dumps(blocks, ensure_ascii=False), encoding="utf-8")
-        full = out / "full.md"
-        full.write_text("\n\n".join(f"## Page {i}\n{p}" for i, p in enumerate(pages, 1)), encoding="utf-8")
         m = {"file": display, "hash": h, "pages": len(pages), "route": route, "chars": chars,
              "page_labels": labels,
              "seconds": round(time.time() - t0, 1), "dir": str(out), "figures": sum(p.count("[Figure") for p in pages),
@@ -564,10 +553,41 @@ class Ingestor:
         if self.cfg.auto_rotate:
             m["auto_rotate"], m["rotation"] = True, {str(k): v for k, v in sorted(rotation.items())}
             m["rotate_method"] = ROTATE_METHOD
-        manifest.write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
-        self.index.add_document(scope, display, pages, labels=labels)
+        await asyncio.to_thread(self._write_out, out, pages, layouts, m)
+        # keyed by the content hash too: another file with the same name in this scope keeps its own rows
+        await asyncio.to_thread(self.index.add_document, scope, display, pages, True, labels, h)
         bus.emit(session_id, "ingest_progress", status="done", **{k: v for k, v in m.items() if k != "route"})
         return m
+
+    def _cached(self, manifest: Path, scope: str, display: str, h: str) -> Optional[Dict[str, Any]]:
+        """The manifest of an earlier ingest of the same content when it can be reused, else None. Makes sure the index
+        has this file (name + content hash) for this scope; a kept binary file has no text to index."""
+        if not manifest.exists():
+            return None
+        m = json.loads(manifest.read_text(encoding="utf-8"))
+        if not _cache_ok(m):
+            return None
+        if not m.get("binary") and not self.index.has_document(scope, display, h):
+            pages = [(manifest.parent / "pages" / f"{i:03d}.md").read_text(encoding="utf-8") for i in range(1, m["pages"] + 1)]
+            self.index.add_document(scope, display, pages, labels=m.get("page_labels"), src=h)
+        return m
+
+    @staticmethod
+    def _prepare_out(src: Path, out: Path) -> None:
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "pages").mkdir(exist_ok=True)
+        for old in (out / "pages").glob("*.layout.txt"):   # a re-ingest with layout_text off must not leave stale ones
+            old.unlink()
+        shutil.copy2(src, out / src.name)
+
+    @staticmethod
+    def _write_out(out: Path, pages: List[str], layouts: Dict[int, List[Dict[str, Any]]], m: Dict[str, Any]) -> None:
+        for i, p in enumerate(pages, 1):
+            (out / "pages" / f"{i:03d}.md").write_text(p or "", encoding="utf-8")
+        for i, blocks in layouts.items():
+            (out / "pages" / f"{i:03d}.layout.json").write_text(json.dumps(blocks, ensure_ascii=False), encoding="utf-8")
+        (out / "full.md").write_text("\n\n".join(f"## Page {i}\n{p}" for i, p in enumerate(pages, 1)), encoding="utf-8")
+        (out / "manifest.json").write_text(json.dumps(m, ensure_ascii=False, indent=1), encoding="utf-8")
 
     async def _parse_pages(self, parser: Any, src: Path, n: int, session_id: str) -> Dict[int, Any]:
         """Run the pluggable parser on every page; a page that fails is left out (default route)."""
@@ -662,8 +682,25 @@ class Ingestor:
             return (f"File {m['file']} ({m.get('size', 0)} bytes) is a binary file that was not parsed into text. The "
                     f"original is at /work/docs/{m['hash']}/{m['source']}; open it with the bash tool (for example file, "
                     "7z, unzip, tar or python), installing a tool if needed and the internet is on.")
-        s = (f"Document {m['file']}: {m['pages']} pages, {m['chars']} chars, {m.get('figures', 0)} figures. "
+        # 2026-11-10 (t_b81d2fd2d6): "figures" counts the [Figure: ...] notes of image-transcribed pages only; a page read
+        # from its text layer was never looked at, so "0 figures" was false for GATE EC 2025 p.7 (a vector-drawn circle
+        # of labels; the model took the labels' text order as the seating for 25 steps). Text-only extraction "cannot
+        # see charts or layout" and Claude reads diagrams from each page's image (PDF support, BUILD-25-04, -07, -08).
+        route = m.get("route") or []
+        looked = sum(1 for r in route if r == "vlm")
+        if looked and looked == len(route):
+            fig = f"{m.get('figures', 0)} figures"
+        elif looked:
+            fig = (f"{m.get('figures', 0)} figures on the {looked} image-transcribed pages; figures on the other pages "
+                   "not checked")
+        else:
+            fig = "figures not checked"
+        s = (f"Document {m['file']}: {m['pages']} pages, {m['chars']} chars, {fig}. "
              f"Parsed text at /work/docs/{m['hash']}/pages/NNN.md (one file per PDF page; grep it; view_pages for figures).")
+        if not (looked and looked == len(route)):
+            s += (" The text layer has no pictures: diagrams, circuits, graphs and seating figures are missing from "
+                  "NNN.md, and labels drawn inside a figure come out in reading order, not in their drawn positions. "
+                  "When a question refers to a figure or diagram, look at its page with view_pages before solving.")
         src = m.get("source") or next((f.name for f in sorted(Path(m.get("dir", "")).glob("*"))
                                        if f.is_file() and f.name not in ("manifest.json", "full.md")), "")
         if src:

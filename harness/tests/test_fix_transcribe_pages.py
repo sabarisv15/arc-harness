@@ -1,5 +1,5 @@
 """transcribe_pages (2026-10-30): prompt chaining for scanned multi-page tables (ENG1-01-12/13). Each page is one vision
-call with only that page's image and thinking off; transcripts land in /work/rows/page_NNN.md.
+call with only that page's image and thinking off; transcripts land in /work/rows/<pdf name>/page_NNN.md.
 No GPU and no model server: the vision call goes to a fake.
 Run: python -m unittest tests.test_fix_transcribe_pages"""
 from __future__ import annotations
@@ -85,8 +85,8 @@ class TestTranscribePages(unittest.TestCase):
         self.assertTrue(all(c["images"] == 1 for c in llm.calls))           # only that page's image
         self.assertTrue(all(c["thinking"] is False for c in llm.calls))
         self.assertIn("What matters on this page: Date, Debit, Credit, Balance", llm.calls[0]["text"])
-        self.assertTrue((root / "rows" / "page_002.md").read_text().startswith("Statement page 2"))
-        self.assertIn("/work/rows/page_003.md: 3 table lines", out)        # header + 2 rows, separator not counted
+        self.assertTrue((root / "rows" / "s" / "page_002.md").read_text().startswith("Statement page 2"))
+        self.assertIn("/work/rows/s/page_003.md: 3 table lines", out)        # header + 2 rows, separator not counted
         self.assertIn("last row:  | 13/04 | | 5.00 | 102.00 |", out)
         self.assertIn("never paste rows into the script", out)
 
@@ -95,7 +95,7 @@ class TestTranscribePages(unittest.TestCase):
         ctx, root = make_ctx(llm)
         run(transcribe.transcribe_pages(ctx, "/work/s.pdf"))
         self.assertEqual(sorted(c["page"] for c in llm.calls), [1, 2, 3, 4])
-        self.assertEqual(sorted(x.name for x in (root / "rows").iterdir()),
+        self.assertEqual(sorted(x.name for x in (root / "rows" / "s").iterdir()),
                          ["page_001.md", "page_002.md", "page_003.md", "page_004.md"])
 
     def test_empty_reply_retries_warmer(self):

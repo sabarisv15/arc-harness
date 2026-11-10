@@ -308,8 +308,10 @@ class Context:
         return saved
 
     # ---------------- compaction ----------------
-    def mask_old_observations(self, keep_last_turns: int) -> int:
-        """Replace older tool outputs with stubs. Returns tokens saved."""
+    def mask_old_observations(self, keep_last_turns: int, min_gain: int = 0) -> int:
+        """Replace older tool outputs with stubs. Returns tokens saved. With min_gain, nothing is changed until the pass
+        would free at least that many tokens: masking one result per step moved the first changed message forward on
+        every request, so the last turns were never served from the prefix cache."""
         saved = 0
         # find index boundary: keep last `keep_last_turns` tool messages intact
         tool_idx = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
@@ -324,6 +326,10 @@ class Context:
         to_strip = [i for i in a_idx[:-1] if "reasoning_content" in self.messages[i]]
         if settings().fixes.keep_prior_thinking:         # 5.x: prior turns' thinking stays (see add_user)
             to_strip = []
+        if min_gain > 0:
+            gain = sum(estimate_tokens(self.messages[i].get("content") or "") for i in to_mask) +                 sum(estimate_tokens(self.messages[i]["reasoning_content"]) for i in to_strip)
+            if gain < min_gain:
+                return 0
         if to_mask or to_strip:
             self._invalidate_from(min(to_mask + to_strip))
         for i in to_mask:
@@ -387,39 +393,11 @@ class Context:
             self._anchor = (i, real - tail)
 
     async def summarize(self, llm: VLLMClient, keep_last: int = 6) -> int:
-        """LLM summary of everything except the task (first user msg) and the last `keep_last` messages.
-        With budget.auto_compact the Claude-style summary (summarize_all_users) is used instead."""
-        if settings().budget.auto_compact:
-            return await self.summarize_all_users(llm, keep_last)
-        start = self._tail_start(keep_last)
-        # the kept tail never starts with a tool result (or the images of one) without the call that produced it
-        # (audit 2026-11-07 F14: the auto path did this, the legacy path left orphan tool results)
-        while start > 1 and (self.messages[start].get("role") == "tool" or isinstance(self.messages[start].get("content"), list)):
-            start -= 1
-        if start < 3:
-            return 0
-        head = self.messages[:1]
-        middle = self.messages[1:start]
-        tail = self.messages[start:]
-        transcript = []
-        for m in middle:
-            role = m.get("role")
-            c = m.get("content")
-            if isinstance(c, list):
-                c = " ".join(p.get("text", "[image]") for p in c)
-            if m.get("tool_calls"):
-                c = (c or "") + " " + str([tc.get("function") for tc in m["tool_calls"]])
-            transcript.append(f"{role}: {str(c)[:3000]}")
-        text = "\n".join(transcript)
-        before = sum(_msg_tokens(m) for m in middle)
-        res = await llm.chat([{"role": "system", "content": prompts.SUMMARIZER_SYSTEM},
-                              {"role": "user", "content": text[:60000]}],
-                             enable_thinking=False, max_tokens=1200, reasoning_effort="low")
-        summary = res.content.strip() or "(summary unavailable)"
-        self.messages = head + [{"role": "system", "content": "[Conversation summary of earlier steps]\n" + summary}] + tail
-        self.drop_anchor()
-        self.compactions += 1
-        return before - estimate_tokens(summary)
+        """Summarise everything but the user's messages and the last `keep_last` messages. One summariser for both
+        context paths (summarize_all_users). The older one kept only messages[0] as "the task" (in a chat with several
+        requests the current request went into the summary; with attached pages messages[0] is the page images) and cut
+        the transcript at 60,000 characters, which dropped the newest work first."""
+        return await self.summarize_all_users(llm, keep_last)
 
     # ---------------- Claude-style auto-compaction (budget.auto_compact) ----------------
     @staticmethod
@@ -566,15 +544,19 @@ class Context:
         return info
 
     def minimal(self) -> None:
-        """Last-resort context (Terminus 2 'ultimate fallback'): task + latest summary + the last assistant/tool pair."""
-        head = self.messages[:1]
+        """Last-resort context (Terminus 2 'ultimate fallback'): the user's messages + the latest summary + the last
+        assistant/tool pair. Every typed user message stays (messages[0] alone is not "the task": in a chat with several
+        requests the current one sat in the dropped middle, and with attached pages messages[0] is the page images)."""
+        users = [m for m in self.messages if m.get("role") == "user" and isinstance(m.get("content"), str)]
+        head = users or self.messages[:1]
         summ = [m for m in self.messages[1:] if str(m.get("content", "")).startswith("[Conversation summary")][-1:]
         start = max(1, self._tail_start(2)) if len(self.messages) > 3 else 1
         # the tail never starts with a tool result (or the images of one) without its call: walk back to the call that
         # made them, as the auto path does; parallel calls leave several results (audit 2026-11-07 F14)
         while start > 1 and (self.messages[start].get("role") == "tool" or isinstance(self.messages[start].get("content"), list)):
             start -= 1
-        tail = [m for m in self.messages[start:] if m not in summ]
+        keep = {id(m) for m in head + summ}
+        tail = [m for m in self.messages[start:] if id(m) not in keep]
         self.messages = head + summ + tail
         self.drop_anchor()
         self.mask_old_observations(1)
@@ -585,7 +567,8 @@ class Context:
         if b.auto_compact:                      # Claude-style: no masking / early summary / hard drop
             return await self._enforce_auto(llm, info)
         if info["tokens_before"] > b.mask_observations_after_tokens:
-            info["masked"] = self.mask_old_observations(b.keep_last_turns_unmasked)
+            info["masked"] = self.mask_old_observations(b.keep_last_turns_unmasked,
+                                                        min_gain=b.mask_observations_after_tokens // 20)
         if self.total_tokens() > b.summarize_after_tokens and settings().fixes.clear_tool_results:
             # fixes-v1 E: only when the summarize trigger fires, clear the oldest tool results first and summarize
             # only if the context is still over the trigger (never on every step)
@@ -609,11 +592,16 @@ class Context:
                 i += 1
             if i >= len(self.messages) - 2:
                 break
-            del self.messages[i]
-            # an assistant turn, its tool results and the images they attached go together
-            while len(self.messages) > i + 1 and (self.messages[i].get("role") == "tool"
-                                                  or isinstance(self.messages[i].get("content"), list)):
-                del self.messages[i]
+            # an assistant turn, its tool results and the images they attached go together. A step whose results reach
+            # into the protected last two messages is not cut: deleting the call and only some of its results left a
+            # tool result without its call, which the server rejects.
+            j = i + 1
+            while j < len(self.messages) and (self.messages[j].get("role") == "tool"
+                                              or isinstance(self.messages[j].get("content"), list)):
+                j += 1
+            if j > len(self.messages) - 2 and j > i + 1:
+                break
+            del self.messages[i:j]
             self.drop_anchor()
         info["tokens_after"] = self.total_tokens()
         return info

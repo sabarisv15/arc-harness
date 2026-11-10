@@ -108,6 +108,14 @@ function mm(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+('0'+s%60
 function film(opt){
  var sc=(opt.scenes||[]).filter(function(s){return s&&typeof s.at==='function'});
  if(!sc.length)return null;
+ // ARCNAVE 2026-11-07: a step player draws each frame as reset() + the earlier scenes, so a part reset() forgot
+ // stayed as the last scene left it: the Bernoulli picture faded its pipe out in scene 5 and "Play again" showed
+ // an empty picture. Like the Web Animations API (an effect that no longer applies leaves the element's own value),
+ // the drawing's starting attributes are recorded here and put back whenever time goes backwards.
+ var snap=[],lastT=0;[].forEach.call(document.querySelectorAll('svg'),function(g){[g].concat([].slice.call(g.querySelectorAll('*'))).forEach(function(e){
+  var a={};for(var i=0;i<e.attributes.length;i++)a[e.attributes[i].name]=e.attributes[i].value;snap.push({e:e,a:a})})});
+ function restore(){snap.forEach(function(s){var e=s.e,k,i;for(i=e.attributes.length-1;i>=0;i--){k=e.attributes[i].name;if(!(k in s.a))e.removeAttribute(k)}
+  for(k in s.a)if(e.getAttribute(k)!==s.a[k])e.setAttribute(k,s.a[k])})}
  sc.forEach(function(s){s.dur=Math.max(.5,+s.dur||3)});
  var total=sc.reduce(function(a,s){return a+s.dur},0),T=0,run=false,last=null,rate=1,shown=-1,started=false;
  var box=document.createElement('div');box.className='ak-film';
@@ -121,7 +129,7 @@ function film(opt){
  sc.forEach(function(s){var d=document.createElement('div');d.className='ak-seg';d.style.flex=s.dur+' 1 0';d.title=s.say||'';
   var i=document.createElement('i');d.appendChild(i);tr.appendChild(d);fills.push(i)});
  function where(t){var a=0;for(var k=0;k<sc.length;k++){if(t<a+sc[k].dur||k===sc.length-1)return{k:k,p:clamp((t-a)/sc[k].dur)};a+=sc[k].dur}}
- function draw(){var w=where(T);
+ function draw(){if(T<lastT)restore();lastT=T;var w=where(T);
   try{if(opt.reset)opt.reset();for(var k=0;k<w.k;k++)sc[k].at(1,1);var s=sc[w.k];s.at(s.ease===false?w.p:ease(w.p),w.p)}catch(e){console.error(e);
    // ARCNAVE 2026-11-07: an error inside a step was only logged, so the app never showed "Ask to fix" and the picture
    // just stood still (Claude artifacts show the error with "Try fixing"; js/sandbox.js)

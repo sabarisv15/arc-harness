@@ -52,8 +52,7 @@ TIME_NOTES = {
     0.75: "[Harness note] Time: 75% of the time limit is used ({used:.0f}s of {limit:.0f}s). Finish the main work and plan the final check.",
     0.9: "[Harness note] Time: 90% of the time limit is used ({used:.0f}s of {limit:.0f}s). Finish the deliverable and verify now.",
 }
-TOKEN_SOFT_NOTE = ("[Harness note] Token budget: {pct}% of the soft limit is used. This is a reminder only; no tool is removed. "
-                   "Prefer short outputs and wrap up when the deliverable is complete.")
+
 
 # ---------------------------------------------------------------------------------------------- M
 GATE_NO_TOOLS = ("[Harness note] You gave a final answer without running any tool. Do the work with the tools first "
@@ -278,7 +277,6 @@ class TimeNotes:
     def __init__(self) -> None:
         self.done: set = set()
         self.late_issued = False          # the 90 % note has been delivered
-        self.token_soft_sent = False
 
     def due(self, wall: float, limit: float) -> Optional[Tuple[float, str]]:
         frac = wall / max(1.0, limit)
@@ -424,11 +422,13 @@ class BackgroundJobs:
 
     def kill_all(self) -> int:
         n = 0
-        for j in self.jobs.values():
+        # a copy: a foreground command's worker thread removes its job as soon as the kill makes its wait() return,
+        # which raised "dictionary changed size during iteration" here and left the later jobs running
+        for j in list(self.jobs.values()):
             if j.proc.poll() is None:
                 self._terminate(j)
                 n += 1
         return n
 
     def orphans(self) -> int:
-        return sum(1 for j in self.jobs.values() if j.proc.poll() is None)
+        return sum(1 for j in list(self.jobs.values()) if j.proc.poll() is None)

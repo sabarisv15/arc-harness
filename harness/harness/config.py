@@ -8,7 +8,9 @@ Every policy knob lives here, not inside the model prompt.
 """
 from __future__ import annotations
 
+import logging
 import os
+import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -74,6 +76,22 @@ class SandboxConfig:
     # Web off: hosts in proxy_domains; empty = no network at all.
     proxy_domains: List[str] = field(default_factory=list)
     web_domains: List[str] = field(default_factory=lambda: ["*"])
+    # ARCNAVE-DESKTOP 2026-11-10 (owner): native backend + "wsl" = bash commands run in bubblewrap inside a WSL2
+    # distro, with only the chat's folder, its scratch folder and the skill copies mounted at their Git Bash paths.
+    # Claude Code: "native Windows: use WSL2" for its sandbox (CC2-15-46); sandboxed Bash runs without a prompt
+    # (autoAllowBashIfSandboxed, CC2-17-57); a command that cannot be sandboxed goes through the normal approval flow.
+    # "" = no isolation (approvals only). If the self-test fails, commands fall back to that flow.
+    # The launcher is Anthropic's open-source sandbox runtime (`srt`, @anthropic-ai/sandbox-runtime, CC2-22-4/21;
+    # "adopt it rather than build their own", ENG2-08-12): bubblewrap, the seccomp filter that blocks Unix sockets
+    # (CC2-17-92) and the allow-only domain proxy (ENG2-08-09).
+    native_isolation: str = ""
+    wsl_distro: str = "Ubuntu-24.04"
+    # Web on: hosts sandboxed commands may reach (srt refuses "*"); plus every host web_fetch may read in the chat
+    # (Claude Code: WebFetch(domain:...) allow rules feed sandbox.network, CC2-17-89; others denied, strictAllowlist,
+    # CC2-17-97; owner's choice 2026-11-10). Web off: none.
+    wsl_web_domains: List[str] = field(default_factory=lambda: [
+        "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "github.com", "*.github.com",
+        "*.githubusercontent.com", "nodejs.org"])
 
 
 @dataclass
@@ -95,6 +113,11 @@ class BudgetConfig:
     stuck_window: int = 20
     # Re-check cap after a user dispute (pushback)
     max_verifications: int = 2
+    # 2026-11-10: bash runs per message once neet-solver is loaded in the main chat (the skill's own rule: one compute
+    # call, then at most 2 fix rounds, "give your best answer"). Guardrail per Anthropic's research-system post (ENG1-07-24
+    # "explicit guardrails so agents do not spiral"; ENG1-07-17 a simple question needs 3-10 tool calls). t_b81d2fd2d6:
+    # one MCQ took 60 bash runs and 61 approval cards. 0 = off.
+    max_solve_runs: int = 3
     # Error hook
     same_error_repeats: int = 2
     # Context policy
@@ -171,7 +194,6 @@ class IngestConfig:
     # One attempt per temperature. A reply that does not end with "stop" (cut off, e.g. a repetition loop) or is
     # empty is retried warmer: olmOCR's pipeline (TEMPERATURE_BY_ATTEMPT, max 8000 tokens), shortened to 3 tries.
     vlm_temperatures: List[float] = field(default_factory=lambda: [0.1, 0.3, 0.5])
-    page_dpi: int = 110                        # unused since view_pages renders like ingest (vlm_long_side_px)
     min_text_chars_for_text_route: int = 200   # below this per page -> treat as scanned
     max_pages_per_view: int = 8
     tamil_vlm_on_defects: bool = True            # Tamil page with residual text-layer damage -> VLM transcription
@@ -306,14 +328,18 @@ class FixesConfig:
 @dataclass
 class WebConfig:
     """web_fetch (Claude WebFetch behaviour, tools-reference). Used only while the message has Web on; reads the page
-    in the harness, outside the sandbox. No web_search: the owner keeps the existing Web toggle (2026-10-28)."""
+    in the harness, outside the sandbox. web_search (owner 2026-11-10, reversing 2026-10-28): SearXNG JSON API at
+    search_url ("" = no web_search tool); search_start_cmd (argv) starts the service when it is not up;
+    search_max_per_session = Claude Code's WebSearch default cap (CC2-24-120); search_results = results per call."""
     fetch_enabled: bool = True
-    search_enabled: bool = False                 # unused: no search backend
-    search_url: str = ""
-    search_max_results: int = 10
     fetch_max_chars: int = 100_000               # per call; the result says how much went unread (offset to continue)
     fetch_timeout_s: int = 300                   # Claude WebFetch: 5 min deadline
     fetch_cache_ttl_s: int = 900                 # Claude WebFetch: 15 min cache
+    search_url: str = ""
+    search_start_cmd: List[str] = field(default_factory=list)
+    search_stop_cmd: List[str] = field(default_factory=list)    # run at harness shutdown if this harness started it
+    search_max_per_session: int = 200
+    search_results: int = 10
 
 
 @dataclass
@@ -362,18 +388,72 @@ class Settings:
         return d
 
 
-def _apply_dict(obj: Any, d: Dict[str, Any]) -> None:
-    for k, v in (d or {}).items():
+log = logging.getLogger("harness.config")
+_TRUE, _FALSE = ("1", "true", "yes", "on"), ("0", "false", "no", "off", "")
+
+
+def _truthy(v: Any) -> bool:
+    """One reading of an on/off value for every env switch ("on" turned ARCNAVE_SANDBOX_FAIL_CLOSED off)."""
+    return str(v).strip().lower() in _TRUE
+
+
+def _coerce(key: str, cur: Any, v: Any) -> Any:
+    """A config value in the type of the setting's default, or a ValueError that names the key. Values were assigned
+    as they came, so `max_steps: '40'` stayed a string and failed much later in a comparison."""
+    if cur is None or v is None:
+        return v
+    if isinstance(cur, bool):
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str) and v.strip().lower() in _TRUE + _FALSE:
+            return _truthy(v)
+    elif isinstance(cur, int):
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+        if isinstance(v, float) and v == int(v):
+            return int(v)
+        if isinstance(v, str) and re.fullmatch(r"\s*-?\d+\s*", v):
+            return int(v)
+    elif isinstance(cur, float):
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+        if isinstance(v, str):
+            try:
+                return float(v)
+            except ValueError:
+                pass
+    elif isinstance(cur, str):
+        if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+            return str(v)
+    elif isinstance(cur, (list, dict)):
+        if isinstance(v, type(cur)):
+            return v
+    else:
+        return v
+    raise ValueError(f"config: {key} must be {type(cur).__name__}, got {type(v).__name__} ({v!r})")
+
+
+def _apply_dict(obj: Any, d: Dict[str, Any], path: str = "") -> None:
+    if not isinstance(d, dict):
+        raise ValueError(f"config: {path or 'the file'} must be a mapping, got {type(d).__name__}")
+    for k, v in d.items():
+        key = f"{path}{k}"
         if not hasattr(obj, k):
+            log.warning("config: unknown setting %s (ignored; check the spelling)", key)
             continue
         cur = getattr(obj, k)
-        if isinstance(v, dict) and hasattr(cur, "__dataclass_fields__"):
-            _apply_dict(cur, v)
-        elif k == "efforts" and isinstance(v, dict):
+        if hasattr(cur, "__dataclass_fields__"):
+            # a section whose lines are all commented out loads as None: keep the defaults (it used to replace the
+            # whole section with None, and the first read of a setting in it raised AttributeError)
+            if v is not None:
+                _apply_dict(cur, v, key + ".")
+        elif k == "efforts":
+            if not isinstance(v, dict):
+                raise ValueError(f"config: {key} must be a mapping of effort names")
             for name, prof in v.items():
                 obj.efforts[name] = EffortProfile(**prof)
         else:
-            setattr(obj, k, v)
+            setattr(obj, k, _coerce(key, cur, v))
 
 
 def _apply_env(s: Settings) -> None:
@@ -394,13 +474,12 @@ def _apply_env(s: Settings) -> None:
         "ARCNAVE_PARSER_URL": ("ingest", "parser_url"),
         "ARCNAVE_PARSER_MODEL": ("ingest", "parser_model"),
         "ARCNAVE_PARSER_MODE": ("ingest", "parser_mode"),
-        "ARCNAVE_SEARCH_URL": ("web", "search_url"),
         "ARCNAVE_SCAN_ROUTE": ("ingest", "scan_route"),
     }
     for k, (sec, attr) in m.items():
         if k in env:
             setattr(s if sec is None else getattr(s, sec), attr, env[k])
-    if env.get("ARCNAVE_FIXES_ALL", "").lower() in ("1", "true", "yes", "on"):      # every fixes-v1 flag (test runs)
+    if _truthy(env.get("ARCNAVE_FIXES_ALL", "")):      # every fixes-v1 flag (test runs)
         for f in s.fixes.__dataclass_fields__:
             if isinstance(getattr(s.fixes, f), bool):
                 setattr(s.fixes, f, True)
@@ -408,13 +487,13 @@ def _apply_env(s: Settings) -> None:
         for f in sec.__dataclass_fields__:
             v = env.get("ARCNAVE_FIX_" + f.upper())
             if v is not None and isinstance(getattr(sec, f), bool):
-                setattr(sec, f, v.lower() in ("1", "true", "yes", "on"))
+                setattr(sec, f, _truthy(v))
     if "ARCNAVE_PORT" in env:
         s.port = int(env["ARCNAVE_PORT"])
     if "ARCNAVE_SANDBOX_NETWORK" in env:            # the TB adapter: the task's own allow_internet
-        s.sandbox.network = env["ARCNAVE_SANDBOX_NETWORK"].lower() in ("1", "true", "yes", "on")
+        s.sandbox.network = _truthy(env["ARCNAVE_SANDBOX_NETWORK"])
     if "ARCNAVE_SANDBOX_FAIL_CLOSED" in env:
-        s.sandbox.fail_closed = env["ARCNAVE_SANDBOX_FAIL_CLOSED"].lower() in ("1", "true", "yes")
+        s.sandbox.fail_closed = _truthy(env["ARCNAVE_SANDBOX_FAIL_CLOSED"])
     if "ARCNAVE_DATA_DIR" in env:
         d = Path(env["ARCNAVE_DATA_DIR"])
         s.paths.workspaces_dir = str(d / "workspaces")
@@ -428,7 +507,13 @@ def _apply_env(s: Settings) -> None:
 def load_settings(path: Optional[str] = None) -> Settings:
     s = Settings()
     cfg_path = path or os.environ.get("ARCNAVE_CONFIG")
-    if cfg_path and Path(cfg_path).exists() and yaml is not None:
+    if cfg_path:
+        # a config file that was asked for and cannot be used is an error: starting on the built-in defaults instead
+        # (another sandbox backend, other budgets) is a different harness than the one the caller configured
+        if not Path(cfg_path).exists():
+            raise FileNotFoundError(f"config file not found: {cfg_path} (ARCNAVE_CONFIG or the path given)")
+        if yaml is None:
+            raise RuntimeError(f"cannot read {cfg_path}: PyYAML is not installed (pip install pyyaml)")
         with open(cfg_path, "r", encoding="utf-8") as f:
             _apply_dict(s, yaml.safe_load(f) or {})
     _apply_env(s)

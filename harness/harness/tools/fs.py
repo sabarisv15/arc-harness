@@ -16,19 +16,22 @@ Claude Code tool behaviour re-implemented here (code.claude.com/docs/en/tools-re
 """
 from __future__ import annotations
 
+import asyncio
 import codecs
 import fnmatch
 import hashlib
 import inspect
 import os
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, List, Optional
 
 from ..config import settings
 from ..llm import estimate_tokens
 from ..gates import scan_injection
-from .base import tool, ToolContext, existing_path
+from .base import tool, ToolContext, existing_path, spill_root, tool_path
 
 # binary formats read() cannot show; the error names the tool that can (Claude Code Read refuses them too)
 BINARY = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".xlsx", ".xls", ".docx", ".pptx", ".zip"}
@@ -39,7 +42,18 @@ PDF_WHOLE_MAX_PAGES = 10               # Claude Read: a PDF over 10 pages is rea
 
 
 def _p(ctx: ToolContext, path: str) -> Path:
-    return ctx.sandbox.host_path(path)
+    return tool_path(ctx, path)              # /spill: this chat's own folders only
+
+
+def _spill_read_only(path: str, p: Path) -> str:
+    """Error text when p is under the spill folder: saved tool outputs are read with read and grep, never changed."""
+    try:
+        if not Path(p).is_relative_to(spill_root()):
+            return ""
+    except Exception:
+        return ""
+    return (f"[error] {path} is under /spill, which holds saved tool outputs and is read-only: write and edit cannot "
+            "change it. Save your own files under /work.")
 
 
 def _git_protected(ctx: ToolContext, p: Path) -> str:
@@ -60,24 +74,14 @@ def _sha(data: bytes) -> str:
     return hashlib.sha1(data).hexdigest()
 
 
-def _touched(ctx: ToolContext) -> set:
-    out = set()
-    for f in ctx.extra.get("files_touched", set()):
-        try:
-            out.add(str(ctx.sandbox.host_path(f)))
-        except Exception:
-            continue
-    return out
-
-
 def _known(ctx: ToolContext, p: Path, whole: bool = False) -> bool:
     """A file the model has read or written in this chat. write over / edit of any other existing file is refused
     until it reads it (Claude Code: Edit and Write need a prior Read), so `old` and overwrites match what is there.
     A read cut short by the token cap (PARTIAL view) does not count. whole=True (write): a read of only some lines
-    (offset/limit) does not count either, because write replaces the whole file."""
+    (offset/limit) does not count either, because write replaces the whole file.
+    files_touched (the run receipt) is not used here: bash adds every file name it finds in a command to it, and a name
+    in a command is not a read. write and edit record their own files in files_read (_mark_read)."""
     k = str(p)
-    if k in _touched(ctx):
-        return True
     if k not in ctx.extra.get("files_read", set()):
         return False
     return not whole or k not in ctx.extra.get("files_ranged", set())
@@ -117,6 +121,31 @@ def _decode(data: bytes):
         le = data.startswith(codecs.BOM_UTF16_LE)
         return data.decode("utf-16", errors="replace"), "UTF-16 " + ("LE" if le else "BE")
     return data.decode("utf-8", errors="replace"), ""
+
+
+def _bom_of(p: Path) -> bytes:
+    """The byte order mark an existing file starts with (b"" when none, or when it cannot be read)."""
+    try:
+        with open(p, "rb") as f:
+            start = f.read(3)
+    except OSError:
+        return b""
+    for bom in (codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        if start.startswith(bom):
+            return bom
+    return b""
+
+
+def _encode_like(text: str, bom: bytes):
+    """(bytes, encoding name or ""): text in the encoding the replaced file had, so a UTF-16 or UTF-8-with-BOM file
+    (an Excel "Unicode text" export) stays readable by the program that made it. No mark: plain UTF-8."""
+    if not bom:
+        return text.encode("utf-8"), ""
+    text = text[1:] if text.startswith("\ufeff") else text
+    if bom == codecs.BOM_UTF8:
+        return bom + text.encode("utf-8"), "UTF-8 with byte order mark"
+    le = bom == codecs.BOM_UTF16_LE
+    return bom + text.encode("utf-16-le" if le else "utf-16-be"), "UTF-16 " + ("LE" if le else "BE")
 
 
 def _numbered(lines: List[str], start: int) -> str:
@@ -327,7 +356,9 @@ async def write(ctx: ToolContext, path: str, content: str) -> str:
         return (f"[error] the content for {path} contains U+FFFD, the replacement character read shows for bytes it "
                 "could not decode, so writing it would save garbled text. Rebuild the text from its source instead "
                 "(for example python in bash, opening the file with its real encoding), or remove those characters.")
-    p = _p(ctx, path)
+    p = ctx.sandbox.host_path(path)
+    if _spill_read_only(path, p):
+        return _spill_read_only(path, p)
     if _git_protected(ctx, p):
         return _git_protected(ctx, p)
     if p.is_file() and not _known(ctx, p, whole=True):
@@ -343,12 +374,13 @@ async def write(ctx: ToolContext, path: str, content: str) -> str:
                 "at a time. A full rewrite happens only when the user asks for one in a new message.")
     existed = p.exists()
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = content.encode("utf-8")
+    data, enc = _encode_like(content, _bom_of(p) if existed else b"")
     p.write_bytes(data)                              # bytes as given: no newline translation on any OS
     ctx.extra.setdefault("files_touched", set()).add(str(path))
     ctx.extra.setdefault("written_this_run", set()).add(str(p))
     _mark_read(ctx, p, data)
-    return f"{'replaced' if existed else 'created'} {path} ({len(content)} chars)"
+    return (f"{'replaced' if existed else 'created'} {path} ({len(content)} chars"
+            + (f"; kept the file's {enc} encoding" if enc else "") + ")")
 
 
 @tool("edit", "Replace an exact piece of text in an existing workspace file. `old` must match the file exactly "
@@ -364,11 +396,16 @@ async def write(ctx: ToolContext, path: str, content: str) -> str:
                                         "replace_all": {"type": "boolean", "description": "replace every occurrence", "default": False}},
        "required": ["path", "old", "new"]})
 async def edit(ctx: ToolContext, path: str, old: str, new: str, replace_all: bool = False) -> str:
-    p = _p(ctx, path)
+    p = ctx.sandbox.host_path(path)
+    if _spill_read_only(path, p):
+        return _spill_read_only(path, p)
     if _git_protected(ctx, p):
         return _git_protected(ctx, p)
     if not p.is_file():
         return f"[error] not found: {path}. Use write to create a new file."
+    if old == "":
+        return ("[error] old is empty, so there is no text to find. Give the exact text to replace (copy it from a "
+                "read of the file); to replace the whole file use write.")
     if not _known(ctx, p):
         if str(p) in ctx.extra.get("files_partial", set()):
             return (f"[error] your read of {path} was cut short at the read limit (PARTIAL view), so it does not count "
@@ -383,6 +420,15 @@ async def edit(ctx: ToolContext, path: str, old: str, new: str, replace_all: boo
         return "[error] old and new are the same; nothing to change."
     stamp = ctx.extra.get("read_stamps", {}).get(str(p))
     changed = bool(stamp) and stamp[1] != _sha(raw)                  # changed on disk since the last read / write
+    # read shows lines without their line ends, so `old` copied from it has \n where a Windows file has \r\n
+    crlf = "\r\n" in text
+    old_crlf = crlf and "\n" in old and "\r" not in old and old not in text
+    if old_crlf:
+        old = old.replace("\n", "\r\n")
+    if old_crlf or (crlf and text.count("\n") == text.count("\r\n")):   # new text takes the file's line ends too
+        new = re.sub(r"(?<!\r)\n", "\r\n", new)
+        if old == new:
+            return "[error] old and new are the same; nothing to change."
     n = text.count(old)
     if n == 0:
         return (f"[error] old text not found in {path}. "
@@ -424,9 +470,9 @@ def _contain_root(ctx: ToolContext, root: Path) -> Path:
     lookup always came back empty; a skill's bundled files are meant to be read by the agent (Agent Skills docs,
     progressive disclosure: references are loaded when needed)."""
     try:
-        spill = ctx.sandbox.host_path("/spill")
-        if root.is_relative_to(spill):
-            return spill
+        rel = root.relative_to(spill_root())
+        if rel.parts:                                # one chat's spill folder (root itself passed tool_path)
+            return spill_root() / rel.parts[0]
     except Exception:
         pass
     try:
@@ -476,6 +522,81 @@ def _skip_note(skipped: list, what: str = "file") -> str:
             "(the workspace, /spill and the skill files)]")
 
 
+_NESTED_REPEAT = re.compile(r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,\d*\})")
+GREP_TIMEOUT_S = 20.0       # one grep call; the result so far is returned with a note when it passes
+GREP_LINE_MAX = 10_000       # a longer line (minified JSON) is searched in pieces of this size
+GREP_PIECE_OVERLAP = 200
+
+
+def _line_hit(rx, line: str) -> bool:
+    """rx.search on one line; a line over GREP_LINE_MAX is searched in overlapping pieces, which bounds the time one
+    search can take on a long line (a running re search cannot be interrupted). pos/endpos keep ^ and look-behind
+    working on the real line."""
+    if len(line) <= GREP_LINE_MAX:
+        return rx.search(line) is not None
+    for a in range(0, len(line), GREP_LINE_MAX - GREP_PIECE_OVERLAP):
+        if rx.search(line, a, min(len(line), a + GREP_LINE_MAX)):
+            return True
+    return False
+
+
+def _grep_scan(root: Path, glob: str, single: bool, base: str, contain: Path, skipped: list, rx, mode: str,
+               before: int, after: int, need: Optional[int], deadline: float, stop: threading.Event) -> dict:
+    """The search itself, run in a worker thread. It ends early, with what it has, when the deadline passes or stop is
+    set; both are checked before each file, every 200 lines and at each long line."""
+    entries: List[str] = []
+    res = {"entries": entries, "total": 0, "nfiles": 0, "searched": 0, "long_lines": 0, "timed_out": False}
+
+    def over() -> bool:
+        if stop.is_set() or time.monotonic() > deadline:
+            res["timed_out"] = True
+        return res["timed_out"]
+
+    for fp, shown in _grep_files(root, glob, single, base, contain, skipped):
+        if over():
+            break
+        try:
+            if fp.stat().st_size > 20_000_000:
+                continue
+            lines = _decode(fp.read_bytes())[0].splitlines()     # as read shows the file (byte order marks handled)
+        except Exception:
+            continue
+        hits = []
+        for i, line in enumerate(lines):
+            if i % 200 == 199 and over():
+                break
+            if len(line) > GREP_LINE_MAX:
+                res["long_lines"] += 1
+                if over():
+                    break
+            if _line_hit(rx, line):
+                hits.append(i)
+        if not res["timed_out"]:
+            res["searched"] += 1
+        if hits:
+            res["nfiles"] += 1
+            res["total"] += len(hits)
+            if mode == "files_with_matches":
+                entries.append(shown)
+            elif mode == "count":
+                entries.append(f"{shown}:{len(hits)}")
+            elif not (before or after):
+                entries.extend(f"{shown}:{i + 1}:{lines[i].rstrip()[:300]}" for i in hits)
+            else:                                    # ripgrep style: ':' on matches, '-' on context, '--' between groups
+                hit, last = set(hits), -2
+                for i in hits:
+                    lo, hi = max(0, i - before), min(len(lines) - 1, i + after)
+                    if entries and lo > last + 1:
+                        entries.append("--")
+                    for j in range(max(lo, last + 1), hi + 1):
+                        sep = ":" if j in hit else "-"
+                        entries.append(f"{shown}{sep}{j + 1}{sep}{lines[j].rstrip()[:300]}")
+                    last = max(last, hi)
+        if res["timed_out"] or (need is not None and len(entries) >= need):
+            break
+    return res
+
+
 @tool("grep", "Search file contents with a regular expression (Python syntax) under a folder or in one file. "
       "output_mode: 'files_with_matches' (the default) lists the files that match; 'content' gives path:line:text "
       "for each matching line (-A / -B / -C add lines of context after / before / around); 'count' gives the "
@@ -514,6 +635,13 @@ async def grep(ctx: ToolContext, pattern: str, path: str = "/work", glob: str = 
         rx = re.compile(pattern, re.IGNORECASE if ci else 0)
     except re.error as e:
         return f"[error] bad regex {pattern!r}: {e}. Escape special characters such as ( ) [ ] . + with a backslash."
+    # A repeated group that itself contains a repeat, such as (a+)+ or (.*)*, can take exponential time on one
+    # line, and Python's re holds the interpreter lock for the whole search, so the scan thread's deadline cannot
+    # stop it: measured, (a+)+$ on 25 characters stalled every chat for 3 s. Such a pattern is refused before it runs.
+    if _NESTED_REPEAT.search(pattern):
+        return (f"[error] regex {pattern!r} repeats a group that already contains a repeat (like (a+)+ or (.*)*), "
+                "which can take very long on some lines. Rewrite it without the outer repeat, for example a+ instead "
+                "of (a+)+, or search for a fixed part of the text and narrow down with a second grep.")
     try:
         c = int(flags.get("-C") or flags.get("context") or 0)
         after = max(0, int(flags.get("-A") or c))
@@ -525,47 +653,32 @@ async def grep(ctx: ToolContext, pattern: str, path: str = "/work", glob: str = 
     need = None if mode == "count" or lim <= 0 else off + lim + 1       # stop scanning once paging is decided
     single = root.is_file()
     base = (path if path.startswith("/") else "/work/" + path).rstrip("/")
-    entries: List[str] = []
-    total = nfiles = 0
     skipped: List[str] = []
-    for fp, shown in _grep_files(root, glob, single, base, _contain_root(ctx, root), skipped):
-        try:
-            if fp.stat().st_size > 20_000_000:
-                continue
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.read().splitlines()
-        except Exception:
-            continue
-        hits = [i for i, line in enumerate(lines) if rx.search(line)]
-        if not hits:
-            continue
-        nfiles += 1
-        total += len(hits)
-        if mode == "files_with_matches":
-            entries.append(shown)
-        elif mode == "count":
-            entries.append(f"{shown}:{len(hits)}")
-        elif not (before or after):
-            entries.extend(f"{shown}:{i + 1}:{lines[i].rstrip()[:300]}" for i in hits)
-        else:                                        # ripgrep style: ':' on matches, '-' on context, '--' between groups
-            hit, last = set(hits), -2
-            for i in hits:
-                lo, hi = max(0, i - before), min(len(lines) - 1, i + after)
-                if entries and lo > last + 1:
-                    entries.append("--")
-                for j in range(max(lo, last + 1), hi + 1):
-                    sep = ":" if j in hit else "-"
-                    entries.append(f"{shown}{sep}{j + 1}{sep}{lines[j].rstrip()[:300]}")
-                last = max(last, hi)
-        if need is not None and len(entries) >= need:
-            break
+    stop = threading.Event()
+    try:
+        # the walk, the file reads and the regex run in a worker thread, so the server keeps answering (Stop included)
+        res = await asyncio.to_thread(_grep_scan, root, glob, single, base, _contain_root(ctx, root), skipped, rx, mode,
+                                      before, after, need, time.monotonic() + GREP_TIMEOUT_S, stop)
+    finally:
+        stop.set()                                   # a cancelled call ends its scan at the next line check
+    entries, total, nfiles = res["entries"], res["total"], res["nfiles"]
+    notes = ""
+    if res["long_lines"]:
+        k = res["long_lines"]
+        notes += (f"\n[{k} line{'s' if k != 1 else ''} over {GREP_LINE_MAX} characters "
+                  f"{'were' if k != 1 else 'was'} searched in pieces of {GREP_LINE_MAX} characters, so a match that "
+                  "runs across two pieces can be missed there]")
+    if res["timed_out"]:
+        notes += (f"\n[search stopped at its {GREP_TIMEOUT_S:g} s time limit after {res['searched']} "
+                  f"file{'s' if res['searched'] != 1 else ''}, so this result is PARTIAL: the rest was not searched. "
+                  "Narrow the path or glob, or use a simpler pattern]")
     if not total:
-        return f"(no matches for {pattern!r} in {path})" + _skip_note(skipped)
+        return f"(no matches for {pattern!r} in {path})" + _skip_note(skipped) + notes
     page = entries[off: off + lim] if lim > 0 else entries[off:]
     if not page:
         return f"No entries at this offset (offset={off}; there are {len(entries)} entries). Use a smaller offset."
     out = "\n".join(page)
-    out += _skip_note(skipped)
+    out += _skip_note(skipped) + notes
     if len(entries) > off + len(page):
         out += (f"\n[entries {off + 1}-{off + len(page)} shown; more exist: continue with offset={off + len(page)}, "
                 "or narrow the pattern, path or glob]")

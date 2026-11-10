@@ -25,6 +25,7 @@ from pathlib import Path
 from ..config import settings
 from ..events import bus
 from .base import tool, ToolContext
+from .animation import reap_process
 from .browser import KIT_HEAD
 
 PROBE = Path(__file__).with_name("picture_probe.py")
@@ -34,6 +35,7 @@ FIX_ROUNDS = 2
 MAX_TOKENS = 16000
 THINKING = 3000
 TIMEOUT_S = 300
+PROBE_TIMEOUT_S = 60          # one browser check of a picture
 
 
 def extract(text: str) -> tuple[str, str]:
@@ -52,17 +54,21 @@ def extract(text: str) -> tuple[str, str]:
 
 async def probe(fragment: str) -> dict:
     cfg = settings().browser
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         body = Path(td) / "picture.html"
         body.write_text(fragment, encoding="utf-8")
         args = json.dumps({"head": str(KIT_HEAD), "body": str(body)})
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(cfg.python, str(PROBE), args, stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.PIPE)
-            out, err = await asyncio.wait_for(proc.communicate(), 60)
+            out, err = await asyncio.wait_for(proc.communicate(), PROBE_TIMEOUT_S)
             return json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
         except Exception as e:                       # no browser: the picture goes out unchecked, as before
             return {"problems": [], "error": f"{type(e).__name__}: {e}"[:300]}
+        finally:
+            # after the timeout or a stopped run the probe (and its headless browser) was left running
+            await reap_process(proc)
 
 
 async def draw(ctx: ToolContext, topic: str, lang: str, plan: str) -> dict:

@@ -3,7 +3,7 @@ a fixed sequence of LLM calls with a programmatic check between them, "making ea
 
 Each page goes to the vision model in its own call with only that page's image, thinking off (olmOCR per-page
 transcription with its temperature ladder, the same call ingest makes; Qwen3-VL report: Instruct is level with or
-ahead of Thinking on OCR). The transcript is written to /work/rows/page_NNN.md, so the agent parses files instead
+ahead of Thinking on OCR). The transcript is written to /work/rows/<pdf name>/page_NNN.md, so the agent parses files instead
 of carrying rows in its thinking (2026-10-30, t_8e9b65e6ee: two steps at the 6,000-token thinking cap before the first
 row was written, then 16-59 thinking tokens a page once it went page by page).
 """
@@ -21,6 +21,16 @@ from .docs import (MAX_IMAGE_PX, _doc_of, _rotation, image_content_parts, page_r
 
 MAX_PAGES_PER_CALL = 60
 OUT_DIR = "/work/rows"
+
+
+def rows_dir(pdf, man: Optional[Dict[str, Any]] = None) -> str:
+    """/work/rows/<pdf name without .pdf>: one folder per document. All PDFs used to share /work/rows/page_NNN.md, so
+    a second document (or a second subagent) replaced the first one's pages and a glob mixed their rows (2026-11-10).
+    An uploaded document (/work/docs/<hash>/) also gets the first 6 characters of its hash, because two uploads can
+    have the same file name."""
+    stem = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in pdf.stem).strip("._")[:60] or "document"
+    h = str((man or {}).get("hash") or "")
+    return f"{OUT_DIR}/{stem}" + (f"_{h[:6]}" if re.fullmatch(r"[0-9a-f]{16}", h) else "")
 
 
 def _table_lines(text: str) -> List[str]:
@@ -61,9 +71,10 @@ async def _one_page(ctx: ToolContext, pdf, pg: int, rot: int, focus: str) -> Tup
 
 @tool("transcribe_pages",
       "Transcribe pages of a scanned PDF one page per call: each page is read on its own by the vision model (thinking "
-      "off) and written to /work/rows/page_NNN.md, tables as pipe tables with every row. Use it for a table or "
+      "off) and written to /work/rows/<pdf name>/page_NNN.md (one folder per PDF; the result names the exact folder), "
+      "tables as pipe tables with every row. Use it for a table or "
       "statement that runs over several scanned pages (bank statements, mark lists, registers) instead of reading the "
-      "rows into your own reply or thinking. Then parse /work/rows/page_*.md with one Python script, and check each "
+      "rows into your own reply or thinking. Then parse that folder's page_*.md files with one Python script, and check each "
       "page's first balance or serial number against the previous page's last one. It does not answer questions; "
       "for a question about a page, look at the page itself.",
       {"type": "object", "properties": {
@@ -91,7 +102,8 @@ async def transcribe_pages(ctx: ToolContext, path: str, pages: Optional[List[int
         return (f"[error] {len(want)} pages asked for; at most {MAX_PAGES_PER_CALL} per call. Transcribe pages "
                 f"{want[0]}-{want[MAX_PAGES_PER_CALL - 1]} first, then the rest")
     _, man = _doc_of(p)
-    out_dir = ctx.sandbox.host_path(OUT_DIR)
+    out_name = rows_dir(p, man)
+    out_dir = ctx.sandbox.host_path(out_name)
     out_dir.mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(max(1, settings().ingest.vlm_parallel))
 
@@ -103,11 +115,12 @@ async def transcribe_pages(ctx: ToolContext, path: str, pages: Optional[List[int
         if ctx.events is not None:
             ctx.events.emit(ctx.session_id, "transcribe_progress", file=p.name, page=pg, issue=issue)
         rows = _table_lines(txt)
-        return {"page": pg, "file": f"{OUT_DIR}/{name}", "rows": len(rows), "chars": len(txt), "issue": issue,
+        return {"page": pg, "file": f"{out_name}/{name}", "rows": len(rows), "chars": len(txt), "issue": issue,
                 "first": rows[1] if len(rows) > 1 else (rows[0] if rows else ""), "last": rows[-1] if rows else ""}
 
     res = await asyncio.gather(*(run(pg) for pg in want))
-    lines = [f"[transcribe_pages] {len(res)} page(s) of {p.name}, one page per vision call (thinking off):"]
+    lines = [f"[transcribe_pages] {len(res)} page(s) of {p.name}, one page per vision call (thinking off), written to "
+             f"{out_name}/page_NNN.md (this folder holds only {p.name}):"]
     for r in sorted(res, key=lambda x: x["page"]):
         s = f"- {r['file']}: {r['rows']} table lines, {r['chars']} chars"
         if r["issue"]:

@@ -49,20 +49,34 @@ async def check_page(ctx: ToolContext, path: str, question: str = "", wait_ms: i
         return note
     if p.suffix.lower() not in (".html", ".htm"):
         return "[error] check_page opens .html files; use read or view_pages for other files"
-    root = ctx.sandbox.host_path("/work")
     wait_ms = max(500, min(int(wait_ms or 4000), 20000))
-    picture = p.name.lower().endswith(".widget.html") and KIT_HEAD.exists()
-    if picture:
-        wrapped = p.with_name("_preview_" + p.name)
+    if not (p.name.lower().endswith(".widget.html") and KIT_HEAD.exists()):
+        return await _check(ctx, cfg, _served_root(ctx, p), p, path, note, question, wait_ms)
+    # the wrapped picture goes to a temporary folder, never next to the user's file: check_page is read-only, and a
+    # preview file there replaced and then deleted a user file of the same name. The fragment is shown in the chat
+    # without its folder, so serving it alone is what the student gets.
+    with tempfile.TemporaryDirectory() as td:
+        wrapped = Path(td).resolve() / p.name
         wrapped.write_text(KIT_HEAD.read_text(encoding="utf-8") + p.read_text(encoding="utf-8", errors="replace"),
                            encoding="utf-8")
-        p, root = wrapped, wrapped.parent           # /work/scratchpad lives outside /work on the desktop
-        question = PICTURE_LOOK + (question or "")
+        return await _check(ctx, cfg, wrapped.parent, wrapped, path, note, PICTURE_LOOK + (question or ""), wait_ms)
+
+
+def _served_root(ctx: ToolContext, p: Path) -> Path:
+    """The folder the browser may load the page's files from: /work, or, for a page outside it (the desktop keeps the
+    scratch folder and the skill copies outside the user's folder), that folder, else the page's own folder."""
+    cands = [ctx.sandbox.host_path("/work"), getattr(ctx.sandbox, "scratch", None)]
     try:
-        return await _check(ctx, cfg, root, p, path, note, question, wait_ms)
-    finally:
-        if picture:
-            p.unlink(missing_ok=True)
+        cands.append(ctx.sandbox.skills_root())
+    except Exception:
+        pass
+    for c in cands:
+        if c is None:
+            continue
+        for r in (Path(c), Path(c).resolve()):
+            if p.is_relative_to(r):
+                return r
+    return p.parent
 
 
 async def _check(ctx, cfg, root, p, path, note, question, wait_ms) -> str:

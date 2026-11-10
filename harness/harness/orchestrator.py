@@ -34,7 +34,7 @@ from .skills import SkillRegistry
 from .tools import ToolRegistry, ToolContext, default_registry
 from .tools import docs as docs_tool
 from .tools import skill as skill_tool
-from .tools.base import TRACE_KEY, existing_path
+from .tools.base import TRACE_KEY, existing_path, invalid_json_args, invalid_json_result
 from .trajectory import Trajectory
 from .workspace import files_note
 from .tools.skill import native_paths
@@ -96,7 +96,11 @@ def announces_action(text: str) -> bool:
     last = sentences[-1]
     if _ANNOUNCE_VERB.search(last):
         return True
-    return len(t) <= 200 and bool(_ANNOUNCE_GERUND.search(last)) and not _DONE_WORDS.search(t)
+    # "Reading the file now..." / "Running the tests:" announce; "Testing shows it works." and a short answer whose last
+    # sentence happens to start with an -ing word report. Only a one-sentence reply left open (no full stop) counts.
+    open_end = t.endswith(("...", "…", ":")) or t[-1] not in ".!?)"
+    return len(sentences) == 1 and len(t) <= 200 and open_end and bool(_ANNOUNCE_GERUND.search(last)) \
+        and not _DONE_WORDS.search(t)
 DEFAULT_DECODE_TOK_S = 40.0                 # X: assumed until a run has 5 s of measured decode (TB 2.1 BF16 at -n 4: 55)
 log = logging.getLogger("harness.orchestrator")
 
@@ -112,7 +116,7 @@ class _Transient(str):
     would contradict the live state in the next message) and the notes that end the run (finalize / stop)."""
 
 
-TRANSIENT_NOTES = {"budget_note", "budget_warn", "budget_stop", "time_note", "time_90", "token_soft", "verify_cap", "loop_stop"}
+TRANSIENT_NOTES = {"budget_note", "budget_warn", "budget_stop", "time_note", "time_90", "verify_cap", "loop_stop"}
 
 
 def _note(name: str, text: str) -> str:
@@ -227,14 +231,17 @@ class Orchestrator:
             system = system.replace(prompts.ONE_TOOL_RULE, prompts.PARALLEL_TOOLS_RULE if b.parallel_read_only
                                     else prompts.MANY_TOOLS_RULE)
         # per-session <environment> lines (SYSTEM stays static inside the session, so the prefix cache still hits)
-        if self._offered("web_search") or self._offered("web_fetch"):
+        if self._offered("web_search"):
+            system = system.replace(prompts.WEB_LINE, prompts.WEB_SEARCH_LINE)
+        elif self._offered("web_fetch"):
             system = system.replace(prompts.WEB_LINE, prompts.WEB_TOOLS_LINE)
         if self.settings.fixes.container_env_line and self.sandbox.backend == "unsafe":   # U: the container as it is
             real = os.path.realpath(self.workdir)
             system = system.replace(prompts.WORKSPACE_LINE, prompts.CONTAINER_WORKSPACE_LINE.format(
                 real=f"(its real path is {real})" if real != "/work" else ""), 1)
             net = prompts.CONTAINER_NET_LINE if self.sandbox.network else prompts.CONTAINER_NONET_LINE
-            system = system.replace(prompts.WEB_TOOLS_LINE, net, 1).replace(prompts.WEB_LINE, net, 1)
+            system = (system.replace(prompts.WEB_SEARCH_LINE, net, 1).replace(prompts.WEB_TOOLS_LINE, net, 1)
+                      .replace(prompts.WEB_LINE, net, 1))
         if self.sandbox.backend == "native":           # ARCNAVE-DESKTOP: the real folder, as Claude Code's <env>
             # Claude Code's scratchpad: temporary and working files go in a session folder, never in the project
             # where Claude Code keeps it: the system temp folder, <temp>/claude/<project>/<session>/scratchpad
@@ -258,7 +265,8 @@ class Orchestrator:
                 system += "\n\n<environment>\n" + env + "\n</environment>"
             system = system.replace(prompts.SAFETY_WORK_LINE, prompts.NATIVE_SAFETY_WORK_LINE, 1)
             system = system.replace(prompts.IDENTITY_LINUX, prompts.IDENTITY_NATIVE, 1)   # BUILD-15-10, 2026-11-06
-            system = system.replace(prompts.PYTHON_LINE, prompts.PYTHON_LINE_NATIVE, 1)
+            system = system.replace(prompts.PYTHON_LINE, prompts.PYTHON_LINE_WSL if self.sandbox.isolated
+                                    else prompts.PYTHON_LINE_NATIVE, 1)
         if getattr(self.settings.ingest, "scan_route", "transcribe") == "image":
             system = system.replace(prompts.BRACKETS_LINE, prompts.IMAGES_LINE + "\n" + prompts.BRACKETS_LINE, 1)
         system = prompts.with_round_lines(system, self.settings.fixes, self.effort.max_tokens)
@@ -268,6 +276,12 @@ class Orchestrator:
         self.hooks = Hooks(self.hstate)
         self.tctx = ToolContext(self.sandbox, self.workdir, self.session_id, self.skills, bus, self.llm,
                                 self.approvals)
+        # hosts web_fetch may read in this chat also feed the WSL2 sandbox's allowlist (CC2-17-89); one set per chat, so
+        # a subagent on its parent's sandbox adds to the parent's set
+        if shared_sandbox:
+            self.tctx.extra["web_hosts_allowed"] = self.sandbox.web_hosts
+        else:
+            self.sandbox.web_hosts = self.tctx.extra.setdefault("web_hosts_allowed", set())
         self.had_answer = False
         self._denials_row = self._denials_total = 0
         self._denied_what: List[str] = []
@@ -295,7 +309,8 @@ class Orchestrator:
         self._guard_fired = False
         self._task_text = ""
         self.invoked_skills: List[str] = []        # skills the user named with /name for the next message (CC1-03-4)
-        self._usage = {"prompt": 0, "completion": 0, "reasoning": 0, "cached": 0}
+        self._usage = {"prompt": 0, "completion": 0, "reasoning": 0, "cached": 0}     # the whole chat
+        self._usage0 = dict(self._usage)           # ... as it stood when the current message began (see _run_usage)
         self._decode = [0, 0.0]                    # X: completion tokens, decode seconds (latency - ttft) so far
         self.t0 = time.time()
         self._run_t0 = self.t0
@@ -327,6 +342,11 @@ class Orchestrator:
                                # Z: which scanned pages were OCR only, unclear, or looked at (a later message can claim them)
                                "scan_pages": {f: {k: sorted(v) for k, v in r.items()}
                                               for f, r in x.get("scan_pages", {}).items()},
+                               # subagents that stopped PARTIAL are resumed by handle, and the next one must not
+                               # reuse an earlier one's number (its state file); both were lost on eviction or restart
+                               "subagent_handles": x.get("subagent_handles", {}),
+                               "subagent_n": int(x.get("subagent_n", 0) or 0),
+                               "user_texts": list(x.get("user_texts", []))[-200:],
                                "recent_files": self._recent_files[-50:]},
                               ensure_ascii=False, default=str)
             p = self._state_path()
@@ -365,6 +385,9 @@ class Orchestrator:
                       "files_partial": set(d.get("files_partial", [])),
                       "read_stamps": {str(k): list(v) for k, v in stamps.items()} if isinstance(stamps, dict) else {},
                       "todos": list(d.get("todos", [])),
+                      "subagent_handles": dict(d.get("subagent_handles") or {}),
+                      "subagent_n": int(d.get("subagent_n") or 0),
+                      "user_texts": [str(t) for t in d.get("user_texts") or []],
                       "scan_pages": {str(f): {k: set(int(x) for x in r.get(k, [])) for k in ("ocr", "unclear", "seen")}
                                      for f, r in (d.get("scan_pages") or {}).items() if isinstance(r, dict)}}
             recent = [str(x) for x in d.get("recent_files", [])]
@@ -399,6 +422,11 @@ class Orchestrator:
         if not -len(idx) <= user_turn < len(idx):
             raise IndexError(f"user_turn {user_turn} out of range: this chat has {len(idx)} user messages")
         cut = idx[user_turn]
+        # the pages attached to that message sit just before it (run() adds them first): they go with it, or a resend
+        # has them twice and a different message still sees "[Attached pages]" of the removed one
+        while cut > 0 and self.ctx.messages[cut - 1].get("role") == "user" \
+                and isinstance(self.ctx.messages[cut - 1].get("content"), list):
+            cut -= 1
         removed = stub_images(self.ctx.messages[cut:])
         self.ctx.messages = self.ctx.messages[:cut]
         self.ctx.drop_anchor()
@@ -407,7 +435,8 @@ class Orchestrator:
         bus.emit(self.session_id, "rewind", user_turn=user_turn, removed=len(removed))
         self.save_state()
         # "ok": the API counts a rewind as done only when its result says so (a conversation-only rewind gave a 409; CC1-12-11)
-        return {"ok": True, "user_turn": user_turn, "message": removed[0].get("content", ""), "removed": removed,
+        typed = next((m.get("content") for m in removed if isinstance(m.get("content"), str)), "")
+        return {"ok": True, "user_turn": user_turn, "message": typed, "removed": removed,
                 "removed_count": len(removed), "kept_count": len(self.ctx.messages)}
 
     # ------------------------------------------------------------------ queued messages, effort (C4, C7)
@@ -486,26 +515,35 @@ class Orchestrator:
         self.log.begin_episode()
         self.log.write_notes = bool(fx.progress_draft)
         self.gate = CompletionGate(self.log) if fx.completion_gate else None
-        files = files_note(self.workdir) if self.settings.workspace_files else ""
-        if files and self.sandbox.backend == "native":  # paths relative to the folder (bash has no /work)
-            files = native_paths(self.sandbox, files.replace("Files in /work,", "Files in the folder,"))
-        attached = await self._attach_pdf_pages(task)  # the attached pages first, the question after them (BUILD-25-10)
-        if attached:
-            task = attached_task_text(task, attached)
-        self.ctx.add_user(task + ("\n\n" + DRAFT_NOTE if fx.progress_draft and not self.had_answer else "")
-                          + ("\n\n" + files if files else ""))
-        notes: List[str] = []
-        if iv:
-            notes.append(iv.note)
-            self._log_hook(iv)
-        invoked_note = self._invoked_skill_note()
-        if invoked_note:
-            notes.append(invoked_note)
-        skill_note = self._attached_skill_note(task)
-        if skill_note:
-            notes.append(skill_note)
         self._tool_calls_n = 0
+        self.arb = NoteArbiter()                        # a note offered in the last step of the previous run is not this run's
+        self._usage0 = dict(self._usage)                # the receipt reports this message, not the whole chat
         try:
+            # inside the try: rendering the attached pages is awaited, and a Stop during it must still end the run
+            # with final + receipt, a saved state and the user's message in the chat
+            files = files_note(self.workdir) if self.settings.workspace_files else ""
+            if files and self.sandbox.backend == "native":  # paths relative to the folder (bash has no /work)
+                files = native_paths(self.sandbox, files.replace("Files in /work,", "Files in the folder,"))
+            suffix = ("\n\n" + DRAFT_NOTE if fx.progress_draft and not self.had_answer else "") \
+                + ("\n\n" + files if files else "")
+            try:
+                attached = await self._attach_pdf_pages(task)  # the attached pages first, the question after them (BUILD-25-10)
+            except BaseException:
+                self.ctx.add_user(task + suffix)
+                raise
+            if attached:
+                task = attached_task_text(task, attached)
+            self.ctx.add_user(task + suffix)
+            notes: List[str] = []
+            if iv:
+                notes.append(iv.note)
+                self._log_hook(iv)
+            invoked_note = self._invoked_skill_note()
+            if invoked_note:
+                notes.append(invoked_note)
+            skill_note = self._attached_skill_note(task)
+            if skill_note:
+                notes.append(skill_note)
             if fx.env_probe and not self._probed and not self.had_answer and (self.tool_allow is None or "bash" in self.tool_allow):
                 await self._probe()
             if self.effort.plan_preview and not self.had_answer and self.tool_allow != []:
@@ -527,8 +565,9 @@ class Orchestrator:
             self.save_state()
             return RunResult(self.session_id, msg, self.hstate.steps, self._tool_calls_n, self._receipt(self._tool_calls_n),
                              "context_full", sorted(self.tctx.extra.get("files_touched", set())),
-                             [i.name for i in self.hstate.interventions], self._usage["prompt"], self._usage["completion"],
-                             self._usage["reasoning"], time.time() - self.t0, self._usage["cached"])
+                             [i.name for i in self.hstate.interventions], *(self._run_usage()[k] for k in
+                                                                            ("prompt", "completion", "reasoning")),
+                             time.time() - self._run_t0, self._run_usage()["cached"])
         except Exception as e:
             # an error still ends with final + receipt (callers wait for them) and a saved state
             err = f"{type(e).__name__}: {e}"[:500]
@@ -587,7 +626,8 @@ class Orchestrator:
         h.next_reminder = self.settings.budget.budget_reminder_interval
         h.time = type(h.time)()
         h.calls.clear()
-        h.stuck_count = h.verifications = h.same_error = 0
+        h.stuck_count = h.verifications = h.same_error = h.solve_runs = 0
+        h.solve_active = False
         h.last_error = None
         h.interventions = []
         self.tctx.extra["wall_deadline"] = self._wall_deadline()
@@ -637,6 +677,15 @@ class Orchestrator:
         (None, None)."""
         if tc.name == "bash":
             cmd = str(tc.arguments.get("cmd") or tc.arguments.get("command") or "")
+            if not cmd.strip():
+                # bash(poll=...) / bash(kill=...) act on a job the user already approved, and a call with no command
+                # is refused by the tool itself: nothing new runs, and the card would show an empty command
+                return None, None
+            if self.sandbox.runs_isolated(cmd):
+                # 2026-11-10: runs in bubblewrap inside WSL2 (sandbox.native_isolation): sandboxed Bash runs without a
+                # prompt (Claude Code autoAllowBashIfSandboxed, CC2-17-57); the delete / send asks (needs_approval)
+                # were checked before this and still apply
+                return None, None
             roots = [self.sandbox.bash_path()]
             if self.sandbox.scratch is not None:
                 roots.append(self.sandbox.bash_path(str(self.sandbox.scratch)))
@@ -1306,6 +1355,13 @@ class Orchestrator:
                         self.traj.record("tool", name=tc.name, args=tc.arguments, result=bad, blocked=True)
                         continue
                     tc.arguments = fixed
+                    if invalid_json_args(tc.arguments):
+                        # arguments that are not JSON cannot be shown on an approval card (it came up empty, or named
+                        # the folder as the file to change) and the tool refuses them anyway: answer without asking
+                        bad = invalid_json_result(tc.name, tc.arguments)
+                        self.ctx.add_tool_result(tc.id, tc.name, bad)
+                        self.traj.record("tool", name=tc.name, args=tc.arguments, result=bad, blocked=True)
+                        continue
                     # approval gate
                     nowork = self._native_no_work(tc) or self._native_no_web(tc)
                     if nowork:
@@ -1383,6 +1439,7 @@ class Orchestrator:
                 if is_poll and re.search(r"\[job \w+ running", obs):
                     iv = None          # C: polling a running job is waiting, not a repeat (its limit is the time budget)
                 else:
+                    self.hstate.root = int(self.tctx.extra.get("depth", 0) or 0) == 0
                     iv = self.hooks.after_tool(tc.name, tc.arguments, obs)
                 if iv:
                     self._log_hook(iv)
@@ -1406,22 +1463,30 @@ class Orchestrator:
         # ---------------- wrap up
         final_text = await self._add_picture(final_text)
         self._kill_jobs()
-        wall = time.time() - self.t0
+        wall = time.time() - self._run_t0
         files = sorted(self.tctx.extra.get("files_touched", set()) | self._changed_files())
         receipt = self._receipt(tool_calls_n)
         self.traj.record("final", text=final_text, stopped_by=stopped_by, receipt=receipt)
         bus.emit(self.session_id, "final", text=final_text, stopped_by=stopped_by)
         # input / cache read / output apart (Claude Code shows them separately); prompt_tokens stays the sum of the first two
-        cached = min(self._usage["cached"], self._usage["prompt"])
-        usage = {"input_tokens": self._usage["prompt"] - cached, "cached_tokens": cached,
-                 "output_tokens": self._usage["completion"], "reasoning_tokens": self._usage["reasoning"]}
+        u = self._run_usage()
+        cached = min(u["cached"], u["prompt"])
+        usage = {"input_tokens": u["prompt"] - cached, "cached_tokens": cached,
+                 "output_tokens": u["completion"], "reasoning_tokens": u["reasoning"]}
         bus.emit(self.session_id, "receipt", text=receipt, usage=usage)
         return RunResult(self.session_id, final_text, self.hstate.steps, tool_calls_n, receipt, stopped_by, files,
-                         [i.name for i in self.hstate.interventions], self._usage["prompt"], self._usage["completion"],
-                         self._usage["reasoning"], wall, cached)
+                         [i.name for i in self.hstate.interventions], u["prompt"], u["completion"],
+                         u["reasoning"], wall, cached)
+
+    def _run_usage(self) -> Dict[str, int]:
+        """Tokens of the current message. One Orchestrator serves a whole chat, and steps and tool calls are counted
+        per message: a receipt that added the earlier messages' tokens and the time since the chat was opened said a
+        10-second follow-up took an hour."""
+        return {k: v - self._usage0.get(k, 0) for k, v in self._usage.items()}
 
     def _receipt(self, tool_calls_n: int) -> str:
-        wall = time.time() - self.t0
+        wall = time.time() - self._run_t0
+        u = self._run_usage()
         files = sorted(self.tctx.extra.get("files_touched", set()) | self._changed_files())
         last_task = next((m.get("content") for m in reversed(self.ctx.messages) if m.get("role") == "user"
                           and isinstance(m.get("content"), str)
@@ -1429,10 +1494,10 @@ class Orchestrator:
         return prompts.RECEIPT_TEMPLATE.format(
             task=str(last_task or "")[:120],
             steps=self.hstate.steps, tool_calls=tool_calls_n,
-            prompt_tokens=self._usage["prompt"], completion_tokens=self._usage["completion"],
-            cached_tokens=min(self._usage["cached"], self._usage["prompt"]),
-            input_tokens=max(0, self._usage["prompt"] - self._usage["cached"]),
-            reasoning_tokens=self._usage["reasoning"], wall_s=wall, effort=self.effort_name,
+            prompt_tokens=u["prompt"], completion_tokens=u["completion"],
+            cached_tokens=min(u["cached"], u["prompt"]),
+            input_tokens=max(0, u["prompt"] - u["cached"]),
+            reasoning_tokens=u["reasoning"], wall_s=wall, effort=self.effort_name,
             files=", ".join(files) or "-", interventions=", ".join(i.name for i in self.hstate.interventions) or "none")
 
     # ------------------------------------------------------------------ llm call w/ streaming + stall cut
@@ -1476,33 +1541,42 @@ class Orchestrator:
             stall = {"flag": False}
             stall_trigger = ""
             self.hooks.new_stream()
+            stream = self.llm.stream(msgs, tools=tools,
+                                     should_stop=lambda: stall["flag"] or (self._send_now and bool(self._inbox)),
+                                     **kw)
             try:
-                async for ev in self.llm.stream(msgs, tools=tools,
-                                                should_stop=lambda: stall["flag"] or (self._send_now and bool(self._inbox)),
-                                                **kw):
-                    t = ev.get("type")
-                    if t == "reasoning":
-                        reasoning_buf += ev["text"]
-                        bus.emit(self.session_id, "reasoning", text=ev["text"])
-                        hit = ""
-                        if len(reasoning_buf) % 1500 < len(ev["text"]):
-                            if not stall_cut and self.hooks.on_reasoning_chunk(reasoning_buf[-1500:]):
-                                hit = "ngram"
-                        if fx.repetition_trigger and self.hooks.on_reasoning_delta(ev["text"]) and not hit:
-                            hit = "repeat50x10"           # H: second trigger of the same guard
-                        if hit and not stall_cut:
-                            stall_cut = True
-                            stall["flag"] = True
-                            stall_trigger = hit
-                    elif t == "content":
-                        if ev["text"].strip():
-                            content_seen = True
-                        if self.stream_content and stage != "plan":
-                            bus.emit(self.session_id, "content", text=ev["text"])
-                    elif t == "error":
-                        raise RuntimeError(ev.get("error"))
-                    elif t == "done":
-                        res = ev["result"]
+                try:
+                    async for ev in stream:
+                        t = ev.get("type")
+                        if t == "reasoning":
+                            reasoning_buf += ev["text"]
+                            bus.emit(self.session_id, "reasoning", text=ev["text"])
+                            hit = ""
+                            if len(reasoning_buf) % 1500 < len(ev["text"]):
+                                if not stall_cut and self.hooks.on_reasoning_chunk(reasoning_buf[-1500:]):
+                                    hit = "ngram"
+                            if fx.repetition_trigger and self.hooks.on_reasoning_delta(ev["text"]) and not hit:
+                                hit = "repeat50x10"           # H: second trigger of the same guard
+                            if hit and not stall_cut:
+                                stall_cut = True
+                                stall["flag"] = True
+                                stall_trigger = hit
+                        elif t == "content":
+                            if ev["text"].strip():
+                                content_seen = True
+                            if self.stream_content and stage != "plan":
+                                bus.emit(self.session_id, "content", text=ev["text"])
+                        elif t == "error":
+                            raise RuntimeError(ev.get("error"))
+                        elif t == "done":
+                            res = ev["result"]
+                finally:
+                    # closed here, on every way out (error event, Stop, a normal end): the stream's own cleanup
+                    # tells its reader thread to stop and close the connection, instead of waiting for the
+                    # garbage collector to finalise an abandoned generator
+                    closer = getattr(stream, "aclose", None)
+                    if closer is not None:
+                        await closer()
             except RuntimeError as e:
                 # P (LOG-01-431), 2026-11-06 by stage as Claude Code does (errors page): a stream cut before any answer
                 # text is sent again, up to 2 times; once answer text has streamed it is NOT re-sent (it would be shown
@@ -1556,7 +1630,10 @@ class Orchestrator:
         if stall_cut and (res.raw.get("aborted") or (not res.tool_calls and not res.content.strip())):
             # model is thinking in circles: abort the stream, ask for a direct answer with thinking off
             res = await self.llm.chat(msgs + [{"role": "system", "content": "[Harness note] Answer directly now. Thinking is disabled for this turn."}],
-                                      tools=tools, enable_thinking=False, max_tokens=kw["max_tokens"])
+                                      tools=tools, enable_thinking=False, max_tokens=kw["max_tokens"],
+                                      # the step's own settings: on a forced-final step (tool_choice "none") a re-ask
+                                      # without it could come back with tool calls, each refused at the cost of a step
+                                      **{k: kw[k] for k in ("tool_choice",) if k in kw})
         # GH1-20-168: the server's own cache count (usage.prompt_tokens_details.cached_tokens) when it sent one, else the
         # harness estimate from the unchanged-prefix anchor
         cached_est = min(cached, res.prompt_tokens)
@@ -1752,8 +1829,13 @@ def _segments(cmd: str) -> Optional[List[List[str]]]:
     """Subcommands as word lists, quotes respected; None when the command cannot be parsed."""
     import shlex
     try:
-        lx = shlex.shlex(cmd.replace("\r", ""), posix=True, punctuation_chars=";&|<>")
-        lx.whitespace = " \t"                      # newlines separate commands
+        # A newline ends a command like ";". Left out of shlex's whitespace it was glued into the neighbouring word
+        # ("ls a\npython evil.py" parsed as one `ls` with three arguments and ran unasked), so it becomes the operator
+        # before tokenising; inside quotes that only changes an argument's text. shlex's "#" comments are off: bash
+        # starts a comment only at the start of a word, shlex cut "echo a#b; rm x" at the "#".
+        lx = shlex.shlex(cmd.replace("\r", "").replace("\n", " ; "), posix=True, punctuation_chars=";&|<>")
+        lx.commenters = ""
+        lx.whitespace = " \t"
         lx.whitespace_split = True
         toks = list(lx)
     except ValueError:
@@ -1767,35 +1849,35 @@ def _segments(cmd: str) -> Optional[List[List[str]]]:
     return [s for s in segs if s]
 
 
+# Long options that make a "read-only" program run another program, write a file, or read a file named in the option
+# (sort --compress-program=sh FILE runs sh; rg --pre CMD; sort --output; less --log-file; date --file; wc
+# --files0-from). GNU tools accept any unambiguous prefix (--compress-prog, --ou), so a flag is refused when it is one
+# of these names or a prefix of one.
+_RO_BAD_LONG = ("compress-program", "pre", "pre-glob", "files-from", "files0-from", "log-file", "compile", "output",
+                "outfile", "file", "set", "hostname-bin")
+# Short option letters with the same effect, per program (tested inside a cluster: -Cm, -ofile)
+_RO_BAD_SHORT = {"sort": "o", "tree": "o", "file": "Cf", "less": "oO", "date": "sf", "grep": "f", "egrep": "f",
+                 "fgrep": "f", "rg": "f", "wc": "", "uniq": "", "find": ""}
+_FIND_ACTIONS = ("-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
+
+
 def _write_form(words: List[str]) -> bool:
+    """True when the flags take a read-only program out of "only reads files in the folder": it would run another
+    program, write a file, or read a file the path check cannot see."""
     w0, rest = words[0], words[1:]
-    flags = [w for w in rest if w.startswith("-")]
     ops = [w for w in rest if not w.startswith("-")]
-    # 2026-11-07 (audit F01): flags that make a "read-only" program run another program or write a file are asked.
-    # Reproduced: `sort -S1k --compress-program=sh FILE` runs sh with the file's lines on stdin; `rg --pre CMD` runs
-    # CMD per file; `file -C -m X` writes X.mgc; `less -o F` writes F. Claude Code's read-only list is "commands that
-    # only read", a flag that executes or writes takes the command out of it (permissions docs).
-    if any(f.startswith(("--compress-program", "--pre", "--pre-glob", "--files-from", "--log-file", "--compile",
-                         "--output", "--outfile")) for f in flags):
-        return True
+    for f in rest:
+        if f.startswith("--") and len(f) > 2:
+            name = f[2:].split("=", 1)[0].lower()
+            if name and any(bad.startswith(name) for bad in _RO_BAD_LONG):
+                return True
+        elif f.startswith("-") and len(f) > 1 and w0 != "find":
+            if any(c in f[1:] for c in _RO_BAD_SHORT.get(w0, "")):
+                return True
     if w0 == "find":
-        return any(w in ("-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls")
-                   for w in rest)
-    if w0 == "sort":
-        return any(f == "-o" or f.startswith("--output") or (f.startswith("-") and not f.startswith("--") and "o" in f)
-                   for f in flags)
+        return any(w in _FIND_ACTIONS for w in rest)
     if w0 == "uniq":
         return len(ops) >= 2                       # uniq IN OUT writes OUT
-    if w0 == "tree":
-        return "-o" in flags
-    if w0 == "date":
-        return any(f in ("-s", "--set") or f.startswith("--set=") for f in flags)
-    if w0 == "file":
-        return any(f in ("-C", "--compile") for f in flags)
-    if w0 == "less":
-        return any(f in ("-o", "-O", "--log-file", "--LOG-FILE") or f.startswith(("-o", "-O")) for f in flags)
-    if w0 in ("rg", "grep", "egrep", "fgrep"):
-        return any(f.startswith(("--pre", "--hostname-bin")) for f in flags)
     return False
 
 
@@ -1806,8 +1888,13 @@ def _outside_roots(words: List[str], roots: Optional[List[str]]) -> bool:
     path outside it (permissions docs, "Working directory restrictions"); the bash forms follow the same rule here.
     Relative paths that climb out with `..` count as outside too. Flags and option values are not paths."""
     for w in words[1:]:
-        if w.startswith("-") or w in ("/dev/null", "/dev/stdin", "/dev/stdout", "-"):
+        if w in ("/dev/null", "/dev/stdin", "/dev/stdout", "-"):
             continue
+        if w.startswith("-"):
+            # a path can ride inside an option: --opt=/abs/path, or glued to a short flag (-f/abs/path)
+            w = w.split("=", 1)[1] if "=" in w else re.sub(r"^-[A-Za-z0-9]*?(?=[/~]|[A-Za-z]:[\\/]|\.\.)", "", w)
+            if not w or w.startswith("-"):
+                continue
         t = w.replace("\\", "/")
         if t.startswith("~"):
             return True
@@ -1819,14 +1906,42 @@ def _outside_roots(words: List[str], roots: Optional[List[str]]) -> bool:
     return False
 
 
+def _expands(raw: str) -> bool:
+    """True when the shell would rewrite a word before the program sees it: a `$` outside single quotes ($HOME,
+    ${VAR}, $'\\x2f') or a brace outside all quotes ({/etc/passwd,}). The path check reads words as typed, so
+    `cat $HOME/.ssh/id_rsa` and `cat {/c/Users/me/.ssh/id_rsa,}` looked like relative paths inside the folder."""
+    q, i = "", 0
+    while i < len(raw):
+        c = raw[i]
+        if q == "'":
+            if c == "'":
+                q = ""
+        elif c == "\\":
+            i += 1
+        elif q == '"':
+            if c == '"':
+                q = ""
+            elif c == "$":
+                return True
+        elif c in "'\"":
+            q = c
+        elif c in "${}":
+            return True
+        i += 1
+    return False
+
+
 def read_only_command(cmd: str, roots: Optional[List[str]] = None) -> bool:
     raw = cmd or ""
-    if not raw.strip() or len(raw) > _RO_MAX_CHARS or "`" in raw or "$(" in raw:
+    if not raw.strip() or len(raw) > _RO_MAX_CHARS or "`" in raw or "$(" in raw or _expands(raw):
         return False
     segs = _segments(raw)
     if segs is None:
         return False
     for words in segs:
+        # an operator the splitter does not know ("|&", "&|", ";;") stays in the words as a token of ;&| characters
+        if any(w and not w.strip(";&|") for w in words):
+            return False
         # redirects (shlex tokens): "> /dev/null", "2> /dev/null", "&> /dev/null" and "2>&1" are read-only; any "<"
         # and any other ">" target are asked
         clean: List[str] = []
@@ -1858,8 +1973,8 @@ def read_only_command(cmd: str, roots: Optional[List[str]] = None) -> bool:
             return False                           # network (UNC) path: can send Windows credentials
         if _write_form(clean):
             return False
-        if clean[0] == "cd" and len(clean) > 1 and not _cd_inside(clean[1], roots):
-            return False
+        if clean[0] == "cd" and (len(clean) < 2 or not _cd_inside(clean[1], roots)):
+            return False                           # a bare `cd` goes to the home folder
         if clean[0] != "cd" and roots and _outside_roots(clean, roots):
             return False                           # reads outside the folder are asked (F01)
     return True
@@ -1895,20 +2010,103 @@ _SUBCOMMAND_PROGRAMS = {"git", "npm", "pnpm", "yarn", "npx", "pip", "pip3", "uv"
                         "kubectl", "dotnet", "gcloud", "apt", "apt-get", "brew", "winget", "choco", "make", "poetry"}
 
 
+# programs whose argument is itself a command: a key for them would mean "run anything"
+_NO_KEY_PROGRAMS = {"bash", "sh", "zsh", "dash", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "env",
+                    "xargs", "eval", "exec", "sudo", "nohup", "time", "timeout", "start", "wsl"}
+
+
+def _strip_heredocs(raw: str) -> Optional[str]:
+    """The command with each here-document taken out (`python3 << 'EOF' ... EOF` -> `python3`), for command_keys only.
+    A heredoc body is the program's stdin, not shell words: parsed as shell, a Python body's `{...}` and `<` cost the
+    "always" button on every card (t_b81d2fd2d6, 2026-11-10: 32 of 61 cards). Claude Code parses heredoc delimiters and
+    its rules still match heredoc forms (changelog, LOG-01-D003). The scan respects quotes, so `1<<2` inside a quoted
+    script is not a heredoc. With an unquoted delimiter the shell still expands the body, so a `$(` or backtick there
+    keeps the command keyless (None); so does a body with no closing delimiter."""
+    if "<<" not in raw:
+        return raw
+    out: List[str] = []
+    q, i, n = "", 0, len(raw)
+    pending: List[Tuple[str, bool, bool]] = []          # (delimiter, quoted, strip leading tabs)
+    while i < n:
+        c = raw[i]
+        if q == "'":
+            q = "" if c == "'" else q
+        elif q == '"':
+            if c == "\\":
+                out.append(c); i += 1
+                c = raw[i] if i < n else ""
+            elif c == '"':
+                q = ""
+        elif c == "\\":
+            out.append(c); i += 1
+            c = raw[i] if i < n else ""
+        elif c in "'\"":
+            q = c
+        elif raw.startswith("<<", i) and not raw.startswith("<<<", i):
+            m = re.match(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|(\\?)([A-Za-z0-9_.-]+))", raw[i:])
+            if not m:
+                return None
+            # quoted ('EOF', "EOF" or \EOF): the body is literal; bare EOF: the shell expands it
+            pending.append((m.group(2) or m.group(3) or m.group(5), m.group(5) is None or bool(m.group(4)),
+                            m.group(1) == "-"))
+            i += m.end()
+            continue
+        elif c == "\n" and pending:
+            out.append(c)
+            i += 1
+            for delim, quoted, tabs in pending:
+                while True:
+                    if i >= n:
+                        return None                     # no closing delimiter
+                    j = raw.find("\n", i)
+                    line = raw[i:] if j < 0 else raw[i:j]
+                    i = n if j < 0 else j + 1
+                    if (line.lstrip("\t") if tabs else line).rstrip("\r") == delim:
+                        break
+                    if not quoted and ("$(" in line or "`" in line):
+                        return None
+            pending = []
+            continue
+        out.append(c)
+        i += 1
+    return None if pending else "".join(out)
+
+
 def command_keys(cmd: str) -> List[str]:
     """Approval keys for "always": one per subcommand, its program plus a subcommand word when there is one
-    ("npm run", "git commit", "python"), like Claude Code's Bash(npm run test:*) rules."""
-    segs = _segments(cmd or "")
+    ("npm run", "git commit", "python"), like Claude Code's Bash(npm run test:*) rules. No keys (so the command is
+    asked every time and no "always" is offered) when a key would cover more than the card shows: command
+    substitution, a subshell or group, a redirect into a file, an operator the splitter does not know, a program
+    that runs its argument as a command, or a subcommand program whose subcommand is hidden behind options
+    (`git -C /x commit` would give "git", which then covers `git push`)."""
+    raw = _strip_heredocs(cmd or "")
+    if raw is None or "`" in raw or "$(" in raw or _expands(raw):
+        return []
+    segs = _segments(raw)
     if not segs:
         return []
     keys: List[str] = []
     for words in segs:
+        if any(w and not w.strip(";&|") for w in words) or any(w.startswith(("(", ")")) for w in words):
+            return []
+        for i, w in enumerate(words):                               # redirects: only the /dev/null and fd forms
+            # 2026-11-10: a redirect is an operator token (shlex splits unquoted < and > into their own tokens); a
+            # quoted argument that contains them is text (python3 -c "print('-> out')" lost its key, t_b81d2fd2d6)
+            if not (w and not w.strip("<>&") and ("<" in w or ">" in w)):
+                continue
+            if "<" in w or not (w == ">&" or (i + 1 < len(words) and words[i + 1] == "/dev/null")):
+                return []
         words = [w for w in words if not re.match(r"^\w+=", w)]      # leading VAR=value assignments
         if not words:
             continue
         k = words[0]
-        if k in _SUBCOMMAND_PROGRAMS and len(words) > 1 and re.match(r"^[a-z][a-z0-9_-]*$", words[1]):
-            k += " " + words[1]
+        if k.rsplit("/", 1)[-1].lower() in _NO_KEY_PROGRAMS:
+            return []
+        if k in _SUBCOMMAND_PROGRAMS:
+            if len(words) > 1 and re.match(r"^[a-z][a-z0-9_-]*$", words[1]):
+                k += " " + words[1]
+            else:
+                return []
         key = "bash:" + k
         if key not in keys:
             keys.append(key)

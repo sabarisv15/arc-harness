@@ -97,7 +97,15 @@ async def ask_user(ctx: ToolContext, question: str = "", options=None, multi_sel
     if questions:
         if not isinstance(questions, list):
             return "[error] questions must be a list of {question, options, multi_select, header}"
-        qs = [q if isinstance(q, dict) else {"question": str(q)} for q in questions]
+        qs = [{"question": q} if isinstance(q, str) else q for q in questions]
+        for i, q in enumerate(qs, 1):             # nested items are not covered by the registry's argument check
+            if not isinstance(q, dict) or not isinstance(q.get("question") or "", str):
+                return (f"[error] bad arguments for ask_user: item {i} of questions must be an object with a "
+                        "'question' string (and optional 'options', a list of 2-4 strings), e.g. "
+                        '{"question": "Which year?", "options": ["2024", "2025"]}')
+            if q.get("options") is not None and not isinstance(q["options"], (list, tuple)):
+                return (f"[error] bad arguments for ask_user: 'options' in item {i} of questions must be a list of "
+                        "2-4 strings")
     elif question:
         qs = [{"question": question, "options": options, "multi_select": multi_select, "header": header}]
     qs = [q for q in qs if str(q.get("question") or "").strip()]
@@ -135,10 +143,11 @@ async def ask_user(ctx: ToolContext, question: str = "", options=None, multi_sel
     return out
 
 
-@tool("confirm_action", "Ask the user to approve one action that cannot be undone or that reaches outside /work "
+@tool("confirm_action", "Ask the user to approve one action that cannot be undone or that reaches outside your workspace "
       "(deleting files, sending a message, publishing). Describe exactly what will happen and give the exact "
       "command or targets. Returns approved or denied; when denied, do not try another way to do the same thing. "
-      "Reading, writing files in /work and running scripts need no approval.",
+      "Reading files and running your own scripts do not need this tool; the application asks the user by "
+      "itself where its settings require it.",
       {"type": "object", "properties": {"action": {"type": "string", "description": "one-line description of what will happen"},
                                         "details": {"type": "string", "description": "exact command/targets", "default": ""}},
        "required": ["action"]})

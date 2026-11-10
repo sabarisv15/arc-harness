@@ -22,6 +22,16 @@ from .config import settings
 from .events import bus
 
 Handler = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
+MIN_EVERY_S = 60.0          # shortest repeat interval the API accepts (a smaller one re-ran an agent at every poll)
+
+
+def _number(v: Any, name: str) -> Optional[float]:
+    """None stays None; anything else must be a finite number that is not negative (bool is not a number here)."""
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")) or v < 0:
+        raise ValueError(f"{name} must be a number of seconds (not negative), got {v!r}")
+    return float(v)
 
 
 class Queue:
@@ -35,6 +45,20 @@ class Queue:
             created REAL, started REAL, finished REAL, attempts INTEGER DEFAULT 0, result TEXT, error TEXT, owner TEXT)""")
         self.conn.execute("""CREATE TABLE IF NOT EXISTS watches(
             id TEXT PRIMARY KEY, folder TEXT, pattern TEXT, kind TEXT, payload TEXT, seen TEXT)""")
+        # 2026-11-10: series = the id of a recurring job's first occurrence (every occurrence is its own row), due = the
+        # time the occurrence was planned for (run_at moves when a failed job is retried). Added to an existing table.
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        for col, typ in (("series", "TEXT"), ("due", "REAL")):
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
+        # occurrences re-inserted before this change lost their owner ("scheduler"): give them the user of their payload
+        for jid, payload in self.conn.execute("SELECT id, payload FROM jobs WHERE owner='scheduler'").fetchall():
+            try:
+                user = json.loads(payload or "{}").get("user")
+            except ValueError:
+                user = None
+            if isinstance(user, str) and user:
+                self.conn.execute("UPDATE jobs SET owner=? WHERE id=?", (user, jid))
         self.conn.commit()
         self.handlers: Dict[str, Handler] = {}
         self._running = False
@@ -42,9 +66,15 @@ class Queue:
     # ---------------- enqueue ----------------
     def add(self, kind: str, payload: Dict[str, Any], run_at: Optional[float] = None, every_s: Optional[float] = None,
             owner: str = "local") -> str:
+        """run_at: Unix time of the (first) run, default now. every_s: repeat interval in seconds. Both must be numbers
+        (ValueError otherwise): a run_at stored as text never compared as due, so the job stayed pending for ever."""
+        run_at = _number(run_at, "run_at") or time.time()
+        every_s = _number(every_s, "every_s") or None
         jid = uuid.uuid4().hex[:10]
-        self.conn.execute("INSERT INTO jobs(id, kind, payload, status, run_at, every_s, created, owner) VALUES (?,?,?,?,?,?,?,?)",
-                          (jid, kind, json.dumps(payload, ensure_ascii=False), "pending", run_at or time.time(), every_s, time.time(), owner))
+        self.conn.execute("INSERT INTO jobs(id, kind, payload, status, run_at, every_s, created, owner, series, due) "
+                          "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (jid, kind, json.dumps(payload, ensure_ascii=False), "pending", run_at, every_s, time.time(), owner,
+                           jid if every_s else None, run_at))
         self.conn.commit()
         return jid
 
@@ -55,21 +85,37 @@ class Queue:
         self.conn.commit()
         return wid
 
-    def cancel(self, jid: str) -> bool:
-        cur = self.conn.execute("UPDATE jobs SET status='cancelled' WHERE id=? AND status IN ('pending','scheduled')", (jid,))
+    def cancel(self, jid: str, owner: Optional[str] = None) -> bool:
+        """Cancel a job that has not started and, for a recurring job, its whole series: jid may be any occurrence.
+        Waiting occurrences are cancelled; one that is running finishes, but it is not retried and no next occurrence
+        is added (_run_one sees every_s cleared). With owner, only that owner's job. False when nothing was changed
+        (unknown id, another owner, a one-time job that is already running or finished)."""
+        row = self.conn.execute("SELECT series, owner FROM jobs WHERE id=?", (jid,)).fetchone()
+        if row is None or (owner is not None and row[1] != owner):
+            return False
+        series = row[0] or jid
+        cur = self.conn.execute("UPDATE jobs SET status='cancelled' WHERE (id=? OR series=?) AND status IN ('pending','scheduled')",
+                                (jid, series))
+        n = cur.rowcount
+        cur = self.conn.execute("UPDATE jobs SET every_s=NULL WHERE (id=? OR series=?) AND status='running' "
+                                "AND every_s IS NOT NULL", (jid, series))
+        n += cur.rowcount
         self.conn.commit()
-        return cur.rowcount > 0
+        return n > 0
 
-    def list(self, limit: int = 50) -> list:
-        cur = self.conn.execute("SELECT id, kind, status, run_at, every_s, attempts, error, owner, created FROM jobs ORDER BY created DESC LIMIT ?", (limit,))
-        return [dict(zip(["id", "kind", "status", "run_at", "every_s", "attempts", "error", "owner", "created"], r)) for r in cur.fetchall()]
+    def list(self, limit: int = 50, owner: Optional[str] = None) -> list:
+        """Newest first. With owner, only that owner's jobs."""
+        cols = ["id", "kind", "status", "run_at", "every_s", "attempts", "error", "owner", "created", "series"]
+        where, args = ("WHERE owner=? ", (owner, limit)) if owner is not None else ("", (limit,))
+        cur = self.conn.execute(f"SELECT {', '.join(cols)} FROM jobs {where}ORDER BY created DESC LIMIT ?", args)
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def get(self, jid: str) -> Optional[Dict[str, Any]]:
-        cur = self.conn.execute("SELECT id, kind, payload, status, run_at, every_s, attempts, result, error FROM jobs WHERE id=?", (jid,))
-        r = cur.fetchone()
+        cols = ["id", "kind", "payload", "status", "run_at", "every_s", "attempts", "result", "error", "owner", "series", "due"]
+        r = self.conn.execute(f"SELECT {', '.join(cols)} FROM jobs WHERE id=?", (jid,)).fetchone()
         if not r:
             return None
-        d = dict(zip(["id", "kind", "payload", "status", "run_at", "every_s", "attempts", "result", "error"], r))
+        d = dict(zip(cols, r))
         d["payload"] = json.loads(d["payload"] or "{}")
         return d
 
@@ -116,17 +162,32 @@ class Queue:
             except Exception as e:
                 err = f"{type(e).__name__}: {e}\n{traceback.format_exc()[-1500:]}"
                 status = "pending" if job["attempts"] < 3 else "failed"
+                if job.get("every_s") and self._series_cancelled(jid):
+                    status = "cancelled"                 # cancelled while it ran: no retry either
                 self.conn.execute("UPDATE jobs SET status=?, finished=?, error=?, run_at=? WHERE id=?",
                                   (status, time.time(), err, time.time() + 60 * job["attempts"], jid))
                 bus.emit("queue", "job_error", id=jid, kind=job["kind"], error=err[:300])
             else:
                 status = "done"
-            # reschedule recurring once the job is finished for good (a retry is not a new occurrence)
-            if job.get("every_s") and status != "pending":
-                self.conn.execute("INSERT INTO jobs(id, kind, payload, status, run_at, every_s, created, owner) VALUES (?,?,?,?,?,?,?,?)",
-                                  (uuid.uuid4().hex[:10], job["kind"], json.dumps(job["payload"]), "pending",
-                                   time.time() + float(job["every_s"]), job["every_s"], time.time(), "scheduler"))
+            # reschedule recurring once the job is finished for good (a retry is not a new occurrence), unless the series
+            # was cancelled while this occurrence ran. The next occurrence keeps the series id and the owner, and is
+            # planned from this one's planned time (not from when it finished, which drifted later every run), moved
+            # past now in whole intervals when occurrences were missed.
+            if job.get("every_s") and status != "pending" and not self._series_cancelled(jid):
+                every, now = float(job["every_s"]), time.time()
+                nxt = float(job.get("due") or job["run_at"] or now) + every
+                if nxt <= now:
+                    nxt += (int((now - nxt) // every) + 1) * every
+                self.conn.execute("INSERT INTO jobs(id, kind, payload, status, run_at, every_s, created, owner, series, due) "
+                                  "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                  (uuid.uuid4().hex[:10], job["kind"], json.dumps(job["payload"]), "pending", nxt, every,
+                                   now, job.get("owner") or "local", job.get("series") or jid, nxt))
             self.conn.commit()
+
+    def _series_cancelled(self, jid: str) -> bool:
+        """True when cancel() cleared every_s of this running occurrence."""
+        r = self.conn.execute("SELECT every_s FROM jobs WHERE id=?", (jid,)).fetchone()
+        return r is None or r[0] is None
 
     async def _poll_watches(self) -> None:
         cur = self.conn.execute("SELECT id, folder, pattern, kind, payload, seen FROM watches")

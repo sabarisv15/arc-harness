@@ -31,7 +31,7 @@ class Skill:
     paths: List[str] = field(default_factory=list)       # Claude Code `paths`: globs relative to /work
 
     def body(self) -> str:
-        text = (self.path / "SKILL.md").read_text(encoding="utf-8")
+        text = (self.path / "SKILL.md").read_text(encoding="utf-8-sig")     # a BOM hid the frontmatter from _FM
         m = _FM.match(text)
         return text[m.end():] if m else text
 
@@ -53,12 +53,36 @@ def _glob_re(pattern: str) -> "re.Pattern[str]":
     return re.compile(out + r"\Z")
 
 
+def _flat(v) -> str:
+    """A frontmatter value as the one-line string the registry reads (a YAML list becomes "a, b")."""
+    if isinstance(v, (list, tuple)):
+        return ", ".join(str(x).strip() for x in v if str(x).strip())
+    return "" if v is None else " ".join(str(v).split())
+
+
 def _parse_frontmatter(text: str) -> Dict[str, str]:
-    """Flat `key: value` lines, plus one level of nesting for the spec's `metadata:` map (stored as
-    "metadata.<key>"). Enough for the Agent Skills fields; no YAML dependency."""
+    """The frontmatter as flat strings; the spec's `metadata:` map is stored as "metadata.<key>". Parsed as YAML when
+    PyYAML is installed, so a folded description (`description: >`), a `paths:` list and quoted values read as written;
+    the line parser below read `>` as the description and an indented list as nothing, so such a skill showed no
+    description or never loaded for its paths. Without PyYAML, or on YAML it rejects, the line parser is used."""
+    text = text.lstrip("\ufeff")
     m = _FM.match(text)
     fm: Dict[str, str] = {}
     if not m:
+        return fm
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(m.group(1))
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if isinstance(v, dict):
+                fm[str(k)] = ""
+                for k2, v2 in v.items():
+                    fm[f"{k}.{k2}"] = _flat(v2)
+            else:
+                fm[str(k)] = _flat(v)
         return fm
     parent = ""
     for line in m.group(1).splitlines():
@@ -92,7 +116,7 @@ class SkillRegistry:
             f = d / "SKILL.md"
             if not d.is_dir() or not f.exists():
                 continue
-            fm = _parse_frontmatter(f.read_text(encoding="utf-8"))
+            fm = _parse_frontmatter(f.read_text(encoding="utf-8-sig"))
             name = fm.get("name") or d.name
             desc = fm.get("description") or ""
             # spec: non-standard keys live under metadata (the Claude API rejects unknown top-level keys);

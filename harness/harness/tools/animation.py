@@ -28,6 +28,21 @@ LOOK = ("These are three frames (at about 15 %, 50 % and 85 % of the video) from
         "near-empty frames. ")
 
 
+async def reap_process(proc, wait_s: float = 10.0) -> None:
+    """Kill a child process that is still running and wait until it has ended (at most wait_s). Nothing to do for
+    None or a process that has already ended."""
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        return
+    try:
+        await asyncio.wait_for(proc.wait(), wait_s)
+    except (asyncio.TimeoutError, OSError):
+        pass
+
+
 @tool("render_animation", "Render one short Manim animation (Manim Community, `from manim import *`) to an mp4 video "
       "that the chat shows under your answer. Write one Scene subclass with construct(self); use Text for all words "
       "and formulas (LaTeX, Tex and MathTex are not installed; Tamil text works). Only manim, math, random and numpy "
@@ -46,18 +61,24 @@ async def render_animation(ctx: ToolContext, code: str, scene: str, name: str = 
     if problems:
         return "[error] scene not allowed, nothing rendered:\n- " + "\n- ".join(problems)
     work = ctx.sandbox.host_path("/work")
-    with tempfile.TemporaryDirectory(prefix="arcnave_manim_") as td:
+    # ignore_cleanup_errors: a file a killed renderer (or its ffmpeg child) still holds must not turn the tool result,
+    # or a Stop (CancelledError), into a PermissionError from the folder's removal (Windows)
+    with tempfile.TemporaryDirectory(prefix="arcnave_manim_", ignore_cleanup_errors=True) as td:
         args = {"code": code, "scene": scene, "name": name, "out_dir": td, "font": cfg.font, "quality": cfg.quality}
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(cfg.python, "-I", str(RUNNER), json.dumps(args), cwd=td,
                                                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             out, err = await asyncio.wait_for(proc.communicate(), cfg.timeout_s)
         except asyncio.TimeoutError:
-            proc.kill()
             return (f"[error] the render did not finish within {cfg.timeout_s}s; make the scene shorter or simpler "
                     "(fewer objects, about 10 s of animation)")
         except OSError as e:
             return f"[error] manim unavailable: {e}"
+        finally:
+            # on a timeout or a Stop the renderer still runs with this folder as its working folder: end it and wait
+            # for it before the folder is removed
+            await reap_process(proc)
         try:
             r = json.loads(out.decode("utf-8", "replace").strip().splitlines()[-1])
         except Exception:

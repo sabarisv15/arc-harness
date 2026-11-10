@@ -12,6 +12,7 @@ Hooks implemented
                      tools kept; a later detection -> finalize. Calls are compared on the full arguments
                      (Gemini getToolCallKey: name + JSON.stringify(args)), results on the full text minus timings.
   VerificationCap  : after a user dispute only: bash re-checks capped at max_verifications -> verdict
+  SolveCap         : neet-solver loaded in the main chat: bash runs capped at max_solve_runs -> best answer + doubt
   ErrorHook        : identical error twice -> targeted hint
   BudgetHook       : steps / wall time / tokens; near limit -> finalize, over -> stop
   PushbackHook     : user disputes -> inject "verify the user's claim once" rule, bump effort to medium
@@ -62,7 +63,15 @@ def result_key(result: str) -> str:
     return hashlib.sha256(r.encode()).hexdigest()
 
 
-_PUSHBACK = re.compile(r"(are you sure|that'?s wrong|you'?re wrong|incorrect|not correct|thappu|thapu|illa\b|illai|wrong answer|answer is \d|answer key says|actually the answer|i think it'?s|should be \d|confirm (that )?(the )?answer|சரியில்லை|தவறு)", re.I)
+# A dispute of the previous answer ("are you sure", "the answer key says"). Words that also open ordinary work requests
+# ("incorrect", "should be 5", "i think it's", an unanchored "illa" inside "vanilla") armed the 2-bash-call re-check cap
+# on follow-ups such as "the output is incorrect for negative numbers, fix the function and run the tests".
+_PUSHBACK = re.compile(r"(\bare you sure\b|\bthat'?s wrong\b|\byou'?re wrong\b|\bwrong answer\b|\bthappu\b|\bthapu\b"
+                       r"|\banswer is \d|\banswer key says\b|\bactually the answer\b"
+                       r"|\bconfirm (that )?(the )?answer\b|சரியில்லை|தவறு)", re.I)
+# ... and a message that asks for work is a task, not a dispute to settle with one check
+_WORK_REQUEST = re.compile(r"\b(fix|update|rewrite|change|modify|edit|add|remove|delete|create|make|write|implement|"
+                           r"refactor|run|rerun|re-run|build|install|generate|convert|redo)\b", re.I)
 _ERROR_HINTS = [
     (re.compile(r"No such file or directory|not found", re.I), "the path is wrong; run glob to list files, then use the exact path"),
     (re.compile(r"ModuleNotFoundError|No module named", re.I), "that package is not installed in the sandbox; use the standard library or an installed package (check with python3 -c 'import X')"),
@@ -118,6 +127,9 @@ class HookState:
         self.calls: Deque[Tuple[str, str, bool]] = deque(maxlen=b.stuck_window)
         self.stuck_count: int = 0                    # detections so far (Gemini LoopDetectionService count)
         self.verifications: int = 0                  # bash re-checks after a user dispute
+        self.solve_active: bool = False              # neet-solver loaded in this message, main chat only
+        self.solve_runs: int = 0                     # bash runs since then
+        self.root: bool = True                       # False in a subagent (a whole-paper section solves many questions)
         self.last_error: Optional[str] = None
         self.same_error: int = 0
         self.steps: int = 0
@@ -225,7 +237,8 @@ class Hooks:
         # (t_1997dc474b, 2026-10-30: at 876 s and 2,620 s, ending a 1-180 solve early)
         self.s.pushback_active = False
         self.s.verifications = 0
-        if had_prior_answer and _PUSHBACK.search(text or ""):
+        self.s.solve_active, self.s.solve_runs = False, 0
+        if had_prior_answer and _PUSHBACK.search(text or "") and not _WORK_REQUEST.search(text or ""):
             self.s.pushback_active = True
             iv = Intervention("pushback", prompts.PUSHBACK_NOTE, "continue", effort_override="medium")
             self.s.interventions.append(iv)
@@ -237,6 +250,14 @@ class Hooks:
         """Pushback only ("verify the user's claim once"): every bash call counts; past max_verifications -> finalize
         with a verdict. Outside a dispute nothing is counted."""
         s, b = self.s, self.b
+        if tool == "bash" and s.solve_active and not s.pushback_active and b.max_solve_runs:
+            s.solve_runs += 1
+            if s.solve_runs > b.max_solve_runs:
+                iv = Intervention("solve_cap", prompts.SOLVE_CAP_NOTE.format(n=s.solve_runs - 1), "finalize",
+                                  meta={"solve_runs": s.solve_runs})
+                s.interventions.append(iv)
+                return iv
+            return None
         if not (s.pushback_active and tool == "bash"):
             return None
         s.verifications += 1
@@ -267,6 +288,9 @@ class Hooks:
     # -------- after a tool result --------
     def after_tool(self, tool: str, args: Dict[str, Any], result: str) -> Optional[Intervention]:
         s, b = self.s, self.b
+        if (tool == "load_skill" and s.root and str((args or {}).get("name") or "").strip() == "neet-solver"
+                and not (result or "").startswith("[error]")):
+            s.solve_active = True                    # SolveCap: counts from here, this message only
         s.calls.append((action_key(tool, args), result_key(result), (result or "").startswith("[error]")))
         detail = self._stuck()
         if detail:
@@ -281,7 +305,10 @@ class Hooks:
         # error hook
         err = None
         head = (result or "")[:4000]
-        if ("[error]" in head[:60] or re.search(r"\[exit [1-9]\d*", head) or "Traceback" in head) \
+        # an exit code or a traceback is an error sign only in a command's output; in a file that read or grep shows it
+        # is content (two reads of a Python file with a `raise ValueError` line gave "the same error occurred 2 times")
+        ran = tool == "bash"
+        if ("[error]" in head[:60] or (ran and (re.search(r"\[exit [1-9]\d*", head) or "Traceback" in head))) \
                 and not self.benign(tool, args, result):
             m = re.search(r"(\w+Error[^\n]*|No such file[^\n]*|Permission denied[^\n]*|TIMEOUT[^\n]*|\[error\][^\n]*)", head)
             err = (m.group(1) if m else head.splitlines()[-1])[:200]
@@ -436,14 +463,34 @@ class CommandHooks:
 
     @staticmethod
     def _exec(command: str, stdin: str, timeout: float) -> Tuple[int, str, str]:
+        # Popen + kill_tree: subprocess.run's timeout kills only the shell, and on Windows it then waits on pipes the
+        # hook's child still holds, so a hook that started another program could hold the loop past its timeout
         try:
-            p = subprocess.run(command, shell=True, input=stdin, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace", timeout=timeout)
-            return p.returncode, p.stdout or "", p.stderr or ""
-        except subprocess.TimeoutExpired:
-            return -1, "", f"hook timed out after {timeout:.0f}s"
+            p = subprocess.Popen(command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                 start_new_session=(os.name != "nt"))
         except Exception as e:
             return -1, "", f"hook failed to start: {type(e).__name__}: {e}"
+        try:
+            out, err = p.communicate(stdin, timeout=timeout)
+            return p.returncode, out or "", err or ""
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "nt":
+                    from .sandbox import kill_tree
+                    kill_tree(p)
+                else:
+                    os.killpg(p.pid, 9)
+            except Exception:
+                p.kill()
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                pass
+            return -1, "", f"hook timed out after {timeout:.0f}s"
+        except Exception as e:
+            p.kill()
+            return -1, "", f"hook failed: {type(e).__name__}: {e}"
 
     def _cap(self, text: str, event: str) -> str:
         """LOG-01-305: hook text over HOOK_OUTPUT_MAX characters is saved to <data_dir>/spill/<session>/ and the model

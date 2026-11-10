@@ -30,6 +30,10 @@ llm:
   max_retries: 10                # 2026-11-06: Claude Code retries up to 10 times with backoff to 32 s (errors page); was 2 (~3 s)
 sandbox:
   backend: native                # ARCNAVE-DESKTOP: Windows desktop app, Git Bash in the user's folder, no sandbox (approvals)
+  # 2026-11-10 (owner): bash runs in bubblewrap inside WSL2 (distro Ubuntu-24.04 on D:\wsl\arcnave, interop off);
+  # sandboxed commands need no approval; Windows programs/paths run unsandboxed and ask (CC2-15-46, CC2-17-57)
+  native_isolation: wsl
+  wsl_distro: Ubuntu-24.04
   fail_closed: true
   network: true                   # Web toggle may turn the internet on (owner's decision, 2026-10-28; needs offline_mode: false below).
   # Web on never shares the VM's network: bwrap always runs --unshare-net and the internet goes through the allowlist
@@ -85,7 +89,6 @@ efforts:
 ingest:
   vlm_parallel: 6
   vlm_long_side_px: 2800
-  page_dpi: 110
   scan_route: image               # Claude PDF design: no transcription at upload; the agent sees page image + text
   layout_text: true               # pages/NNN.layout.txt (pdftotext -layout) keeps table columns
   auto_rotate: true               # turn sideways scanned pages upright
@@ -98,7 +101,14 @@ ingest:
   attach_max_window_frac: 0.5
   attach_max_tokens: 60000
 web:
-  fetch_enabled: true             # web_fetch while the message has Web on (no web_search)
+  fetch_enabled: true             # web_fetch while the message has Web on
+  # web_search (owner 2026-11-10): SearXNG installed in the WSL distro (D:\wsl\searxng_install.sh, settings
+  # D:\wsl\searxng_settings.yml), 127.0.0.1:8888; started on the first search, stopped with the harness
+  search_url: http://127.0.0.1:8888
+  search_start_cmd: [wsl.exe, -d, Ubuntu-24.04, -u, searxng, --cd, /usr/local/searxng/searxng-src, --exec, /usr/bin/env,
+                     SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml, /usr/local/searxng/searx-pyenv/bin/python,
+                     -m, searx.webapp]
+  search_stop_cmd: [wsl.exe, -d, Ubuntu-24.04, -u, root, --exec, pkill, -TERM, -f, searx.webapp]
 gates:
   pii_enabled: true
   injection_scan_enabled: true

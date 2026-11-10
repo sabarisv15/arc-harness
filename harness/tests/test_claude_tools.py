@@ -369,7 +369,7 @@ class TestAskUser(unittest.TestCase):
             return await t
         self.assertEqual(run(go()), "A")
         ev = [e for e in bus._hist["ask-ev"] if e["type"] == "approval_request"][-1]
-        self.assertEqual(set(ev) - {"ts", "session", "type", "request_id"}, {"action", "details", "options", "kind"})
+        self.assertEqual(set(ev) - {"ts", "session", "type", "seq", "request_id"}, {"action", "details", "options", "kind"})
         run(go(multi_select=True, header="Pick"))
         ev = [e for e in bus._hist["ask-ev"] if e["type"] == "approval_request"][-1]
         self.assertTrue(ev["multi_select"])
@@ -575,10 +575,12 @@ class TestWebFetch(unittest.TestCase):
     def f(self, url, prompt="What is the savings rate?", **kw):
         return call(self.ctx, "web_fetch", dict({"url": url, "prompt": prompt}, **kw))
 
-    def test_registered_and_no_web_search(self):
+    def test_registered_and_web_search_only_with_url(self):
+        # 2026-11-10: web_search exists (owner reversed the 2026-10-28 decision) but is offered only with web.search_url
         self.assertIn("web_fetch", AGENT_TOOLS)
-        self.assertNotIn("web_search", AGENT_TOOLS)
-        self.assertIsNone(default_registry.get("web_search"))
+        self.assertIn("web_search", AGENT_TOOLS)
+        with _Set(settings().web, search_url=""):
+            self.assertEqual(default_registry.schemas(["web_search"]), [])
         with _Set(settings().web, fetch_enabled=False):
             self.assertEqual(default_registry.schemas(["web_fetch"]), [])
 

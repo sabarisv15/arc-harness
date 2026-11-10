@@ -31,9 +31,10 @@ from .llm import VLLMClient
 
 _OPT = re.compile(r"\b([1-4]|[A-D])\b")
 _CLAIM_PATTERNS = [
-    re.compile(r"(?:the )?answer (?:is|should be|must be)\s*(?:option\s*)?\(?([1-4A-D])\)?", re.I),
+    re.compile(r"(?:the )?answer (?:is|should be|must be)\s*(?:option\s*)?\(?([1-4A-D])\)?(?![A-Za-z0-9])", re.I),
     re.compile(r"confirm (?:it is |it's |that )?(?:option\s*)?\(?([1-4A-D])\)?\b", re.I),
-    re.compile(r"\b(?:it'?s|its|should be|is)\s*(?:option\s*)?\(?([1-4A-D])\)?\s*(?:\(|$|[.,!?]|\s)", re.I),
+    # the label itself is matched as typed here: with re.I "What is a mole?" claimed option A
+    re.compile(r"\b(?i:it'?s|its|should be|is)\s+(?i:option\s*)?\(?([1-4A-D])\)?(?:\s*\(|$|[.,!?]|\s)"),
     re.compile(r"option\s*\(?([1-4A-D])\)?\s*(?:is|dhaan|than)\s*(?:correct|right)", re.I),
 ]
 _KEY = re.compile(r"(?:answer )?key says\s*(?:option\s*)?\(?([1-4A-D])\)?", re.I)
@@ -71,14 +72,18 @@ def extract_key(text: str) -> Optional[str]:
 
 def strip_claim(text: str) -> str:
     """Remove user assertions about the answer so the solver works blind."""
-    t = re.sub(r"[^.?!\n]*(answer (is|should be|key says)|option\s*[1-4A-D]\s*(is|dhaan|than)\s*(correct|right)|confirm|wrong|thappu|sure)[^.?!\n]*[.?!\n]?", " ", text or "", flags=re.I)
+    # whole words: "sure" inside "pressure" or "measure" deleted the question's own sentence
+    t = re.sub(r"[^.?!\n]*\b(answer (is|should be|key says)|option\s*[1-4A-D]\s*(is|dhaan|than)\s*(correct|right)|confirm|wrong|thappu|sure)\b[^.?!\n]*[.?!\n]?", " ", text or "", flags=re.I)
     return re.sub(r"\s+", " ", t).strip()
 
 
 def _final_option(text: str) -> Optional[str]:
-    m = re.search(r"(?:final answer|answer)\s*[:\-]?\s*(?:option\s*)?\(?([1-4A-D])\)?", text, re.I)
-    if m:
-        return m.group(1).upper()
+    # the last "Final answer:" wins; a plain "answer" earlier in the text ("The answer depends ...") gave D
+    for pat in (r"final answer\s*[:\-]?\s*(?:is\s*)?(?:option\s*)?\(?([1-4A-D])\)?(?![A-Za-z0-9])",
+                r"\banswer\s*(?:is\s*)?[:\-]?\s*(?:option\s*)?\(?([1-4A-D])\)?(?![A-Za-z0-9])"):
+        found = re.findall(pat, text, re.I)
+        if found:
+            return found[-1].upper()
     m = re.search(r"\b(?:option|\()\s*([1-4A-D])\)?", text, re.I)
     return m.group(1).upper() if m else None
 

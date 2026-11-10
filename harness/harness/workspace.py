@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from .config import settings
 
@@ -25,22 +26,42 @@ def _git(cwd: Path, *args: str) -> str:
         return f"git error: {e}"
 
 
+# One lock per workspace folder: the API runs git in worker threads (asyncio.to_thread), and two git commands in one
+# repository at the same time fail on .git/index.lock, which _git would swallow (a lost checkpoint).
+_LOCKS: Dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.RLock:
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(str(path), threading.RLock())
+
+
 class Workspace:
     def __init__(self, user: str, name: str = "default"):
-        root = Path(settings().paths.workspaces_dir) / _safe(user) / _safe(name)
+        base = Path(settings().paths.workspaces_dir)
+        root = base / _safe(user) / _safe(name)
+        # the folder must lie inside the workspaces folder whatever the names were (2026-11-10: user ".." gave the
+        # parent of the data folder as the workspace)
+        rb, rr = base.resolve(), root.resolve()
+        if rr == rb or not rr.is_relative_to(rb):
+            raise ValueError(f"workspace {user!r}/{name!r} is outside the workspaces folder")
         root.mkdir(parents=True, exist_ok=True)
         self.path = root
-        if not (root / ".git").exists():
-            _git(root, "init", "-q")
-            _git(root, "config", "user.email", "agent@arcnave.local")
-            _git(root, "config", "user.name", "arcnave-agent")
-            (root / ".gitignore").write_text(".skills/\n*.pyc\n__pycache__/\n.cache/\n")
-            _git(root, "add", "-A")
-            _git(root, "commit", "-qm", "init", "--allow-empty")
+        self._lock = _lock_for(rr)
+        with self._lock:
+            if not (root / ".git").exists():
+                _git(root, "init", "-q")
+                _git(root, "config", "user.email", "agent@arcnave.local")
+                _git(root, "config", "user.name", "arcnave-agent")
+                (root / ".gitignore").write_text(".skills/\n*.pyc\n__pycache__/\n.cache/\n")
+                _git(root, "add", "-A")
+                _git(root, "commit", "-qm", "init", "--allow-empty")
 
     def commit(self, message: str) -> str:
-        _git(self.path, "add", "-A")
-        out = _git(self.path, "commit", "-qm", message[:200])
+        with self._lock:
+            _git(self.path, "add", "-A")
+            out = _git(self.path, "commit", "-qm", message[:200])
         return out
 
     def log(self, n: int = 20) -> str:
@@ -52,8 +73,9 @@ class Workspace:
     def restore(self, ref: str = "HEAD~1") -> str:
         """Make the files exactly as they were at ref: changed files go back, files made since are removed (ignored
         folders such as .skills stay). The current state is committed first, so a restore can itself be undone."""
-        self.commit(f"before restore to {ref[:12]}")
-        return _git(self.path, "read-tree", "-u", "--reset", ref)
+        with self._lock:
+            self.commit(f"before restore to {ref[:12]}")
+            return _git(self.path, "read-tree", "-u", "--reset", ref)
 
     # ---- checkpoints and rewind (Claude Code checkpointing: each user prompt is a checkpoint; /rewind restores
     # the files and/or the conversation to before a prompt). Git also covers files changed by bash.
@@ -77,9 +99,10 @@ class Workspace:
     def checkpoint(self, session_id: str) -> int:
         """Commit the files as they are before user message N of this session (an empty commit when nothing
         changed, so every message has one). Returns N."""
-        n = self.next_turn(session_id)
-        _git(self.path, "add", "-A")
-        _git(self.path, "commit", "-qm", f"checkpoint {session_id} turn {n}: before user message {n}", "--allow-empty")
+        with self._lock:
+            n = self.next_turn(session_id)
+            _git(self.path, "add", "-A")
+            _git(self.path, "commit", "-qm", f"checkpoint {session_id} turn {n}: before user message {n}", "--allow-empty")
         return n
 
     def checkpoint_ref(self, session_id: str, turn: int) -> Optional[str]:
@@ -98,9 +121,10 @@ class Workspace:
 
     def mark_rewind(self, session_id: str, turn: int) -> None:
         """Record the rewind, so the next message of this session is number `turn` again."""
-        _git(self.path, "add", "-A")
-        _git(self.path, "commit", "-qm", f"rewind {session_id} to turn {int(turn)}: as before user message {int(turn)}",
-             "--allow-empty")
+        with self._lock:
+            _git(self.path, "add", "-A")
+            _git(self.path, "commit", "-qm", f"rewind {session_id} to turn {int(turn)}: as before user message {int(turn)}",
+                 "--allow-empty")
 
 
 class FolderWorkspace:
@@ -165,4 +189,9 @@ def files_note(workdir: str) -> str:
 
 
 def _safe(s: str) -> str:
-    return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in s)[:64] or "x"
+    """One path component from a user or workspace name. "", "." and ".." (only dots) become "x" and a leading dot
+    becomes "_", so the name can never mean the folder itself, its parent or a hidden folder."""
+    out = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(s))[:64]
+    if not out.strip("."):
+        return "x"
+    return "_" + out[1:] if out.startswith(".") else out

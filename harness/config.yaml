@@ -23,7 +23,6 @@ budget:
 ingest:
   vlm_parallel: 6
   vlm_long_side_px: 2800
-  page_dpi: 110
 gates:
   pii_enabled: true
   pii_tracer_url: ""        # optional PII-Tracer service, e.g. http://127.0.0.1:8085/scan

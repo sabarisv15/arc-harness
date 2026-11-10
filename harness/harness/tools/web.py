@@ -11,7 +11,7 @@ re-implemented. Runs in the harness process (outside the sandbox) with httpx, on
 - responses are cached for web.fetch_cache_ttl_s (15 min); the download, redirects included, has a deadline of
   web.fetch_timeout_s (5 min);
 - the page text is scanned for instruction-like text (gates.scan_injection) and passed on as data.
-There is no web_search tool (owner decision, 2026-10-28).
+web_search (tools/search.py, 2026-11-10) finds pages; a host it returned may be fetched without asking.
 """
 from __future__ import annotations
 
@@ -451,7 +451,10 @@ async def web_fetch(ctx: ToolContext, url: str, prompt: str, offset: int = 0) ->
     host = (urlsplit(norm).hostname or "").lower()
     # the check applies when the orchestrator supplied the user's messages (ctx.extra["user_texts"]); a bare ToolContext
     # (benchmark adapters, unit tests) has none and keeps the old behaviour
-    if "user_texts" in ctx.extra and not _user_named(ctx, host):
+    # 2026-11-10: a host that a web_search in this chat returned is allowed too: Anthropic's web fetch accepts URLs from
+    # earlier search results in the conversation (TOOLS-19-05)
+    from_search = host in (ctx.extra.get("web_search_hosts") or set())
+    if "user_texts" in ctx.extra and not from_search and not _user_named(ctx, host):
         if ctx.approvals is None:
             return f"[error] web_fetch: {host} is not a site the user named in this chat, and nobody can approve it."
         allowed = ctx.extra.setdefault("web_hosts_allowed", set())
@@ -466,6 +469,10 @@ async def web_fetch(ctx: ToolContext, url: str, prompt: str, offset: int = 0) ->
                 return ("[denied by user] web_fetch: the user did not allow reading " + host +
                         ". Do not try another way to reach that site; use the files here or another source the user named.")
             allowed.add(host)
+    # 2026-11-10: every host web_fetch may read in this chat (named by the user, approved once or "always") also feeds
+    # the WSL2 sandbox's network allowlist, as Claude Code's WebFetch(domain:...) allow rules feed sandbox.network
+    # (CC2-17-89)
+    ctx.extra.setdefault("web_hosts_allowed", set()).add(host)
     final, text, err, cached = await _page(norm)
     if err:
         return err
