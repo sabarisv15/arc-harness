@@ -8,8 +8,28 @@
 # Chat UI = how Claude Code and ChatGPT work: tools are offered on every model call and the model decides whether to
 # use them; no forced plan call, no checking pass after the answer; independent tool calls run in one turn.
 llm:
-  base_url: http://127.0.0.1:18000/v1   # ARCNAVE-DESKTOP: the VM vLLM through the IAP tunnel
-  model: Qwen3.8-Flash-Next      # 2026-11-02 owner: VM serves Qwen3.8-Flash-Next (~/run-qwen38fn.sh, docker qwen38-tp1)
+  # 2026-11-12 owner: "qwencloud api key iruku, deepseek v4.1 flash model ah connect panu nama harness la" and chose it
+  # as the desktop app's model = a CLOUD model at runtime (the owner's exception to CLAUDE.md "Stay offline").
+  # Alibaba Model Studio (Qwen Cloud), US endpoint (the key is refused on intl / cn), OpenAI-compatible; template
+  # dashscope = that page's DeepSeek parameters (llm.py _build_dashscope). Key in ~/.arcnave/qwencloud_api_key.
+  # The app passes the URL from %APPDATA%\Arcnave\config.json local.modelUrl (env overrides base_url here).
+  # 2026-11-12 21:45 owner: "qwen 4 max preview ah connect panu" + "singapore": Token Plan key (a Token Plan key works
+  # only on the Token Plan base URL), model qwen4-max-preview (preview ends 2026-11-25 24:00 UTC+8, then retired).
+  # Model Studio's qwen4-max-preview page: 1M context, 393,216 max output (thinking + answer), effort low|medium|xhigh,
+  # no sampling values given (llm.py _build_dashscope sends none for qwen4). Checked: text, thinking, tool calls.
+  # ---- back to DeepSeek: base_url https://dashscope-us.aliyuncs.com/compatible-mode/v1, model deepseek-v4.1-flash,
+  # max_model_len 131072 (needs a pay-as-you-go Model Studio key; the Token Plan key is refused there).
+  base_url: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+  api_key_file: ~/.arcnave/qwencloud_api_key   # never in this file (git)
+  model: qwen4-max-preview
+  template: dashscope
+  temperature: 1.0               # DeepSeek v4 defaults (not sent for qwen4); penalties not settable
+  top_p: 1.0
+  max_model_len: 1000000         # qwen4-max-preview page: 1M context
+  # ---- switch back to the VM's 27B: base_url https://34-45-250-171.sslip.io/v1, api_key_file ~/.arcnave/model_api_key,
+  # model Qwen3.8-27B, template qwen, top_p 0.95 (+ config.json local.modelUrl / modelKeyFile to match); drop max_model_len.
+  # The 27B: VM arcnave-model-v6, Qwen/Qwen3.8-27B bf16 + z-lab/Qwen3.8-27B-DFlash2 draft (72 / 51-57 / 145 tok/s
+  # English / Tamil / math vs MTP 37 / 48 / 53). HTTPS link vs IAP tunnel, new connection: 1.7 s vs 2.8 s.
   default_effort: medium
   use_thinking_budget: true      # tested 2026-11-02 on Flash-Next with MTP 3: budget 150 -> answer in ~1 s
   # Qwen3.8-Flash-Next card "Best Practices": thinking 1.0 / 0.95 / top_k 20 / min_p 0 / presence 0;
@@ -18,10 +38,7 @@ llm:
   # with no ceiling (measured: 1980x2800 = 5,458).
   # Nemotron 3.5 Super VL (~/vllm-nemotron35vl.sh): template nemotron, model qwen3.8-27b, temperature 1.0, top_k 0,
   # vision_temperature 0.6, image_max_tokens 3328, nothink 1.0 / 0.95 / presence 0.
-  template: qwen
-  temperature: 1.0
-  top_p: 0.95
-  top_k: 20
+  top_k: 20                      # qwen template only (not sent by dashscope)
   min_p: 0.0
   presence_penalty: 0.0
   nothink_temperature: 0.7

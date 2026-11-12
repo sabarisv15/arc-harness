@@ -82,8 +82,10 @@ class TestWslArgv(unittest.TestCase):
         _, _, _, conf, _ = self._run("python3 x.py")
         self.assertNotIn("allowAllUnixSockets", conf["network"])
         for cmd in ("soffice --headless --convert-to pdf a.docx",
-                    "python3 /d/x/skillcopies/k/docx-writer/scripts/render.py a.docx",
-                    "cd /d/x && python3 skills/xlsx-analysis/scripts/recalc.py b.xlsx"):
+                    "python3 /d/x/skillcopies/k/docx/scripts/office/soffice.py --headless --convert-to pdf a.docx",
+                    "cd /d/x/skillcopies/k/xlsx && python scripts/recalc.py /d/y/b.xlsx",
+                    "python3 /d/x/skillcopies/k/pptx/scripts/thumbnail.py deck.pptx",
+                    "python3 /d/x/skillcopies/k/docx/scripts/accept_changes.py in.docx out.docx"):
             _, _, _, conf, _ = self._run(cmd)
             self.assertTrue(conf["network"].get("allowAllUnixSockets"), cmd)
         _, _, _, conf, _ = self._run("python3 - <<'EOF'\n# soffice is not run here\nEOF")

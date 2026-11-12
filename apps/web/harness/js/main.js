@@ -20,6 +20,7 @@ const S = {
   turns: [],                      // [{kind:'user', view:UserTurn} | {kind:'ai', view:RunView}]
   live: null,                     // {view, run, abort:AbortController, tid}
   stick: true, loadSeq: 0,
+  lastTop: 0, autoScrolling: false, dragging: false,   // scroll follow (see the scroller listeners in build())
 };
 let ui = null;
 
@@ -265,7 +266,7 @@ function startApp(me) {
   drop.hidden = true;
   main.append(top, banner, scroller, dock, drop);
 
-  const panel = new Panel({ onClose: () => togglePanel(false) });
+  const panel = new Panel({ onClose: () => togglePanel(false), webOn: () => !!(ui.composer && ui.composer.web) });
   const panelScrim = el('div', 'pn-scrim');
   panelScrim.addEventListener('click', () => togglePanel(false));
 
@@ -281,10 +282,30 @@ function startApp(me) {
   };
   main.classList.toggle('is-agent', composer.kind() === 'agent');
 
+  // Stick to the bottom while an answer streams, the way StackBlitz's use-stick-to-bottom (used by the Vercel AI chat
+  // templates) does it: any scroll UP by the reader lets go at once (wheel, touch, keys, scrollbar drag), and only
+  // reaching the bottom again sticks. The old rule ("within 80 px of the bottom = stuck") pulled a small trackpad
+  // scroll straight back down on the next token, so the reader could not scroll while a chat was answering.
+  const letGo = () => {
+    if (!S.stick) return;
+    S.stick = false;
+    ui.jump.hidden = !S.tid || scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 4;   // nothing below: no button
+  };
+  scroller.addEventListener('wheel', (e) => { if (e.deltaY < 0) letGo(); }, { passive: true });
+  scroller.addEventListener('touchmove', () => {
+    if (scroller.scrollTop < S.lastTop) letGo();
+  }, { passive: true });
+  scroller.addEventListener('keydown', (e) => { if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) letGo(); });
+  scroller.addEventListener('pointerdown', (e) => { if (e.target === scroller) S.dragging = true; });   // the scrollbar
+  addEventListener('pointerup', () => { S.dragging = false; });
   scroller.addEventListener('scroll', () => {
-    const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    S.stick = gap < 80;
-    ui.jump.hidden = S.stick || !S.tid;
+    const top = scroller.scrollTop;
+    const gap = scroller.scrollHeight - top - scroller.clientHeight;
+    if (top < S.lastTop - 1 && (S.dragging || !S.autoScrolling)) letGo();   // moved up, and not by us
+    if (gap <= 4) S.stick = true;                                           // back at the bottom: follow again
+    S.lastTop = top;
+    S.autoScrolling = false;
+    ui.jump.hidden = S.stick || !S.tid || gap <= 4;
   }, { passive: true });
   new ResizeObserver(() => { if (S.stick) scrollToEnd(); }).observe(thread);
 
@@ -657,7 +678,12 @@ function removeTurnsFrom(index) {
 
 function scrollToEnd(force) {
   const s = ui.scroller;
-  if (force || S.stick) s.scrollTop = s.scrollHeight;
+  if (!(force || S.stick)) return;
+  const end = s.scrollHeight - s.clientHeight;
+  if (Math.abs(s.scrollTop - end) < 1) return;
+  S.autoScrolling = true;            // the scroll event this causes is ours, not the reader's
+  s.scrollTop = end;
+  S.lastTop = s.scrollTop;
 }
 
 /* ================================================================== sending */

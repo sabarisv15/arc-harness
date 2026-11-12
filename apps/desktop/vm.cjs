@@ -10,9 +10,11 @@ const path = require('node:path');
 const http = require('node:http');
 
 const DEFAULTS = {
-  // 2026-11-03: model VM moved from arcnave-train-v3 (asia-south2-a, $2.30/h spot) to us-central1-c ($1.68/h)
-  name: 'arcnave-train-v4', project: 'arcnave-train-5959', zone: 'us-central1-c',
-  account: 'preethisabari42@gmail.com', user: 'sabarivigneshs_arcnave_in', port: 8766,
+  // 2026-11-12: arcnave-train-v4 (arcnave-train-5959) lost billing; new model VM in a new account. us-central1 SPOT
+  // RTX PRO 6000 was preempted/stocked out; v5 (us-west4-a) then stocked out on start, so v6 = its disk snapshot in
+  // us-central1-b, serving Qwen3.8-27B.
+  name: 'arcnave-model-v6', project: 'arcnave-model-1112', zone: 'us-central1-b',
+  account: 'sabarisv06@gmail.com', user: 'sabarivigneshs_arcnave_in', port: 8766,
 };
 
 // On the VM: nothing if the bridge answers; only harness + bridge if vLLM already serves (start_live.sh would start a

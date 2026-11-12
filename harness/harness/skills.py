@@ -98,6 +98,26 @@ def _parse_frontmatter(text: str) -> Dict[str, str]:
     return fm
 
 
+# ArcNave's upload globs for a verbatim skill (Claude Code `paths` syntax, comma-separated); never copied to the sandbox
+PATHS_FILE = ".arcnave-paths"
+_SKIP = {PATHS_FILE, "__pycache__"}
+
+
+def resource_list(skill_dir: Path, limit: int = 40) -> List[str]:
+    """The files in a skill folder other than SKILL.md, relative and with forward slashes (agentskills.io: SKILL.md
+    points at any file in its folder, which the agent reads or runs when needed). Past `limit` files, each top-level
+    folder is shown as one `folder/ (N files)` entry (fonts, XML schemas)."""
+    files = sorted(p.relative_to(skill_dir).as_posix() for p in skill_dir.rglob("*")
+                   if p.is_file() and p.name != "SKILL.md" and not (_SKIP & set(p.relative_to(skill_dir).parts)))
+    if len(files) <= limit:
+        return files
+    out: Dict[str, int] = {}
+    for f in files:
+        top = f.split("/", 1)[0] + ("/" if "/" in f else "")
+        out[top] = out.get(top, 0) + 1
+    return [f"{k} ({n} files)" if k.endswith("/") else k for k, n in out.items()]
+
+
 # names of the last loaded registry, for load_skill's enum (the tool schema has no registry of its own)
 LOADED_NAMES: List[str] = []
 
@@ -125,7 +145,12 @@ class SkillRegistry:
             dep = [x.strip() for x in raw.split(",") if x.strip()]
             scripts = sorted(p.name for p in (d / "scripts").glob("*")) if (d / "scripts").exists() else []
             refs = sorted(p.name for p in (d / "references").glob("*")) if (d / "references").exists() else []
-            globs = [x.strip() for x in fm.get("paths", "").split(",") if x.strip()]
+            # 2026-11-12: Anthropic's skills are kept verbatim (anthropics/skills, Apache 2.0), so their SKILL.md has
+            # no Claude Code `paths:` key; the globs for loading them on an upload live beside it in PATHS_FILE
+            raw_paths = fm.get("paths", "")
+            if not raw_paths and (d / PATHS_FILE).exists():
+                raw_paths = (d / PATHS_FILE).read_text(encoding="utf-8").strip()
+            globs = [x.strip() for x in raw_paths.split(",") if x.strip()]
             self._skills[name] = Skill(name, desc, d, dep, scripts, refs, globs)
         # a skill whose dependency is missing is left out of the catalog (agentskills.io: hide unavailable skills)
         for n in [n for n, s in self._skills.items() if any(x not in self._skills for x in s.depends)]:
@@ -154,7 +179,6 @@ class SkillRegistry:
         if not sk:
             return
         dst = (Path(root) if root is not None else Path(workdir) / ".skills") / name
-        for sub in ("scripts", "references", "assets"):
-            src = sk.path / sub
-            if src.exists():
-                shutil.copytree(src, dst / sub, dirs_exist_ok=True)
+        # the whole folder (2026-11-12): Anthropic's skills keep files at the top level too (pdf/forms.md,
+        # canvas-design/canvas-fonts/, theme-factory/themes/), and their SKILL.md runs `python scripts/...` from it
+        shutil.copytree(sk.path, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns(*_SKIP))

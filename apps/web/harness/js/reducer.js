@@ -38,7 +38,8 @@ export function reduce(run, ev) {
     case 'thread.title': run.title = ev.title; break;
     case 'run.status': run.phase = ev.phase; break;
     case 'thinking.delta':
-      if (run.thinkingStart == null) run.thinkingStart = ts;
+      // a saved run's deltas come joined (bridge coalesce_deltas): ts0 = the first delta's time
+      if (run.thinkingStart == null) run.thinkingStart = ev.ts0 || ts;
       run.thinking += ev.text || '';
       run.thinkingEnd = ts;
       addItem(run, 'thinking', 'thinking');
@@ -90,7 +91,7 @@ export function reduce(run, ev) {
       run.sources.sort((a, b) => a.n - b.n);
       break;
     case 'answer.delta':
-      if (run.answerStart == null) run.answerStart = ts;
+      if (run.answerStart == null) run.answerStart = ev.ts0 || ts;
       run.answer += ev.text || '';
       break;
     case 'answer.retract': {

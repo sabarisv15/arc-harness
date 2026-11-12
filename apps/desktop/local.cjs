@@ -55,11 +55,17 @@ class Local {
     // the context bridge).
     this.password = crypto.randomBytes(18).toString('base64url');
     const log = (n) => fs.openSync(path.join(data, n), 'a');
+    // 2026-11-12: config.json "local": {"modelUrl": "https://<ip>.sslip.io/v1", "modelKeyFile": "~/.arcnave/model_api_key"}
+    // = the VM's HTTPS link (Caddy + key) instead of the IAP tunnel (measured: new connection 1.7 s vs 2.8 s). Unset =
+    // the tunnel as before. The harness reads the key through llm.api_key_file; the bridge (chat titles) through
+    // BRIDGE_LLM_KEY_FILE.
+    const modelUrl = this.c.modelUrl || `http://127.0.0.1:${this.c.modelPort}/v1`;
+    const keyFile = this.c.modelKeyFile ? this.c.modelKeyFile.replace(/^~(?=[\\/])/, require('node:os').homedir()) : '';
     this.procs.push(spawn(py, ['-m', 'harness.api'], {
       cwd: path.join(r, 'harness'), windowsHide: true, stdio: ['ignore', log('harness.log'), log('harness.log')],
       env: this.env({ ARCNAVE_CONFIG: path.join(r, 'harness', 'config.desktop.yaml'), ARCNAVE_DATA_DIR: path.join(data, 'harness'),
         ARCNAVE_API_TOKEN: token, ARCNAVE_PORT: String(this.c.harnessPort), ARCNAVE_HOST: '127.0.0.1',
-        ARCNAVE_LLM_BASE_URL: `http://127.0.0.1:${this.c.modelPort}/v1` }),   // the model tunnel (vm.cjs model mode)
+        ARCNAVE_LLM_BASE_URL: modelUrl }),   // the model tunnel (vm.cjs model mode) or the HTTPS link
     }));
     // ready = the port accepts connections; /health also probes the model and is slow while the VM tunnel is off
     if (!(await waitOpen(this.c.harnessPort, 60000))) return false;
@@ -67,7 +73,7 @@ class Local {
       cwd: path.join(r, 'bridge'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
       env: this.env({ BRIDGE_HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`, BRIDGE_HARNESS_TOKEN: token,
         BRIDGE_USER: 'owner', BRIDGE_PASSWORD: this.password,
-        BRIDGE_LLM_URL: `http://127.0.0.1:${this.c.modelPort}/v1`, ARCNAVE_DATA_DIR: path.join(data, 'harness'),
+        BRIDGE_LLM_URL: modelUrl, BRIDGE_LLM_KEY_FILE: keyFile, ARCNAVE_DATA_DIR: path.join(data, 'harness'),
         BRIDGE_DATA: path.join(data, 'bridge'), BRIDGE_WEB: path.join(data, 'web'), BRIDGE_SAFETY_PATH: path.join(r, 'safety') }),
     }));
     return waitOpen(this.c.bridgePort, 60000);

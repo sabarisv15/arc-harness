@@ -379,6 +379,10 @@ class VLLMClient:
                 ctk["preserve_thinking"] = True  # N: the harness decides which thinking is kept (context.py)
         if temperature is None and s.vision_temperature is not None and _has_image(messages):
             temp = s.vision_temperature
+        if s.template == "dashscope":
+            return self._build_dashscope(messages, tools=tools, eff=eff, mt=mt, enable_thinking=enable_thinking,
+                                         temperature=temperature, stream=stream, logprobs=logprobs,
+                                         top_logprobs=top_logprobs, model=model, extra=extra, tool_choice=tool_choice)
         req: Dict[str, Any] = {
             "model": model or self.model,
             "messages": normalize_messages(messages),
@@ -404,6 +408,64 @@ class VLLMClient:
             req["thinking_token_budget"] = tb
             # some builds expect it under vllm_xargs
             req["vllm_xargs"] = {"thinking_token_budget": tb}
+        if tools:
+            req["tools"] = tools
+            req["tool_choice"] = tool_choice or "auto"
+        if logprobs:
+            req["logprobs"] = True
+            req["top_logprobs"] = max(1, top_logprobs)
+        if extra:
+            req.update(extra)
+        return req
+
+    # 2026-11-12 (owner: DeepSeek V4.1 Flash on Qwen Cloud / Alibaba Model Studio, OpenAI-compatible): the request as
+    # Model Studio's DeepSeek page documents it. enable_thinking top-level (thinking is on by default); reasoning_effort
+    # low | high | max (default high); defaults temperature 1.0 / top_p 1.0; presence_penalty and repetition_penalty
+    # cannot be set; reasoning comes back in reasoning_content. No vLLM-only fields (chat_template_kwargs, top_k,
+    # min_p, thinking_token_budget, vllm_xargs). Earlier thinking: DeepSeek's thinking-mode guide sends
+    # reasoning_content back only inside the current turn's tool loop (after the last user message) and drops it from
+    # earlier turns.
+    _DS_EFFORT = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
+    # 2026-11-12 (owner: "qwen 4 max preview ah connect panu", Singapore Token Plan): Model Studio's qwen4-max-preview
+    # page. Thinking on by default; reasoning_effort low | medium | xhigh (default xhigh), never together with
+    # thinking_budget; preserve_thinking is on by default in Chat Completions, so earlier thinking goes back in each
+    # assistant message's reasoning_content (all turns, not only the current tool loop); the page gives no sampling
+    # values, so temperature / top_p are left to the server unless a caller sets temperature.
+    _Q4_EFFORT = {"low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh"}
+
+    def _build_dashscope(self, messages, *, tools, eff, mt, enable_thinking, temperature, stream, logprobs,
+                         top_logprobs, model, extra, tool_choice) -> Dict[str, Any]:
+        s = settings().llm
+        q4 = str(model or self.model).lower().startswith(("qwen4", "qwen-4"))
+        last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+        msgs = []
+        for i, m in enumerate(messages):
+            m = {k: v for k, v in m.items() if k in ("role", "content", "name", "tool_calls", "tool_call_id",
+                                                       "reasoning_content", "reasoning")}
+            r = m.pop("reasoning", None)
+            if m.get("role") == "assistant" and (q4 or i > last_user) and (m.get("reasoning_content") or r):
+                m["reasoning_content"] = m.get("reasoning_content") or r
+            else:
+                m.pop("reasoning_content", None)
+            msgs.append(m)
+        req: Dict[str, Any] = {
+            "model": model or self.model,
+            "messages": msgs,
+            "max_tokens": mt,
+            "temperature": temperature if temperature is not None else s.temperature,
+            "top_p": s.top_p,
+            "stream": stream,
+            "enable_thinking": enable_thinking is not False,
+        }
+        if q4:
+            if temperature is None:
+                req.pop("temperature")
+            req.pop("top_p")
+        if enable_thinking is not False:
+            req["reasoning_effort"] = (self._Q4_EFFORT.get(eff or "medium", "medium") if q4
+                                       else self._DS_EFFORT.get(eff or "medium", "high"))
+        if stream:
+            req["stream_options"] = {"include_usage": True}
         if tools:
             req["tools"] = tools
             req["tool_choice"] = tool_choice or "auto"

@@ -38,9 +38,13 @@ export class AnswerView {
       let node;
       if (seg.kind === 'text') {
         node = old && old.kind === 'text' ? old.node : el('div', 'md');
-        renderTextInto(node, seg.src);
+        if (streaming && i === segs.length - 1 && window.marked && window.marked.lexer) this.renderBlocks(node, seg.src);
+        else {
+          node._blocks = null;
+          renderTextInto(node, seg.src);
+          this.decorate(node, !(streaming && i === segs.length - 1));
+        }
         if (hasTamil(seg.src)) node.lang = 'ta'; else node.removeAttribute('lang');
-        this.decorate(node, !(streaming && i === segs.length - 1));
       } else if (seg.kind === 'widget') {
         node = old && old.kind === 'widget' && old.src === seg.src ? old.node : drawWidget(seg);
       } else {
@@ -51,6 +55,37 @@ export class AnswerView {
     });
     while (this.segs.length > segs.length) this.segs.pop().node.remove();
     this.placeDot(streaming);
+  }
+
+  /** While an answer streams, re-render only the Markdown blocks that changed (in practice the last one). Vercel AI SDK
+   *  cookbook "Markdown chatbot with memoization": split with marked.lexer into top-level blocks and keep the rendered
+   *  blocks whose source did not change. Before, the whole answer went through marked + KaTeX on every frame, so long
+   *  answers stuttered. When the stream ends, set() renders the whole text once (exact final layout). */
+  renderBlocks(node, src) {
+    let blocks;
+    try { blocks = window.marked.lexer(src).filter((t) => t.type !== 'space').map((t) => t.raw); }
+    catch (e) { blocks = null; }
+    if (!blocks) { node._blocks = null; renderTextInto(node, src); this.decorate(node, false); return; }
+    if (!node._blocks) { node.textContent = ''; node._blocks = []; }
+    const cache = node._blocks;
+    blocks.forEach((raw, i) => {
+      const c = cache[i];
+      if (c && c.raw === raw) return;
+      const tmp = document.createElement('div');
+      renderTextInto(tmp, raw);
+      this.decorate(tmp, false);
+      const nodes = [...tmp.childNodes];
+      if (c) {
+        const anchor = c.nodes.find((n) => n.parentNode === node) || null;
+        nodes.forEach((n) => node.insertBefore(n, anchor));
+        c.nodes.forEach((n) => n.remove());
+        cache[i] = { raw, nodes };
+      } else {
+        nodes.forEach((n) => node.appendChild(n));
+        cache[i] = { raw, nodes };
+      }
+    });
+    while (cache.length > blocks.length) cache.pop().nodes.forEach((n) => n.remove());
   }
 
   /** The soft "still writing" dot at the end of the text while the answer streams. */

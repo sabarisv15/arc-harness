@@ -115,3 +115,26 @@ export function drawSandbox(slot, src, opts = {}) {
   } else slot.appendChild(f);
   return slot;
 }
+
+// ARCNAVE 2026-11-12: an agent-made .html FILE (frontend-design, algorithmic-art, a three.js scene) shown whole in the
+// file panel, as Claude artifacts show an HTML artifact. Same locks as above: the frame gets sandbox="allow-scripts"
+// (opaque origin) and a CSP meta put before anything in the document; the desktop app lets a sandboxed frame load only
+// its srcdoc (apps/desktop/main.cjs will-frame-navigate), so the page goes in as srcdoc, never as a URL. With the
+// composer's Web on, scripts, styles and fonts may come from the public CDNs Claude artifacts allow (cdnjs, jsdelivr
+// npm, unpkg, the Tailwind CDN, jQuery's CDN, Google Fonts); fetch / XHR / WebSocket stay blocked either way.
+export const PAGE_CDN = ['https://cdnjs.cloudflare.com', 'https://cdn.jsdelivr.net/npm/', 'https://unpkg.com',
+  'https://cdn.tailwindcss.com', 'https://code.jquery.com'];
+export function pageCsp(web) {
+  const cdn = web ? ' ' + PAGE_CDN.join(' ') : '';
+  return "default-src 'none'; " +
+    `script-src 'unsafe-inline' 'unsafe-eval' blob:${cdn}; ` +
+    `style-src 'unsafe-inline'${cdn}${web ? ' https://fonts.googleapis.com' : ''}; ` +
+    `img-src data: blob:${cdn}; font-src data:${cdn}${web ? ' https://fonts.gstatic.com' : ''}; ` +
+    "media-src data: blob:; worker-src blob:; webrtc 'block'";
+}
+/** The page's HTML with the CSP meta first (kept after a leading <!doctype> so the page keeps standards mode). */
+export function pageSrcdoc(html, web) {
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${pageCsp(web)}">`;
+  const m = /^\uFEFF?\s*<!doctype[^>]*>/i.exec(html || '');
+  return m ? m[0] + meta + html.slice(m[0].length) : meta + (html || '');
+}

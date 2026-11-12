@@ -1,6 +1,6 @@
 ---
 name: tamil-terms
-description: Gives the Tamil Nadu State Board (Samacheer Kalvi) textbook Tamil terms for physics, chemistry, biology and maths concepts, plus the common wrong terms (Sri Lankan or colloquial usage) to avoid, so Tamil answers use formal textbook vocabulary. Use this skill whenever a science or maths answer, explanation, document or slide is written in Tamil (including when the user writes in Tamil), or when the user asks for the Tamil word for a scientific term. Supporting skill, so load it alongside neet-solver, research, docx-writer, pdf-report or pptx-deck when the output is in Tamil. Do not use for general Tamil conversation or for non-science text.
+description: Gives the Tamil Nadu State Board (Samacheer Kalvi) textbook Tamil terms for physics, chemistry, biology and maths concepts, plus the common wrong terms (Sri Lankan or colloquial usage) to avoid, so Tamil answers use formal textbook vocabulary. Use this skill whenever a science or maths answer, explanation, document or slide is written in Tamil (including when the user writes in Tamil), or when the user asks for the Tamil word for a scientific term. Supporting skill, so load it alongside neet-solver, research, docx, pdf or pptx when the output is in Tamil. Do not use for general Tamil conversation or for non-science text.
 compatibility: no scripts; the full term list is references/glossary.csv (read it with grep)
 ---
 # tamil-terms (Tamil Nadu State Board textbook vocabulary)

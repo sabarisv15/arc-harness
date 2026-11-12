@@ -61,6 +61,14 @@ UI_DIR = ROOT / "ui"
 _sessions: Dict[str, Orchestrator] = {}
 WEB_ON_NOTE = ("[Web is on for this message: the sandbox has internet (curl, pip install, downloads), web_fetch can "
                "read a web page and answer a question about it, and check_page pages can load any site.]")
+# 2026-11-12 (chat t_0e8c3139f4: with Web on, curl to unpkg / jsdelivr / cdnjs failed three times, ~3 min lost, because
+# the note said "the sandbox has internet"): the WSL sandbox reaches only sandbox.wsl_web_domains (+ hosts web_fetch
+# read in the chat). Claude Code states the sandbox's limits to the model so it does not try to work around them
+# (sandboxing docs, CC2-15-46; allow-only domain proxy, CC2-17-97), so the note names the allowed hosts.
+WEB_ON_NOTE_WSL = ("[Web is on for this message: bash runs in a sandbox that reaches only these hosts: {hosts}, plus any "
+                   "site you read with web_fetch in this chat; other hosts are blocked, so do not retry them with curl "
+                   "or another CDN. For anything else use web_fetch (one page as text), and for a web page that loads "
+                   "scripts or fonts from a CDN, let check_page load them: its browser can open any site.]")
 WEB_OFF_NOTE = ("[Web is off for this message: no internet in the sandbox (pip install and downloads will fail), "
                 "web_fetch is refused, and check_page pages can load only files from /work, so a page that loads "
                 "scripts or fonts from a CDN shows blocked requests there. If you need the internet, say so; the user "
@@ -71,6 +79,15 @@ WEB_OFF_NOTE_NATIVE = ("[Web is off for this message: web_fetch is refused, and 
                        "that use the internet (curl, wget, pip install, npm install, git clone and the like). Do not "
                        "reach the internet any other way (for example from a Python script); use what is installed "
                        "and the files here. If you need the internet, say so; the user can turn Web on.]")
+def web_on_note(sandbox) -> str:
+    """WEB_ON_NOTE, or WEB_ON_NOTE_WSL with the allowed hosts when bash runs in the WSL sandbox (native + isolated)."""
+    if getattr(sandbox, "backend", "") == "native" and getattr(sandbox, "isolated", False) \
+            and getattr(sandbox, "isolation", "") == "wsl":
+        hosts = list(settings().sandbox.wsl_web_domains)
+        return WEB_ON_NOTE_WSL.format(hosts=", ".join(hosts) if hosts else "none")
+    return WEB_ON_NOTE
+
+
 QUEUED_NOTE = ("[harness] This chat is still answering. Your message was added to the running task: the model sees it at its "
                "next step, or answers it right after if the task ends first.")
 _run_tasks: Dict[str, asyncio.Task] = {}     # ARCNAVE-UI: running agent task per session (for cancel)
@@ -306,7 +323,7 @@ async def chat_completions(req: Request):
         orch.sandbox.network = web
         orch.tctx.extra["web"] = web
         off = WEB_OFF_NOTE_NATIVE if orch.sandbox.backend == "native" else WEB_OFF_NOTE
-        task += "\n\n" + (WEB_ON_NOTE if web else off)
+        task += "\n\n" + (web_on_note(orch.sandbox) if web else off)
     # attachments referenced by hash (already ingested) get linked into the workspace. Their summaries go BEFORE the
     # question (Anthropic long-context tip: documents first, query last)
     docs = []

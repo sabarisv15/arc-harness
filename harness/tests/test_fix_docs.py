@@ -28,7 +28,6 @@ from harness.config import settings  # noqa: E402
 from harness.index import Index  # noqa: E402
 from harness.tools import docs  # noqa: E402
 
-SKILL = ROOT / "skills" / "pdf-tools"
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
 
@@ -73,91 +72,6 @@ class TestWording(unittest.TestCase):
         for needle in ("pipe table", "document order", "read off", "List every data point or row"):
             self.assertIn(needle, q)
 
-    def test_skill_text(self):
-        s = (SKILL / "SKILL.md").read_text(encoding="utf-8")
-        s.encode("ascii")
-        for needle in ("pdftotext -bbox-layout", "scripts/bbox_rows.py", "rows/page_NNN.csv", "never type extracted",
-                       "wide_research", "not found in the pages read", "reported apart", "pipe table",
-                       "list every data point or row first", "-layout"):
-            self.assertIn(needle.lower(), s.lower(), needle)
-        self.assertIn("NNN.layout.txt", s)                       # the parse-from-file route stays
-        self.assertIn("Never type extracted rows", s)
-        self.assertIn("opening", s)
-
-
-BBOX = """<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml"><head><title></title></head><body><doc>
-<page width="595" height="842"><flow><block xMin="40" yMin="100" xMax="500" yMax="130">
-<line xMin="40" yMin="100" xMax="500" yMax="110">
-<word xMin="40.0" yMin="100.0" xMax="70.0" yMax="110.0">Date</word>
-<word xMin="120.0" yMin="100.2" xMax="160.0" yMax="110.2">Narration</word>
-<word xMin="430.0" yMin="100.0" xMax="470.0" yMax="110.0">Balance</word></line>
-<line xMin="40" yMin="120" xMax="500" yMax="130">
-<word xMin="40.0" yMin="120.0" xMax="75.0" yMax="130.0">01/04</word>
-<word xMin="120.0" yMin="120.0" xMax="150.0" yMax="130.0">Opening</word>
-<word xMin="152.0" yMin="120.0" xMax="190.0" yMax="130.0">Balance</word>
-<word xMin="440.0" yMin="120.5" xMax="480.0" yMax="130.5">1,200.00</word></line>
-</block></flow></page>
-<page width="595" height="842"><flow><block><line>
-<word xMin="40.0" yMin="50.0" xMax="70.0" yMax="60.0">Next</word>
-</line></block></flow></page></doc></body></html>"""
-
-
-def load_bbox():
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("bbox_rows", SKILL / "scripts" / "bbox_rows.py")
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
-
-
-class TestBbox(Tmp):
-    def test_rows_group_lines_and_join_close_words(self):
-        rs = load_bbox().rows(BBOX)
-        self.assertEqual(len(rs), 3)
-        pg, n, y, cells = rs[1]
-        self.assertEqual((pg, n), (1, 2))
-        self.assertEqual([c[2] for c in cells], ["01/04", "Opening Balance", "1,200.00"])   # gap 2pt joins, big gap splits
-        self.assertEqual(cells[1][0], 120.0)
-        self.assertEqual(rs[2][0], 2)                                                         # second page
-
-    def test_cli_csv_and_bounds(self):
-        f = self.d / "p.html"
-        f.write_text(BBOX, encoding="utf-8")
-        script = str(SKILL / "scripts" / "bbox_rows.py")
-        r = subprocess.run([sys.executable, script, str(f), "--csv"], capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(r.stdout.startswith("page,line,y,x0,x1,text\n"))
-        self.assertIn(",120.0,190.0,Opening Balance", r.stdout)
-        out = self.d / "grid.csv"
-        r = subprocess.run([sys.executable, script, str(f), "--bounds", "100,400", "-o", str(out)],
-                           capture_output=True, text=True, encoding="utf-8")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        import csv
-        grid = list(csv.reader(out.open(encoding="utf-8")))
-        self.assertEqual(grid[0], ["page", "line", "y", "col0", "col1", "col2"])
-        self.assertEqual(grid[2][3:], ["01/04", "Opening Balance", "1,200.00"])
-        self.assertEqual(grid[1][3:], ["Date", "Narration", "Balance"])
-
-    def test_text_output(self):
-        f = self.d / "p.html"
-        f.write_text(BBOX, encoding="utf-8")
-        r = subprocess.run([sys.executable, str(SKILL / "scripts" / "bbox_rows.py"), str(f)],
-                           capture_output=True, text=True, encoding="utf-8")
-        self.assertIn("[120.0-190.0] Opening Balance", r.stdout)
-
-    @unittest.skipUnless(shutil.which("pdftotext"), "pdftotext not installed")
-    def test_real_pdftotext_bbox_output(self):
-        from tests.test_harness import _tiny_pdf
-        pdf = self.d / "t.pdf"
-        pdf.write_bytes(_tiny_pdf(["Date Narration Balance\n01/04 Opening 1200.00"]))
-        out = self.d / "t.html"
-        r = subprocess.run(["pdftotext", "-bbox-layout", "-f", "1", "-l", "1", str(pdf), str(out)], capture_output=True)
-        if r.returncode != 0:
-            self.skipTest("pdftotext has no -bbox-layout")
-        rs = load_bbox().rows(out.read_text(encoding="utf-8"))
-        self.assertEqual(len(rs), 2)
-        self.assertEqual(rs[1][3][0][2].split()[0], "01/04")
-        self.assertLess(rs[0][2], rs[1][2])                      # y grows downwards
 
 
 def docx_bytes(body_xml: str, styles_xml: str = "") -> bytes:

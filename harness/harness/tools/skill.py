@@ -64,10 +64,19 @@ def load_into(ctx: ToolContext, name: str) -> str:
 def _one(ctx: ToolContext, name: str, sk, needed_by: str = "") -> str:
     native = getattr(ctx.sandbox, "backend", "") == "native"
     ctx.skills.materialize(name, ctx.sandbox.workdir, ctx.sandbox.skills_root() if native else None)
-    res = [f"scripts/{s}" for s in sk.scripts] + [f"references/{r}" for r in sk.references]
+    res = _skills.resource_list(sk.path)
     attrs = f' name="{name}"' + (f' needed_by="{needed_by}"' if needed_by else "")
-    tail = f"\nSkill folder: /work/.skills/{name}/" + (f"\nResources (run scripts with bash; read references when "
-                                                       f"needed): {', '.join(res)}" if res else "")
+    # agentskills.io client guide: give the skill's folder so its relative paths resolve (Anthropic's skills say
+    # `python scripts/office/soffice.py ...` and "read forms.md", relative to the folder)
+    tail = (f"\nSkill folder: /work/.skills/{name}/ (relative paths in these instructions, such as scripts/..., are "
+            f"inside it)" + (f"\nResources (run scripts with bash; read the other files when needed): "
+                             f"{', '.join(res)}" if res else ""))
+    if (sk.path / "LICENSE.txt").exists():
+        # 2026-11-12: Anthropic's skills are kept word for word and name claude.ai / Claude Code tools; this line maps
+        # them to ours instead of editing the skill text
+        tail += ("\nTool names in this skill are Claude's; here use: the view tool or Read tool -> read (images and "
+                 "PDF pages too) or view_pages; Bash -> bash; subagents -> run_subagent; present_files -> name the "
+                 "deliverables in the final answer's \"Files:\" line.")
     text = f"<skill_content{attrs}>\n{sk.body().strip()}\n{tail}\n</skill_content>"
     return native_paths(ctx.sandbox, text) if native else text
 

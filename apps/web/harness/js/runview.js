@@ -741,6 +741,7 @@ export class RunView {
       const href = f.url + (f.url.includes('?') ? '&' : '?') + 'download=1';
       const card = el('div', 'file-card');
       if (/\.(png|jpe?g|gif|webp|svg)$/i.test(f.path)) {
+        card.classList.add('is-image');
         const pic = el('button', 'file-pic'); pic.type = 'button';
         pic.setAttribute('aria-label', `Open ${name}`);
         const img = el('img'); img.src = f.url; img.alt = ''; img.loading = 'lazy';

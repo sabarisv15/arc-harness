@@ -29,6 +29,10 @@ class LLMConfig:
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str = "qwen3.8-27b"            # served model name in vLLM
     api_key: str = "EMPTY"
+    # 2026-11-12: the key for a model server behind an API-key proxy (the VM's Caddy HTTPS link) stays out of this
+    # config file (it is in git): read from this file at load, or from ARCNAVE_LLM_API_KEY (Claude Code apiKeyHelper /
+    # SDK env-key practice). Used only while api_key is still "EMPTY". "~" expands.
+    api_key_file: str = ""
     timeout_s: int = 600
     max_retries: int = 2                   # connection errors, 408/409/429/5xx: retried with 1 s, 2 s, ... waits
     max_model_len: int = 131072           # fallback when the server's /v1/models does not report max_model_len
@@ -461,6 +465,7 @@ def _apply_env(s: Settings) -> None:
     m = {
         "ARCNAVE_LLM_BASE_URL": ("llm", "base_url"),
         "ARCNAVE_LLM_MODEL": ("llm", "model"),
+        "ARCNAVE_LLM_API_KEY": ("llm", "api_key"),
         "ARCNAVE_API_TOKEN": (None, "api_token"),
         "ARCNAVE_BROWSER_PYTHON": ("browser", "python"),
         "ARCNAVE_MANIM_PYTHON": ("manim", "python"),
@@ -517,6 +522,12 @@ def load_settings(path: Optional[str] = None) -> Settings:
         with open(cfg_path, "r", encoding="utf-8") as f:
             _apply_dict(s, yaml.safe_load(f) or {})
     _apply_env(s)
+    if s.llm.api_key_file and s.llm.api_key in ("", "EMPTY"):
+        kf = Path(os.path.expanduser(s.llm.api_key_file))
+        # asked for and missing = an error (as for the config file): without the key every model call would get a 401
+        if not kf.is_file():
+            raise FileNotFoundError(f"llm.api_key_file not found: {kf}")
+        s.llm.api_key = kf.read_text(encoding="utf-8").strip()
     if s.offline_mode:
         s.sandbox.network = False          # offline_mode is the switch; sandbox.network cannot override it
     s.ensure_dirs()

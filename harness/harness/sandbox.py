@@ -224,11 +224,13 @@ class Sandbox:
                 return False
         return True
 
-    # programs and skill scripts that start LibreOffice (render.py: docx-writer and pptx-deck; recalc.py: xlsx-analysis;
-    # html2pdf.py: pdf-report's LibreOffice route)
+    # programs and skill scripts that start LibreOffice (Anthropic's skills, 2026-11-12: scripts/office/soffice.py in
+    # docx, pptx and xlsx; xlsx scripts/recalc.py, pptx scripts/thumbnail.py and docx scripts/accept_changes.py call
+    # it). Their SKILL.md
+    # runs them as relative `scripts/...` paths from the skill folder, so the bare relative forms match too.
     _LO_PROGRAMS = {"soffice", "libreoffice", "soffice.bin", "lowriter", "localc", "loimpress"}
-    _LO_SCRIPTS = ("docx-writer/scripts/render.py", "pptx-deck/scripts/render.py", "xlsx-analysis/scripts/recalc.py",
-                   "pdf-report/scripts/html2pdf.py")
+    _LO_SCRIPTS = ("scripts/office/soffice.py", "scripts/recalc.py", "scripts/thumbnail.py",
+                   "scripts/accept_changes.py")
 
     def _runs_libreoffice(self, cmd: str) -> bool:
         from .orchestrator import _segments, _strip_heredocs

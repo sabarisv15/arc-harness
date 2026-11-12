@@ -54,6 +54,11 @@ LLM_URL = os.environ.get("BRIDGE_LLM_URL", "http://127.0.0.1:8000/v1").rstrip("/
 # unset = the model vLLM serves now (/v1/models), so a model switch does not break chat titles (2026-10-29: the server
 # moved to qwen3.6-27b while this default still named qwen3.8-27b)
 LLM_MODEL = os.environ.get("BRIDGE_LLM_MODEL", "")
+# 2026-11-12: a model server behind an API-key proxy (the VM's Caddy HTTPS link): the key comes from this file (the
+# harness reads the same file through llm.api_key_file); unset or missing = no header (vLLM through the tunnel)
+_kf = Path(os.environ.get("BRIDGE_LLM_KEY_FILE", "") or os.devnull).expanduser()
+LHEAD = ({"Authorization": f"Bearer {_kf.read_text(encoding='utf-8').strip()}"}
+         if os.environ.get("BRIDGE_LLM_KEY_FILE") and _kf.is_file() else {})
 _served_model = ""
 
 
@@ -61,9 +66,15 @@ async def title_model(c: httpx.AsyncClient) -> str:
     global _served_model
     if LLM_MODEL:
         return LLM_MODEL
+    # 2026-11-12: the harness's own model first (its /health names it). A hosted API lists many models and the first one
+    # is not ours: on Model Studio /models[0] was kimi-k3.1-pro, so titles went to another (billed) model. vLLM lists
+    # only the served model, so /models stays the fallback.
     if not _served_model:
         with contextlib.suppress(Exception):
-            _served_model = (await c.get(f"{LLM_URL}/models")).json()["data"][0]["id"]
+            _served_model = (await c.get(f"{HARNESS}/health", timeout=10)).json().get("model") or ""
+    if not _served_model:
+        with contextlib.suppress(Exception):
+            _served_model = (await c.get(f"{LLM_URL}/models", headers=LHEAD)).json()["data"][0]["id"]
     return _served_model or "qwen3.6-27b"
 HDATA = Path(os.environ.get("ARCNAVE_DATA_DIR", "~/arcnave-ui/data")).expanduser()
 DATA = Path(os.environ.get("BRIDGE_DATA", "~/arcnave-ui/bridge-data")).expanduser()
@@ -608,7 +619,7 @@ class Run:
         title = ""
         try:
             async with httpx.AsyncClient(timeout=25) as c:
-                r = await c.post(f"{LLM_URL}/chat/completions", json={
+                r = await c.post(f"{LLM_URL}/chat/completions", headers=LHEAD, json={
                     "model": await title_model(c), "max_tokens": 24, "temperature": 0.2,
                     "chat_template_kwargs": {"enable_thinking": False},
                     "messages": [{"role": "system", "content": "You name chats. Read the user's message and write a title of 3 to 6 "
@@ -1165,6 +1176,28 @@ async def create_thread(req: Request):
     return {"id": new_thread(folder_of(body if isinstance(body, dict) else {}))["id"]}
 
 
+_DELTAS = ("thinking.delta", "answer.delta")
+
+
+def coalesce_deltas(events: list[dict]) -> list[dict]:
+    """ARCNAVE 2026-11-10: join runs of consecutive thinking/answer deltas of a finished run into one event each, the
+    way the Anthropic and OpenAI SDKs accumulate a stream's deltas into the final message. Every token was its own stored
+    event (16,025 events, 1.6 MB for one chat), so opening a chat sent and replayed all of them (audit 2026-11-07 U25).
+    The joined event keeps the last ts and seq and carries the first ts as ts0 (the UI's "Thought for 12s")."""
+    out: list[dict] = []
+    for e in events:
+        p = out[-1] if out else None
+        if p is not None and e.get("event") in _DELTAS and p.get("event") == e.get("event"):
+            if "ts0" not in p:
+                p = out[-1] = {**p, "ts0": p.get("ts")}
+            p["text"] = (p.get("text") or "") + (e.get("text") or "")
+            p["ts"] = e.get("ts", p.get("ts"))
+            p["seq"] = e.get("seq", p.get("seq"))
+            continue
+        out.append(e)
+    return out
+
+
 @app.get("/api/threads/{tid}")
 async def thread_detail(tid: str):
     t = get_thread(tid)
@@ -1175,7 +1208,7 @@ async def thread_detail(tid: str):
         row = dict(m)
         r = t["runs"].get(m.get("run_id")) if m["role"] == "assistant" else None
         if r:
-            row["run"] = {"id": m["run_id"], "status": r["status"], "mode": r["mode"], "events": r["events"]}
+            row["run"] = {"id": m["run_id"], "status": r["status"], "mode": r["mode"], "events": coalesce_deltas(r["events"])}
         msgs.append(row)
     live = None
     run = RUNS.get(t["running_run"]) if t["running_run"] else None
@@ -1428,6 +1461,40 @@ async def file_get(tid: str, path: str, download: int = 0):
     headers = {"Content-Disposition": f'attachment; filename="{f.name}"'} if download else {}
     headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
     return Response(f.read_bytes(), media_type=m + ("; charset=utf-8" if m.startswith("text/") else ""), headers=headers)
+
+
+# ARCNAVE 2026-11-12: an agent-made .html file (frontend-design, algorithmic-art, a three.js scene) shown as a page.
+# Source: Claude artifacts run model HTML in a sandboxed frame with a CSP that blocks the network (support 13979539;
+# js/sandbox.js), and the CSP `sandbox` directive (MDN, CSP3) gives the page an opaque origin even when it is opened
+# in its own tab, so it can never read this app's cookies, storage or /api. Nothing can be fetched or sent.
+# With the composer's Web on (?web=1) the page may also load libraries from the public CDNs Claude artifacts allow:
+# scripts from cdnjs, jsdelivr (npm), unpkg, the Tailwind CDN and jQuery's CDN, stylesheets and fonts from Google Fonts
+# (three.js, p5.js, Tailwind). It still cannot fetch, post or open a connection anywhere (connect-src stays 'none').
+VIEW_CDN = "https://cdnjs.cloudflare.com https://cdn.jsdelivr.net/npm/ https://unpkg.com https://cdn.tailwindcss.com https://code.jquery.com"
+VIEW_MAX = 5_000_000
+
+
+def view_csp(web: bool) -> str:
+    cdn = (" " + VIEW_CDN) if web else ""
+    return ("sandbox allow-scripts; default-src 'none'; "
+            f"script-src 'unsafe-inline' 'unsafe-eval' blob:{cdn}; "
+            f"style-src 'unsafe-inline'{cdn}{' https://fonts.googleapis.com' if web else ''}; "
+            f"img-src data: blob:{cdn}; font-src data:{cdn}{' https://fonts.gstatic.com' if web else ''}; "
+            "media-src data: blob:; worker-src blob:; webrtc 'block'")
+
+
+@app.get("/api/threads/{tid}/view/{path:path}")
+async def file_view(tid: str, path: str, web: int = 0):
+    t = get_thread(tid)
+    root = workspace(tid).resolve()
+    f = (root / path).resolve()
+    if not t or not f.is_file() or root not in f.parents or f.suffix.lower() not in (".html", ".htm"):
+        return err(404, "NOT_FOUND", "File not found.")
+    if f.stat().st_size > VIEW_MAX:
+        return err(413, "TOO_LARGE", "This page is too large to show here; download it instead.")
+    return Response(f.read_bytes(), media_type="text/html; charset=utf-8",
+                    headers={"Content-Security-Policy": view_csp(bool(web)), "X-Content-Type-Options": "nosniff",
+                             "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
 
 
 @app.get("/api/sources/{doc_id}/pages/{page}.png")

@@ -1,13 +1,15 @@
 // Right panel: Sources of an answer (with the page image) and the chat's Files (with previews), like Perplexity's
 // sources view and Claude's artifact panel. On phones it is a full-screen sheet.
 import { el, iconBtn, fmtBytes, fileKind, fileTile, copyText, toast } from './util.js';
+import { pageSrcdoc } from '../../js/sandbox.js';   // ARCNAVE: .html file -> sandboxed srcdoc + CSP
 import { icon } from './icons.js';
 import { renderTextInto } from '../../js/markdown.js';
 import { highlight } from './answer.js';
 
 export class Panel {
-  constructor({ onClose }) {
+  constructor({ onClose, webOn = () => false }) {
     this.onClose = onClose;
+    this.webOn = webOn;            // composer Web toggle: a page may load libraries from public CDNs only while on
     this.tab = 'sources';
     this.sources = [];
     this.files = [];
@@ -40,7 +42,12 @@ export class Panel {
   get isOpen() { return !this.el.hidden; }
 
   setSources(list) { this.sources = list || []; if (this.isOpen) this.render(); }
-  setFiles(threadId, list) { this.threadId = threadId; this.files = list || []; if (this.isOpen) this.render(); }
+  setFiles(threadId, list) {
+    // another chat: the open file or source belonged to the last one (2026-11-10: the panel kept showing another chat's
+    // picture, broken, after switching chats)
+    if (threadId !== this.threadId) this.detail = null;
+    this.threadId = threadId; this.files = list || []; if (this.isOpen) this.render();
+  }
 
   show({ tab, source, file } = {}) {
     if (tab) this.tab = tab;
@@ -144,7 +151,12 @@ export class Panel {
     const copy = iconBtn('copy', 'Copy contents', { size: 16 });
     const dl = el('a', 'ib'); dl.href = url + '?download=1'; dl.setAttribute('download', f.path.split('/').pop());
     dl.setAttribute('aria-label', 'Download'); dl.dataset.tip = 'Download'; dl.appendChild(icon('downloadLine', { size: 16 }));
-    const ext = el('a', 'ib'); ext.href = url; ext.target = '_blank'; ext.rel = 'noopener';
+    // ARCNAVE 2026-11-12: an .html file is shown as a page (Claude artifacts: Preview / Code) in a sandboxed srcdoc
+    // frame with a CSP (js/sandbox.js pageSrcdoc; CDN libraries only with Web on); "open in a new tab" uses the
+    // bridge's view route, which sends the same locks as headers. The code stays one click away.
+    const page = k.ext === 'html' || k.ext === 'htm';
+    const viewUrl = url.replace('/files/', '/view/') + (this.webOn() ? '?web=1' : '');
+    const ext = el('a', 'ib'); ext.href = page ? viewUrl : url; ext.target = '_blank'; ext.rel = 'noopener noreferrer';
     ext.setAttribute('aria-label', 'Open in a new tab'); ext.dataset.tip = 'Open in a new tab'; ext.appendChild(icon('externalLink', { size: 16 }));
     acts.append(copy, dl, ext);
     head.append(fileTile(f.path, f.mime, 36), meta, acts);
@@ -155,7 +167,43 @@ export class Panel {
     copy.hidden = !textual;
     if (k.kind === 'image') { const img = el('img', 'pn-img'); img.src = url; img.alt = f.path; view.appendChild(img); return; }
     if (k.kind === 'pdf') { const fr = el('iframe', 'pn-pdf'); fr.src = url; fr.title = f.path; view.appendChild(fr); return; }
+    if (page) {
+      const tabs = el('div', 'pn-seg');
+      const bPrev = el('button', 'pn-seg-b', 'Preview'), bCode = el('button', 'pn-seg-b', 'Code');
+      bPrev.type = bCode.type = 'button';
+      tabs.append(bPrev, bCode);
+      this.body.insertBefore(tabs, view);
+      const showPage = async () => {
+        bPrev.setAttribute('aria-pressed', 'true'); bCode.setAttribute('aria-pressed', 'false');
+        view.textContent = '';
+        let html = '';
+        try { const r = await fetch(url, { credentials: 'same-origin' }); if (!r.ok) throw new Error(r.status); html = await r.text(); }
+        catch (e) { view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
+        if (!view.isConnected) return;
+        const web = this.webOn();
+        const fr = el('iframe', 'pn-htmlpage');
+        fr.setAttribute('sandbox', 'allow-scripts');            // no same-origin, popups, forms or top navigation
+        fr.setAttribute('referrerpolicy', 'no-referrer');
+        fr.title = f.path; fr.srcdoc = pageSrcdoc(html, web);
+        view.appendChild(fr);
+      };
+      bPrev.addEventListener('click', showPage);
+      bCode.addEventListener('click', () => {
+        bPrev.setAttribute('aria-pressed', 'false'); bCode.setAttribute('aria-pressed', 'true');
+        this.showText(view, url, k, copy);
+      });
+      copy.onclick = async () => {                               // copies the source in Preview too
+        try { const r = await fetch(url, { credentials: 'same-origin' }); if (r.ok && await copyText(await r.text())) toast('Copied'); } catch (e) { /* not copied */ }
+      };
+      showPage();
+      return;
+    }
     if (!textual) { view.appendChild(empty('file', 'No preview for this file type', 'Download it to open it in another app.')); return; }
+    await this.showText(view, url, k, copy);
+  }
+
+  async showText(view, url, k, copy) {
+    view.textContent = '';
     view.appendChild(el('div', 'an-skeleton pn-skel'));
     let text = '';
     try {
@@ -165,7 +213,7 @@ export class Panel {
     } catch (e) { view.textContent = ''; view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
     if (!view.isConnected) return;
     view.textContent = '';
-    copy.addEventListener('click', async () => { if (await copyText(text)) toast('Copied'); });
+    copy.onclick = async () => { if (await copyText(text)) toast('Copied'); };
     if (k.ext === 'md' || k.ext === 'txt') {
       const md = el('div', 'md pn-md');
       if (k.ext === 'md') renderTextInto(md, text); else { md.appendChild(el('pre', 'pn-plain', text)); }

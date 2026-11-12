@@ -17,6 +17,7 @@ Claude Code tool behaviour re-implemented here (code.claude.com/docs/en/tools-re
 from __future__ import annotations
 
 import asyncio
+import bisect
 import codecs
 import fnmatch
 import hashlib
@@ -105,6 +106,69 @@ def _mark_read(ctx: ToolContext, p: Path, data: Optional[bytes] = None, whole: b
     ctx.extra.setdefault("files_partial", set()).discard(k)
     if new is not None:
         stamps[k] = new
+
+
+# Claude Code Edit/Write (tools-reference "Edit tool behavior"): viewing a file with one of these commands, on one file
+# with no pipes or redirects, counts as reading it, as long as the command printed some of the file's text
+_WHOLE_VIEW = ("cat", "nl", "bat", "batcat")
+_PART_VIEW = ("head", "tail")
+_GREP_LIKE = ("grep", "egrep", "fgrep", "rg")
+
+
+def _bash_view_target(cmd: str):
+    """(file word, whole) when cmd only views one file the Claude Code way, else None:
+    cat|nl|bat|batcat [-flags] FILE; head|tail [-flags] FILE; sed -n 'X,Yp' FILE; grep|egrep|fgrep|rg [-flags] PATTERN FILE.
+    Pipes, redirects, chains, substitutions or a second file make it something else."""
+    import shlex
+    if not cmd or re.search(r"[|<>;&`$\n]", cmd):
+        return None
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return None
+    if not words:
+        return None
+    prog, rest = words[0], words[1:]
+    if prog == "sed":
+        if len(rest) == 3 and rest[0] == "-n" and re.fullmatch(r"\d+(,\d+)?p", rest[1]):
+            return rest[2], False
+        return None
+    if prog in ("head", "tail"):         # head -n 40 FILE: a flag may take a number
+        args = [w for i, w in enumerate(rest) if not w.startswith("-")
+                and not (i and rest[i - 1] in ("-n", "-c") and w.isdigit())]
+    else:
+        args = [w for w in rest if not w.startswith("-")]
+    if prog in _WHOLE_VIEW:
+        flags = [w for w in rest if w.startswith("-")]
+        return (args[0], not flags) if len(args) == 1 else None
+    if prog in _PART_VIEW:
+        return (args[0], False) if len(args) == 1 else None
+    if prog in _GREP_LIKE:
+        return (args[1], False) if len(args) == 2 else None
+    return None
+
+
+def mark_bash_view(ctx: ToolContext, cmd: str, truncated: bool = False, shown_chars: Optional[int] = None) -> None:
+    """cat / nl / bat show the whole file (a whole read, unless the output was cut or a flag changed it); head, tail,
+    sed -n and grep show part of it (a ranged read: enough for edit, not for write, which replaces the whole file).
+    Called only after a command that exited 0 and printed something, so a grep that matched nothing does not count."""
+    t = _bash_view_target(cmd)
+    if t is None:
+        return
+    target, whole = t
+    try:
+        p = _p(ctx, target)
+    except Exception:
+        return
+    if not p.is_file():
+        return
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return
+    if whole and shown_chars is not None and shown_chars < len(_decode(data)[0].rstrip()):
+        whole = False                                  # the output was cut before the end of the file
+    _mark_read(ctx, p, data, whole=whole and not truncated)
 
 
 def _mark_partial(ctx: ToolContext, p: Path) -> None:
@@ -233,7 +297,8 @@ _READ_DESC = ("Read a text file in the workspace (or list a folder) and get numb
               "Without offset and limit it shows the whole file up to the read limit (about {cap} tokens); a longer "
               "file shows only its start with a PARTIAL view notice, and that view does not count as reading the file "
               "for edit or write. A whole file over 256 KB, or an offset/limit range over the read limit, is refused: "
-              "read a smaller range or grep for the lines you need. {media}If the name is slightly misspelled and "
+              "read a smaller range or grep for the lines you need. A Jupyter notebook (.ipynb) is shown as its cells "
+              "with their outputs. {media}If the name is slightly misspelled and "
               "exactly one close name exists, that file is opened with a note.")
 _MEDIA_TEXT = ("It shows text only: for PDF or image pages use view_pages, for xlsx/docx/pptx use python in bash or the "
                "matching skill. ")
@@ -256,6 +321,42 @@ def _read_schema():
         "type": "string", "description": f"PDF only: pages to show, e.g. '3', '1-5' or '1,4,7' (at most {mx})"}),
         "required": ["path"]}
     return {"description": _READ_DESC.format(cap=cap, media=_MEDIA_IMAGE.format(mx=mx)), "parameters": params}
+
+
+def _notebook_text(text: str) -> Optional[str]:
+    """A Jupyter notebook as its cells with their outputs (Claude Code Read: ".ipynb files return all cells with their
+    outputs, including code, markdown, and visualizations"); None when it is not valid notebook JSON."""
+    import json
+    try:
+        cells = json.loads(text).get("cells")
+    except Exception:
+        return None
+    if not isinstance(cells, list):
+        return None
+    j = lambda v: "".join(v) if isinstance(v, list) else str(v or "")
+    out = []
+    for i, c in enumerate(cells, 1):
+        if not isinstance(c, dict):
+            continue
+        kind = c.get("cell_type", "code")
+        out.append(f"<cell {i} type={kind}" + (f" id={c['id']}" if c.get("id") else "") + ">")
+        out.append(j(c.get("source")).rstrip())
+        for o in c.get("outputs") or []:
+            if not isinstance(o, dict):
+                continue
+            if o.get("output_type") == "stream":
+                out.append(f"[output {o.get('name', 'stdout')}]\n" + j(o.get("text")).rstrip())
+            elif o.get("output_type") == "error":
+                out.append(f"[error output] {o.get('ename', '')}: {o.get('evalue', '')}")
+            else:
+                d = o.get("data") or {}
+                if "text/plain" in d:
+                    out.append("[output]\n" + j(d["text/plain"]).rstrip())
+                kinds = [k for k in d if k.startswith("image/")]
+                if kinds:
+                    out.append(f"[{kinds[0]} output not shown; save it to a file with python and read that file]")
+        out.append(f"</cell {i}>")
+    return "\n".join(out) if out else "(notebook with no cells)"
 
 
 @tool("read", _READ_DESC.format(cap=8000, media=_MEDIA_TEXT), _READ_PARAMS, read_only=True, schema_fn=_read_schema)
@@ -292,6 +393,15 @@ async def read(ctx: ToolContext, path: str, offset: Optional[int] = None, limit:
     if not text:
         _mark_read(ctx, p, data)
         return f"{note}[{path} exists but its contents are empty (0 lines)]"
+    if ext == ".ipynb" and not ranged:
+        nb = _notebook_text(text)
+        if nb is not None:
+            tok = estimate_tokens(nb)
+            if tok > settings().budget.read_tool_max_tokens:
+                return (f"{note}[error] the cells of {path} come to about {tok} tokens, over the read limit. Read part "
+                        "of it with offset and limit (raw JSON), or print a slice of cells with python in bash.")
+            _mark_read(ctx, p, data)
+            return note + nb
     lines = text.splitlines()
     total = len(lines)
     cap = settings().budget.read_tool_max_tokens
@@ -345,9 +455,10 @@ async def read(ctx: ToolContext, path: str, offset: Optional[int] = None, limit:
 @tool("write", "Create a new file, or replace a whole file, in the workspace with the given UTF-8 text. Use it for "
       "reports, scripts and data you generate. To change part of an existing file use edit, so the rest stays "
       "intact. Replacing an existing file is refused unless you have read the whole file (or written it) in this "
-      "chat, so you do not overwrite work you have not seen. Text containing the replacement character U+FFFD is "
-      "refused. Office files (docx, xlsx, pptx, pdf) are binary: write their source (Markdown, CSV, HTML) and "
-      "convert it with the matching skill.",
+      "chat (showing all of it with cat in bash counts), so you do not overwrite work you have not seen. Text "
+      "containing the replacement character U+FFFD is refused. Office files (docx, xlsx, pptx, pdf) are binary: "
+      "write a script that builds them and run it with bash, as the matching skill (docx, xlsx, pptx, pdf) "
+      "describes.",
       {"type": "object", "properties": {"path": {"type": "string", "description": "file path under /work"},
                                         "content": {"type": "string", "description": "the complete new file text"}},
        "required": ["path", "content"]})
@@ -387,7 +498,8 @@ async def write(ctx: ToolContext, path: str, content: str) -> str:
       "(spaces, tabs and line breaks count) and must appear once; add a few surrounding lines to make it unique, "
       "or set replace_all=true to change every occurrence (for example a renamed variable). Read the file in this "
       "chat before editing it (a read cut short with a PARTIAL view notice does not count; reading the lines with "
-      "offset and limit does), and copy `old` from that read without the line-number prefix. If the file changed "
+      "offset and limit does, and so does showing it with cat, head, tail, sed -n or grep on that one file in "
+      "bash, with no pipe), and copy `old` from that read without the line-number prefix. If the file changed "
       "since your read, the edit is made only when `old` matches exactly once. Use write instead to create a file "
       "or replace all of it.",
       {"type": "object", "properties": {"path": {"type": "string", "description": "file path under /work"},
@@ -491,8 +603,38 @@ def _inside(fp: Path, contain: Path) -> bool:
         return False
 
 
+# Claude Code Grep `type` (ripgrep file types, CC1 tools-reference "Grep tool behavior"): the common ones, by extension
+GREP_TYPES = {
+    "py": (".py", ".pyi"), "js": (".js", ".mjs", ".cjs", ".jsx"), "ts": (".ts", ".tsx", ".mts", ".cts"),
+    "html": (".html", ".htm"), "css": (".css", ".scss"), "json": (".json", ".jsonl"), "md": (".md", ".markdown"),
+    "markdown": (".md", ".markdown"), "txt": (".txt",), "csv": (".csv", ".tsv"), "yaml": (".yaml", ".yml"),
+    "xml": (".xml",), "sh": (".sh", ".bash"), "java": (".java",), "c": (".c", ".h"),
+    "cpp": (".cpp", ".cc", ".cxx", ".hpp", ".hh", ".h"), "go": (".go",), "rust": (".rs",), "tex": (".tex",),
+    "sql": (".sql",), "ps": (".ps1", ".psm1"), "toml": (".toml",), "kotlin": (".kt", ".kts"), "dart": (".dart",),
+}
+
+
+def _brace_expand(pattern: str) -> List[str]:
+    """`*.{json,yaml}` -> ['*.json', '*.yaml'] (glob braces, as in Claude Code's Glob and ripgrep globs)."""
+    m = re.search(r"\{([^{}]*)\}", pattern)
+    if not m:
+        return [pattern]
+    return [x for part in m.group(1).split(",")
+            for x in _brace_expand(pattern[:m.start()] + part + pattern[m.end():])]
+
+
+def _glob_matcher(glob: str):
+    """A file filter for grep's glob: a pattern with a '/' (e.g. 'src/**/*.ts', '**/*.md') matches the path relative to
+    the searched folder; one without matches the file name (e.g. '*.md'). Braces expand."""
+    from ..skills import _glob_re
+    pats = _brace_expand(glob or "*")
+    rxs = [_glob_re(p) for p in pats if "/" in p]
+    names = [p for p in pats if "/" not in p]
+    return lambda rel, fn: any(fnmatch.fnmatch(fn, p) for p in names) or any(r.match(rel) for r in rxs)
+
+
 def _grep_files(root: Path, glob: str, single: bool, base: str, contain: Optional[Path] = None,
-                skipped: Optional[list] = None):
+                skipped: Optional[list] = None, exts: Optional[tuple] = None):
     """Files to search. With contain, a file whose resolved path (symlinks followed) is outside it is skipped and
     counted in skipped: grep runs on the host, so a symlink made in bash must not expose a host file (Claude Code applies
     its read limits to files reached through symlinks, LOG-01-B187)."""
@@ -503,10 +645,14 @@ def _grep_files(root: Path, glob: str, single: bool, base: str, contain: Optiona
             return
         yield root, base
         return
+    match = _glob_matcher(glob)
     for dp, dns, fns in os.walk(root):
         dns[:] = sorted(d for d in dns if not d.startswith("."))
         for fn in sorted(fns):
-            if fnmatch.fnmatch(fn, glob):
+            if exts and not fn.lower().endswith(exts):
+                continue
+            rel = (Path(dp) / fn).relative_to(root).as_posix()
+            if match(rel, fn):
                 fp = Path(dp) / fn
                 if contain is not None and not _inside(fp, contain):
                     if skipped is not None:
@@ -540,29 +686,50 @@ def _line_hit(rx, line: str) -> bool:
     return False
 
 
+MULTILINE_MAX_BYTES = 5_000_000     # multiline searches the whole file at once; bigger files are skipped and counted
+
+
 def _grep_scan(root: Path, glob: str, single: bool, base: str, contain: Path, skipped: list, rx, mode: str,
-               before: int, after: int, need: Optional[int], deadline: float, stop: threading.Event) -> dict:
+               before: int, after: int, need: Optional[int], deadline: float, stop: threading.Event,
+               exts: Optional[tuple] = None, multiline: bool = False) -> dict:
     """The search itself, run in a worker thread. It ends early, with what it has, when the deadline passes or stop is
     set; both are checked before each file, every 200 lines and at each long line."""
     entries: List[str] = []
-    res = {"entries": entries, "total": 0, "nfiles": 0, "searched": 0, "long_lines": 0, "timed_out": False}
+    res = {"entries": entries, "total": 0, "nfiles": 0, "searched": 0, "long_lines": 0, "timed_out": False,
+           "too_big": 0}
 
     def over() -> bool:
         if stop.is_set() or time.monotonic() > deadline:
             res["timed_out"] = True
         return res["timed_out"]
 
-    for fp, shown in _grep_files(root, glob, single, base, contain, skipped):
+    for fp, shown in _grep_files(root, glob, single, base, contain, skipped, exts):
         if over():
             break
         try:
-            if fp.stat().st_size > 20_000_000:
+            size = fp.stat().st_size
+            if size > 20_000_000:
+                continue
+            if multiline and size > MULTILINE_MAX_BYTES:
+                res["too_big"] += 1
                 continue
             lines = _decode(fp.read_bytes())[0].splitlines()     # as read shows the file (byte order marks handled)
         except Exception:
             continue
         hits = []
-        for i, line in enumerate(lines):
+        if multiline:
+            # Claude Code Grep `multiline: true`: a match may span lines; it is reported at the line where it starts
+            text = "\n".join(lines)
+            starts = [0]
+            for i, line in enumerate(lines[:-1]):
+                starts.append(starts[-1] + len(line) + 1)
+            seen = set()
+            for m in rx.finditer(text):
+                seen.add(bisect.bisect_right(starts, m.start()) - 1)
+                if over():
+                    break
+            hits = sorted(seen)
+        for i, line in enumerate(lines if not multiline else []):
             if i % 200 == 199 and over():
                 break
             if len(line) > GREP_LINE_MAX:
@@ -597,18 +764,25 @@ def _grep_scan(root: Path, glob: str, single: bool, base: str, contain: Path, sk
     return res
 
 
-@tool("grep", "Search file contents with a regular expression (Python syntax) under a folder or in one file. "
+@tool("grep", "Search file contents with a regular expression (Python syntax, close to ripgrep's: escape special "
+      "characters, e.g. interface\\{\\} to find interface{}) under a folder or in one file. "
       "output_mode: 'files_with_matches' (the default) lists the files that match; 'content' gives path:line:text "
       "for each matching line (-A / -B / -C add lines of context after / before / around); 'count' gives the "
-      "matches per file and a total. Case-sensitive unless -i is true. At most head_limit entries (default 100) "
-      "starting at offset (default 0); the result says when more exist and the offset to continue. Use it to find "
-      "where a term, number or name appears before reading, for example in /work/docs/<id>/pages to find the page "
-      "that holds a table. Narrow the search with glob (e.g. '*.md') or a sub-folder. To find files by name use "
-      "glob instead.",
+      "matches per file and a total. Case-sensitive unless -i is true. A pattern matches within one line unless "
+      "multiline is true, which lets it span lines (. then matches newlines too). At most head_limit entries "
+      "(default 100) starting at offset (default 0); the result says when more exist and the offset to continue. Use "
+      "it to find where a term, number or name appears before reading, for example in /work/docs/<id>/pages to find "
+      "the page that holds a table. Narrow the search with glob (e.g. '*.md', '**/*.{csv,json}', 'docs/*/pages/*.md'), "
+      "type (e.g. 'py', 'md', 'csv') or a sub-folder. Hidden folders are skipped; to search a file in one, pass its "
+      "path. To find files by name use glob instead.",
       {"type": "object", "properties": {
           "pattern": {"type": "string", "description": "Python regular expression"},
           "path": {"type": "string", "description": "folder (or file) to search", "default": "/work"},
-          "glob": {"type": "string", "description": "file-name filter, e.g. *.md", "default": "*"},
+          "glob": {"type": "string", "description": "file filter: a name pattern (*.md) or, with a '/', a path pattern "
+                                                    "relative to path (src/**/*.py); braces {a,b} work", "default": "*"},
+          "type": {"type": "string", "description": "file type to search, e.g. py, js, ts, md, csv, json, html, txt",
+                   "enum": sorted(GREP_TYPES)},
+          "multiline": {"type": "boolean", "description": "let the pattern match across lines", "default": False},
           "output_mode": {"type": "string", "enum": list(GREP_MODES), "default": "files_with_matches"},
           "-i": {"type": "boolean", "description": "case-insensitive search", "default": False},
           "-A": {"type": "integer", "description": "content mode: lines to show after each match"},
@@ -631,8 +805,13 @@ async def grep(ctx: ToolContext, pattern: str, path: str = "/work", glob: str = 
     if mode not in GREP_MODES:
         return f"[error] output_mode must be one of {', '.join(GREP_MODES)}, not {output_mode!r}."
     ci = bool(flags.get("-i") or flags.get("i") or flags.get("ignore_case") or flags.get("case_insensitive"))
+    multiline = bool(flags.get("multiline"))
+    ftype = str(flags.get("type") or "").strip().lower()
+    if ftype and ftype not in GREP_TYPES:
+        return f"[error] unknown type {ftype!r}; use one of {', '.join(sorted(GREP_TYPES))}, or a glob such as '*.ext'."
+    exts = GREP_TYPES.get(ftype) if ftype else None
     try:
-        rx = re.compile(pattern, re.IGNORECASE if ci else 0)
+        rx = re.compile(pattern, (re.IGNORECASE if ci else 0) | (re.MULTILINE | re.DOTALL if multiline else 0))
     except re.error as e:
         return f"[error] bad regex {pattern!r}: {e}. Escape special characters such as ( ) [ ] . + with a backslash."
     # A repeated group that itself contains a repeat, such as (a+)+ or (.*)*, can take exponential time on one
@@ -658,11 +837,16 @@ async def grep(ctx: ToolContext, pattern: str, path: str = "/work", glob: str = 
     try:
         # the walk, the file reads and the regex run in a worker thread, so the server keeps answering (Stop included)
         res = await asyncio.to_thread(_grep_scan, root, glob, single, base, _contain_root(ctx, root), skipped, rx, mode,
-                                      before, after, need, time.monotonic() + GREP_TIMEOUT_S, stop)
+                                      before, after, need, time.monotonic() + GREP_TIMEOUT_S, stop, exts, multiline)
     finally:
         stop.set()                                   # a cancelled call ends its scan at the next line check
     entries, total, nfiles = res["entries"], res["total"], res["nfiles"]
     notes = ""
+    if res.get("too_big"):
+        k = res["too_big"]
+        notes += (f"\n[{k} file{'s' if k != 1 else ''} over {MULTILINE_MAX_BYTES // 1_000_000} MB "
+                  f"{'were' if k != 1 else 'was'} not searched: multiline reads a whole file at once. Search "
+                  f"{'them' if k != 1 else 'it'} without multiline]")
     if res["long_lines"]:
         k = res["long_lines"]
         notes += (f"\n[{k} line{'s' if k != 1 else ''} over {GREP_LINE_MAX} characters "
@@ -697,15 +881,22 @@ GLOB_MAX = 100
 
 @tool("glob", "List workspace files whose path matches a glob pattern, newest first, at most 100, with their sizes. "
       "Use it to find exact file names before you read them, e.g. '**/*.pdf' or 'docs/*/pages/00*.md'. Paths are "
-      "relative to /work; hidden folders are skipped. To search inside files use grep.",
+      "relative to /work; braces match alternatives ('**/*.{csv,xlsx}'); hidden folders are skipped. To search "
+      "inside files use grep.",
       {"type": "object", "properties": {"pattern": {"type": "string", "description": "e.g. **/*.pdf"}}, "required": ["pattern"]},
       read_only=True)
 async def glob_(ctx: ToolContext, pattern: str) -> str:
     root = Path(ctx.sandbox.workdir)
+    if "\x00" in (pattern or ""):
+        return "[error] the pattern contains a null byte; remove it and try again."
     pattern = pattern[len("/work/"):] if pattern.startswith("/work/") else pattern
-    found, skipped = [], []
+    found, skipped, seen = [], [], set()
     contain = root.resolve()
-    for p in root.glob(pattern):
+    # Claude Code Glob: braces as in '*.{json,yaml}' (Path.glob has none, so each alternative is globbed)
+    for p in (q for pat in _brace_expand(pattern) for q in root.glob(pat)):
+        if p in seen:
+            continue
+        seen.add(p)
         if any(part.startswith(".") for part in p.relative_to(root).parts):
             continue
         if not _inside(p, contain):                  # symlink to outside the workspace (LOG-01-B187)
@@ -718,7 +909,7 @@ async def glob_(ctx: ToolContext, pattern: str) -> str:
     if not found:
         return f"(no files match {pattern!r} under /work)" + _skip_note(skipped, "path")
     found.sort(key=lambda x: x[0], reverse=True)
-    out = ["/work/" + str(p.relative_to(root)) + ("/" if p.is_dir() else f"  ({p.stat().st_size} B)")
+    out = ["/work/" + p.relative_to(root).as_posix() + ("/" if p.is_dir() else f"  ({p.stat().st_size} B)")
            for _, p in found[:GLOB_MAX]]
     if len(found) > GLOB_MAX:
         out.append(f"[{GLOB_MAX} of {len(found)} shown; narrow the pattern]")

@@ -10,7 +10,6 @@ from harness import prompts
 from harness.tools import skill as skill_tool
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLE_ROWS = ROOT / "skills" / "pdf-tools" / "scripts" / "table_rows.py"
 
 
 class TestSystemPrompt(unittest.TestCase):
@@ -29,33 +28,13 @@ class TestSystemPrompt(unittest.TestCase):
     def test_final_answer_lines(self):
         self.assertIn("Ask at most one question per reply", prompts.SYSTEM)                 # Claude.ai Opus 5.5
         self.assertIn("short preview of each tool's output", prompts.SYSTEM)               # Fable 5.1 hidden output
-        self.assertIn("only where the content needs them", prompts.SYSTEM)
+        self.assertIn("Format as little as clarity allows", prompts.SYSTEM)      # Claude.ai <lists_and_bullets>
+        self.assertIn("<lists_and_bullets>", prompts.SYSTEM)
 
     def test_working_method_is_numbered_in_order(self):
         wm = prompts.SYSTEM.split("<working_method>", 1)[1].split("</working_method>", 1)[0]
         nums = [int(n) for n in re.findall(r"^(\d+)\. ", wm, re.M)]
         self.assertEqual(nums, list(range(1, len(nums) + 1)))
-
-
-class TestTableRows(unittest.TestCase):
-    def run_script(self, *args):
-        return subprocess.run([sys.executable, str(TABLE_ROWS), *args], capture_output=True, text=True)
-
-    def test_help(self):
-        r = self.run_script("--help")
-        self.assertEqual(r.returncode, 0)
-        self.assertIn("pdfplumber", r.stdout)
-
-    @unittest.skipIf(importlib.util.find_spec("pdfplumber") is not None, "pdfplumber installed")
-    def test_missing_pdfplumber_points_to_the_bbox_route(self):
-        r = self.run_script("/nonexistent.pdf", "1", "1")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("bbox route", r.stdout)
-
-    def test_skill_names_the_script_and_the_one_page_first_step(self):
-        body = (ROOT / "skills" / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("scripts/table_rows.py", body)
-        self.assertIn("One page first", body)
 
 
 class TestPathScopedSkills(unittest.TestCase):
@@ -75,7 +54,7 @@ class TestPathScopedSkills(unittest.TestCase):
         from harness.llm import ToolCall
         return ToolCall(id="c1", name=name, arguments=args)
 
-    def test_attached_pdf_loads_pdf_tools_before_the_first_call(self):
+    def test_attached_pdf_loads_pdf_before_the_first_call(self):
         import tempfile
         wd = Path(tempfile.mkdtemp())
         (wd / "docs" / "e9" / "pages").mkdir(parents=True)
@@ -84,8 +63,10 @@ class TestPathScopedSkills(unittest.TestCase):
                 "Original file (for view_pages): /work/docs/e9/5bcf21_result.pdf view_pages shows any page.\n\nList the arrears.")
         note = o._attached_skill_note(task)
         self.assertIn("You attached /work/docs/e9/5bcf21_result.pdf", note)
-        self.assertIn('<skill_content name="pdf-tools">', note)
-        self.assertTrue((wd / ".skills" / "pdf-tools" / "scripts" / "table_rows.py").exists())
+        self.assertIn('<skill_content name="pdf">', note)
+        self.assertTrue((wd / ".skills" / "pdf" / "forms.md").exists())                 # the whole skill folder
+        self.assertTrue((wd / ".skills" / "pdf" / "scripts" / "fill_fillable_fields.py").exists())
+        self.assertFalse((wd / ".skills" / "pdf" / ".arcnave-paths").exists())
         self.assertIsNone(o._path_skill_note(self.call("view_pages", path="/work/docs/e9/5bcf21_result.pdf")))  # once
 
     def test_scanned_pdf_and_csv_attachments(self):
@@ -93,10 +74,10 @@ class TestPathScopedSkills(unittest.TestCase):
         o = self.orch(Path(tempfile.mkdtemp()))
         scan = ("[Attached] Document scan.pdf: 3 pages, 0 chars, 0 figures. Parsed text at /work/docs/s1/pages/NNN.md. "
                 "Original file (for view_pages): /work/docs/s1/ab12_scan.pdf Pages 1-3 are scans with no usable text layer.")
-        self.assertIn("pdf-tools", o._attached_skill_note(scan))
+        self.assertIn('name="pdf"', o._attached_skill_note(scan))
         o2 = self.orch(Path(tempfile.mkdtemp()))
         csv_note = "[Attached] Document marks.csv: 1 pages. Original file (for view_pages): /work/docs/c1/9f_marks.csv"
-        self.assertIn("xlsx-analysis", o2._attached_skill_note(csv_note))
+        self.assertIn('name="xlsx"', o2._attached_skill_note(csv_note))
 
     def test_typed_paths_and_page_text_do_not_load(self):
         import tempfile
@@ -104,14 +85,14 @@ class TestPathScopedSkills(unittest.TestCase):
         self.assertIsNone(o._attached_skill_note("please read /work/docs/e9/5bcf21_result.pdf"))   # not an [Attached] line
         self.assertIsNone(o._path_skill_note(self.call("read", path="/work/docs/e9/pages/241.md")))  # page text: no glob
 
-    def test_csv_upload_loads_xlsx_analysis_but_own_rows_csv_does_not(self):
+    def test_csv_upload_loads_xlsx_but_own_rows_csv_does_not(self):
         import tempfile
         wd = Path(tempfile.mkdtemp())
         (wd / "docs" / "c1").mkdir(parents=True)
         (wd / "docs" / "c1" / "marks.csv").write_text("a,b\n1,2\n")
         o = self.orch(wd)
         self.assertIsNone(o._path_skill_note(self.call("read", path="/work/rows/page_241.csv")))
-        self.assertIn("xlsx-analysis", o._path_skill_note(self.call("bash", cmd="head -5 /work/docs/c1/marks.csv")))
+        self.assertIn('name="xlsx"', o._path_skill_note(self.call("bash", cmd="head -5 /work/docs/c1/marks.csv")))
 
     def test_other_tools_and_paths_do_nothing(self):
         import tempfile

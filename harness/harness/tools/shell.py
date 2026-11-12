@@ -207,6 +207,9 @@ async def bash(ctx: ToolContext, cmd: str = "", timeout_s: int = 120, run_in_bac
     else:                            # a `sleep` command, or a sandbox that cannot keep jobs: stopped at its timeout
         r = await asyncio.to_thread(ctx.sandbox.run, cmd, timeout_s)
         _track(ctx, cmd)
+    if r.exit_code == 0 and r.stdout.strip() and not r.timed_out:
+        from .fs import mark_bash_view
+        mark_bash_view(ctx, cmd, truncated=bool(getattr(r, "truncated", False)), shown_chars=len(r.stdout))
     parts = []
     if r.stdout.strip():
         parts.append(r.stdout.rstrip())

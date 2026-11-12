@@ -24,6 +24,8 @@ The installed app starts harness (:47900) and bridge (:47866) from here; restart
 - **Screen first.** Every chat message goes through the safety screen before any model call.
 - **Exercises are not facts.** End-of-unit exercises are never answer evidence.
 - **Stay offline.** Nothing calls cloud APIs at runtime except while the user has Web on (web_fetch, web_search).
+  Owner's exception (2026-11-12): the desktop app's answer model may be a hosted API the owner chose — now DeepSeek
+  V4.1 Flash on Alibaba Model Studio (`config.desktop.yaml`, template `dashscope`). Nothing else goes to the cloud.
 - **No new heavy dependencies.** PyMuPDF is AGPL; do not add it.
 - **Test informal phrasing too** (spoken Tamil, Tanglish, code-mixed).
 - **No unverified claims.** Do not claim a feature works until it has been tested.

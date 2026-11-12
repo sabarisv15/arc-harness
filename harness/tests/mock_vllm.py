@@ -155,7 +155,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         chars = sum(len(str(m.get("content", ""))) for m in body.get("messages", []))
-        if model == "mock-overflow" and chars > 80000:      # three 30K outputs overflow, two (+ system prompt) do not
+        conv = sum(len(str(m.get("content", ""))) for m in body.get("messages", []) if m.get("role") != "system")
+        # three 30K outputs overflow, two do not; the system prompt is left out so its length does not move the line
+        if model == "mock-overflow" and conv > 75000:
             # vLLM's answer when prompt + max_tokens > max_model_len
             data = json.dumps({"error": {"message": f"This model's maximum context length is 131072 tokens. However, you "
                                f"requested {body.get('max_tokens')} output tokens and your prompt contains at least "

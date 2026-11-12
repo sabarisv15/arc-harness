@@ -220,7 +220,7 @@ class TestVerdictHelpers(unittest.TestCase):
 class TestSkills(unittest.TestCase):
     def test_registry(self):
         r = SkillRegistry(str(ROOT / "skills"))
-        self.assertIn("docx-writer", r.names())
+        self.assertIn("docx", r.names())
         self.assertNotIn("teacher-report", r.names())
         # Agent Skills overview: about 100 tokens of metadata per skill in the catalog
         self.assertLess(estimate_tokens(prompts.skills_index_block(r.all())), 120 * len(r.all()))

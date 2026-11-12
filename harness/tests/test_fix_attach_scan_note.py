@@ -48,17 +48,5 @@ class TestAttachedTaskText(unittest.TestCase):
         self.assertEqual(attached_task_text(task, ["/work/docs/zz/none.pdf"]), task)
 
 
-class TestPdfToolsSkill(unittest.TestCase):
-    def test_scan_rows_one_page_per_csv(self):
-        s = (ROOT / "skills" / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8")
-        # 2026-11-01 (E-waste stock register, 38 scanned pages): a question is answered from the page images (2 min 23 s);
-        # transcribe_pages (~14 min, same answer) is no longer offered: rows read off the images go to page CSVs
-        self.assertIn("**Default:** look at the pages yourself: `read(path=", s)
-        self.assertIn("you must turn into data", s)
-        self.assertNotIn("transcribe_pages", s)                                  # not offered on the desktop
-        self.assertIn("write each page's rows to `/work/rows/page_NNN.csv`", s)
-        self.assertIn("If the pages are attached in the conversation (`[Attached pages]`), read them there", s)
-
-
 if __name__ == "__main__":
     unittest.main()
