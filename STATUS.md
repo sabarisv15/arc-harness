@@ -1,23 +1,36 @@
-# Arcnave — current status (2026-11-12)
+# Arcnave — current status (2026-11-14)
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
 
 ## Where things run
 | What | Where | State |
 |---|---|---|
-| Working folder | `D:\arcnave` (harness, bridge, tools, data, `apps\`) | git `master` → GitHub `harness-local` (052b0db pushed; UI round below not committed) |
+| Working folder | `D:\arcnave` (harness, bridge, tools, data, `apps\`) | git `master` → GitHub `harness-local` (a10f6a1 pushed 2026-11-14: GAIA run fixes) |
 | Apps | `apps\desktop` (Windows), `apps\android` (phone), `apps\web` (UI both ship), `apps\docs` (history) | moved here 2026-11-10; Android build not run since the move |
 | Sandbox | WSL2 `Ubuntu-24.04` in `D:\wsl\arcnave`; bash under `srt` 0.0.82 (seccomp, allow-only proxy) | working; ~1 s per command |
 | Desktop app | `C:\Program Files\Arcnave` (2026-11-11 00:25 build, installed 00:27); `%APPDATA%\Arcnave\config.json` `local.root = D:\arcnave` | started 00:27: local mode, bridge "model up", harness up, tunnel 200 |
 | Model VM | `arcnave-model-v6`, project `arcnave-model-1112` (account sabarisv06@gmail.com, new promotional credit), zone us-central1-b, SPOT g4-standard-48 + RTX PRO 6000, 16 h max run, ~₹164/h | made 2026-11-12 from snapshot `arcnave-model-v5-snap` (v5 in us-west4-a stocked out on start; v5 + its IP 34.186.8.100 still exist, stopped). Old `arcnave-train-v4` / `arcnave-train-5959`: billing closed |
+| Benchmark VM | `arcnave-bench-1`, us-central1-b, e2-standard-8 (CPU, ~₹23/h running), 48 GB disk; harness from a10f6a1 with bwrap + SearXNG; GAIA scripts in `~` (copies in `D:\Testing arcnaves\gaia-run2-20261113`) | stopped 2026-11-14; run scripts power it off when done |
 | Model | `Qwen3.8-27B` (official `Qwen/Qwen3.8-27B` bf16 @1d4bf0f2, docker `qwen38-27b`, `~/run27b.sh`, 262,144 window) + DFlash2 draft `z-lab/Qwen3.8-27B-DFlash2` (7 tokens, lossless). Decode at 1 user: English 72, Tamil 51–57, math 145 tok/s (MTP was 37/48/53). Startup script starts it on boot. Flash-Next container `qwen38-tp1` kept, stopped | serving 2026-11-12; app chat tested |
 | App's answer model (since 2026-11-12 21:45) | **Qwen 4 Max Preview** (`qwen4-max-preview`) on Alibaba Model Studio **Token Plan, Singapore** (`https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1`), owner's Token Plan key in `~\.arcnave\qwencloud_api_key`; harness template `dashscope` with the qwen4 page's rules (effort low/medium/xhigh, earlier thinking kept, no sampling values). Preview ends 2026-11-25 24:00 UTC+8, then the model is retired. Checked through the harness: Tanglish answer 24 s, file tool loop 17 s. Needs config.json `local.modelUrl` = that URL (owner edits). The Token Plan key does not work on the DeepSeek pay-as-you-go endpoint; DeepSeek switch-back is in config comments | working (harness); app after config.json |
-| First-message time | App reaches the model over the HTTPS link (config.json `local.modelUrl` + `modelKeyFile`; app rebuilt and reinstalled 15:35). First token: 3.6 s (IAP tunnel) → 1.6 s. The rest is writing the answer (~36 tok/s on a Tamil greeting) | measured 2026-11-12; harness suite has 10 failures + 1 error in bash/sandbox tests, same without this change |
+| First-message time | App reaches the model over the HTTPS link (config.json `local.modelUrl` + `modelKeyFile`; app rebuilt and reinstalled 15:35). First token: 3.6 s (IAP tunnel) → 1.6 s. The rest is writing the answer (~36 tok/s on a Tamil greeting) | measured 2026-11-12. Harness tests 811 OK, 29 skipped (2026-11-14, run from Git Bash; from PowerShell 14 bash tests fail because `sh` is not on PATH) |
 | Reach the model | IAP tunnel `127.0.0.1:18000` → VM `:8000` (the app opens it) | — |
 | Phone app | source in `apps\android`; VM switch Cloud Run function (link + key in `~\.arcnave\vm_switch.txt`) | deployed; start/stop not tested |
 | Billed while idle | new VM's 300 GB disk + static IP (on the new credit) | old project's disk + bucket `gs://arcnave-train-5959-data` will be removed by Google (billing closed) |
 | Cost watch | Running ~₹203/h (us-west4 SPOT: 48 cores + 180 GB + RTX PRO 6000), stopped ~₹4.6/h (disk + IP). Budget ₹26,000 (~$300) gross before credits, emails at 10/25/50/75/90/100% + forecast 100%. Task "Arcnave VM cost watch" every 30 min: notification once the VM runs ≥ 4 h (`~\.arcnave\vm-cost-watch.ps1`, log next to it) | set up 2026-11-12 |
 | Public model link | `https://34-45-250-171.sslip.io/v1` (v6 static IP `arcnave-model-ip`, us-central1; Caddy + key `~\.arcnave\model_api_key`). The app's VM switch still opens the IAP tunnel for its status pill. v5's IP 34.186.8.100 (us-west4) still reserved | Phone app / vm-switch still point at the old VM |
+
+## GAIA benchmark (2026-11-12 to 11-14) — details `apps\docs\28-gaia-runs.md`
+- qwen3.8-flash (Token Plan SG) on the harness, 16 at once: validation **126/165 → 134/165 (81.2%)** after fixes;
+  **test 301 on the public leaderboard: 73.75%** (L1 86.0, L2 73.6, L3 51.0), rank 648 of 4,188, as "Arc harness" /
+  arcnave (HF sabarisv15). Test is the honest number (validation answers are public since 2023).
+- Run-2 validation failures: 15 model, 5 answer form, 1 harness bug (fixed), 4 blocked sites, 6 bad answer keys.
+- Fixed and pushed (a10f6a1, each with a named source): web_search says when engines are down; SearXNG with more
+  engines (`D:\wsl\searxng_settings.yml`, distro updated); bwrap runs bash; pip in bwrap; pypdf/pdfplumber in install.sh;
+  images over 2 MB re-encoded and a refused image dropped + re-sent (Claude Code CC1-21-25/26; 872bfbb1 3/3 correct);
+  web_fetch waits a short 429 Retry-After once. The installed app loads these on its next start.
+- Not done: answer-form check (few-shot + self-check gate) and Anthropic's advisor pattern (second cloud model) wait
+  for the owner.
 
 ## Skills (2026-11-12, owner: "copyright illaina Anthropic skills apadiye word by word")
 - `harness\skills` now holds 10 Anthropic skills **byte-identical** to anthropics/skills commit 2c5958e (each has an
@@ -88,9 +101,10 @@ One page, rewritten (not appended) when things change. History: `apps\docs`.
 2. Qwen's scanned-statement accuracy: it computes balances instead of copying them and forces totals. Proposed (not
    done): require the printed balance per row + per-row check (was planned for pdf-tools, now retired); separate
    checker pass (ENG1-01-20).
-3. Public benchmarks: Terminal-Bench 2.1 70% (Codex 73.4%), WorkBuddy, JobBench done 2026-11-03; GAIA not set up.
+3. Public benchmarks: Terminal-Bench 2.1 70% (Codex 73.4%), WorkBuddy, JobBench done 2026-11-03; GAIA test 73.75%
+   (2026-11-14). Owner to choose the next harness step: answer-form check or advisor A/B (both need a 165 rerun).
 4. Study pictures: drawing quality, Tamil spelling in answers, more Lab simulations.
 5. `backend-platform` push (folders removed) — owner to choose reset / revert / leave.
-6. VMs stopped 2026-11-12 22:40 (owner): arcnave-model-v6 (was serving Qwen3.8-Flash-Next, qwen38-tp1) and v5. The app
+6. `arcnave-bench-1` stopped 2026-11-14 (disk billed while stopped). VMs stopped 2026-11-12 22:40 (owner): arcnave-model-v6 (was serving Qwen3.8-Flash-Next, qwen38-tp1) and v5. The app
    does not need them (Qwen 4 Max API). Start v6 again for: the switch-back after 2026-11-25, 27B post-training, or
    benchmark/eval reruns on a fixed open model (model load + autotune ~15 min).
