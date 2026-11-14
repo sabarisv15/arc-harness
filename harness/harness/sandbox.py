@@ -375,7 +375,9 @@ class Sandbox:
                 argv += ["--ro-bind", p, p]
         for k, v in env.items():
             argv += ["--setenv", k, v]
-        argv += ["--", "/bin/sh", "-lc", cmd]
+        # 2026-11-13 (GAIA run, bwrap on Ubuntu): 172 commands failed with dash syntax errors on bash-only syntax
+        # (arrays, [[ ]], $'..'); the tool is called bash, so bwrap runs bash too when fixes.bash_shell is on (MA-35-11).
+        argv += ["--", self._shell(), "-lc", cmd]
         return argv
 
     def _unshare_cmd(self, cmd: str, env: Dict[str, str]) -> List[str]:
@@ -385,7 +387,7 @@ class Sandbox:
 
     def _shell(self) -> str:
         """W: the tool is called bash, so run bash when the host has it (Claude's bash tool runs Bash, MA-35-11);
-        /bin/sh (dash in Debian/Ubuntu containers) has no ${PIPESTATUS}, [[ ]] or `time`. bwrap keeps /bin/sh."""
+        /bin/sh (dash in Debian/Ubuntu containers) has no ${PIPESTATUS}, [[ ]] or `time`. bwrap uses it too (2026-11-13)."""
         if settings().fixes.bash_shell and os.name != "nt" and os.path.exists("/bin/bash"):
             return "/bin/bash"
         return "/bin/sh"
@@ -436,6 +438,16 @@ class Sandbox:
             url = f"http://127.0.0.1:{netproxy.PORT}"
             base_env.update({"HTTP_PROXY": url, "HTTPS_PROXY": url, "http_proxy": url, "https_proxy": url,
                              "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"})
+            # 2026-11-13 (GAIA run on Ubuntu 24.04): `pip install` in bwrap failed with "externally-managed-environment"
+            # (PEP 668) and the model gave up on the package. /usr is read-only here, so pip can only write the user
+            # site under HOME=/work; PEP 668 leaves that choice to the environment, and pip reads every option from a
+            # PIP_<NAME> variable (pip docs, Configuration: environment variables). Claude's code execution tool lets
+            # the model pip install what it needs (TOOLS-18-29).
+            base_env.setdefault("PIP_BREAK_SYSTEM_PACKAGES", "1")
+            base_env.setdefault("PIP_USER", "1")
+            # GAIA run 2 smoke: "yt-dlp is installed in '/work/.local/bin' which is not on PATH" (pip's own warning
+            # names the fix: put the user scripts folder on PATH)
+            base_env["PATH"] = "/work/.local/bin:" + base_env["PATH"]
             # start the forwarder, wait (max 2 s) until it listens, then run the command
             cmd = (f"python3 {netproxy.SANDBOX_DIR}/fwd.py >/dev/null 2>&1 &\n"
                    f"for i in $(seq 40); do [ -e {netproxy.READY} ] && break; sleep 0.05; done\n" + cmd)

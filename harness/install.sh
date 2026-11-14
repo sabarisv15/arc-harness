@@ -17,6 +17,12 @@ else
   sudo apt-get install -y -qq fonts-noto-tamil 2>/dev/null || echo "(fonts-noto-tamil not available on this release — Tamil glyphs are in fonts-noto-core)"
   echo "== sandbox python deps (the bwrap sandbox uses /usr/bin/python3, not the venv)"
   sudo apt-get install -y -qq python3-matplotlib python3-pil python3-openpyxl python3-docx python3-numpy >/dev/null || echo "!! sandbox python deps failed"
+  # 2026-11-13 (GAIA run): scripts failed on `import pypdf` (the pdf skill's library; Anthropic's pdf skill uses it)
+  # and pandas/bs4 were only on the bench VM; the system prompt lists them as installed
+  sudo apt-get install -y -qq python3-pypdf python3-pandas python3-bs4 python3-lxml python3-requests >/dev/null || echo "!! sandbox python extras failed"
+  # 2026-11-14 (GAIA run 2): Ubuntu 24.04 has no python3-pdfplumber, so `import pdfplumber` failed 219 times; the system
+  # prompt lists it and Anthropic's pdf skill uses it. Installed like python-pptx above.
+  python3 -c "import pdfplumber" 2>/dev/null || sudo pip3 install -q pdfplumber 2>/dev/null || sudo pip3 install -q --break-system-packages pdfplumber
   sudo apt-get install -y -qq python3-pdfplumber >/dev/null 2>&1 || echo "(python3-pdfplumber not packaged here: pdf-tools' table route falls back to bbox_rows.py)"
   python3 -c "import pptx" 2>/dev/null || sudo pip3 install -q python-pptx 2>/dev/null || sudo pip3 install -q --break-system-packages python-pptx
   echo "== LibreOffice (pptx/docx -> pdf, correct Tamil shaping; Calc for xlsx recalculation)"

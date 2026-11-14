@@ -194,6 +194,17 @@ async def web_search(ctx: ToolContext, query: str, allowed_domains: Optional[Lis
         hosts.add(h)
     head = f'[web_search "{q}": {len(rows)} result(s); read one with web_fetch]'
     if not rows:
+        # 2026-11-13 (GAIA run: 438 of 451 searches came back empty because every engine was rate-limited or blocked,
+        # and "try other words" sent the model into 20+ rephrasings per task). SearXNG names the engines that did not
+        # answer (`unresponsive_engines`); when it does, say the search service is down and what to do instead.
+        # Source: Anthropic, Writing tools for agents (ENG2-01-30): an error response states a specific, actionable fix.
+        down = [f"{e[0]}: {e[1]}" for e in (data.get("unresponsive_engines") or [])
+                if isinstance(e, (list, tuple)) and len(e) >= 2]
+        if down:
+            return (f"[web_search unavailable] The search engines did not answer ({'; '.join(down[:6])}), so this is "
+                    "not a finding that nothing exists. Rewording the query will not help while they are down. Open a "
+                    "source you know with web_fetch (the official site, Wikipedia, the publisher, an archive), or "
+                    "search again later.")
         return head + "\nNo results. Try other words, fewer words, or no domain filter."
     lines = [f"{i}. {t}\n   {u}" + (f"  ({d})" if d else "") for i, (t, u, d, _) in enumerate(rows, 1)]
     body = "\n".join(lines)

@@ -176,7 +176,7 @@ def attach_image(ctx: ToolContext, data: bytes, mime: str, label: str) -> int:
 
 
 def prepare_image(data: bytes, long_side: int, rotate: int = 0, region: Optional[List[float]] = None,
-                  upscale: float = 1.0) -> Tuple[bytes, str, str]:
+                  upscale: float = 1.0, max_bytes: Optional[int] = None) -> Tuple[bytes, str, str]:
     """Turn an image upright (rotate = degrees clockwise), crop region ([x0, y0, x1, y1] fractions of the upright image,
     from the top left) and fit its long side to long_side; a crop may be enlarged by upscale, never past long_side.
     An image that needs no change keeps its bytes (re-encoding a JPEG blurs small text). PNG stays PNG, other formats
@@ -184,7 +184,14 @@ def prepare_image(data: bytes, long_side: int, rotate: int = 0, region: Optional
     mime = image_mime(data)
     w, h = image_size(data)
     rotate = int(rotate or 0) % 360
-    change = bool(rotate or region or max(w, h) > long_side or mime not in ("image/png", "image/jpeg"))
+    # 2026-11-14 (GAIA run 2, 872bfbb1): a 1800x1282 PNG of 4.7 MB was within the pixel limit, so its bytes went out
+    # unchanged and the model service answered HTTP 400 "Download multimodal file timed out", ending the run. Anthropic:
+    # downsample before sending, request size limits can come first (BUILD-26-07, BUILD-14-11). A file over max_bytes is
+    # re-encoded as JPEG (a PNG re-saved as PNG stays about as large).
+    if max_bytes is None:                         # every caller sends its result to a model: the setting applies
+        max_bytes = int(getattr(settings().ingest, "agent_image_max_bytes", 0) or 0)
+    heavy = bool(max_bytes and len(data) > max_bytes)
+    change = bool(rotate or region or max(w, h) > long_side or heavy or mime not in ("image/png", "image/jpeg"))
     if not change:
         return data, mime, ""
     Image = _pil()
@@ -204,9 +211,16 @@ def prepare_image(data: bytes, long_side: int, rotate: int = 0, region: Optional
         k = target / lw
         im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
     buf = io.BytesIO()
-    if mime == "image/png":
+    if mime == "image/png" and not heavy:
         im.save(buf, "PNG")
-        return buf.getvalue(), "image/png", ""
+        if not (max_bytes and buf.tell() > max_bytes):
+            return buf.getvalue(), "image/png", ""
+        buf = io.BytesIO()
+    if im.mode == "RGBA" or im.mode == "LA" or (im.mode == "P" and "transparency" in im.info):
+        bg = Image.new("RGB", im.size, (255, 255, 255))          # transparent areas become white, not black
+        im = im.convert("RGBA")
+        bg.paste(im, mask=im.split()[-1])
+        im = bg
     if im.mode not in ("RGB", "L"):
         im = im.convert("RGB")
     im.save(buf, "JPEG", quality=90)

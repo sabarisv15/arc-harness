@@ -308,6 +308,26 @@ class Context:
         return saved
 
     # ---------------- compaction ----------------
+    def drop_images(self, note: str) -> int:
+        """Replace every image part in the conversation with a text note; returns how many were replaced. Claude Code:
+        an image the API refuses is removed and the session continues (CC1-21-25); on an "unprocessable" refusal images
+        are removed and the request re-sent (CC1-21-26)."""
+        n = 0
+        for m in self.messages:
+            c = m.get("content")
+            if isinstance(c, list) and any(_is_image_part(p) for p in c):
+                new = []
+                for p in c:
+                    if _is_image_part(p):
+                        n += 1
+                        new.append({"type": "text", "text": note.format(label=p.get("_label") or "image")})
+                    else:
+                        new.append(p)
+                m["content"] = new
+        if n:
+            self._anchor = None                       # the prefix changed: token counts are estimated again
+        return n
+
     def mask_old_observations(self, keep_last_turns: int, min_gain: int = 0) -> int:
         """Replace older tool outputs with stubs. Returns tokens saved. With min_gain, nothing is changed until the pass
         would free at least that many tokens: masking one result per step moved the first changed message forward on

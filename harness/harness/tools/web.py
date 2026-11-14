@@ -147,16 +147,44 @@ def _target(url: str) -> Tuple[str, Dict[str, str]]:
     return base.rstrip("/") + urlunsplit(("", "", parts.path or "/", parts.query, "")), headers
 
 
+RETRY_AFTER_MAX_S = 30.0          # a 429 asking for a longer wait is reported, not waited out
+
+
+def _retry_after_s(v: Optional[str]) -> Optional[float]:
+    """Retry-After in seconds: delay-seconds or an HTTP-date (RFC 9110 10.2.3); None when absent or unreadable."""
+    if not v:
+        return None
+    v = v.strip()
+    if v.isdigit():
+        return float(v)
+    try:
+        from email.utils import parsedate_to_datetime
+        import datetime as _dt
+        d = parsedate_to_datetime(v)
+        return max(0.0, (d - _dt.datetime.now(_dt.timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
 async def _download(url: str) -> Tuple[str, str, str, int, bytes, bool]:
     """GET with same-host redirects followed. Returns (final url, redirect target or "", content type, status, body,
     cut). A redirect to another host stops here with its target."""
     import httpx
     cur = url
+    waited = False
     async with httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(60.0, connect=20.0),
                                  verify=_tls_verify()) as client:
-        for _ in range(MAX_REDIRECTS + 1):
+        for _ in range(MAX_REDIRECTS + 2):
             target, headers = _target(cur)
             async with client.stream("GET", target, headers=headers) as r:
+                # 2026-11-14 (GAIA run 2: Wayback and arXiv answered 429 in bursts): a 429 that says how long to wait
+                # (Retry-After, RFC 6585 / RFC 9110) is waited out once and asked again, as Anthropic's API clients
+                # honour Retry-After (GH2-20-07); a longer wait or a second 429 is returned as the error.
+                ra = _retry_after_s(r.headers.get("retry-after")) if r.status_code == 429 else None
+                if ra is not None and not waited and ra <= RETRY_AFTER_MAX_S:
+                    waited = True
+                    await asyncio.sleep(ra)
+                    continue
                 loc = r.headers.get("location")
                 if r.status_code in (301, 302, 303, 307, 308) and loc:
                     nxt = urljoin(cur, loc)

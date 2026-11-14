@@ -181,6 +181,22 @@ class _CallExtra(MutableMapping):
         return len(set(self.shared) | set(self.local))
 
 
+IMAGE_REFUSED_FMT = ("[image removed: the model service could not process it ({label}). If you still need it, view a "
+                     "smaller part of it with view_pages (region and zoom), or save a smaller copy with python first.]")
+
+
+def _is_image_refusal(err: str) -> bool:
+    """An HTTP 400 that blames an attached image (DashScope: "Download multimodal file timed out"; Claude API: "Could
+    not process image"; "unprocessable" image errors)."""
+    e = err.lower()
+    return "http 400" in e and any(k in e for k in ("multimodal", "image", "unprocessable"))
+
+
+def _has_image(m: Dict[str, Any]) -> bool:
+    c = m.get("content")
+    return isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in ("image_url", "image") for p in c)
+
+
 def _is_context_overflow(err: str) -> bool:
     """vLLM's HTTP 400 when prompt + max_tokens > max_model_len ("This model's maximum context length is ...")."""
     e = err.lower()
@@ -1529,6 +1545,7 @@ class Orchestrator:
         base = len(self.ctx.system_messages()) + len(self.ctx.messages)
         extra = msgs[base:]                       # this call's notes / requests, re-appended after any recovery
         recoveries = ["mask", "summarize", "minimal"]
+        images_dropped = False                    # a refused image was removed once in this call (CC1-21-25/26)
         stream_retries = 0                        # P: re-sends of a cut stream (at most 2, only before answer text)
         content_seen = False                      # answer text already streamed to the user in this call
         while True:
@@ -1586,6 +1603,16 @@ class Orchestrator:
                     self.traj.record("stream_retry", error=str(e)[:300], reasoning_chars=len(reasoning_buf),
                                      attempt=stream_retries)
                     bus.emit(self.session_id, "hook", name="stream_retry")
+                    continue
+                # 2026-11-14 (GAIA run 2, 872bfbb1): the model service refused a request because of an attached image
+                # (HTTP 400 "Download multimodal file timed out") and the run ended. Claude Code removes a refused image
+                # and re-sends, so the session continues (CC1-21-25, CC1-21-26); once per call, before anything streamed.
+                if (not images_dropped and not content_seen and _is_image_refusal(str(e))
+                        and self.ctx.drop_images(IMAGE_REFUSED_FMT)):
+                    images_dropped = True
+                    self.traj.record("image_refusal_recovery", error=str(e)[:300])
+                    bus.emit(self.session_id, "hook", name="image_refusal_recovery")
+                    msgs = self.ctx.build() + [m for m in extra if not _has_image(m)]
                     continue
                 # context overflow (vLLM HTTP 400): recover instead of ending the run (Terminus 2 unwind ->
                 # summarize -> minimal context; OpenHands CondensationRequest). Other errors propagate.

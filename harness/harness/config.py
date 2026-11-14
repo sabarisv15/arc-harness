@@ -224,6 +224,9 @@ class IngestConfig:
     layout_text: bool = False                    # also store pages/NNN.layout.txt from pdftotext -layout (tables)
     auto_rotate: bool = False                    # turn sideways pages upright before use (Claude PDF advice)
     agent_image_long_side_px: int = 2000         # page images in the agent's context (measured: ~2,745 tokens/page)
+    # 2026-11-14: an image file over this many bytes is re-encoded as JPEG before it is attached (BUILD-26-07). The
+    # value is a setting, not from a source: the API limit is 10 MB (5 MB Bedrock), but the model service failed on 4.7 MB.
+    agent_image_max_bytes: int = 2_000_000
     agent_image_max_pages: int = 20              # pages per call (Claude Read: up to 20 PDF pages per call)
     agent_images_keep_last: int = 40             # high mark: past this many images in context, older ones become a text stub
     agent_images_keep_low: int = 30              # low mark: one pass stubs down to this many, so the prefix changes once per batch (Anthropic computer-use interval pruning)

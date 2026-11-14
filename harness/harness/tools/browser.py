@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import tempfile
 from pathlib import Path
 
@@ -44,6 +45,12 @@ LOOK = ("This is a screenshot of a web page rendered in a browser. Describe exac
        "required": ["path"]}, read_only=True, available=lambda: bool(settings().browser.python))
 async def check_page(ctx: ToolContext, path: str, question: str = "", wait_ms: int = 4000) -> str:
     cfg = settings().browser
+    # 2026-11-13 (GAIA run, 2 tasks): a web address was given as the path and the error said "not found ... (this
+    # folder does not exist)". Say what the tool is for and which tool reads a web page (Anthropic, Writing tools
+    # for agents, ENG2-01-30: an error response states a specific, actionable fix).
+    if re.match(r"^\s*https?://", str(path or ""), re.I):
+        return ("[error] check_page opens an .html file you made under /work, not a web address. To read a web page, "
+                "use web_fetch with that URL.")
     p, note = existing_path(ctx, path)
     if p is None:
         return note
