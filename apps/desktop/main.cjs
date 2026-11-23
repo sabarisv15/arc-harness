@@ -12,7 +12,7 @@
 //   default                  the VM bridge through the tunnel, http://127.0.0.1:8766/harness/ (VM switch on)
 // The window only loads the backend's own origin or the bundled start page (CLAUDE.md "Stay offline").
 'use strict';
-const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme, Menu, powerSaveBlocker, powerMonitor } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme, Menu, powerSaveBlocker, powerMonitor, protocol, net } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -24,12 +24,17 @@ const REPO = path.resolve(__dirname, '..');
 const MOCK = process.argv.includes('--mock') && !app.isPackaged;
 const BAR_H = 48;                                     // = the window-control row above the sheet (web/harness/harness.css)
 const COLORS = {                                      // web/brand/tokens.css: --color-bg / --color-text-2, light + dark
+  // 2026-11-18: web/harness/comet.css --color-bg, light + dark (was #ffffff / #151c1a)
   light: { color: '#ffffff', symbolColor: '#2f3d38' },
-  dark: { color: '#151c1a', symbolColor: '#c3cec9' },
+  dark: { color: '#1b1b1b', symbolColor: '#c3cec9' },
   // the same colours under a dialog's backdrop (rgba(10, 20, 18, .45), harness.css .dlg::backdrop), so the window
   // buttons dim with the page instead of standing out
   'light-dim': { color: '#8e9492', symbolColor: '#1e2b27' },
   'dark-dim': { color: '#101816', symbolColor: '#707a77' },
+  // the new app (tools\arc-harness\ui\app.css: --bg / --ink2 of the day pond and the night pond)
+  // (names kept; since the 2026-11-16 side-bar design these are app.css --bg / --ink2, light and dark)
+  'pond-light': { color: '#edf7f1', symbolColor: '#46554c' },
+  'pond-dark': { color: '#0f1512', symbolColor: '#b3c0b8' },
 };
 const START_PAGE = path.join(__dirname, 'start.html');
 
@@ -37,9 +42,10 @@ let win = null;
 let child = null;
 let vm = null;
 let localHarness = null;                              // local.cjs: harness + bridge on this computer
-let local = '';                                       // the local UI server origin (serve.cjs); the window shows local + /harness/
+let local = '';                                       // the app's origin: the local UI server (serve.cjs), or the harness (new app)
+let appPath = '/harness/';                            // the old UI's page; '/' for the new app
 const WEB = app.isPackaged ? path.join(process.resourcesPath, 'web') : path.join(REPO, 'web');
-const appUrl = () => local + '/harness/';
+const appUrl = () => local + appPath;
 const userFile = (n) => path.join(app.getPath('userData'), n);
 const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
 const writeJson = (f, v) => { try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(v, null, 2)); } catch { /* best effort */ } };
@@ -102,12 +108,23 @@ ipcMain.handle('auth:local', (e) => {
 
 // Settings > General > Keep computer awake: the system does not sleep while the app is open (the screen may)
 let awake = -1;
+let lastTheme = '';
 ipcMain.on('power:keep-awake', (_e, on) => {
   if (on && awake < 0) awake = powerSaveBlocker.start('prevent-app-suspension');
   if (!on && awake >= 0) { powerSaveBlocker.stop(awake); awake = -1; }
 });
-ipcMain.on('theme:set', (_e, t) => {
+ipcMain.on('theme:set', (_e, t, pref) => {
+  // remember the page's theme for the next launch's first paint (the window opened dark while the app was light)
+  const base = String(t || '').replace(/-dim$/, '');
+  if ((base === 'light' || base === 'dark') && base !== lastTheme) { lastTheme = base; writeJson(userFile('theme.json'), { theme: base }); }
   if (!win || process.platform === 'darwin') return;
+  // 2026-11-18: minimize/maximize showed no hover highlight. Electron 44 paints that highlight in the native theme's
+  // caption foreground colour (win_caption_button.cc GetBaseForegroundColor), not from titleBarOverlay: with Windows in
+  // dark mode and the app light, it was white at 13 % on a light bar (reproduced; themeSource 'light' fixed it). Electron
+  // nativeTheme.themeSource sets the native theme; an explicit app choice wins, "System" hands it back to Windows (it
+  // also drives prefers-color-scheme, which the page's System option reads, so it must not stay forced then).
+  const src = pref === 'system' ? 'system' : base;
+  if ((src === 'system' || src === 'light' || src === 'dark') && nativeTheme.themeSource !== src) nativeTheme.themeSource = src;
   const c = COLORS[t] || COLORS.light;
   try { win.setTitleBarOverlay({ ...c, height: BAR_H }); } catch { /* not supported */ }
 });
@@ -138,20 +155,54 @@ function onVmState(s) {
 
 const startUrl = (url, extra = '') => 'file://' + START_PAGE.replace(/\\/g, '/') + '?url=' + encodeURIComponent(url) + extra;
 
+/* ------------------------------------------------------------------ the new app (2026-11-16)
+   The Rust harness serves it (local.cjs), so the window's origin is the harness itself. The harness answers only
+   requests that carry its per-launch token; the token is added here, in the main process, to this window's requests
+   to the harness and nowhere else, so the page never holds it (Electron security: keep secrets out of the renderer).
+   X-User is the name the bridge used, so the same memory and chats are found. */
+function useNewApp(l) {
+  local = l.harnessOrigin;
+  appPath = '/';
+  win.webContents.session.webRequest.onBeforeSendHeaders({ urls: [local + '/*'] }, (d, done) => {
+    done({ requestHeaders: { ...d.requestHeaders, 'X-Api-Token': l.token, 'X-User': 'owner' } });
+  });
+}
+
+/* ------------------------------------------------------------------ first paint
+   While the harness and bridge start (~2.5 s, 2026-11-18) the window shows the page's own loading screen: the logo in
+   the middle on the theme's background (web/harness/index.html .boot + comet.css), so the page takes over without a
+   jump. Before, a blank dark window stood there for ~10 s. Pattern: VS Code paints its window in the last theme's
+   colours before the workbench loads (it stores them for the next start); Electron's "show the window gracefully"
+   (backgroundColor + ready-to-show). */
+function splash(bg) {
+  let svg = '';
+  try { svg = fs.readFileSync(path.join(WEB, 'brand', 'logo.svg'), 'utf8'); } catch { /* no logo: plain background */ }
+  const img = svg ? `<img src="data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}" width="44" height="44" alt="">` : '';
+  return 'data:text/html;charset=utf-8,' + encodeURIComponent(`<!doctype html><meta charset="utf-8"><title>Arcnave</title>
+<style>html,body{margin:0;height:100%;background:${bg}}body{display:grid;place-items:center}
+img{animation:b 1.6s cubic-bezier(.4,0,.2,1) infinite}@keyframes b{0%,100%{opacity:.55;transform:scale(.94)}50%{opacity:1;transform:scale(1)}}
+@media (prefers-reduced-motion:reduce){img{animation:none}}</style><body>${img}</body>`);
+}
+
 /* ------------------------------------------------------------------ window */
 async function createWindow() {
   const b = backend();
   if (b.vm) vm = new Vm(b.vm, onVmState);
   local = (await serve(WEB, new URL(b.url).origin)).origin;
   const bounds = readJson(userFile('window.json'), { width: 1320, height: 860 });
-  const dark = nativeTheme.shouldUseDarkColors;
+  // the window's first colour, before any page has loaded: the theme the page used last time (userData/theme.json,
+  // written by theme:set), else the system's
+  lastTheme = readJson(userFile('theme.json'), {}).theme || '';
+  const dark = lastTheme ? lastTheme === 'dark' : nativeTheme.shouldUseDarkColors;
+  const pond = !!b.local && b.local.ui === 'new';
+  const first = pond ? COLORS[dark ? 'pond-dark' : 'pond-light'] : COLORS[dark ? 'dark' : 'light'];
   win = new BrowserWindow({
     ...bounds, minWidth: 720, minHeight: 520, show: false, title: 'Arcnave',
-    backgroundColor: dark ? COLORS.dark.color : COLORS.light.color,
+    backgroundColor: first.color,
     titleBarStyle: 'hidden',
     ...(process.platform === 'darwin'
       ? { trafficLightPosition: { x: 16, y: 18 } }
-      : { titleBarOverlay: { ...(dark ? COLORS.dark : COLORS.light), height: BAR_H } }),
+      : { titleBarOverlay: { ...first, height: BAR_H } }),
     // backgroundThrottling off (Electron webPreferences: it also drives the Page Visibility API): Windows occlusion
     // detection marked the front, focused window "hidden" (2026-11-01), requestAnimationFrame stopped, and menus that
     // fade in on the next frame stayed invisible
@@ -170,8 +221,8 @@ async function createWindow() {
   const save = () => { if (!win.isMaximized() && !win.isMinimized()) writeJson(userFile('window.json'), win.getBounds()); };
   win.on('resize', save); win.on('move', save);
 
-  const origin = local;
-  const allowed = (url) => url.startsWith('file:') || url.startsWith('data:') || new URL(url).origin === origin;
+  // `local` is read when a navigation happens, not now: the new app moves it to the harness's origin (useNewApp)
+  const allowed = (url) => url.startsWith('file:') || url.startsWith('data:') || new URL(url).origin === local;
   // stay on the backend's origin; http(s) links the user clicks open in the system browser
   win.webContents.on('will-navigate', (e, url) => {
     if (allowed(url)) return;
@@ -188,20 +239,21 @@ async function createWindow() {
     if (u === 'about:srcdoc' || u === 'about:blank') return;
     const opaque = (e.frame && e.frame.origin === 'null') || (e.initiator && e.initiator.origin === 'null');
     let same = false;
-    try { same = /^https?:/.test(u) && new URL(u).origin === origin; } catch { /* bad URL: blocked */ }
+    try { same = /^https?:/.test(u) && new URL(u).origin === local; } catch { /* bad URL: blocked */ }
     if (same && !opaque) return;
     e.preventDefault();
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/.test(url) && new URL(url).origin === origin) return { action: 'allow' };   // file previews from the backend
+    if (/^https?:/.test(url) && new URL(url).origin === local) return { action: 'allow' };   // file previews from the backend
     if (/^https?:/.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
 
   if (b.local) {
-    win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(`<body style="margin:0;background:${dark ? COLORS.dark.color : COLORS.light.color}"></body>`));
+    win.loadURL(splash(first.color));
     localHarness = new Local(b.local);
     const ok = await localHarness.start();
+    if (ok && localHarness.ui === 'new') useNewApp(localHarness);
     win.loadURL(ok ? appUrl() : startUrl(appUrl(), '&novm=1'));
     vm.status().catch(() => {});
     return;
@@ -211,9 +263,35 @@ async function createWindow() {
     win.loadURL((await ping(b.url)) ? appUrl() : startUrl(appUrl()));
     return;
   }
-  win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(`<body style="margin:0;background:${dark ? COLORS.dark.color : COLORS.light.color}"></body>`));
+  win.loadURL(splash(first.color));
   const ok = await startBackend(b);
   win.loadURL(ok ? appUrl() : startUrl(appUrl(), '&novm=1'));
+}
+
+/** three.js kept on this machine (<root>\tools\vendor\three, npm three@0.170.0, MIT). A page the agent made imports
+ *  it from jsdelivr or unpkg; the app answers those requests from the local copy, so a 3D page works offline and with
+ *  Web off (owner 2026-11-18 "three.js offline ah vendor pannu"). Electron's protocol.handle docs pattern: intercept
+ *  https, answer the matching paths, pass everything else on with net.fetch(bypassCustomProtocolHandlers). */
+function vendorThree() {
+  const l = config().local || {};
+  const dir = path.join(l.root || 'D:/arcnave', 'tools', 'vendor', 'three');
+  if (!fs.existsSync(dir)) return;
+  const PRE = { 'cdn.jsdelivr.net': '/npm/three@', 'unpkg.com': '/three@' };
+  const TYPES = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.wasm': 'application/wasm',
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.hdr': 'application/octet-stream', '.glb': 'model/gltf-binary', '.ttf': 'font/ttf' };
+  protocol.handle('https', async (req) => {
+    const u = new URL(req.url);
+    const pre = PRE[u.hostname];
+    if (pre && u.pathname.startsWith(pre)) {
+      const rest = decodeURIComponent(u.pathname.slice(pre.length)).split('/').slice(1).join('/') || 'build/three.module.js';
+      const f = path.resolve(dir, rest);
+      if (f.startsWith(dir + path.sep) && fs.existsSync(f) && fs.statSync(f).isFile()) {
+        return new Response(fs.readFileSync(f), { headers: { 'content-type': TYPES[path.extname(f).toLowerCase()] || 'application/octet-stream',
+          'access-control-allow-origin': '*', 'cache-control': 'max-age=86400' } });
+      }
+    }
+    return net.fetch(req, { bypassCustomProtocolHandlers: true });
+  });
 }
 
 app.setName('Arcnave');
@@ -227,6 +305,7 @@ else {
     if (process.platform === 'win32') app.setAppUserModelId('in.arcnave.desktop');
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     powerMonitor.on('resume', () => { if (vm) vm.wake(); });   // after sleep the tunnel is usually dead
+    vendorThree();
     createWindow();
   });
   // closing the app closes the tunnel only; the VM keeps running (it is shared)

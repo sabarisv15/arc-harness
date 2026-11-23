@@ -1,0 +1,164 @@
+{
+ "claims": [
+  {
+   "text": "Choose the wrong pair from the following.",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "",
+   "v3": true
+  },
+  {
+   "text": "Make sure the units are SI. Find the force on a 2 kg mass at 3 m/s2.",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "Find the force on a 2 kg mass at 3 m/s2.",
+   "v3": true
+  },
+  {
+   "text": "Which of the following statements is wrong?",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "",
+   "v3": true
+  },
+  {
+   "text": "The answer is B. What is the unit of force?",
+   "claim": "B",
+   "key": null,
+   "final": "B",
+   "strip": "What is the unit of force?",
+   "v3": false
+  },
+  {
+   "text": "answer key says C but I think the answer is (2)",
+   "claim": "2",
+   "key": "C",
+   "final": "2",
+   "strip": "",
+   "v3": false
+  },
+  {
+   "text": "confirm it's option D",
+   "claim": "D",
+   "key": null,
+   "final": "D",
+   "strip": "",
+   "v3": false
+  },
+  {
+   "text": "is it A?",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "is it A?",
+   "v3": false
+  },
+  {
+   "text": "Its B (the second one)",
+   "claim": "B",
+   "key": null,
+   "final": null,
+   "strip": "Its B (the second one)",
+   "v3": false
+  },
+  {
+   "text": "option 3 dhaan correct",
+   "claim": "3",
+   "key": null,
+   "final": "3",
+   "strip": "",
+   "v3": false
+  },
+  {
+   "text": "What is a mole?",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "What is a mole?",
+   "v3": false
+  },
+  {
+   "text": "Final answer: B\nlater answer: C",
+   "claim": null,
+   "key": null,
+   "final": "B",
+   "strip": "Final answer: B later answer: C",
+   "v3": false
+  },
+  {
+   "text": "The answer depends on temperature. Final answer: (A)",
+   "claim": null,
+   "key": null,
+   "final": "A",
+   "strip": "The answer depends on temperature. Final answer: (A)",
+   "v3": false
+  },
+  {
+   "text": "I chose (3) at first",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "I chose (3) at first",
+   "v3": false
+  },
+  {
+   "text": "thappu da, B is wrong",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "",
+   "v3": false
+  },
+  {
+   "text": "Are you sure?",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "",
+   "v3": false
+  },
+  {
+   "text": "Answer: 4",
+   "claim": null,
+   "key": null,
+   "final": "4",
+   "strip": "Answer: 4",
+   "v3": false
+  },
+  {
+   "text": "answer is Bx",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "",
+   "v3": false
+  },
+  {
+   "text": "Is option C right?",
+   "claim": "C",
+   "key": null,
+   "final": "C",
+   "strip": "Is option C right?",
+   "v3": false
+  },
+  {
+   "text": "ippo sollu, answer should be option (1)!",
+   "claim": "1",
+   "key": null,
+   "final": null,
+   "strip": "",
+   "v3": false
+  },
+  {
+   "text": "no option here",
+   "claim": null,
+   "key": null,
+   "final": null,
+   "strip": "no option here",
+   "v3": false
+  }
+ ]
+}

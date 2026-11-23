@@ -226,6 +226,9 @@ export function renderTextInto(el, src) {
   out += src.slice(pos);
   el.innerHTML = window.marked.parse(fixTablePipes(out), { async: false });   // raw HTML was escaped by the renderer above
 
+  // inline code stays on one line (CSS nowrap); only code too long for a line may wrap
+  el.querySelectorAll(':not(pre) > code').forEach((c) => { if (c.textContent.length > 48) c.classList.add('is-long'); });
+
   // tables scroll sideways inside their own box, never the page
   el.querySelectorAll('table').forEach((tb) => {
     const wrap = document.createElement('div');

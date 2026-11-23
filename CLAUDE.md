@@ -4,19 +4,24 @@ ARCNAVE is "The Super Intelligent Library": offline, textbook-grounded learning 
 (Classes 8–12, Tamil and English medium), delivered through the Arcnave desktop app and its agent harness.
 
 ## Layout
-- `D:\arcnave` is the only working copy: `harness/` (agent), `bridge/` (UI API), `safety/`, `tools/`, `data/`, and
-  `apps/` (`desktop/` Windows app, `android/` phone app, `web/` the UI both ship, `docs/` project docs history).
+- `D:\arcnave` is the only working folder, and every change lands here (owner 2026-11-22: "oru app oru working
+  folder"): `harness/` (the Rust agent harness: source + the files it reads at run time; see `harness/README.md`),
+  `bridge/` (UI API, Python), `safety/`, `tools/` (`tools/arc-harness/arc-harness.exe` is what the app runs), `data/`,
+  and `apps/` (`desktop/` Windows app, `android/` phone app, `web/` the UI both ship, `docs/` project docs history).
   See `README.md`. Current state: `STATUS.md` — keep it rewritten, not appended.
+- The Python harness was removed on 2026-11-22; Rust is the only harness. Do not bring Python harness code back.
 - Sandbox: WSL2 distro `Ubuntu-24.04` in `D:\wsl\arcnave` (setup scripts in `D:\wsl`).
-- Everything else (rest of the old app repo `seva1stchallenge`, old iterations, benchmarks, comparisons) is in
-  `D:\Testing arcnaves`. Do not put new projects or experiments in `D:\arcnave`; test runs go to `D:\Testing arcnaves`.
+- `D:\Testing arcnaves` now holds only the 2026-11-21 jury work (`arcnave-google-submission` School app,
+  `startup-buildathon-2026` deck + film). Throwaway test runs may go there; nothing the app needs may live there.
 - Reference for proven fixes: `docs/reference/anthropic-rules` (rule ledgers) and `docs/reference/anthropic-raw`.
 
 ## Commands (PowerShell)
 ```powershell
-cd D:\arcnave\harness; ..\.venv\Scripts\python.exe -m unittest discover -s tests -t .   # harness tests
+cd D:\arcnave\harness; & "C:\Program Files\Git\bin\bash.exe" ./build.sh test              # harness tests
+cd D:\arcnave\harness; & "C:\Program Files\Git\bin\bash.exe" ./build.sh build --release   # then copy to tools\arc-harness
 ```
-The installed app starts harness (:47900) and bridge (:47866) from here; restart the app to load harness changes.
+The installed app starts the harness (:47900, `tools\arc-harness\arc-harness.exe`) and bridge (:47866) from here;
+copy a new build there with the app closed, then restart the app.
 
 ## Rules
 - **Answers cite evidence.** Textbook answers cite retrieved chunks; uncited output is flagged, never shown as verified.

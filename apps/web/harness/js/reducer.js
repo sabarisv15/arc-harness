@@ -11,6 +11,7 @@ export function newRun(init = {}) {
     plan: null,
     todos: null,               // the agent's task list (todo_write, Claude Code's TodoWrite): [{content, status}]
     steps: {},                 // step_id -> step
+    agents: {},                // helper agent id -> {kind, task, status, start, end, tools, tokens, activity} (2026-11-19)
     ingest: {},                // file -> progress
     approvals: {},             // request_id -> approval
     notices: [], memory: [],
@@ -41,6 +42,7 @@ export function reduce(run, ev) {
       // a saved run's deltas come joined (bridge coalesce_deltas): ts0 = the first delta's time
       if (run.thinkingStart == null) run.thinkingStart = ev.ts0 || ts;
       run.thinking += ev.text || '';
+      run.streamChars = (run.streamChars || 0) + (ev.text || '').length;   // live token estimate until the call's usage
       run.thinkingEnd = ts;
       addItem(run, 'thinking', 'thinking');
       break;
@@ -63,6 +65,30 @@ export function reduce(run, ev) {
       s.output = ev.output_preview || '';
       s.files = ev.files_changed || [];
       addItem(run, 'step', ev.step_id);
+      break;
+    }
+    // helper agents (bridge agent.*, from the harness's subagent_* events): Claude Code's agent view lists each one with
+    // what it is doing now
+    case 'agent.started': {
+      const ag = run.agents || (run.agents = {});
+      const old = ag[ev.agent];
+      ag[ev.agent] = { id: ev.agent, kind: ev.kind || 'general', task: ev.task || (old && old.task) || '', output: ev.output_file || '',
+        description: ev.description || (old && old.description) || '',
+        status: 'running', start: ts, end: null, tools: old ? old.tools : 0, tokens: old ? old.tokens : 0, activity: 'Starting', phase: 'start' };
+      break;
+    }
+    case 'agent.activity': {
+      const a = run.agents && run.agents[ev.agent];
+      if (!a || a.status !== 'running') break;
+      a.tools = ev.tools ?? a.tools; a.tokens = ev.tokens ?? a.tokens;
+      if (ev.phase === 'tool') { a.activity = ev.title || 'Working'; a.phase = 'tool'; }
+      else if (ev.phase === 'thinking') { a.activity = 'Thinking'; a.phase = 'thinking'; }
+      break;
+    }
+    case 'agent.finished': {
+      const a = run.agents && run.agents[ev.agent];
+      if (!a) break;
+      a.status = ev.status || 'done'; a.end = ts; a.stopping = false;
       break;
     }
     case 'approval.requested':
@@ -93,6 +119,7 @@ export function reduce(run, ev) {
     case 'answer.delta':
       if (run.answerStart == null) run.answerStart = ev.ts0 || ts;
       run.answer += ev.text || '';
+      run.streamChars = (run.streamChars || 0) + (ev.text || '').length;
       break;
     case 'answer.retract': {
       // the model's words before a tool call are narration, not the answer: move them to the timeline
@@ -112,7 +139,8 @@ export function reduce(run, ev) {
       run.memory.push({ action: ev.action, id: ev.id, text: ev.text || '' });
       addItem(run, 'memory', String(run.memory.length - 1));
       break;
-    case 'usage': run.usage = { ...ev }; break;
+    // live=true after every model call (bridge, 2026-11-18), then once more at the end: running totals each time
+    case 'usage': run.usage = { ...ev }; run.streamChars = 0; break;
     case 'artifact': {
       const i = run.artifacts.findIndex((a) => a.path === ev.path);
       const a = { path: ev.path, size: ev.size, mime: ev.mime || '', url: ev.url };
@@ -125,6 +153,7 @@ export function reduce(run, ev) {
       closeRunning(run, ts);
       break;
     case 'run.cancelled':
+      for (const g of Object.values(run.agents || {})) if (g.status === 'running') { g.status = 'cancelled'; g.end = ts; }
       run.status = 'cancelled'; run.endedAt = ts; run.answerMsgId = ev.answer_msg_id || null;
       if (ev.partial && ev.partial.length > run.answer.length) run.answer = ev.partial;
       closeRunning(run, ts);

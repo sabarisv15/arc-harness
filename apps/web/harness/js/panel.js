@@ -5,12 +5,15 @@ import { pageSrcdoc } from '../../js/sandbox.js';   // ARCNAVE: .html file -> sa
 import { icon } from './icons.js';
 import { renderTextInto } from '../../js/markdown.js';
 import { highlight } from './answer.js';
+import { officePreview } from './ooxml.js';
 
 export class Panel {
-  constructor({ onClose, webOn = () => false }) {
+  constructor({ onClose, webOn = () => false, overview = null, onView = null }) {
+    this.onView = onView;           // the header lights the button of the open view
     this.onClose = onClose;
+    this.overview = overview;      // (box, go) => draws the chat's Details (main.js), Claude's right bar
     this.webOn = webOn;            // composer Web toggle: a page may load libraries from public CDNs only while on
-    this.tab = 'sources';
+    this.tab = overview ? 'overview' : 'sources';
     this.sources = [];
     this.files = [];
     this.threadId = null;
@@ -21,6 +24,13 @@ export class Panel {
     this.el.setAttribute('aria-label', 'Sources and files');
     this.el.hidden = true;
     const head = el('div', 'pn-head');
+    // 2026-11-18 (owner, against Claude's right bar): one header, "Details" with the sections under it; Sources and
+    // Files open from there with a back arrow, instead of two tabs beside the close button
+    this.backBtn = iconBtn('arrowLeft', 'Back to details', { size: 17, cls: 'ib pn-back' });
+    // one back button, in the header (owner 2026-11-18 "rendu back button ethuku?"): an open file or source goes back
+    // to its list, a list goes back to Details
+    this.backBtn.addEventListener('click', () => { if (this.detail) this.detail = null; else this.tab = 'overview'; this.render(); });
+    this.titleEl = el('div', 'pn-title', 'Details');
     this.tabs = el('div', 'pn-tabs');
     this.tabs.setAttribute('role', 'tablist');
     this.tabBtns = {};
@@ -33,7 +43,8 @@ export class Panel {
     }
     const close = iconBtn('x', 'Close panel', { size: 18 });
     close.addEventListener('click', () => this.onClose());
-    head.append(this.tabs, close);
+    if (overview) this.tabs.hidden = true;
+    head.append(this.backBtn, this.titleEl, this.tabs, close);
     this.body = el('div', 'pn-body');
     this.el.append(head, this.body);
     this.el.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); if (this.detail) { this.detail = null; this.render(); } else this.onClose(); } });
@@ -49,8 +60,9 @@ export class Panel {
     this.threadId = threadId; this.files = list || []; if (this.isOpen) this.render();
   }
 
-  show({ tab, source, file } = {}) {
+  show({ tab, source, file, focus = true } = {}) {
     if (tab) this.tab = tab;
+    else if (!source && !file && this.overview) this.tab = 'overview';
     this.detail = null;
     if (source) { this.tab = 'sources'; this.detail = { type: 'source', s: source }; }
     if (file) {
@@ -60,7 +72,8 @@ export class Panel {
     }
     this.el.hidden = false;
     this.render();
-    requestAnimationFrame(() => (this.body.querySelector('button, a') || this.body).focus({ preventScroll: true }));
+    // opened by itself with a chat (autoRightBar), the bar does not take the focus from the message box
+    if (focus) requestAnimationFrame(() => (this.body.querySelector('button, a') || this.body).focus({ preventScroll: true }));
   }
 
   hide() { this.el.hidden = true; }
@@ -70,10 +83,40 @@ export class Panel {
       b.setAttribute('aria-selected', String(this.tab === k));
       b.querySelector('.pn-count').textContent = String(k === 'sources' ? this.sources.length : this.files.length);
     }
+    // 2026-11-18 owner ("refresh aaite iruku so app flicker aaite iruku"): Details is redrawn on every live event; it
+    // used to be emptied and rebuilt each time, so every row replayed the panel's fade-in once a second. Like React's
+    // reconciliation, an unchanged view keeps its DOM, and a changed Details view swaps its rows in without the
+    // entrance animation or a jump back to the top.
+    const view = this.detail ? null : this.tab;
+    if (view === 'overview' && this.overview && this.lastView === 'overview' && !this.el.hidden) {
+      const tmp = document.createElement('div');
+      this.overview(tmp, (tab) => { this.tab = tab; this.detail = null; this.render(); });
+      if (tmp.innerHTML !== this.body.innerHTML) {
+        // 2026-11-19 owner ("agents flickr aaite iruku"): swapping every row once a second restarted hover fades and
+        // animations. Keyed reconciliation (React: an element of the same type and key is kept and only its changed
+        // attributes and text are updated; morphdom does the same on real DOM): rows stay, only what changed changes.
+        const top = this.body.scrollTop;
+        this.body.classList.add('is-refresh');
+        morphKids(this.body, tmp);
+        this.body.scrollTop = top;
+      }
+      return;
+    }
+    this.lastView = view;
+    this.body.classList.remove('is-refresh');
     this.body.textContent = '';
     this.body.scrollTop = 0;
+    if (this.onView) this.onView();
+    if (this.overview) {
+      const top = this.tab === 'overview' && !this.detail;
+      this.backBtn.hidden = top;
+      this.titleEl.textContent = top ? 'Details' : this.tab === 'sources' ? 'Sources' : 'Files';
+    } else { this.backBtn.hidden = true; this.titleEl.hidden = true; }
+    // a file opened in the panel gets room to be read (Claude's artifact panel is about half the window)
+    this.el.classList.toggle('is-wide', !!(this.detail && this.detail.type === 'file'));
     if (this.detail && this.detail.type === 'source') return this.sourceDetail(this.detail.s);
     if (this.detail && this.detail.type === 'file') return this.fileDetail(this.detail.f);
+    if (this.tab === 'overview' && this.overview) { this.overview(this.body, (tab) => { this.tab = tab; this.detail = null; this.render(); }); return; }
     if (this.tab === 'sources') this.sourceList(); else this.fileList();
   }
 
@@ -102,7 +145,7 @@ export class Panel {
   }
 
   sourceDetail(s) {
-    this.body.appendChild(this.back('All sources'));
+    if (!this.overview) this.body.appendChild(this.back('All sources'));
     const h = el('div', 'pn-detail-head');
     h.append(el('span', 'pn-n', String(s.n)));
     const t = el('div', 'pn-detail-title');
@@ -131,7 +174,7 @@ export class Panel {
       const li = el('li');
       const b = el('button', 'pn-file'); b.type = 'button';
       const meta = el('span', 'pn-file-meta');
-      meta.append(el('span', 'pn-file-name', f.path), el('span', 'pn-file-sub', `${k.label} · ${fmtBytes(f.size)}`));
+      meta.append(el('span', 'pn-file-name', f.path), el('span', 'pn-file-sub', `${f.upload ? 'Attached · ' : ''}${k.label} · ${fmtBytes(f.size)}`));
       b.append(fileTile(f.path, f.mime, 36), meta, icon('chevronRight', { size: 16 }));
       b.addEventListener('click', () => { this.detail = { type: 'file', f }; this.render(); });
       li.appendChild(b);
@@ -141,12 +184,14 @@ export class Panel {
   }
 
   async fileDetail(f) {
-    this.body.appendChild(this.back('All files'));
-    const url = `/api/threads/${encodeURIComponent(this.threadId)}/files/${f.path.split('/').map(encodeURIComponent).join('/')}`;
+    if (!this.overview) this.body.appendChild(this.back('All files'));
+    // a file the user attached opens from its upload copy (bridge /api/uploads/<hash>/file, 2026-11-18)
+    const url = f.upload ? `/api/uploads/${encodeURIComponent(f.upload)}/file`
+      : `/api/threads/${encodeURIComponent(this.threadId)}/files/${f.path.split('/').map(encodeURIComponent).join('/')}`;
     const k = fileKind(f.path, f.mime);
     const head = el('div', 'pn-file-head');
     const meta = el('div', 'pn-file-meta');
-    meta.append(el('strong', 'pn-file-name', f.path), el('span', 'pn-file-sub', `${k.label}${f.size != null ? ' · ' + fmtBytes(f.size) : ''}`));
+    meta.append(el('strong', 'pn-file-name', f.path), el('span', 'pn-file-sub', `${f.upload ? 'Attached · ' : ''}${k.label}${f.size != null ? ' · ' + fmtBytes(f.size) : ''}`));
     const acts = el('div', 'pn-file-acts');
     const copy = iconBtn('copy', 'Copy contents', { size: 16 });
     const dl = el('a', 'ib'); dl.href = url + '?download=1'; dl.setAttribute('download', f.path.split('/').pop());
@@ -158,10 +203,14 @@ export class Panel {
     const viewUrl = url.replace('/files/', '/view/') + (this.webOn() ? '?web=1' : '');
     const ext = el('a', 'ib'); ext.href = page ? viewUrl : url; ext.target = '_blank'; ext.rel = 'noopener noreferrer';
     ext.setAttribute('aria-label', 'Open in a new tab'); ext.dataset.tip = 'Open in a new tab'; ext.appendChild(icon('externalLink', { size: 16 }));
-    acts.append(copy, dl, ext);
+    // full screen (owner 2026-11-18 "full screen option ila preview la"): the preview box fills the screen, Esc returns
+    // (Fullscreen API on the box; Claude's artifact panel has the same button)
+    const full = iconBtn('maximize', 'Full screen', { size: 16 });
+    acts.append(copy, dl, full, ext);
     head.append(fileTile(f.path, f.mime, 36), meta, acts);
     this.body.appendChild(head);
     const view = el('div', 'pn-preview');
+    full.addEventListener('click', () => { if (document.fullscreenElement) document.exitFullscreen(); else view.requestFullscreen().catch(() => {}); });
     this.body.appendChild(view);
     const textual = ['code', 'doc', 'sheet'].includes(k.kind) && k.ext !== 'docx' && k.ext !== 'xlsx';
     copy.hidden = !textual;
@@ -197,6 +246,11 @@ export class Panel {
       };
       showPage();
       return;
+    }
+    // 2026-11-18: Word, Excel and PowerPoint files show their text, tables and sheets (js/ooxml.js)
+    if (['docx', 'xlsx', 'pptx'].includes(k.ext)) {
+      try { if (await officePreview(view, url, k.ext)) return; }
+      catch (e) { view.appendChild(empty('fileWarning', 'Could not show this file', 'Download it to open it in another app.')); return; }
     }
     if (!textual) { view.appendChild(empty('file', 'No preview for this file type', 'Download it to open it in another app.')); return; }
     await this.showText(view, url, k, copy);
@@ -271,4 +325,32 @@ function csvTable(text, sep) {
   });
   wrap.appendChild(t);
   return wrap;
+}
+
+// ---- keyed DOM reconciliation for the live Details view (see Panel.render)
+function sameNode(a, b) {
+  if (a.nodeType !== b.nodeType) return false;
+  if (a.nodeType !== 1) return true;
+  if (a.tagName !== b.tagName) return false;
+  const ka = a.getAttribute('data-key'), kb = b.getAttribute('data-key');
+  if (ka || kb) return ka === kb;
+  return a.className === b.className;
+}
+function patchNode(o, n) {
+  if (o.nodeType !== 1) { if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue; return; }
+  if (o.isEqualNode(n)) return;
+  for (const at of [...o.attributes]) if (!n.hasAttribute(at.name)) o.removeAttribute(at.name);
+  for (const at of [...n.attributes]) if (o.getAttribute(at.name) !== at.value) o.setAttribute(at.name, at.value);
+  if ('disabled' in o && o.disabled !== n.disabled) o.disabled = n.disabled;
+  morphKids(o, n);
+}
+function morphKids(from, to) {
+  const kids = [...to.childNodes];
+  kids.forEach((n, i) => {
+    const o = from.childNodes[i];
+    if (!o) from.appendChild(n);
+    else if (sameNode(o, n)) patchNode(o, n);
+    else from.replaceChild(n, o);
+  });
+  while (from.childNodes.length > kids.length) from.lastChild.remove();
 }

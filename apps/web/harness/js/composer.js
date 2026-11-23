@@ -106,7 +106,7 @@ export class Composer {
     this.note = el('span', 'c-note', 'Arcnave can make mistakes. Check the cited page.');
     this.belowRight = el('div', 'c-below-r');
     this.belowLeft.append(this.tray);
-    this.belowRight.append(this.effortBtn);
+    // 2026-11-18 (Perplexity in Comet): the mode chip sits inside the box, left of Send, like its model picker
     this.below.append(this.belowLeft, this.note, this.belowRight);
     this.el.append(this.card, this.below);
 
@@ -130,6 +130,14 @@ export class Composer {
     });
     this.el.addEventListener('submit', (e) => { e.preventDefault(); this.submit(); });
     this.card.addEventListener('click', (e) => { if (e.target === this.card || e.target === bar) this.input.focus(); });
+    // a light on the box's edge follows the pointer (comet.css .composer-card::after; the spotlight border of Linear's
+    // and Vercel's sites, done with a radial gradient at the pointer and a border-only mask)
+    this.card.addEventListener('pointermove', (e) => {
+      const r = this.card.getBoundingClientRect();
+      this.card.style.setProperty('--mx', `${e.clientX - r.left}px`); this.card.style.setProperty('--my', `${e.clientY - r.top}px`);
+    });
+    this.card.addEventListener('pointerenter', () => this.card.classList.add('is-lit'));
+    this.card.addEventListener('pointerleave', () => this.card.classList.remove('is-lit'));
     this.renderMode();
     this.renderWeb();
     this.renderFolder();
@@ -146,6 +154,10 @@ export class Composer {
     if (this.belowLeft) {
       if (where !== 'landing') this.belowLeft.prepend(this.attachBtn, this.folderPill);
       else this.left.prepend(this.attachBtn, this.folderPill);
+      // Claude's app (owner's screenshot 2026-11-18): in a chat the box holds only the text and Send; the mode chip
+      // sits under it on the right, like Claude's model picker. On the home box it stays inside, left of Send.
+      if (where !== 'landing') this.belowRight.append(this.effortBtn);
+      else this.send.before(this.effortBtn);
       this.grow();   // the home box is taller; re-measure so the chat box drops back to one line
     }
   }

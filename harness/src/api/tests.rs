@@ -1,0 +1,230 @@
+//! api.rs: helpers against tools/gen_fixtures_api.py, then the real server on a random port with a stub model.
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn golden() -> Value {
+    serde_json::from_str(include_str!("../../tests/fixtures/python_golden_api.json")).unwrap()
+}
+
+#[test]
+fn helpers_match_python() {
+    let g = golden();
+    let a4: Vec<String> = serde_json::from_value(g["a4"].clone()).unwrap();
+    for (sid, want) in g["sids"].as_object().unwrap() {
+        if a4.contains(sid) {
+            assert!(!valid_session_id(sid), "A4: {sid} is a Windows device name");
+        } else {
+            assert_eq!(json!(valid_session_id(sid)), *want, "{sid:?}");
+        }
+    }
+    let dates: Vec<String> = [(2026, 11, 15), (2024, 2, 29), (2000, 1, 1), (2027, 12, 31)].iter().map(|d| date_note(Some(*d))).collect();
+    assert_eq!(json!(dates), g["date"]);
+    let names: Vec<String> = ["pdf", "tamil-explain", "chart"].iter().map(|s| s.to_string()).collect();
+    for c in g["skill"].as_array().unwrap() {
+        let (f, t) = split_skill_command(c[0].as_str().unwrap(), &names);
+        assert_eq!(json!([f, t]), c[1], "{}", c[0]);
+    }
+    assert_eq!(chunk("chatcmpl-x", 1700000000, "arcnave", json!({"content": "தமிழ் \"q\""}), None), g["chunk"].as_str().unwrap());
+    assert_eq!(chunk("chatcmpl-x", 1700000000, "arcnave", json!({}), Some("stop")), g["chunk_stop"].as_str().unwrap());
+    assert_eq!(completion("c", 1, "arcnave", "hi", 10, 5, Some(3)), g["completion"]);
+    let shorts: Vec<String> = [json!({"path": "/work/a.md"}), json!({"cmd": "x".repeat(200)}), Value::Null, json!({"t": "தமிழ்".repeat(30)})]
+        .iter().map(short).collect();
+    assert_eq!(json!(shorts), g["short"]);
+    let body = b"--XyZ\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nowner\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a b.txt\"\r\nContent-Type: text/plain\r\n\r\nline1\r\nline2\r\n--XyZ--\r\n";
+    let parts = parse_multipart("multipart/form-data; boundary=XyZ", body).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!((parts[0].name.as_str(), parts[0].data.as_slice()), ("scope", b"owner".as_slice()));
+    assert_eq!((parts[1].filename.as_deref(), parts[1].data.as_slice()), (Some("a b.txt"), b"line1\r\nline2".as_slice()));
+}
+
+/// A model that answers every chat call with "Answer: <n>" (streamed or not).
+async fn model_stub() -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut n = 0;
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            n += 1;
+            let k = n;
+            tokio::spawn(async move {
+                let (mut buf, mut tmp) = (vec![], vec![0u8; 1 << 16]);
+                loop {
+                    let m = s.read(&mut tmp).await.unwrap_or(0);
+                    if m == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..m]);
+                    let t = String::from_utf8_lossy(&buf);
+                    if let Some(i) = t.find("\r\n\r\n") {
+                        let len: usize = t[..i].lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let t = String::from_utf8_lossy(&buf).into_owned();
+                let resp = if t.starts_with("GET") {
+                    let b = json!({"data": [{"id": "m", "max_model_len": 128000}]}).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else if t.contains("\"stream\":true") || t.contains("\"stream\": true") {
+                    let b = format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices": [{"index": 0, "delta": {"content": format!("Answer: {k}")}, "finish_reason": null}]}),
+                        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 5}}));
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                } else {
+                    let b = json!({"choices": [{"message": {"content": format!("Answer: {k}")}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 100, "completion_tokens": 5}}).to_string();
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    base
+}
+
+struct Srv {
+    url: String,
+    c: reqwest::Client,
+    app: Arc<App>,
+}
+
+impl Srv {
+    async fn req(&self, m: reqwest::Method, path: &str, user: &str, body: Option<Value>) -> (u16, Value) {
+        let mut r = self.c.request(m, format!("{}{path}", self.url)).header("X-User", user);
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let resp = r.send().await.unwrap();
+        let st = resp.status().as_u16();
+        let t = resp.text().await.unwrap_or_default();
+        (st, serde_json::from_str(&t).unwrap_or(Value::String(t)))
+    }
+}
+
+async fn server() -> Srv {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-api-{}-{}", std::process::id(), hex(4)));
+    let _ = std::fs::remove_dir_all(&base);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    for (f, d) in [("workspaces", "workspaces"), ("trajectories", "trajectories"), ("memory", "memory"), ("uploads", "uploads")] {
+        let p = data.join(d).display().to_string();
+        match f {
+            "workspaces" => s.paths.workspaces_dir = p,
+            "trajectories" => s.paths.trajectories_dir = p,
+            "memory" => s.paths.memory_dir = p,
+            _ => s.paths.uploads_dir = p,
+        }
+    }
+    s.paths.index_db = data.join("index.sqlite").display().to_string();
+    s.paths.queue_db = data.join("queue.sqlite").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.base_url = model_stub().await;
+    s.llm.model = "m".into();
+    s.llm.max_retries = 0;
+    s.port = port as i64;
+    let app = App::new(Arc::new(s)).unwrap();
+    tokio::spawn(serve_listener(app.clone(), l));
+    Srv { url: format!("http://127.0.0.1:{port}"), c: reqwest::Client::new(), app }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_routes_and_fixes() {
+    let s = server().await;
+    use reqwest::Method as M;
+    let (st, v) = s.req(M::GET, "/v1/models", "owner", None).await;
+    assert_eq!((st, v["data"][0]["id"].clone()), (200, json!("arcnave")));
+    // a non-streamed chat: the run goes through the orchestrator and the stub model
+    let body = json!({"messages": [{"role": "user", "content": "photosynthesis enna?"}], "session_id": "s1", "web": false});
+    let (st, v) = s.req(M::POST, "/v1/chat/completions", "owner", Some(body.clone())).await;
+    assert_eq!(st, 200, "{v}");
+    let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(content.starts_with("Answer: ") && content.contains("--- Receipt ---"), "{content}");
+    assert_eq!(v["arcnave"]["session_id"], "s1");
+    // the same session from another user
+    let (st, _) = s.req(M::POST, "/v1/chat/completions", "ravi", Some(body.clone())).await;
+    assert_eq!(st, 403);
+    // a streamed chat: SSE chunks, content, receipt as reasoning, stop, [DONE]
+    let r = s.c.post(format!("{}/v1/chat/completions", s.url)).header("X-User", "owner")
+        .json(&json!({"messages": [{"role": "user", "content": "inno oru kelvi"}], "session_id": "s1", "stream": true})).send().await.unwrap();
+    let sse_text = r.text().await.unwrap();
+    assert!(sse_text.contains("\"content\": \"Answer: "), "{sse_text}");
+    assert!(sse_text.contains("--- Receipt ---") && sse_text.contains("\"finish_reason\": \"stop\"") && sse_text.ends_with("data: [DONE]\n\n"), "{sse_text}");
+    // sessions, detail, rewind
+    let (_, v) = s.req(M::GET, "/sessions", "owner", None).await;
+    assert_eq!(v["sessions"][0]["id"], "s1");
+    let (_, v) = s.req(M::GET, "/sessions", "ravi", None).await;
+    assert_eq!(v["sessions"], json!([]));
+    let (st, v) = s.req(M::GET, "/sessions/s1", "owner", None).await;
+    assert!(st == 200 && v["records"].as_array().unwrap().len() > 3);
+    let (st, v) = s.req(M::POST, "/sessions/s1/rewind", "owner", Some(json!({"user_turn": 2}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["conversation"]["kept_count"], 3, "{v}"); // the first message, its plan, its answer
+    assert_eq!(v["files"]["ok"], true, "{v}");
+    // A1 / A4 / A3 / A9
+    let r = s.c.post(format!("{}/memory", s.url)).header("X-User", "owner").header("content-type", "application/json").body("[\"x\"]").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let (st, _) = s.req(M::POST, "/v1/chat/completions", "owner", Some(json!({"messages": [], "session_id": "NUL"}))).await;
+    assert_eq!(st, 400);
+    let (st, _) = s.req(M::GET, "/search?scope=owner&q=x&k=abc", "owner", None).await;
+    assert_eq!(st, 400);
+    // A6: another user's scope
+    let (st, _) = s.req(M::GET, "/docs?scope=ravi", "owner", None).await;
+    assert_eq!(st, 403);
+    let (st, _) = s.req(M::GET, "/docs?scope=syllabus", "owner", None).await;
+    assert_eq!(st, 200);
+    // memory
+    let (st, _) = s.req(M::POST, "/memory", "owner", Some(json!({"fact": "likes physics", "user_claim": false}))).await;
+    assert_eq!(st, 200);
+    let (_, v) = s.req(M::GET, "/memory", "owner", None).await;
+    assert!(v.as_str().unwrap().contains("- likes physics"));
+    // ingest (multipart) into the caller's scope, then search and attach it
+    let form = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nChlorophyll absorbs sunlight in the leaf.\n\r\n--B--\r\n";
+    let r = s.c.post(format!("{}/ingest", s.url)).header("X-User", "owner").header("content-type", "multipart/form-data; boundary=B")
+        .body(form.to_vec()).send().await.unwrap();
+    let m: Value = r.json().await.unwrap();
+    assert_eq!(m["file"], "notes.txt", "{m}");
+    let (_, v) = s.req(M::GET, "/search?scope=owner&q=chlorophyll", "owner", None).await;
+    assert_eq!(v["hits"][0]["doc"], "notes.txt", "{v}");
+    let r = s.c.post(format!("{}/ingest", s.url)).header("X-User", "owner").header("content-type", "multipart/form-data; boundary=B")
+        .body(b"--B\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nravi\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.txt\"\r\n\r\nx\r\n--B--\r\n".to_vec()).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403, "A6: no writing into another user's scope");
+    // tasks: owner-only list, A2 protected scope, bad numbers
+    let (st, v) = s.req(M::POST, "/tasks", "owner", Some(json!({"kind": "consolidate_memory", "run_at": 4102444800.0}))).await;
+    assert_eq!(st, 200, "{v}");
+    let (_, v) = s.req(M::GET, "/tasks", "owner", None).await;
+    assert_eq!(v["jobs"].as_array().unwrap().len(), 1);
+    let (_, v) = s.req(M::GET, "/tasks", "ravi", None).await;
+    assert_eq!(v["jobs"], json!([]));
+    let up = s.app.settings.paths.uploads_dir.clone();
+    let (st, _) = s.req(M::POST, "/tasks", "owner", Some(json!({"kind": "ingest", "payload": {"file": format!("{up}/x.pdf"), "scope": "syllabus"}}))).await;
+    assert_eq!(st, 403, "A2");
+    let (st, _) = s.req(M::POST, "/tasks", "owner", Some(json!({"kind": "agent_task", "every_s": 5}))).await;
+    assert_eq!(st, 400);
+    // A10: the first events subscriber of a new session claims it
+    let r = s.c.get(format!("{}/events/newsess", s.url)).header("X-User", "owner").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    drop(r);
+    let (st, _) = s.req(M::POST, "/v1/chat/completions", "ravi", Some(json!({"messages": [{"role": "user", "content": "hi"}], "session_id": "newsess"}))).await;
+    assert_eq!(st, 403, "A10");
+    // API2: a web page's request and a rebinding Host are refused
+    let r = s.c.post(format!("{}/memory", s.url)).header("Origin", "https://evil.example").header("content-type", "text/plain")
+        .body("{\"fact\": \"planted\"}").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let r = s.c.get(format!("{}/memory", s.url)).header("Host", "attacker.example").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let r = s.c.get(format!("{}/memory", s.url)).header("Origin", s.url.clone()).header("X-User", "owner").send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "the server's own page may call it");
+    // health
+    let (st, v) = s.req(M::GET, "/health", "owner", None).await;
+    assert_eq!(st, 200);
+    assert_eq!(v["ok"], true, "{v}");
+    let (st, _) = s.req(M::GET, "/nope", "owner", None).await;
+    assert_eq!(st, 404);
+}

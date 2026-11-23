@@ -77,34 +77,35 @@ export class AnswerView {
       const nodes = [...tmp.childNodes];
       if (c) {
         const anchor = c.nodes.find((n) => n.parentNode === node) || null;
-        nodes.forEach((n) => node.insertBefore(n, anchor));
+        // 2026-11-19 (owner: "answer varapa drag aagra mari iruku"; measured: frames over 50 ms while streaming 18 -> 4
+        // with these entrances off): the block being written is replaced on every delta, and each replacement used to
+        // restart its entrance (sweep + fade) as a new animated layer. web.dev "Stick to compositor-only properties and
+        // manage layer count": a rewritten block takes no new entrance; only a brand-new block plays it, once.
+        // 2026-11-20 (owner: the sweep is missed): the sweep now moves by transform/opacity only (comet.css), so a
+        // block rewritten while its entrance still plays picks it up from where it is (negative delay via --age)
+        // instead of restarting it, and only for the first 1.3 s of the block's life.
+        const age = Date.now() - (c.born || 0);
+        nodes.forEach((n) => {
+          if (n.nodeType === 1 && age < 1300) { n.classList.add('blk-in'); n.style.setProperty('--age', `-${age}ms`); }
+          node.insertBefore(n, anchor);
+        });
         c.nodes.forEach((n) => n.remove());
-        cache[i] = { raw, nodes };
+        cache[i] = { raw, nodes, born: c.born };
       } else {
-        nodes.forEach((n) => node.appendChild(n));
-        cache[i] = { raw, nodes };
+        // a block that just started streaming eases in (2026-11-18 owner: Claude's stream has motion); only new
+        // blocks, so the block being rewritten on every delta does not flicker
+        nodes.forEach((n) => { if (n.nodeType === 1) n.classList.add('blk-in'); node.appendChild(n); });
+        cache[i] = { raw, nodes, born: Date.now() };
       }
     });
     while (cache.length > blocks.length) cache.pop().nodes.forEach((n) => n.remove());
   }
 
   /** The soft "still writing" dot at the end of the text while the answer streams. */
-  placeDot(streaming) {
-    if (!this.dot) { this.dot = el('span', 'stream-dot'); this.dot.setAttribute('aria-hidden', 'true'); }
-    if (!streaming) { this.dot.remove(); return; }
-    const last = this.segs[this.segs.length - 1];
-    let host = last ? last.node : this.root;
-    if (last && last.kind === 'text') {
-      // deepest last block that holds text (p, li, heading); never inside maths, code or tables
-      let n = host;
-      for (;;) {
-        const c = [...n.children].filter((x) => !x.matches('.katex, .math-block, .code-block, pre, .table-scroll, .stream-dot')).pop();
-        if (!c || !/^(P|LI|UL|OL|BLOCKQUOTE|H[1-6])$/.test(c.tagName) || n.lastChild !== c) break;
-        n = c;
-      }
-      host = n;
-    }
-    if (this.dot.parentNode !== host || host.lastChild !== this.dot) host.appendChild(this.dot);
+  /** 2026-11-18 evening, owner ("grey dot inume varuthu replies la"): no dot after the streamed text any more; Claude's
+   *  and ChatGPT's text ends at the last word, and the live line already says it is working. Removes one left behind. */
+  placeDot() {
+    if (this.dot) { this.dot.remove(); this.dot = null; }
   }
 
   decorate(node, final) {

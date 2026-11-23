@@ -8,7 +8,12 @@ export function applyTheme(pref = get()) {
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   return pref;
 }
-export function setTheme(pref) { try { localStorage.setItem(KEY, pref); } catch {} return applyTheme(pref); }
+export function setTheme(pref) {
+  try { localStorage.setItem(KEY, pref); } catch {}
+  const r = applyTheme(pref);
+  document.dispatchEvent(new CustomEvent("arcnave:themepref", { detail: pref }));   // the desktop app follows the choice (harness/js/desktop.js)
+  return r;
+}
 export function getTheme() { return get(); }
 export function initTheme() {
   applyTheme();

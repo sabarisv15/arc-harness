@@ -1,0 +1,141 @@
+{
+ "sids": {
+  "abc123": true,
+  "t_00455bd46b": true,
+  "s.1-x": true,
+  "_x": true,
+  "-bad": false,
+  "a/b": false,
+  "..": false,
+  "": false,
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx": true,
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx": false,
+  "NUL": true,
+  "con": true,
+  "COM1": true,
+  "lpt9.txt": true,
+  "nul.json": true,
+  "CONOUT$": false,
+  "job-1a2b": true,
+  "ok.NUL": true
+ },
+ "a4": [
+  "NUL",
+  "con",
+  "COM1",
+  "lpt9.txt",
+  "nul.json",
+  "CONOUT$"
+ ],
+ "date": [
+  "[Today's date: Sunday 15 November 2026.]",
+  "[Today's date: Thursday 29 February 2024.]",
+  "[Today's date: Saturday 1 January 2000.]",
+  "[Today's date: Friday 31 December 2027.]"
+ ],
+ "skill": [
+  [
+   "/pdf summarise this",
+   [
+    [
+     "pdf"
+    ],
+    "summarise this"
+   ]
+  ],
+  [
+   "/pdf /chart make one",
+   [
+    [
+     "pdf",
+     "chart"
+    ],
+    "make one"
+   ]
+  ],
+  [
+   "/pdf /pdf twice",
+   [
+    [
+     "pdf"
+    ],
+    "/pdf twice"
+   ]
+  ],
+  [
+   "/work/x.csv read",
+   [
+    [],
+    "/work/x.csv read"
+   ]
+  ],
+  [
+   "/unknown hi",
+   [
+    [],
+    "/unknown hi"
+   ]
+  ],
+  [
+   "  /chart  ",
+   [
+    [
+     "chart"
+    ],
+    ""
+   ]
+  ],
+  [
+   "no command",
+   [
+    [],
+    "no command"
+   ]
+  ],
+  [
+   "/tamil-explain ஒளிச்சேர்க்கை",
+   [
+    [
+     "tamil-explain"
+    ],
+    "ஒளிச்சேர்க்கை"
+   ]
+  ]
+ ],
+ "chunk": "data: {\"id\": \"chatcmpl-x\", \"object\": \"chat.completion.chunk\", \"created\": 1700000000, \"model\": \"arcnave\", \"choices\": [{\"index\": 0, \"delta\": {\"content\": \"தமிழ் \\\"q\\\"\"}, \"finish_reason\": null}]}\n\n",
+ "chunk_stop": "data: {\"id\": \"chatcmpl-x\", \"object\": \"chat.completion.chunk\", \"created\": 1700000000, \"model\": \"arcnave\", \"choices\": [{\"index\": 0, \"delta\": {}, \"finish_reason\": \"stop\"}]}\n\n",
+ "completion": {
+  "id": "c",
+  "object": "chat.completion",
+  "created": 1,
+  "model": "arcnave",
+  "choices": [
+   {
+    "index": 0,
+    "message": {
+     "role": "assistant",
+     "content": "hi"
+    },
+    "finish_reason": "stop"
+   }
+  ],
+  "usage": {
+   "prompt_tokens": 10,
+   "completion_tokens": 5,
+   "total_tokens": 15,
+   "prompt_tokens_details": {
+    "cached_tokens": 3
+   }
+  }
+ },
+ "short": [
+  "{\"path\": \"/work/a.md\"}",
+  "{\"cmd\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…",
+  "{}",
+  "{\"t\": \"தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமிழ்தமி…"
+ ],
+ "notes": {
+  "queued": "[harness] This chat is still answering. Your message was added to the running task: the model sees it at its next step, or answers it right after if the task ends first.",
+  "off": "[Web is off for this message: no internet in the sandbox (pip install and downloads will fail), web_fetch is refused, and check_page pages can load only files from /work, so a page that loads scripts or fonts from a CDN shows blocked requests there. If you need the internet, say so; the user can turn Web on.]"
+ }
+}

@@ -1,0 +1,677 @@
+//! Tool registry and the helpers every tool shares (port of harness/tools/base.py): argument checks against the
+//! tool's JSON schema (aliases, coercion, required parameters), the INVALID_JSON result, the one cap on any tool
+//! result (full text spilled to <data_dir>/spill/<session>/), the per-chat /spill limit, and the close-name lookup
+//! for a misspelled path.
+//!
+//! Change from Python (T1): "unknown tool" lists only the tools the model can use now (Python also listed tools whose
+//! `available` check was false, e.g. check_page with no browser set up).
+
+pub mod docs;
+pub mod external;
+pub mod fs;
+pub mod misc;
+pub mod search;
+pub mod shell;
+pub mod web;
+
+use crate::approvals::ApprovalGate;
+use crate::config::Settings;
+use crate::events::EventBus;
+use crate::llm::{estimate_tokens, py_dumps};
+use crate::pystr;
+use crate::sandbox::{is_within, resolve, PathDenied, Sandbox};
+use crate::skills::SkillRegistry;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+pub const CLOSE_NAME: f64 = 0.85;
+pub const INVALID_JSON_EXCERPT: usize = 500;
+pub const ARG_ALIASES: [(&str, &str); 6] = [("file_path", "path"), ("file_text", "content"), ("file_content", "content"),
+                                            ("command", "cmd"), ("old_string", "old"), ("new_string", "new")];
+
+/// What one tool call attached (images for the agent's context) and its stack trace. The orchestrator runs every call
+/// in its own scope, so read-only calls that run at the same time keep their images apart (Python's _CallExtra).
+#[derive(Debug, Default)]
+pub struct CallScope {
+    pub images: Vec<docs::AttachedImage>,
+    pub traceback: Option<String>,
+}
+
+tokio::task_local! {
+    pub static CALL_SCOPE: std::cell::RefCell<CallScope>;
+}
+
+/// Run `f` in a fresh call scope; returns its output with what the call attached.
+pub async fn in_call_scope<F: Future<Output = String>>(f: F) -> (String, CallScope) {
+    CALL_SCOPE.scope(std::cell::RefCell::new(CallScope::default()), async move {
+        let out = f.await;
+        (out, CALL_SCOPE.with(|s| std::mem::take(&mut *s.borrow_mut())))
+    }).await
+}
+
+/// The token budget a chat shares with its subagents (Agent SDK: the budget cap covers subagents): weighted tokens spent
+/// by the chat's current message and every subagent it started. Python passed add_usage / budget_left callbacks.
+pub type BudgetShare = Arc<std::sync::atomic::AtomicI64>;
+
+/// What Python kept in ToolContext.extra, typed.
+#[derive(Debug, Default)]
+pub struct ToolState {
+    pub files_read: BTreeSet<String>,
+    pub files_ranged: BTreeSet<String>,
+    pub files_partial: BTreeSet<String>,
+    pub read_stamps: BTreeMap<String, (i128, String)>,
+    pub files_touched: BTreeSet<String>,
+    pub written_this_run: BTreeSet<String>,
+    pub spill_n: u32,
+    /// room left in the model's window after the last model call (read's allow_large sizes itself to it); None = not known
+    pub context_room: Option<i64>,
+    /// the token cap an allow_large read used, so the common output cap does not cut that result (taken by cap_output)
+    pub read_large_tokens: i64,
+    pub todos: Vec<Value>,
+    pub skills_loaded: BTreeSet<String>,
+    pub approvals: Vec<Value>,
+    pub traceback: Option<String>,
+    /// the run's time limit as a Unix time (bash and polls never wait past it)
+    pub wall_deadline: Option<f64>,
+    /// the message has Web on (web_fetch / web_search work only then)
+    pub web: Option<bool>,
+    /// the user's own messages in this chat (web_fetch: a host they named opens without asking); None = not supplied
+    pub user_texts: Option<Vec<String>>,
+    pub web_search_hosts: BTreeSet<String>,
+    pub web_hosts_allowed: BTreeSet<String>,
+    pub web_searches: u32,
+    /// when the search count was last refilled (WebSearch session limit refill)
+    pub web_search_refill_at: Option<std::time::Instant>,
+    /// page images for the agent's own context: the orchestrator puts them in a user message after the tool result
+    pub attach_images: Vec<docs::AttachedImage>,
+    /// fixes.scan_record: per file, the pages OCRed / unclear / seen as images
+    pub scan_pages: BTreeMap<String, ScanRec>,
+    pub scan_run: BTreeSet<String>,
+    pub page_rotation: std::collections::HashMap<(String, i128, usize), i64>,
+    /// make_picture's background job of this answer (the orchestrator waits for it before the run ends)
+    pub picture_tasks: Vec<tokio::task::JoinHandle<Value>>,
+    /// the user's message this run answers (make_picture gives it to the drawing model)
+    pub user_task: String,
+    /// subagents: 0 in the user's chat, 1 inside a subagent
+    pub depth: i64,
+    /// the chat's effort name (subagents_allowed follows it)
+    pub effort_name: String,
+    /// stopped subagents by handle: {"kind", "output_file", "effort"}
+    pub subagent_handles: BTreeMap<String, Value>,
+    pub subagent_n: i64,
+    /// A1: budget tokens set aside for subagents that are running now, and what finished ones of this message spent
+    pub subagent_reserved: i64,
+    pub subagent_spends: Vec<i64>,
+    /// native backend: files the agent made itself (changing them needs no approval)
+    pub native_made: BTreeSet<String>,
+    /// the chat's budget, shared with its subagents
+    pub budget: Option<BudgetShare>,
+    /// run_subagent / wide_research slots: (subagents_allowed, semaphore)
+    pub subagent_slots: Option<(i64, Arc<tokio::sync::Semaphore>)>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ScanRec {
+    pub ocr: BTreeSet<i64>,
+    pub unclear: BTreeSet<i64>,
+    pub seen: BTreeSet<i64>,
+}
+
+pub struct ToolContext {
+    pub settings: Arc<Settings>,
+    pub sandbox: Arc<tokio::sync::RwLock<Sandbox>>,
+    pub workdir: String,
+    pub session_id: String,
+    pub skills: Option<Arc<SkillRegistry>>,
+    pub events: Option<Arc<EventBus>>,
+    pub approvals: Option<Arc<ApprovalGate>>,
+    /// the model client (web_fetch's extraction call, view_pages)
+    pub llm: Option<crate::llm::LlmClient>,
+    pub state: Mutex<ToolState>,
+    pub jobs: tokio::sync::Mutex<shell::BackgroundJobs>,
+}
+
+impl ToolContext {
+    pub fn new(settings: Arc<Settings>, sandbox: Sandbox, session_id: &str) -> Self {
+        Self::with_sandbox(settings, Arc::new(tokio::sync::RwLock::new(sandbox)), session_id)
+    }
+
+    /// A context on a sandbox another context already uses (a subagent works on its parent's).
+    pub fn with_sandbox(settings: Arc<Settings>, sandbox: Arc<tokio::sync::RwLock<Sandbox>>, session_id: &str) -> Self {
+        let workdir = sandbox.try_read().map(|s| s.workdir.clone()).unwrap_or_default();
+        let jobs = shell::BackgroundJobs::new(&settings, session_id);
+        Self { settings, sandbox, workdir, session_id: session_id.into(),
+               skills: None, events: None, approvals: None, llm: None, state: Mutex::new(ToolState::default()),
+               jobs: tokio::sync::Mutex::new(jobs) }
+    }
+}
+
+pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+pub type RunFn = for<'a> fn(&'a ToolContext, Map<String, Value>) -> ToolFuture<'a>;
+/// A flag-dependent {"description", "parameters"} override (Python schema_fn).
+pub type SchemaFn = fn(&Settings, Option<&SkillRegistry>) -> Option<(Option<String>, Option<Value>)>;
+pub type AvailableFn = fn(&Settings) -> bool;
+
+#[derive(Clone)]
+pub struct Tool {
+    pub name: &'static str,
+    pub description: String,
+    pub parameters: Value,
+    pub run: RunFn,
+    pub read_only: bool,
+    pub schema_fn: Option<SchemaFn>,
+    pub available: Option<AvailableFn>,
+}
+
+impl Tool {
+    pub fn schema(&self, s: &Settings, skills: Option<&SkillRegistry>) -> Value {
+        let (mut d, mut p) = (self.description.clone(), self.parameters.clone());
+        if let Some(f) = self.schema_fn {
+            if let Some((od, op)) = f(s, skills) {
+                if let Some(od) = od {
+                    d = od;
+                }
+                if let Some(op) = op {
+                    p = op;
+                }
+            }
+        }
+        json!({"type": "function", "function": {"name": self.name, "description": d, "parameters": p}})
+    }
+
+    pub fn is_available(&self, s: &Settings) -> bool {
+        self.available.map(|f| f(s)).unwrap_or(true)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ToolRegistry {
+    tools: Vec<Tool>,
+}
+
+impl ToolRegistry {
+    pub fn register(&mut self, t: Tool) {
+        if let Some(i) = self.tools.iter().position(|x| x.name == t.name) {
+            self.tools[i] = t;
+        } else {
+            self.tools.push(t);
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Tool> {
+        self.tools.iter().find(|t| t.name == name)
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.tools.iter().map(|t| t.name).collect()
+    }
+
+    pub fn schemas(&self, s: &Settings, skills: Option<&SkillRegistry>, allow: Option<&[&str]>) -> Vec<Value> {
+        self.tools.iter().filter(|t| allow.map(|a| a.contains(&t.name)).unwrap_or(true) && t.is_available(s))
+            .map(|t| t.schema(s, skills)).collect()
+    }
+
+    pub fn subset(&self, names: &[&str]) -> ToolRegistry {
+        ToolRegistry { tools: names.iter().filter_map(|n| self.get(n).cloned()).collect() }
+    }
+
+    /// The argument checks of call() without running the tool (the orchestrator runs this before asking the user).
+    pub fn precheck(&self, name: &str, args: &Map<String, Value>, s: &Settings, skills: Option<&SkillRegistry>)
+                    -> (Map<String, Value>, Option<String>) {
+        let Some(t) = self.get(name) else { return (args.clone(), None) };
+        if invalid_json_args(args) {
+            return (args.clone(), None);
+        }
+        let schema = t.schema(s, skills)["function"]["parameters"].clone();
+        check_args(name, &schema, args)
+    }
+
+    pub async fn call(&self, name: &str, ctx: &ToolContext, args: Value) -> String {
+        let s = ctx.settings.clone();
+        let t = match self.get(name) {
+            Some(t) if t.is_available(&s) => t,
+            _ => {
+                let avail: Vec<&str> = self.tools.iter().filter(|t| t.is_available(&s)).map(|t| t.name).collect();
+                return format!("[error] unknown tool: {name}. Available: {}", avail.join(", "));
+            }
+        };
+        let args = match args {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        if invalid_json_args(&args) {
+            return invalid_json_result(name, &args);
+        }
+        let schema = t.schema(&s, ctx.skills.as_deref())["function"]["parameters"].clone();
+        let (args, err) = check_args(name, &schema, &args);
+        if let Some(e) = err {
+            return e;
+        }
+        match (t.run)(ctx, args).await {
+            Ok(out) => cap_output(ctx, name, &out),
+            Err(e) => {
+                if CALL_SCOPE.try_with(|s| s.borrow_mut().traceback = Some(e.clone())).is_err() {
+                    ctx.state.lock().unwrap().traceback = Some(e.clone());
+                }
+                format!("[error] {name} failed: {e}")
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ argument checks
+
+pub fn invalid_json_args(args: &Map<String, Value>) -> bool {
+    args.len() == 1 && args.get("_raw").map(|v| v.is_string()).unwrap_or(false)
+}
+
+pub fn invalid_json_result(name: &str, args: &Map<String, Value>) -> String {
+    let raw = args["_raw"].as_str().unwrap_or("");
+    let n = raw.chars().count();
+    let excerpt: String = raw.chars().take(INVALID_JSON_EXCERPT).collect::<String>() + if n > INVALID_JSON_EXCERPT { " ..." } else { "" };
+    format!("[error] INVALID_JSON: the arguments for {name} are not valid JSON, so the tool was not run. Send the call \
+             again with one valid JSON object. {}", py_dumps(&json!({"INVALID_JSON": excerpt})))
+}
+
+fn describe(spec: Option<&Value>) -> String {
+    spec.and_then(|s| s.get("type")).and_then(|t| t.as_str()).unwrap_or("any").to_string()
+}
+
+fn params_line(schema: &Value) -> String {
+    let props = schema.get("properties").and_then(|p| p.as_object()).cloned().unwrap_or_default();
+    let req: Vec<String> = schema.get("required").and_then(|r| r.as_array()).map(|r| r.iter()
+        .filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let mut line = "Required: ".to_string() + &if req.is_empty() { "none".into() } else {
+        req.iter().map(|r| format!("{r} ({})", describe(props.get(r)))).collect::<Vec<_>>().join(", ") } + ".";
+    let opt: Vec<&String> = props.keys().filter(|k| !req.contains(k)).collect();
+    if !opt.is_empty() {
+        line += &format!(" Optional: {}.", opt.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    line
+}
+
+pub fn bad_arguments(name: &str, schema: &Value, detail: &str) -> String {
+    format!("[error] bad arguments for {name}: {detail}. {} Call it again with corrected arguments.", params_line(schema))
+}
+
+fn py_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+fn py_float_str(f: f64) -> String {
+    py_dumps(&json!(f))
+}
+
+/// (value, ok): a value converted to the schema's type where the Python harness converted it.
+pub fn coerce(value: &Value, spec: &Value) -> (Value, bool) {
+    let Some(t) = spec.get("type").and_then(|t| t.as_str()) else { return (value.clone(), true) };
+    let v = value;
+    match t {
+        "integer" => match v {
+            Value::Bool(_) => (v.clone(), false),
+            Value::Number(n) if !n.is_f64() => (v.clone(), true),
+            Value::Number(n) => {
+                let f = n.as_f64().unwrap_or(f64::NAN);
+                if f.is_finite() && f == f.trunc() { (json!(f as i64), true) } else { (v.clone(), false) }
+            }
+            Value::String(s) => match s.trim().parse::<f64>() {
+                Ok(f) if f.is_finite() && f == f.trunc() => (json!(f as i64), true),
+                _ => (v.clone(), false),
+            },
+            _ => (v.clone(), false),
+        },
+        "number" => match v {
+            Value::Bool(_) => (v.clone(), false),
+            Value::Number(_) => (v.clone(), true),
+            Value::String(s) => match s.trim().parse::<f64>() {
+                Ok(f) => (json!(f), true),
+                Err(_) => (v.clone(), false),
+            },
+            _ => (v.clone(), false),
+        },
+        "boolean" => match v {
+            Value::Bool(_) => (v.clone(), true),
+            Value::String(s) if matches!(s.trim().to_lowercase().as_str(), "true" | "false") => {
+                (json!(s.trim().to_lowercase() == "true"), true)
+            }
+            _ => (v.clone(), false),
+        },
+        "string" => match v {
+            Value::String(_) => (v.clone(), true),
+            Value::Bool(_) => (v.clone(), false),
+            Value::Number(n) if n.is_f64() => (json!(py_float_str(n.as_f64().unwrap())), true),
+            Value::Number(n) => (json!(n.to_string()), true),
+            Value::Array(a) if !a.is_empty() && a.iter().all(|x| x.is_i64() || x.is_u64()) => {
+                (json!(a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")), true)
+            }
+            _ => (v.clone(), false),
+        },
+        "array" | "object" => {
+            let want_arr = t == "array";
+            let mut v = v.clone();
+            if let Value::String(s) = &v {
+                if pystr::strip(s).starts_with(if want_arr { '[' } else { '{' }) {
+                    match serde_json::from_str::<Value>(s) {
+                        Ok(p) => v = p,
+                        Err(_) => return (v, false),
+                    }
+                }
+            }
+            if (want_arr && !v.is_array()) || (!want_arr && !v.is_object()) {
+                return (v, false);
+            }
+            if want_arr {
+                if let Some(items) = spec.get("items").filter(|i| matches!(i.get("type").and_then(|t| t.as_str()), Some("integer" | "number"))) {
+                    let fixed: Vec<(Value, bool)> = v.as_array().unwrap().iter().map(|x| coerce(x, items)).collect();
+                    if !fixed.iter().all(|(_, ok)| *ok) {
+                        return (v, false);
+                    }
+                    v = Value::Array(fixed.into_iter().map(|(x, _)| x).collect());
+                }
+            }
+            (v, true)
+        }
+        _ => (v.clone(), true),
+    }
+}
+
+/// Check parsed arguments against the tool's schema: aliases renamed, simple coercion, missing required parameters
+/// and wrong types named. Parameters the schema does not list are left alone.
+pub fn check_args(name: &str, schema: &Value, args: &Map<String, Value>) -> (Map<String, Value>, Option<String>) {
+    let Some(props) = schema.get("properties").and_then(|p| p.as_object()).filter(|p| !p.is_empty()) else {
+        return (args.clone(), None);
+    };
+    let mut out: Map<String, Value> = args.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
+    for (alias, target) in ARG_ALIASES {
+        if out.contains_key(alias) && !props.contains_key(alias) && props.contains_key(target)
+            && out.get(target).map(|v| v.is_null()).unwrap_or(true) {
+            let v = out.remove(alias).unwrap();
+            out.insert(target.to_string(), v);
+        }
+    }
+    let keys: Vec<String> = out.keys().cloned().collect();
+    for k in keys {
+        let Some(spec) = props.get(&k) else { continue };
+        let v = out[&k].clone();
+        let (fixed, ok) = coerce(&v, spec);
+        if !ok {
+            let shown = py_dumps(&v);
+            let cut: String = shown.chars().take(60).collect();
+            let more = if shown.chars().count() > 60 { "..." } else { "" };
+            return (args.clone(), Some(bad_arguments(name, schema, &format!(
+                "parameter '{k}' must be {}, got {} {cut}{more}", describe(Some(spec)), py_type_name(&v)))));
+        }
+        out.insert(k, fixed);
+    }
+    let missing: Vec<String> = schema.get("required").and_then(|r| r.as_array()).map(|r| r.iter()
+        .filter_map(|x| x.as_str()).filter(|r| out.get(*r).map(|v| v.is_null()).unwrap_or(true)).map(String::from).collect())
+        .unwrap_or_default();
+    if !missing.is_empty() {
+        let m = missing.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(", ");
+        return (args.clone(), Some(bad_arguments(name, schema, &format!("missing required parameter {m}"))));
+    }
+    (out, None)
+}
+
+// ------------------------------------------------------------------ argument readers for tool bodies
+
+pub fn arg_str(a: &Map<String, Value>, k: &str) -> Option<String> {
+    match a.get(k) {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Null) | None => None,
+        Some(v) => Some(py_dumps(v)),
+    }
+}
+
+pub fn arg_i64(a: &Map<String, Value>, k: &str) -> Option<i64> {
+    match a.get(k) {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        Some(Value::Bool(b)) => Some(*b as i64),
+        _ => None,
+    }
+}
+
+/// Python truthiness of an argument.
+pub fn arg_true(a: &Map<String, Value>, k: &str) -> bool {
+    match a.get(k) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(x)) => !x.is_empty(),
+        Some(Value::Object(x)) => !x.is_empty(),
+    }
+}
+
+// ------------------------------------------------------------------ paths
+
+pub fn spill_root(s: &Settings) -> PathBuf {
+    resolve(&Path::new(&s.paths.data_dir).join("spill"))
+}
+
+fn norm_case(s: &str) -> String {
+    if cfg!(windows) { s.to_lowercase() } else { s.to_string() }
+}
+
+fn sub_id() -> &'static regex::Regex {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"^(.+)-sub[A-Za-z_]{0,3}\d+$").unwrap())
+}
+
+/// hp is in a spill folder of this chat: its own, its parent's (a subagent) or one of its subagents'.
+pub fn own_spill(ctx: &ToolContext, hp: &Path) -> bool {
+    let root = spill_root(&ctx.settings);
+    if !is_within(hp, &root) {
+        return false;
+    }
+    // the first component below the spill root (is_within compared the prefix case-insensitively on Windows)
+    let Some(first) = hp.components().nth(root.components().count()) else { return false };
+    let name = norm_case(&first.as_os_str().to_string_lossy());
+    let sid = norm_case(&ctx.session_id);
+    if name == sid {
+        return true;
+    }
+    if let Some(c) = sub_id().captures(&sid) {
+        if name == c[1] {
+            return true;
+        }
+    }
+    regex::Regex::new(&format!(r"^{}-sub[A-Za-z_]{{0,3}}\d+$", regex::escape(&sid))).map(|r| r.is_match(&name)).unwrap_or(false)
+}
+
+/// sandbox.host_path for a tool that reads, with /spill limited to this chat's folders.
+pub async fn tool_path(ctx: &ToolContext, path: &str) -> Result<PathBuf, PathDenied> {
+    let hp = ctx.sandbox.read().await.host_path(path)?;
+    if is_within(&hp, &spill_root(&ctx.settings)) && !own_spill(ctx, &hp) {
+        return Err(PathDenied(format!("{path} is not one of this chat's saved outputs. Each chat can open only its own \
+                                       files, which are under /spill/{}/", ctx.session_id)));
+    }
+    Ok(hp)
+}
+
+pub fn perm(e: PathDenied) -> String {
+    format!("PermissionError: {}", e.0)
+}
+
+fn parent_posix(path: &str) -> String {
+    // PurePosixPath(path).parent
+    let t = path.trim_end_matches('/');
+    match t.rfind('/') {
+        Some(0) => "/".into(),
+        Some(i) => t[..i].to_string(),
+        None => ".".into(),
+    }
+}
+
+fn digit_runs(s: &str) -> Vec<String> {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"\d+").unwrap()).find_iter(s).map(|m| m.as_str().to_string()).collect()
+}
+
+/// Host path of an existing file for a read-only tool and a note ("" when the path exists). A misspelled name with
+/// exactly one close name in its folder opens that file, with a note; else an error listing the folder.
+pub async fn existing_path(ctx: &ToolContext, path: &str) -> Result<(Option<PathBuf>, String), String> {
+    let p = tool_path(ctx, path).await.map_err(perm)?;
+    if p.exists() {
+        return Ok((Some(p), String::new()));
+    }
+    let folder = parent_posix(path);
+    let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut names: Vec<String> = if parent.is_dir() {
+        std::fs::read_dir(&parent).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default()
+    } else { vec![] };
+    names.sort();
+    let pname = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let digits = digit_runs(&pname);
+    let close: Vec<String> = pystr::get_close_matches(&pname, &names, 3, CLOSE_NAME).into_iter()
+        .filter(|n| digit_runs(n) == digits).collect();
+    if close.len() == 1 {
+        let typed = path.trim_end_matches(['/', '\\']);
+        let cut = typed.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
+        if let Ok(found) = tool_path(ctx, &format!("{}{}", &typed[..cut], close[0])).await {
+            if found.exists() {
+                let shown = if folder == "." { close[0].clone() } else if folder.ends_with('/') { format!("{folder}{}", close[0]) }
+                            else { format!("{folder}/{}", close[0]) };
+                return Ok((Some(found), format!("[note] {path} does not exist; opened {shown} (the only close name). \
+                                                 Copy that exact path next time.\n")));
+            }
+        }
+    }
+    let shown = if names.is_empty() { "(this folder does not exist)".to_string() } else {
+        names.iter().take(40).cloned().collect::<Vec<_>>().join(", ") + if names.len() > 40 { " ..." } else { "" }
+    };
+    Ok((None, format!("[error] not found: {path}. Files in {folder}: {shown}")))
+}
+
+fn take_lines(lines: &[String], budget: i64, from_end: bool) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut acc = 0i64;
+    let it: Box<dyn Iterator<Item = &String>> = if from_end { Box::new(lines.iter().rev()) } else { Box::new(lines.iter()) };
+    for line in it {
+        let t = estimate_tokens(line) + 1;
+        if acc + t > budget {
+            if out.is_empty() {
+                let c: Vec<char> = line.chars().collect();
+                let b = budget.max(0) as usize;
+                let slice: String = if from_end { c[c.len().saturating_sub(b)..].iter().collect() } else { c.iter().take(b).collect() };
+                out.push(slice);
+            }
+            break;
+        }
+        out.push(line.clone());
+        acc += t;
+    }
+    if from_end {
+        out.reverse();
+    }
+    out
+}
+
+/// fixes.STEERING_NOTE (fixes-v1 D), word for word.
+pub const STEERING_NOTE: &str = "Do not read this whole output again. Search it with grep(pattern=..., path=<that file>, \
+    output_mode='content') for the values you need, or read(path=<that file>, offset=..., limit=...) for the lines around \
+    them (the grep / sed -n 'A,Bp' approach). Several small targeted lookups cost fewer tokens than one broad one.";
+
+/// One cap for every tool result: over budget.tool_output_max_tokens the full text is saved under
+/// <data_dir>/spill/<session>/<n>-<tool>.txt and the model gets head + tail + the /spill path.
+pub fn cap_output(ctx: &ToolContext, name: &str, out: &str) -> String {
+    let b = &ctx.settings.budget;
+    let mut cap = b.tool_output_max_tokens;
+    if name == "read" || name == "view_pages" {
+        cap = cap.max(b.read_tool_max_tokens);
+    }
+    if name == "read" {
+        cap = cap.max(std::mem::take(&mut ctx.state.lock().unwrap().read_large_tokens));
+    }
+    let total = estimate_tokens(out);
+    if cap <= 0 || total <= cap {
+        return out.to_string();
+    }
+    let n = {
+        let mut st = ctx.state.lock().unwrap();
+        st.spill_n += 1;
+        st.spill_n
+    };
+    let rel = format!("{}/{n:03}-{name}.txt", ctx.session_id);
+    let p = Path::new(&ctx.settings.paths.data_dir).join("spill").join(&rel);
+    let where_ = match p.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&p, out)) {
+        Ok(()) => format!("saved to /spill/{rel}; page through it with read(path='/spill/{rel}', offset=..., limit=...) \
+                           or grep(pattern=..., path='/spill/{}', output_mode='content')", ctx.session_id),
+        Err(e) => format!("could not be saved ({:?}); re-run with a narrower command", e.kind()),
+    };
+    if name == "bash" && ctx.settings.fixes.budget_context_fixes {
+        // A22 (Claude Code tools reference, "timeout and output limits": past the inline cap Claude gets the saved
+        // file's path and a preview of up to the first 2,000 characters, and reads or searches the file for the rest)
+        let preview: String = out.chars().take(2000).collect();
+        return format!("{preview}\n...\n[output capped: {} characters, ~{total} tokens; showing the first 2,000 characters. Full \
+                        output {where_}]", out.chars().count());
+    }
+    let lines: Vec<String> = pystr::splitlines(out).into_iter().map(String::from).collect();
+    let head = take_lines(&lines, cap / 2, false);
+    let mut rest: Vec<String> = lines[head.len().min(lines.len())..].to_vec();
+    let clen = |s: &str| s.chars().count();
+    let mut cut = !head.is_empty() && clen(head.last().unwrap()) < clen(&lines[head.len() - 1]);
+    if cut {
+        let full: Vec<char> = lines[head.len() - 1].chars().collect();
+        let left: String = full[clen(head.last().unwrap())..].iter().collect();
+        rest.insert(0, left);
+    }
+    let tail_budget = cap / 2 - 200;
+    let tail = if tail_budget > 0 { take_lines(&rest, tail_budget, true) } else { vec![] };
+    cut = cut || (tail.len() == 1 && clen(&tail[0]) < clen(rest.last().map(|s| s.as_str()).unwrap_or("")));
+    let mut note = if cut {
+        let nh = clen(&head.join("\n"));
+        let nt = clen(&tail.join("\n"));
+        let nl = lines.len();
+        format!("[output capped: {nl} line{}, {} characters, ~{total} tokens; a line too long to show whole was cut: \
+                 showing the first {nh} and last {nt} characters, about {} characters omitted. Full output {where_}]",
+                if nl != 1 { "s" } else { "" }, clen(out), (clen(out) as i64 - nh as i64 - nt as i64).max(0))
+    } else {
+        let omitted = lines.len() as i64 - head.len() as i64 - tail.len() as i64;
+        format!("[output capped: {} lines, ~{total} tokens; showing the first {} and last {} lines, {omitted} lines \
+                 omitted. Full output {where_}]", lines.len(), head.len(), tail.len())
+    };
+    if ctx.settings.fixes.spill_steering {
+        note = format!("{} {STEERING_NOTE}]", &note[..note.len() - 1]);
+    }
+    format!("{}\n...\n{note}\n...\n{}", head.join("\n"), tail.join("\n"))
+}
+
+/// The Python registration order (tools/__init__.py imports), which the "unknown tool" list and the schemas follow.
+pub const ORDER: [&str; 17] = ["read", "write", "edit", "grep", "glob", "bash", "view_pages", "load_skill", "ask_user",
+    "confirm_action", "check_page", "todo_write", "web_fetch", "web_search", "transcribe_pages", "render_animation", "make_picture"];
+
+/// Every ported tool, in the Python registration order.
+pub fn default_registry() -> ToolRegistry {
+    let mut all: Vec<Tool> = fs::tools().into_iter().chain(shell::tools()).chain(docs::tools()).chain(misc::tools())
+        .chain(external::tools()).chain(web::tools()).chain(search::tools()).collect();
+    all.sort_by_key(|t| ORDER.iter().position(|n| *n == t.name).unwrap_or(ORDER.len()));
+    let mut r = ToolRegistry::default();
+    for t in all {
+        r.register(t);
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_web;
+#[cfg(test)]
+mod tests_docs;
+#[cfg(test)]
+mod tests_external;

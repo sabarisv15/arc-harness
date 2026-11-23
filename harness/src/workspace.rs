@@ -1,0 +1,383 @@
+//! Port of harness/workspace.py: per-user workspaces versioned with git (one checkpoint commit per user message), the
+//! user's own folder without git (desktop), and the note that lists the workspace files with every message.
+//!
+//! Host-side git runs in a folder the sandbox can write. Fixes over Python (BUGS.md WS1, WS3):
+//! every git call names the repository (`--git-dir`, `--work-tree`) and refuses implicit bare repositories, and the
+//! repository is checked before each call: `.git` must be a plain folder without `commondir`, and its config may hold
+//! only the keys `git init` and the harness write. Claude Code's protected paths (CC2-22-63: `.git/hooks`, `.git/config`
+//! and the files that make the folder a bare repository) and its skipped repo-local filter drivers (CC2-07-55) are the
+//! source; `safe.bareRepository=explicit` is git's own option for the bare-repository case.
+
+use crate::pystr::{repr, strip};
+use crate::sandbox::run_program_sync;
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
+
+pub const GIT_SAFE: [&str; 6] =
+    ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit"];
+
+/// The repository config keys a harness workspace may have (git init on Windows and Linux, plus user.name/email).
+const CONFIG_KEYS: [&str; 9] = ["core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
+                                "core.symlinks", "core.ignorecase", "core.precomposeunicode", "user.email", "user.name"];
+
+struct Out {
+    text: String,
+    ok: bool,
+}
+
+fn git_run(root: &Path, args: &[&str]) -> Out {
+    let gd = root.join(".git");
+    let mut argv: Vec<String> = vec!["git".into()];
+    argv.extend(GIT_SAFE.iter().map(|s| s.to_string()));
+    argv.push(format!("--git-dir={}", gd.display()));
+    argv.push(format!("--work-tree={}", root.display()));
+    argv.extend(args.iter().map(|s| s.to_string()));
+    match run_program_sync(argv, Some(root.display().to_string()), Duration::from_secs(60)) {
+        Ok(r) if r.timed_out => Out { text: "git error: timed out after 60 s".into(), ok: false },
+        Ok(r) => Out { text: strip(&(r.stdout + &r.stderr)).to_string(), ok: r.exit_code == 0 },
+        Err(e) => Out { text: format!("git error: {e}"), ok: false },
+    }
+}
+
+/// None when the repository is the plain one the harness made; else why git must not run in it.
+pub fn repo_problem(root: &Path) -> Option<String> {
+    let gd = root.join(".git");
+    match std::fs::symlink_metadata(&gd) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Some(".git is not a plain folder (a link or a gitfile)".into()),
+        Err(_) => return Some("there is no .git folder".into()),
+    }
+    if std::fs::symlink_metadata(gd.join("commondir")).is_ok() {
+        return Some(".git/commondir exists (it would make git read another repository's config)".into());
+    }
+    let r = git_run(root, &["config", "--local", "--list", "--name-only"]);
+    if !r.ok {
+        return Some(format!("the repository config cannot be read: {}", r.text.chars().take(200).collect::<String>()));
+    }
+    let bad: Vec<&str> = r.text.lines().map(strip).filter(|k| !k.is_empty())
+        .filter(|k| !CONFIG_KEYS.contains(&k.to_lowercase().as_str())).collect();
+    if !bad.is_empty() {
+        return Some(format!("the repository config has keys the harness never writes: {}", bad.join(", ")));
+    }
+    None
+}
+
+/// Python's _git: stdout + stderr, stripped; "git error: ..." when git cannot run or the repository was tampered with.
+pub fn git(root: &Path, args: &[&str]) -> String {
+    if let Some(p) = repo_problem(root) {
+        return format!("git error: not run in {}: {p}", root.display());
+    }
+    git_run(root, args).text
+}
+
+fn git_ok(root: &Path, args: &[&str]) -> Option<String> {
+    repo_problem(root).is_none().then(|| git_run(root, args)).filter(|r| r.ok).map(|r| r.text)
+}
+
+/// One lock per workspace folder: two git commands in one repository at the same time fail on .git/index.lock.
+fn lock_for(p: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut m = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    m.entry(p.to_path_buf()).or_default().clone()
+}
+
+fn py_alnum_or_mark(c: char) -> bool {
+    use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
+    matches!(gc(c), G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter
+        | G::DecimalNumber | G::LetterNumber | G::OtherNumber | G::NonspacingMark | G::SpacingMark | G::EnclosingMark)
+}
+
+/// One path component from a user or workspace name. As Python: other characters become "_", at most 64 characters,
+/// only dots become "x", a leading dot becomes "_". Fix (WS2, M1): letters keep their combining marks (Tamil vowel
+/// signs), and a name that had to be changed, or has capitals (Windows folders ignore case), gets "_" + 8 hex of its
+/// SHA-1, so two different names never share a folder. Names that need no change ("owner", "t_00455bd46b") are as
+/// before, so existing folders are found.
+pub fn safe_name(s: &str) -> String {
+    let mut out: String = s.chars().map(|c| if py_alnum_or_mark(c) || "-_.".contains(c) { c } else { '_' }).take(64).collect();
+    if out.trim_matches('.').is_empty() {
+        out = "x".into();
+    } else if out.starts_with('.') {
+        out = format!("_{}", &out[1..]);
+    }
+    if out != s || s.chars().any(|c| c.to_lowercase().ne(std::iter::once(c))) {
+        out = format!("{out}_{}", &sha1_smol::Sha1::from(s).digest().to_string()[..8]);
+    }
+    out
+}
+
+pub struct Workspace {
+    pub path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Workspace {
+    pub fn new(base: &Path, user: &str, name: &str) -> Result<Self, String> {
+        let root = base.join(safe_name(user)).join(safe_name(name));
+        let outside = || format!("workspace {}/{} is outside the workspaces folder", repr(user), repr(name));
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        // the folder must lie inside the workspaces folder whatever the names were (2026-11-10: user ".." gave the
+        // parent of the data folder); checked after mkdir so a linked folder is caught too
+        let (rb, rr) = (base.canonicalize().map_err(|e| e.to_string())?, root.canonicalize().map_err(|e| e.to_string())?);
+        if rr == rb || !rr.starts_with(&rb) {
+            return Err(outside());
+        }
+        let ws = Self { lock: lock_for(&rr), path: root };
+        {
+            let _g = ws.guard();
+            if std::fs::symlink_metadata(ws.path.join(".git")).is_err() {
+                git_run(&ws.path, &["init", "-q"]);
+                git_run(&ws.path, &["config", "user.email", "agent@arcnave.local"]);
+                git_run(&ws.path, &["config", "user.name", "arcnave-agent"]);
+                let _ = std::fs::write(ws.path.join(".gitignore"), ".skills/\n*.pyc\n__pycache__/\n.cache/\n");
+                git(&ws.path, &["add", "-A"]);
+                git(&ws.path, &["commit", "-qm", "init", "--allow-empty"]);
+            }
+        }
+        Ok(ws)
+    }
+
+    pub fn for_user(settings: &crate::config::Settings, user: &str, name: &str) -> Result<Self, String> {
+        Self::new(Path::new(&settings.paths.workspaces_dir), user, name)
+    }
+
+    fn guard(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn commit_locked(&self, message: &str) -> String {
+        git(&self.path, &["add", "-A"]);
+        let m: String = message.chars().take(200).collect();
+        git(&self.path, &["commit", "-qm", &m])
+    }
+
+    pub fn commit(&self, message: &str) -> String {
+        let _g = self.guard();
+        self.commit_locked(message)
+    }
+
+    pub fn log(&self, n: usize) -> String {
+        git(&self.path, &["log", &format!("-{n}"), "--oneline"])
+    }
+
+    pub fn diff_stat(&self) -> String {
+        git(&self.path, &["diff", "--stat", "HEAD~1", "HEAD"])
+    }
+
+    /// Make the files exactly as they were at `rf` (files made since are removed; ignored folders stay). The current
+    /// state is committed first, so a restore can itself be undone. A ref that looks like an option is refused.
+    pub fn restore(&self, rf: &str) -> String {
+        if rf.starts_with('-') || rf.is_empty() {
+            return format!("git error: bad ref {}", repr(rf));
+        }
+        let _g = self.guard();
+        let short: String = rf.chars().take(12).collect();
+        self.commit_locked(&format!("before restore to {short}"));
+        git(&self.path, &["read-tree", "-u", "--reset", rf])
+    }
+
+    /// (sha, subject) of the commits whose message names this session, newest first. Python read the newest 5000
+    /// commits of any session (WS3: an older session's checkpoints fell out of reach); git's own --grep filters all.
+    fn subjects(&self, session_id: &str) -> Vec<(String, String)> {
+        let g = format!("--grep={session_id}");
+        git_ok(&self.path, &["log", "--format=%H %s", "-F", &g]).unwrap_or_default().lines()
+            .filter_map(|l| l.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string()))).collect()
+    }
+
+    /// 1-based number of the next user message of this session (follows a rewind).
+    pub fn next_turn(&self, session_id: &str) -> i64 {
+        let rx = Regex::new(&format!(r"^(checkpoint|rewind) {} (?:to )?turn (\d+):", regex::escape(session_id))).unwrap();
+        for (_, subj) in self.subjects(session_id) {
+            if let Some(m) = rx.captures(&subj) {
+                let n: i64 = m[2].parse().unwrap_or(0);
+                return n + if &m[1] == "checkpoint" { 1 } else { 0 };
+            }
+        }
+        1
+    }
+
+    /// Commit the files as they are before user message N of this session (an empty commit when nothing changed, so
+    /// every message has one). Returns N.
+    pub fn checkpoint(&self, session_id: &str) -> i64 {
+        let _g = self.guard();
+        let n = self.next_turn(session_id);
+        git(&self.path, &["add", "-A"]);
+        git(&self.path, &["commit", "-qm", &format!("checkpoint {session_id} turn {n}: before user message {n}"), "--allow-empty"]);
+        n
+    }
+
+    pub fn checkpoint_ref(&self, session_id: &str, turn: i64) -> Option<String> {
+        let head = format!("checkpoint {session_id} turn {turn}:");
+        self.subjects(session_id).into_iter().find(|(_, s)| s.starts_with(&head)).map(|(sha, _)| sha)
+    }
+
+    pub fn rewind_files(&self, session_id: &str, turn: i64) -> Value {
+        let Some(rf) = self.checkpoint_ref(session_id, turn) else {
+            return json!({"ok": false, "error": format!("no checkpoint before user message {turn} of session {session_id}")});
+        };
+        let out = self.restore(&rf);
+        let low = out.to_lowercase();
+        let ok = !["fatal", "error", "git error"].iter().any(|p| low.starts_with(p));
+        json!({"ok": ok, "ref": rf, "git": out})
+    }
+
+    /// Record the rewind, so the next message of this session is number `turn` again.
+    pub fn mark_rewind(&self, session_id: &str, turn: i64) {
+        let _g = self.guard();
+        git(&self.path, &["add", "-A"]);
+        git(&self.path, &["commit", "-qm", &format!("rewind {session_id} to turn {turn}: as before user message {turn}"),
+                          "--allow-empty"]);
+    }
+}
+
+/// ARCNAVE-DESKTOP: the user's own folder. No git repository is made in it (a per-message checkpoint would copy the
+/// whole folder), so rewind is not offered for folder chats.
+pub struct FolderWorkspace {
+    pub path: PathBuf,
+}
+
+impl FolderWorkspace {
+    pub fn new(folder: &str) -> Self {
+        let p = PathBuf::from(folder);
+        Self { path: crate::sandbox::resolve(&p) }
+    }
+    pub fn commit(&self, _m: &str) -> String {
+        String::new()
+    }
+    pub fn checkpoint(&self, _s: &str) -> i64 {
+        0
+    }
+    pub fn rewind_files(&self, _s: &str, _t: i64) -> Value {
+        json!({"ok": false, "error": "files in the user's own folder have no checkpoints"})
+    }
+    pub fn mark_rewind(&self, _s: &str, _t: i64) {}
+}
+
+/// Either kind, as the API hands it to a run.
+pub enum AnyWorkspace {
+    Git(Workspace),
+    Folder(FolderWorkspace),
+}
+
+impl AnyWorkspace {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Git(w) => &w.path,
+            Self::Folder(f) => &f.path,
+        }
+    }
+    pub fn checkpoint(&self, s: &str) -> i64 {
+        match self {
+            Self::Git(w) => w.checkpoint(s),
+            Self::Folder(f) => f.checkpoint(s),
+        }
+    }
+    pub fn rewind_files(&self, s: &str, t: i64) -> Value {
+        match self {
+            Self::Git(w) => w.rewind_files(s, t),
+            Self::Folder(f) => f.rewind_files(s, t),
+        }
+    }
+    pub fn mark_rewind(&self, s: &str, t: i64) {
+        match self {
+            Self::Git(w) => w.mark_rewind(s, t),
+            Self::Folder(f) => f.mark_rewind(s, t),
+        }
+    }
+}
+
+pub const FILES_NOTE_MAX: usize = 30;
+
+/// Python's str() of a JSON value inside an f-string.
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".into(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+        Value::Number(n) if n.is_f64() => crate::llm::py_dumps(v),
+        Value::Number(n) => n.to_string(),
+        other => crate::llm::py_dumps(other),
+    }
+}
+
+/// Path order as Python sorts Paths on this OS (Windows compares case-folded).
+fn path_key(name: &str) -> String {
+    if cfg!(windows) { name.to_lowercase() } else { name.to_string() }
+}
+
+fn sorted_dir(d: &Path) -> Vec<(String, PathBuf)> {
+    let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(d).into_iter().flatten().flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
+    v.sort_by(|a, b| path_key(&a.0).cmp(&path_key(&b.0)));
+    v
+}
+
+/// Settings.workspace_files: the exact /work paths, sent with every user message so the model copies names instead
+/// of retyping them. Hidden folders and page text are left out; "" when /work is empty. Fixes over Python: a
+/// manifest.json that is not an object no longer breaks every following message (WS4), and hidden folders are not
+/// walked at all (Python walked .git/objects and then dropped them).
+pub fn files_note(workdir: &Path) -> String {
+    let mut docs = vec![];
+    for (dname, d) in sorted_dir(&workdir.join("docs")) {
+        let man = d.join("manifest.json");
+        if !d.is_dir() || !man.is_file() {
+            continue;
+        }
+        let m = std::fs::read_to_string(&man).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let pages = m.get("pages").map(py_str).unwrap_or_else(|| "?".into());
+        for (fname, f) in sorted_dir(&d) {
+            if f.is_file() && fname != "manifest.json" && fname != "full.md" {
+                docs.push(format!("- /work/docs/{dname}/{fname} ({pages} pages; page text: /work/docs/{dname}/pages/NNN.md)"));
+            }
+        }
+    }
+    let mut made: Vec<(std::time::SystemTime, String)> = vec![];
+    fn walk(dir: &Path, rel: &mut Vec<String>, out: &mut Vec<(std::time::SystemTime, String)>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "__pycache__" || (rel.is_empty() && name == "docs") {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            rel.push(name);
+            if ft.is_dir() {
+                if rel.len() < 3 {
+                    walk(&e.path(), rel, out);
+                }
+            } else if let Ok(md) = std::fs::metadata(e.path()) {
+                if md.is_file() {
+                    let kb = std::cmp::max(1, md.len() / 1024);
+                    out.push((md.modified().unwrap_or(std::time::UNIX_EPOCH), format!("- /work/{} ({kb} KB)", rel.join("/"))));
+                }
+            }
+            rel.pop();
+        }
+    }
+    walk(workdir, &mut vec![], &mut made);
+    made.sort_by(|a, b| b.cmp(a));
+    if docs.is_empty() && made.is_empty() {
+        return String::new();
+    }
+    let mut out = vec!["[Workspace files: exact paths; copy them, do not retype names]".to_string()];
+    if !docs.is_empty() {
+        out.push("Documents:".into());
+        out.extend(docs);
+    }
+    if !made.is_empty() {
+        out.push("Files in /work, newest first:".into());
+        let n = made.len();
+        out.extend(made.into_iter().take(FILES_NOTE_MAX).map(|(_, l)| l));
+        if n > FILES_NOTE_MAX {
+            out.push(format!("- ... {} more (use glob)", n - FILES_NOTE_MAX));
+        }
+        out.push(crate::pytext::py("workspace.REUSE_RULE").to_string());
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests;

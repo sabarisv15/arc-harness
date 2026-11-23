@@ -23,3 +23,6 @@ apps/android/app/.gradle/
 apps/android/app/local.properties
 apps/android/app/**/build/
 apps/android/**/*.apk
+
+# the Rust harness binary the app runs (built from harness/, copied here; see harness/README.md)
+tools/arc-harness/

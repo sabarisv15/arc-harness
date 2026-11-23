@@ -38,7 +38,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import httpx
 import uvicorn
@@ -47,6 +47,11 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from fastapi.staticfiles import StaticFiles
 
 HERE = Path(__file__).resolve().parent
+# 2026-11-20 (profiled: each httpx.AsyncClient(verify=SSL_CTX, ) built a new SSL context, load_verify_locations 0.38-0.53 s, on the
+# event loop; two per message held run.started and the title back ~0.7 s and more, and /api/health every 5 s did it
+# again). httpx docs (SSL / Clients): an ssl.SSLContext can be passed as verify= and reused; httpx.create_ssl_context()
+# is the same default httpx builds per client (certifi bundle). Built once here, shared by every client below.
+SSL_CTX = httpx.create_ssl_context()
 HARNESS = os.environ.get("BRIDGE_HARNESS_URL", "http://127.0.0.1:8900").rstrip("/")
 _TOKEN = os.environ.get("BRIDGE_HARNESS_TOKEN", "")
 HHEAD = {"Authorization": f"Bearer {_TOKEN}"} if _TOKEN else {}      # on every harness call
@@ -348,6 +353,31 @@ def step_title(name: str, args: dict) -> tuple[str, str]:
         return "Asking for your OK", str(a.get("action") or "")
     if name == "make_picture":
         return f"Planning a picture of {str(a.get('topic') or 'the idea')[:40]}", str(a.get("plan") or "")[:600]
+    # 2026-11-22 Claude Code's other tools (harness fixes.claude_tools_only)
+    if name == "TaskCreate":
+        return f"Adding a task: {str(a.get('subject') or '')[:48]}", str(a.get("description") or a.get("subject") or "")[:300]
+    if name in ("TaskUpdate", "TaskList", "TaskGet"):
+        return "Updating the task list" if name == "TaskUpdate" else "Checking the task list", json.dumps(a, ensure_ascii=False)[:300]
+    if name == "TaskStop":
+        return "Stopping a background job", str(a.get("task_id") or "")
+    if name == "Monitor":
+        return f"Watching {str(a.get('description') or 'a command')[:48]}", str(a.get("command") or "")
+    if name == "NotebookEdit":
+        return f"Editing {_base(a.get('notebook_path') or a.get('path'))}", str(a.get("notebook_path") or a.get("path") or "")
+    if name == "PowerShell":
+        cmd = str(a.get("command") or "")
+        first = cmd.strip().splitlines()[0].strip() if cmd.strip() else ""
+        return f"Running {first[:47]}" if first else "Running a PowerShell command", cmd
+    if name == "EnterPlanMode":
+        return "Planning before making changes", ""
+    if name == "ExitPlanMode":
+        return "Asking for your OK on the plan", str(a.get("plan") or "")[:600]
+    if name == "ListAgents":
+        return "Checking the helpers", ""
+    if name == "SendMessage":
+        return "Asking a helper to continue", str(a.get("message") or "")[:300]
+    if name == "ReportFindings":
+        return "Reporting review findings", json.dumps(a, ensure_ascii=False)[:300]
     return name, json.dumps(a, ensure_ascii=False)[:300]
 
 
@@ -380,10 +410,14 @@ class Run:
         self.session = f"{thread['id']}-g{thread['gen']}"
         self.step_n = 0
         self.open_steps: dict[str, list[str]] = {}
+        self.step_by_call: dict[str, str] = {}
         self.files_before: dict = {}
         self.artifacts: dict[str, dict] = {}     # files offered for download (named in the answer)
         self.changed: dict[str, int] = {}        # every file this run created or changed -> size
-        self.usage ={"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0}
+        # cached_tokens: input the provider served from its prompt cache; context_tokens: the last call's whole input
+        # (what Claude's context meter shows). 2026-11-18 owner: "oru image ku 392K tokens en?" was the sum of every
+        # call's full input, 90% of it cache hits.
+        self.usage ={"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_tokens": 0, "context_tokens": 0}
         self.pending_approvals: set[str] = set()  # request ids waiting for the user (thread list "needs_input", U04)
         self.first_token_ms = None
         self.final_text = ""
@@ -463,9 +497,16 @@ class Run:
             # a message queued during this run reached the model (UI: the "Send now" link goes away)
             await self.emit("message.delivered", text=ev.get("text", ""))
         elif t == "llm":
-            for k in ("prompt_tokens", "completion_tokens", "reasoning_tokens"):
+            for k in ("prompt_tokens", "completion_tokens", "reasoning_tokens", "cached_tokens"):
                 self.usage[k] += int(ev.get(k) or 0)
+            self.usage["context_tokens"] = int(ev.get("prompt_tokens") or 0) + int(ev.get("completion_tokens") or 0)
+            if ev.get("context_window"):
+                self.usage["context_window"] = int(ev["context_window"])
             self.ended_call, self.call_text = self.call_text, ""
+            # 2026-11-18 owner ("live tokens spend ithula varanum"): the running totals after every model call, as
+            # Claude Code's live line counts tokens while it works ("(12s · ↓ 3.4k tokens)") and its /context meter
+            # tracks the window; before, usage reached the UI only once the run ended
+            await self.emit("usage", **self.usage, live=True)
         elif t == "plan":
             self.expect_plan = False
             self.hold = ""
@@ -490,6 +531,10 @@ class Run:
             sid = f"s{self.step_n}"
             name = ev.get("name", "tool")
             self.open_steps.setdefault(name, []).append(sid)
+            # 2026-11-19: parallel calls (4 subagents) end in any order; match each result to its call by the call id
+            # (Agent SDK SDK-14-18: match tool results by tool_use_id). Before, the oldest open step of that name closed.
+            if ev.get("id"):
+                self.step_by_call[ev["id"]] = sid
             title, preview = step_title(name, ev.get("args") or {})
             if name == "todo_write":      # Claude Code's task list: the UI's Progress shows it and ticks items live
                 todos = [{"content": str(x.get("content", ""))[:200], "status": str(x.get("status", "pending"))}
@@ -498,10 +543,18 @@ class Run:
                     await self.emit("todos", todos=todos[:30])
             await self.emit("run.status", phase="working")
             await self.emit("step.started", step_id=sid, tool=name, title=title, args_preview=preview[:600])
+        elif t == "todo":             # 2026-11-22: the harness's task list as it stands (todo_write or the Task tools)
+            todos = [{"content": str(x.get("content", ""))[:200], "status": str(x.get("status", "pending"))}
+                     for x in (ev.get("todos") or []) if isinstance(x, dict)]
+            await self.emit("todos", todos=todos[:30])
         elif t == "tool_end":
             name = ev.get("name", "tool")
             ids = self.open_steps.get(name) or []
-            sid = ids.pop(0) if ids else f"s{self.step_n}"
+            sid = self.step_by_call.pop(ev.get("id") or "", None)
+            if sid and sid in ids:
+                ids.remove(sid)
+            elif not sid:
+                sid = ids.pop(0) if ids else f"s{self.step_n}"
             out = str(ev.get("result", ""))
             ok = not re.match(r"^\s*(\[harness\] action not executed|\[denied|\[error\]|error|Error|Traceback)", out)
             changed = await self.diff_files()
@@ -509,6 +562,19 @@ class Run:
                 self.verify["changed"] += len(changed)
             await self.emit("step.finished", step_id=sid, ok=ok, duration_s=ev.get("duration_s"), output_preview=out[:1500],
                             files_changed=changed)
+        elif t == "subagent_start":
+            # 2026-11-19 owner: Claude's agent view (each running agent, what it does now, a Stop for each)
+            await self.emit("agent.started", agent=ev.get("agent", ""), kind=ev.get("kind", "general"),
+                            task=str(ev.get("task", ""))[:400], output_file=ev.get("output_file", ""),
+                            description=str(ev.get("description", ""))[:80])
+        elif t == "subagent_step":
+            phase = ev.get("phase", "")
+            data = {"agent": ev.get("agent", ""), "phase": phase, "tools": ev.get("tools", 0), "tokens": ev.get("tokens", 0)}
+            if phase == "tool":
+                data["title"] = step_title(ev.get("name", "tool"), ev.get("args") or {})[0]
+            await self.emit("agent.activity", **data)
+        elif t == "subagent_end":
+            await self.emit("agent.finished", agent=ev.get("agent", ""), status=ev.get("status", "done"), steps=ev.get("steps", 0))
         elif t == "hook":
             name = ev.get("name", "")
             if name == "completion_gate" and self.verify is None:
@@ -618,7 +684,7 @@ class Run:
         text = self.text
         title = ""
         try:
-            async with httpx.AsyncClient(timeout=25) as c:
+            async with httpx.AsyncClient(verify=SSL_CTX, timeout=25) as c:
                 r = await c.post(f"{LLM_URL}/chat/completions", headers=LHEAD, json={
                     "model": await title_model(c), "max_tokens": 24, "temperature": 0.2,
                     "chat_template_kwargs": {"enable_thinking": False},
@@ -652,7 +718,7 @@ class Run:
                 "workspace": self.thread["id"], "messages": [{"role": "user", "content": text}],
                 "attachments": attachments, "web": self.web, "queue_only": True, "memory": mem_enabled(),
                 **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=120, write=60, pool=10)) as c:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=10, read=120, write=60, pool=10)) as c:
             r = await c.post(f"{HARNESS}/v1/chat/completions", json=body, headers={"X-User": LOGIN, **HHEAD})
         if r.status_code == 409:
             with contextlib.suppress(Exception):
@@ -722,7 +788,7 @@ class Run:
                 **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
         headers = {"X-User": LOGIN, **HHEAD}
         await self.emit("run.status", phase="reading_files" if self.attachments else "thinking")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=None, write=60, pool=10)) as c:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=10, read=None, write=60, pool=10)) as c:
             started = asyncio.Event()
             bus_task = asyncio.create_task(self.follow_bus(c, started))
             opened = asyncio.create_task(started.wait())
@@ -814,7 +880,7 @@ class Run:
         except asyncio.CancelledError:
             self.status = "cancelled"
             with contextlib.suppress(Exception):
-                async with httpx.AsyncClient(timeout=10) as c:
+                async with httpx.AsyncClient(verify=SSL_CTX, timeout=10) as c:
                     await c.post(f"{HARNESS}/sessions/{self.session}/cancel", headers={"X-User": LOGIN, **HHEAD})
             await self.emit("run.cancelled", answer_msg_id=None, partial=self.answer)
         except HarnessError as e:
@@ -900,6 +966,15 @@ def mem_off_file() -> Path:
     return DATA / "memory_off.md"
 
 
+def instructions_file() -> Path:
+    """2026-11-15: the user's standing instructions (Claude app "Instructions for Claude" in Settings, applied to every
+    conversation). The harness reads this file at the start of each chat (memory.Memory.instructions_text)."""
+    return HDATA / "memory" / HUSER / "INSTRUCTIONS.md"
+
+
+INSTRUCTIONS_MAX = 2000
+
+
 def mem_items() -> list[dict]:
     p = mem_off_file() if not mem_enabled() else mem_file()
     lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
@@ -972,7 +1047,7 @@ async def schedule_memory_consolidation() -> None:
     2026-11-10: not while memory is off. The job rebuilt MEMORY.md from the session notes and the harness injected it
     again although the user had turned memory off; turning it off (and a start with it off) now cancels the job."""
     try:
-        async with httpx.AsyncClient(timeout=10) as c:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=10) as c:
             # X-User: the harness lists and cancels only the caller's jobs
             jobs = (await c.get(f"{HARNESS}/tasks", headers={"X-User": LOGIN, **HHEAD})).json().get("jobs", [])
             mine = [j for j in jobs if j.get("kind") == "consolidate_memory" and j.get("status") in ("pending", "running")
@@ -1029,7 +1104,7 @@ async def root():
 @app.get("/api/health")
 async def health():
     try:
-        async with httpx.AsyncClient(timeout=8) as c:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=8) as c:
             h = (await c.get(f"{HARNESS}/health", headers=HHEAD)).json()
         return {"model": "up" if h.get("ok") else "down", "sandbox": h.get("sandbox"), "harness": "up", "llm": h.get("model")}
     except Exception:
@@ -1381,6 +1456,21 @@ async def cancel(rid: str):
     return Response(status_code=202)
 
 
+@app.post("/api/runs/{rid}/agents/{agent}/stop")
+async def stop_agent(rid: str, agent: str):
+    """Stop one helper agent of a running answer (Claude Code's agent view: stop a single agent); the answer goes on and
+    the main agent gets the helper's partial result."""
+    run = RUNS.get(rid)
+    if not re.fullmatch(r"[\w.-]{1,200}", agent):
+        return err(400, "BAD_AGENT", "This helper is not known.")
+    if not run or run.status != "running":
+        return err(409, "NOT_RUNNING", "This answer has already finished.")
+    async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
+        r = await c.post(f"{HARNESS}/sessions/{run.session}/subagents/{agent}/stop", headers={"X-User": LOGIN, **HHEAD})
+    ok = r.status_code == 200 and bool(r.json().get("ok"))
+    return JSONResponse({"ok": ok})
+
+
 @app.post("/api/runs/{rid}/send_now")
 async def send_now(rid: str):
     """Claude desktop "Send now" on a queued message: the harness cuts the model call in progress and gives the model
@@ -1388,7 +1478,7 @@ async def send_now(rid: str):
     run = RUNS.get(rid)
     if not run or run.status != "running":
         return err(409, "NOT_RUNNING", "This answer has already finished.")
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10)) as c:
+    async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
         r = await c.post(f"{HARNESS}/sessions/{run.session}/send_now", headers={"X-User": LOGIN, **HHEAD})
     ok = r.status_code == 200 and bool(r.json().get("ok"))
     return JSONResponse({"ok": ok})
@@ -1405,7 +1495,7 @@ async def approve(rid: str, aid: str, req: Request):
         payload["answer"] = body["answer"]
     else:
         payload["approved"] = bool(body.get("approved"))
-    async with httpx.AsyncClient(timeout=15) as c:
+    async with httpx.AsyncClient(verify=SSL_CTX, timeout=15) as c:
         r = await c.post(f"{HARNESS}/approve", json=payload, headers={"X-User": LOGIN, **HHEAD})
     if not r.json().get("ok"):
         return err(404, "NOT_FOUND", "This request is not waiting any more.")
@@ -1422,7 +1512,7 @@ async def upload(req: Request):
         return err(400, "BAD_REQUEST", "The file is empty.")
     mime = req.headers.get("content-type") or "application/octet-stream"
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=900, write=120, pool=10)) as c:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=10, read=900, write=120, pool=10)) as c:
             r = await c.post(f"{HARNESS}/ingest", files={"file": (name, data, mime)}, data={"scope": LOGIN, "session_id": "ingest"},
                              headers={"X-User": LOGIN, **HHEAD})
         m = r.json()
@@ -1444,8 +1534,47 @@ async def files(tid: str):
     snap = await asyncio.to_thread(snapshot, tid)
     if t.get("folder"):
         snap = {p: v for p, v in snap.items() if p in t.get("made", {})}
-    return {"files": [{"path": p, "size": v[1], "mime": mime_of(p), "modified": v[0], "run_id": None}
-                      for p, v in sorted(snap.items(), key=lambda kv: -kv[1][0])]}
+    made = [{"path": p, "size": v[1], "mime": mime_of(p), "modified": v[0], "run_id": None}
+            for p, v in sorted(snap.items(), key=lambda kv: -kv[1][0])]
+    # 2026-11-18 owner ("files la na onu attach paniruken but files la 0 nu kaatuthu"): the files the user attached
+    # are this chat's files too, as in Claude's and ChatGPT's file lists; they open from the harness's upload copy
+    seen, attached = set(), []
+    for m in t["messages"]:
+        for a in m.get("attachments") or []:
+            h = a.get("hash")
+            if h in seen or h not in UPLOADS:
+                continue
+            seen.add(h)
+            attached.append({"path": a.get("name") or UPLOADS[h]["name"], "size": a.get("size"), "mime": a.get("mime") or UPLOADS[h]["mime"],
+                             "modified": m.get("created_at"), "run_id": None, "upload": h})
+    return {"files": attached[::-1] + made}
+
+
+def upload_original(h: str) -> Path | None:
+    """The original bytes of an upload: the harness keeps them in <data>/uploads/<hash>/<source> (manifest "source")."""
+    if not re.fullmatch(r"[0-9a-f]{16}", h or "") or h not in UPLOADS:
+        return None
+    d = (HDATA / "uploads" / h).resolve()
+    try:
+        src = json.loads((d / "manifest.json").read_text(encoding="utf-8")).get("source") or ""
+    except (OSError, ValueError):
+        return None
+    f = (d / Path(src).name).resolve() if src else None
+    return f if f and f.is_file() and d in f.parents else None
+
+
+@app.get("/api/uploads/{h}/file")
+async def upload_get(h: str, download: int = 0):
+    f = upload_original(h)
+    if not f:
+        return err(404, "NOT_FOUND", "File not found.")
+    name = UPLOADS[h]["name"]
+    m = mime_of(name)
+    if m == "text/html":
+        m = "text/plain"                         # same rule as agent files: never run HTML on this origin
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"} if download else {}
+    headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+    return Response(f.read_bytes(), media_type=m + ("; charset=utf-8" if m.startswith("text/") else ""), headers=headers)
 
 
 @app.get("/api/threads/{tid}/files/{path:path}")
@@ -1474,8 +1603,14 @@ VIEW_CDN = "https://cdnjs.cloudflare.com https://cdn.jsdelivr.net/npm/ https://u
 VIEW_MAX = 5_000_000
 
 
+# three.js kept on this machine (tools/vendor/three): the desktop app answers this address from the local copy, so it
+# is allowed with Web off too; any three@ version a page names is pointed at it (2026-11-18, apps/desktop vendorThree)
+THREE_LOCAL = "https://cdn.jsdelivr.net/npm/three@0.170.0/"
+THREE_ANY = re.compile(rb"https://(?:cdn\.jsdelivr\.net/npm|unpkg\.com)/three@[^/\"'\s]*")
+
+
 def view_csp(web: bool) -> str:
-    cdn = (" " + VIEW_CDN) if web else ""
+    cdn = (" " + VIEW_CDN) if web else " " + THREE_LOCAL
     return ("sandbox allow-scripts; default-src 'none'; "
             f"script-src 'unsafe-inline' 'unsafe-eval' blob:{cdn}; "
             f"style-src 'unsafe-inline'{cdn}{' https://fonts.googleapis.com' if web else ''}; "
@@ -1492,7 +1627,8 @@ async def file_view(tid: str, path: str, web: int = 0):
         return err(404, "NOT_FOUND", "File not found.")
     if f.stat().st_size > VIEW_MAX:
         return err(413, "TOO_LARGE", "This page is too large to show here; download it instead.")
-    return Response(f.read_bytes(), media_type="text/html; charset=utf-8",
+    body = THREE_ANY.sub(THREE_LOCAL[:-1].encode(), f.read_bytes())
+    return Response(body, media_type="text/html; charset=utf-8",
                     headers={"Content-Security-Policy": view_csp(bool(web)), "X-Content-Type-Options": "nosniff",
                              "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
 
@@ -1500,6 +1636,58 @@ async def file_view(tid: str, path: str, web: int = 0):
 @app.get("/api/sources/{doc_id}/pages/{page}.png")
 async def page_image(doc_id: str, page: int):
     return err(404, "NOT_FOUND", "Page pictures are not available from this harness yet.")
+
+
+def _skill_description(folder: Path) -> str:
+    """The `description:` line of a skill's SKILL.md front matter (first 400 characters), or ''."""
+    try:
+        head = (folder / "SKILL.md").read_text(encoding="utf-8", errors="replace")[:4000]
+    except OSError:
+        return ""
+    m = re.search(r"^description:[ \t]*(.*)$", head, re.M)
+    if not m:
+        return ""
+    text = m.group(1).strip()
+    if text in ("", ">", "|", ">-", "|-"):            # a YAML block: the indented lines that follow
+        block = re.match(r"((?:[ \t]+\S.*\n?)+)", head[m.end():].lstrip("\r\n"))
+        text = " ".join(line.strip() for line in block.group(1).splitlines()) if block else ""
+    return text.strip("\"'")[:400]
+
+
+@app.get("/api/skills")
+async def list_skills():
+    """ARCNAVE-DESKTOP: the Customize page (Claude's Customize lists Skills with a "Try" button; seen live 2026-11-16).
+    The list is the harness's skills folder (every folder with a SKILL.md, which is what the harness loads). It is read
+    here, not from the harness's /health, because /health also probes the model and takes seconds while the model is off."""
+    root = HERE.parent / "harness" / "skills"
+    try:
+        names = sorted(d.name for d in root.iterdir() if d.is_dir() and (d / "SKILL.md").is_file())
+    except OSError:
+        names = []
+    return {"skills": [{"name": n, "description": _skill_description(root / n)} for n in names]}
+
+
+@app.get("/api/instructions")
+async def instructions_get():
+    f = instructions_file()
+    return {"text": f.read_text(encoding="utf-8") if f.exists() else "", "max": INSTRUCTIONS_MAX}
+
+
+@app.put("/api/instructions")
+async def instructions_put(req: Request):
+    body = await req.json()
+    text = str((body or {}).get("text") or "").replace("\r\n", "\n").strip()
+    if len(text) > INSTRUCTIONS_MAX:
+        return err(400, "BAD_REQUEST", f"Keep the instructions under {INSTRUCTIONS_MAX} characters.")
+    f = instructions_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    if text:
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(text + "\n", encoding="utf-8")
+        os.replace(tmp, f)
+    elif f.exists():
+        f.unlink()
+    return {"text": text, "max": INSTRUCTIONS_MAX}
 
 
 @app.get("/api/memory")

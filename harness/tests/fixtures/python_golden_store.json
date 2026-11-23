@@ -1,0 +1,581 @@
+{
+ "chunks": [
+  "a b c xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ ],
+ "fts_query": {
+  "photosynthesis sunlight": "\"photosynthesis\" OR \"sunlight\"",
+  "ஒளிச்சேர்க்கை என்பது": "\"ஒளிச்சேர்க்கை\" OR \"என்பது\"",
+  "a b cd": "\"cd\"",
+  "हिन्दी पाठ": "",
+  "x_y z-9": "\"x_y\"",
+  "": ""
+ },
+ "added": [
+  6,
+  3,
+  1,
+  1
+ ],
+ "list": {
+  "syllabus": [
+   [
+    "science10.pdf",
+    6
+   ],
+   [
+    "tamil10.pdf",
+    3
+   ]
+  ],
+  "owner": [
+   [
+    "notes.md",
+    1
+   ],
+   [
+    "notes.md",
+    1
+   ]
+  ],
+  "nobody": []
+ },
+ "has": [
+  true,
+  false
+ ],
+ "search1": [
+  [
+   "syllabus",
+   "photosynthesis sunlight",
+   [
+    {
+     "id": 1,
+     "doc": "science10.pdf",
+     "page": 1,
+     "chunk": 0,
+     "text": "Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food u",
+     "src": "a1b2c3d4e5f60718",
+     "label": "iv",
+     "bm25": -2.738307086019855
+    },
+    {
+     "id": 2,
+     "doc": "science10.pdf",
+     "page": 1,
+     "chunk": 1,
+     "text": "how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Pho",
+     "src": "a1b2c3d4e5f60718",
+     "label": "iv",
+     "bm25": -2.732684779515619
+    },
+    {
+     "id": 3,
+     "doc": "science10.pdf",
+     "page": 1,
+     "chunk": 2,
+     "text": "ake food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight.",
+     "src": "a1b2c3d4e5f60718",
+     "label": "iv",
+     "bm25": -2.653065245798813
+    }
+   ]
+  ],
+  [
+   "syllabus",
+   "ஒளிச்சேர்க்கை",
+   [
+    {
+     "id": 7,
+     "doc": "tamil10.pdf",
+     "page": 1,
+     "chunk": 0,
+     "text": "ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை.",
+     "src": "b1b2c3d4e5f60718",
+     "label": "1",
+     "bm25": -3.159081268901504
+    }
+   ]
+  ],
+  [
+   "syllabus",
+   "chlorophyl",
+   [
+    {
+     "id": 4,
+     "doc": "science10.pdf",
+     "page": 2,
+     "chunk": 0,
+     "text": "Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has st",
+     "src": "a1b2c3d4e5f60718",
+     "label": "v",
+     "bm25": 0.0
+    },
+    {
+     "id": 5,
+     "doc": "science10.pdf",
+     "page": 2,
+     "chunk": 1,
+     "text": "t. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange.",
+     "src": "a1b2c3d4e5f60718",
+     "label": "v",
+     "bm25": 0.0
+    }
+   ]
+  ],
+  [
+   "syllabus",
+   "plant food eppadi pannum",
+   [
+    {
+     "id": 1,
+     "doc": "science10.pdf",
+     "page": 1,
+     "chunk": 0,
+     "text": "Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food u",
+     "src": "a1b2c3d4e5f60718",
+     "label": "iv",
+     "bm25": -1.003265450134277
+    },
+    {
+     "id": 2,
+     "doc": "science10.pdf",
+     "page": 1,
+     "chunk": 1,
+     "text": "how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Pho",
+     "src": "a1b2c3d4e5f60718",
+     "label": "iv",
+     "bm25": -1.003265450134277
+    },
+    {
+     "id": 3,
+     "doc": "science10.pdf",
+     "page": 1,
+     "chunk": 2,
+     "text": "ake food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight. Photosynthesis is how green plants make food using sunlight.",
+     "src": "a1b2c3d4e5f60718",
+     "label": "iv",
+     "bm25": -0.9844542229442597
+    }
+   ]
+  ],
+  [
+   "syllabus",
+   "a",
+   []
+  ],
+  [
+   "owner",
+   "notes plants",
+   [
+    {
+     "id": 10,
+     "doc": "notes.md",
+     "page": 1,
+     "chunk": 0,
+     "text": "My notes: plants need water and sunlight to make food.",
+     "src": "c1b2c3d4e5f60718",
+     "label": "1",
+     "bm25": -3.8274560207576114
+    }
+   ]
+  ],
+  [
+   "owner",
+   "powerhouse",
+   [
+    {
+     "id": 11,
+     "doc": "notes.md",
+     "page": 1,
+     "chunk": 0,
+     "text": "Second file with the same name: mitochondria is the powerhouse.",
+     "src": "d1b2c3d4e5f60718",
+     "label": "1",
+     "bm25": -3.031618458220268
+    }
+   ]
+  ],
+  [
+   "owner",
+   "sunlight",
+   [
+    {
+     "id": 10,
+     "doc": "notes.md",
+     "page": 1,
+     "chunk": 0,
+     "text": "My notes: plants need water and sunlight to make food.",
+     "src": "c1b2c3d4e5f60718",
+     "label": "1",
+     "bm25": -0.7958375625373436
+    }
+   ]
+  ],
+  [
+   "syllabus",
+   "stomata",
+   [
+    {
+     "id": 4,
+     "doc": "science10.pdf",
+     "page": 2,
+     "chunk": 0,
+     "text": "Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has st",
+     "src": "a1b2c3d4e5f60718",
+     "label": "v",
+     "bm25": -2.573537040582981
+    },
+    {
+     "id": 5,
+     "doc": "science10.pdf",
+     "page": 2,
+     "chunk": 1,
+     "text": "t. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange. Chlorophyll absorbs light. The leaf has stomata for gas exchange.",
+     "src": "a1b2c3d4e5f60718",
+     "label": "v",
+     "bm25": -2.569646667999713
+    }
+   ]
+  ],
+  [
+   "syllabus",
+   "பச்சையம்",
+   [
+    {
+     "id": 9,
+     "doc": "tamil10.pdf",
+     "page": 2,
+     "chunk": 0,
+     "text": "இலைகளில் பச்சையம் உள்ளது.",
+     "src": "b1b2c3d4e5f60718",
+     "label": "2",
+     "bm25": -3.0805354539604366
+    }
+   ]
+  ],
+  [
+   "owner",
+   "zzqq",
+   []
+  ]
+ ],
+ "rows1": [
+  [
+   "syllabus",
+   "science10.pdf",
+   1,
+   0,
+   "7b3f24aafbb5c17192f6dc5e23812a41",
+   "a1b2c3d4e5f60718",
+   "iv"
+  ],
+  [
+   "syllabus",
+   "science10.pdf",
+   1,
+   1,
+   "ad23cd4c46b1ad16a888cce7d4555e50",
+   "a1b2c3d4e5f60718",
+   "iv"
+  ],
+  [
+   "syllabus",
+   "science10.pdf",
+   1,
+   2,
+   "045808dcf0a2e3ad4fd74c04a102619b",
+   "a1b2c3d4e5f60718",
+   "iv"
+  ],
+  [
+   "syllabus",
+   "science10.pdf",
+   2,
+   0,
+   "e1de8386110fb4f965dfc8848b440b4f",
+   "a1b2c3d4e5f60718",
+   "v"
+  ],
+  [
+   "syllabus",
+   "science10.pdf",
+   2,
+   1,
+   "5db95a1ac4f8292f73ba85a1b9d706fe",
+   "a1b2c3d4e5f60718",
+   "v"
+  ],
+  [
+   "syllabus",
+   "science10.pdf",
+   3,
+   0,
+   "047f6b19dde35138e37f39703e909b33",
+   "a1b2c3d4e5f60718",
+   "vi"
+  ],
+  [
+   "syllabus",
+   "tamil10.pdf",
+   1,
+   0,
+   "83b9bdfb2563f05070ac15ab86bbac8b",
+   "b1b2c3d4e5f60718",
+   null
+  ],
+  [
+   "syllabus",
+   "tamil10.pdf",
+   1,
+   1,
+   "1e0ae9ab177dd566631236239f3a0428",
+   "b1b2c3d4e5f60718",
+   null
+  ],
+  [
+   "syllabus",
+   "tamil10.pdf",
+   2,
+   0,
+   "c25aa07251844cb759dd7178266de199",
+   "b1b2c3d4e5f60718",
+   null
+  ],
+  [
+   "owner",
+   "notes.md",
+   1,
+   0,
+   "80d1de6c010a44c584ea6fe0538c0a7c",
+   "c1b2c3d4e5f60718",
+   null
+  ],
+  [
+   "owner",
+   "notes.md",
+   1,
+   0,
+   "4d590e7207ec6a758d034441e30b2182",
+   "d1b2c3d4e5f60718",
+   null
+  ]
+ ],
+ "search2": [
+  [
+   "syllabus",
+   "photosynthesis sunlight",
+   [
+    {
+     "id": 12,
+     "doc": "science10.pdf",
+     "page": 1,
+     "chunk": 0,
+     "text": "Replaced page about photosynthesis.",
+     "src": "a1b2c3d4e5f60718",
+     "label": "1",
+     "bm25": -1.7843233144810913
+    }
+   ]
+  ],
+  [
+   "syllabus",
+   "ஒளிச்சேர்க்கை",
+   [
+    {
+     "id": 7,
+     "doc": "tamil10.pdf",
+     "page": 1,
+     "chunk": 0,
+     "text": "ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை. ஒளிச்சேர்க்கை என்பது தாவரங்கள் சூரிய ஒளியைப் பயன்படுத்தி உணவு தயாரிக்கும் முறை.",
+     "src": "b1b2c3d4e5f60718",
+     "label": "1",
+     "bm25": -1.695562333276037
+    }
+   ]
+  ],
+  [
+   "syllabus",
+   "chlorophyl",
+   []
+  ],
+  [
+   "syllabus",
+   "plant food eppadi pannum",
+   []
+  ],
+  [
+   "syllabus",
+   "a",
+   []
+  ],
+  [
+   "owner",
+   "notes plants",
+   []
+  ],
+  [
+   "owner",
+   "powerhouse",
+   [
+    {
+     "id": 11,
+     "doc": "notes.md",
+     "page": 1,
+     "chunk": 0,
+     "text": "Second file with the same name: mitochondria is the powerhouse.",
+     "src": "d1b2c3d4e5f60718",
+     "label": "1",
+     "bm25": -1.6826846446688772
+    }
+   ]
+  ],
+  [
+   "owner",
+   "sunlight",
+   []
+  ],
+  [
+   "syllabus",
+   "stomata",
+   []
+  ],
+  [
+   "syllabus",
+   "பச்சையம்",
+   [
+    {
+     "id": 9,
+     "doc": "tamil10.pdf",
+     "page": 2,
+     "chunk": 0,
+     "text": "இலைகளில் பச்சையம் உள்ளது.",
+     "src": "b1b2c3d4e5f60718",
+     "label": "2",
+     "bm25": -1.715252734565694
+    }
+   ]
+  ],
+  [
+   "owner",
+   "zzqq",
+   []
+  ]
+ ],
+ "list2": {
+  "syllabus": [
+   [
+    "science10.pdf",
+    1
+   ],
+   [
+    "tamil10.pdf",
+    3
+   ]
+  ],
+  "owner": [
+   [
+    "notes.md",
+    1
+   ]
+  ]
+ },
+ "queue_errors": [
+  "run_at must be a number of seconds (not negative), got 'soon'",
+  "run_at must be a number of seconds (not negative), got -5",
+  "run_at must be a number of seconds (not negative), got True",
+  "every_s must be a number of seconds (not negative), got inf"
+ ],
+ "queue_ids": [
+  "9ea36bee47",
+  "376f345a0f",
+  "682044d632"
+ ],
+ "handler_calls": [
+  {
+   "task": "summarise ch1",
+   "user": "owner"
+  }
+ ],
+ "cancel": [
+  false,
+  true,
+  false
+ ],
+ "queue_rows": [
+  [
+   "9ea36bee47",
+   "agent_task",
+   "{\"task\": \"summarise ch1\", \"user\": \"owner\"}",
+   "done",
+   null,
+   1,
+   "{\"done\": \"summarise ch1\", \"தமிழ்\": true}",
+   "owner",
+   null,
+   1794764264.12344
+  ],
+  [
+   "376f345a0f",
+   "ingest",
+   "{\"path\": \"a.pdf\"}",
+   "pending",
+   3600.0,
+   1,
+   null,
+   "owner",
+   "376f345a0f",
+   100.0
+  ],
+  [
+   "682044d632",
+   "agent_task",
+   "{\"task\": \"other user's\"}",
+   "cancelled",
+   null,
+   0,
+   null,
+   "ravi",
+   null,
+   1794764264.12344
+  ]
+ ],
+ "queue_list_owner": [
+  {
+   "id": "9ea36bee47",
+   "kind": "agent_task",
+   "status": "done",
+   "every_s": null,
+   "attempts": 1,
+   "owner": "owner",
+   "series": null
+  },
+  {
+   "id": "376f345a0f",
+   "kind": "ingest",
+   "status": "pending",
+   "every_s": 3600.0,
+   "attempts": 1,
+   "owner": "owner",
+   "series": "376f345a0f"
+  }
+ ],
+ "queue_get": {
+  "id": "9ea36bee47",
+  "kind": "agent_task",
+  "payload": {
+   "task": "summarise ch1",
+   "user": "owner"
+  },
+  "status": "done",
+  "every_s": null,
+  "attempts": 1,
+  "result": "{\"done\": \"summarise ch1\", \"தமிழ்\": true}",
+  "error": null,
+  "owner": "owner",
+  "series": null,
+  "due": 1794764264.12344
+ },
+ "min_every": 60.0
+}

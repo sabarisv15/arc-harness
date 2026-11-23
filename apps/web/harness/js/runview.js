@@ -1,7 +1,7 @@
 // One conversation turn on screen. UserTurn = the bubble (copy, edit). RunView = the assistant side of a run:
 // activity timeline (thinking, plan, steps, files read, notices), approval card, sources strip, the answer, files made,
 // end notes and message actions. It renders from the run view-model (reducer.js) once per animation frame.
-import { el, iconBtn, fmtDuration, fmtClock, fmtBytes, fmtTokens, fileTile, fileKind, copyText, toast, prefersReducedMotion, spinner, menu, attCard } from './util.js';
+import { el, iconBtn, fmtDuration, fmtClock, fmtBytes, fmtTokens, fileTile, fileKind, copyText, toast, prefersReducedMotion, spinner, menu, attCard, uploadUrl, isImageAtt, lightbox } from './util.js';
 import { icon, aiMark } from './icons.js';
 import { AnswerView } from './answer.js';
 import { renderTextInto } from '../../js/markdown.js';
@@ -19,11 +19,29 @@ export class UserTurn {
   render() {
     this.el.textContent = '';
     const atts = this.msg.attachments || [];
-    if (atts.length) {
-      const row = el('div', 'u-atts');
-      for (const a of atts) {
-        row.appendChild(attCard(a));
+    // 2026-11-18 owner (screenshot of Claude's app: "image na attach pana intha mari varanum, palaya mari vendam"): a
+    // sent picture shows as the picture itself above the question, rounded, full width up to 440 px for one, square
+    // tiles for several (Claude's and ChatGPT's apps); a click opens it full size. Other files are row cards.
+    const pics = atts.filter((a) => isImageAtt(a) && (a.hash || a.thumb));
+    const docs = atts.filter((a) => !pics.includes(a));
+    if (pics.length) {
+      const media = el('div', 'u-media ' + (pics.length === 1 ? 'n-1' : 'n-many'));
+      for (const a of pics) {
+        const b = el('button', 'u-img'); b.type = 'button';
+        b.setAttribute('aria-label', `Open ${a.name || 'image'}`); b.title = a.name || '';
+        const img = el('img'); img.alt = a.name || ''; img.decoding = 'async'; img.loading = 'lazy';
+        img.onload = () => b.classList.add('is-loaded');
+        img.onerror = () => b.replaceWith(attCard(a));     // upload gone: the file card instead
+        img.src = a.hash ? uploadUrl(a.hash) : a.thumb;
+        b.appendChild(img);
+        b.addEventListener('click', () => lightbox(img.currentSrc || img.src, a.name, img));
+        media.appendChild(b);
       }
+      this.el.appendChild(media);
+    }
+    if (docs.length) {
+      const row = el('div', 'u-atts');
+      for (const a of docs) row.appendChild(attCard(a));
       this.el.appendChild(row);
     }
     // Perplexity desktop: a grey bubble on the right; time, copy and edit beside it on hover; long text folds behind
@@ -123,6 +141,9 @@ const TOOL_GROUP = {
   bash: 'cmd', shell: 'cmd', read: 'read', view_pages: 'read', grep: 'search', glob: 'search', search: 'search',
   write: 'edit', edit: 'edit', web_search: 'web', web_fetch: 'web', check_page: 'web', load_skill: 'skill',
   run_subagent: 'agent', wide_research: 'agent', todo_write: 'todo', ask_user: 'ask', confirm_action: 'approval',
+  // 2026-11-22 Claude Code's other tools (harness fixes.claude_tools_only)
+  TaskCreate: 'todo', TaskUpdate: 'todo', TaskList: 'todo', TaskGet: 'todo', TaskStop: 'cmd', Monitor: 'cmd', PowerShell: 'cmd',
+  NotebookEdit: 'edit', EnterPlanMode: 'todo', ExitPlanMode: 'approval', ListAgents: 'agent', SendMessage: 'agent',
 };
 const GROUP_WORDS = [
   ['cmd', 'ran a command', 'ran # commands'], ['read', 'read a file', 'read # files'], ['search', 'searched', 'searched # times'],
@@ -152,6 +173,45 @@ function groupLabel(r, items, live) {
   }
   const s = parts.join(', ');
   return s[0].toUpperCase() + s.slice(1);
+}
+/* A finished step reads in the past tense, as Claude's rows do ("Ran python --version", "Updated the task list"); the
+   harness names a step while it runs ("Running python --version"). */
+const PAST = [[/^Running /, 'Ran '], [/^Reading /, 'Read '], [/^Writing /, 'Wrote '], [/^Editing /, 'Edited '],
+  [/^Searching /, 'Searched '], [/^Fetching /, 'Fetched '], [/^Loading /, 'Loaded '], [/^Looking /, 'Looked '],
+  [/^Checking /, 'Checked '], [/^Creating /, 'Created '], [/^Listing /, 'Listed '], [/^Finding /, 'Found ']];
+function pastTitle(s) {
+  if (s.tool === 'todo_write' || s.tool === 'TaskCreate' || s.tool === 'TaskUpdate') return 'Updated the task list';
+  if (s.status !== 'done') return s.title;
+  for (const [re, to] of PAST) if (re.test(s.title)) return s.title.replace(re, to);
+  return s.title;
+}
+/* A shell command with its parts coloured (as a terminal or Claude's code block shows it): command names, flags,
+   quoted strings and the joins between commands. Built from text nodes only, nothing from the run becomes markup. */
+function hlShell(cmd) {
+  const frag = document.createDocumentFragment();
+  // a here-document's body is a script in another language (python - <<'EOF'): only the shell line is coloured
+  const hd = cmd.match(/<<-?\s*['"]?(\w+)['"]?[^\n]*\n/);
+  if (hd) {
+    const cut = hd.index + hd[0].length;
+    frag.appendChild(hlShell(cmd.slice(0, cut - 1)));            // the shell line, without its newline (no re-match)
+    frag.appendChild(document.createTextNode(cmd.slice(cut - 1)));
+    return frag;
+  }
+  const re = /("(?:[^"\\]|\\.)*"?|'[^']*'?)|(\|\||&&|[|;]|\n)|(\s+)|(--?[A-Za-z][\w-]*=?)|([^\s|;&"']+|&)/g;
+  let m, head = true;
+  while ((m = re.exec(cmd))) {
+    let cls = '';
+    if (m[1]) cls = 'sh-str';
+    else if (m[2]) { cls = 'sh-op'; head = true; }
+    else if (m[3]) { frag.appendChild(document.createTextNode(m[3])); continue; }
+    else if (m[4] && !head) cls = 'sh-flag';
+    else if (head && !/=/.test(m[0])) { cls = 'sh-cmd'; head = false; }
+    else if (/^\$\w+|^\$\{/.test(m[0])) cls = 'sh-var';
+    if (!cls) { frag.appendChild(document.createTextNode(m[0])); continue; }
+    const sp = document.createElement('span'); sp.className = cls; sp.textContent = m[0];
+    frag.appendChild(sp);
+  }
+  return frag;
 }
 /* Approval text (audit 2026-11-07 U01, U06). The harness labels an action ("Run a command on your computer: …",
    "destructive command: …", "deletes files: …", "network access: …", "send: …") with the command cut at 120-200 chars,
@@ -232,8 +292,32 @@ export class RunView {
     this.actLabel = el('span', 'act-label');
     this.actMeta = el('span', 'act-meta');
     this.actChev = icon('chevronDown', { size: 16 }); this.actChev.classList.add('act-chev');
-    this.actHead.append(this.actLabel, this.actMeta, this.actChev);   // no icon in the chat line (Perplexity; owner 2026-11-01)
+    // 2026-11-18 owner ("chat stream aagrapa paaru animations iruku", Claude's three twinkling dots before "Editing 51s"):
+    // three small dots before the status while it works; CSS shows them only on a live run
+    const dots = el('span', 'act-dots'); dots.setAttribute('aria-hidden', 'true');
+    // 2026-11-18 owner ("thinking, ran a command, creating nu model neraya panum, atha justify pana mari pananum, ore
+    // rotation blink beating ila"): the mark before the status draws what is being done, one small moving picture
+    // per kind of work (js GLYPHS, comet.css .ag-*), following the same kinds the status line already names
+    this.glyphEl = dots;
+    const setMark = this.mark.set.bind(this.mark);
+    this.mark.set = (k) => { setMark(k); this.setGlyph(k); };
+    // the model's own latest thinking words drift past beside the live status (owner 2026-11-18 evening: show the work,
+    // not a routine spinner); comet.css .act-ghost fades their older end out
+    this.ghostEl = el('span', 'act-ghost'); this.ghostEl.setAttribute('aria-hidden', 'true');
+    this.ghostText = el('span', 'act-ghost-t'); this.ghostEl.appendChild(this.ghostText);
+    this.actHead.append(dots, this.actLabel, this.actMeta, this.ghostEl, this.actChev);   // no icon in the chat line (Perplexity; owner 2026-11-01)
     this.actHead.addEventListener('click', () => {
+      // while it works, the live line opens or shuts only the steps in hand (owner 2026-11-18: "working click pana
+      // current matum ilama whole ah expand aaguthu"); once finished it toggles them all, as before
+      if (this.run.status === 'running') {
+        const segs = this.segments(), lastGroup = [...segs].reverse().find((g) => g.kind === 'group');
+        if (lastGroup) {
+          this.openGroups = this.openGroups || new Set();
+          if (this.openGroups.has(lastGroup.key)) this.openGroups.delete(lastGroup.key); else this.openGroups.add(lastGroup.key);
+          this.renderNow();
+          return;
+        }
+      }
       this.userOpen = !this.isOpen();
       if (!this.userOpen && this.openGroups) this.openGroups.clear();
       this.renderNow();
@@ -243,6 +327,10 @@ export class RunView {
     this.actBody.appendChild(this.timeline);
     this.actEl.append(this.actHead, this.actBody);
 
+    // the agent's plan (todo_write), in the chat itself as Claude Code shows its task list: one row per step, a
+    // spinner on the step in progress, a tick when done. It lived only in the side card, which shows from 1440 px, so
+    // on a laptop the plan was never seen (owner 2026-11-18: "arcnave um plan podanum")
+    this.todoEl = el('section', 'plan-card'); this.todoEl.hidden = true;
     this.approvalEl = el('div', 'approval-slot');
     this.sourcesEl = el('section', 'sources');
     this.answerEl = el('div', 'answer');
@@ -252,9 +340,54 @@ export class RunView {
     this.actionsEl = el('div', 'turn-actions ai-actions');
     this.liveEl = el('span', 'an-sr'); this.liveEl.setAttribute('aria-live', 'polite');
 
+    // the plan sits at the end of the steps, just above the live line (Claude's task list stays pinned there while
+    // it works: steps and notes come in above it, the live line under it); comet.css orders them while live
+    this.actEl.appendChild(this.todoEl);
     this.el.append(this.actEl, this.approvalEl, this.sourcesEl, this.answerEl, this.filesEl, this.noteEl, this.actionsEl, this.liveEl);
     if (this.live) this.timer = setInterval(() => { this.renderHead(); this.tickStep(); }, 1000);
     this.renderNow();
+  }
+
+  setGlyph(kind) {
+    const k = GLYPH_KINDS.has(kind) ? kind : 'thinking';
+    if (this.glyphEl.dataset.kind === k) return;
+    // 2026-11-18 evening (owner: "still old terminal search lens maari tha use paniruka, be in trend"): no pictures
+    // of terminals or lenses; four dots that re-form for each kind of work (comet.css .act-dots[data-kind]) and glide
+    // from one formation to the next, the morphing-dots indicator of current assistants
+    // 2026-11-18 later ("animation um maathu, out of box ah think panu"): the dots are now a liquid: four drops that
+    // orbit, touch, merge and split, drawn through an SVG gooey filter (blur, then a hard alpha threshold; "The Gooey
+    // Effect", Lucas Bebber, CSS-Tricks). The kind of work sets their pace and reach (comet.css .act-dots.goo), and
+    // streamed tokens make the core beat (beat(), like a voice assistant's wave answering sound).
+    // 2026-11-18 night (owner: "6 dots ... concept 6 dots", then "ella action um 3D ah irukanum"): one mark of six
+    // dots, each kind of work a 3D solid with its own turn (SIX_SHAPES / SIX_TURN): a tumbling octahedron while it
+    // thinks, an antiprism spinning like a turbine for a command, a book opening while it reads, a crown for search, a
+    // globe's counter-turning latitudes for the web, the digit 6 gathering out of the air for a new file, a ring the
+    // words ripple round while it writes,
+    // a gyroscope for helpers, an amber tetrahedron while it waits. The dots fly between solids.
+    if (!this.glyphEl.classList.contains('six')) {
+      this.glyphEl.textContent = '';
+      this.glyphEl.classList.add('six', 'd3');
+      for (let i = 0; i < 4; i++) this.glyphEl.appendChild(el('i'));
+    }
+    // 2026-11-18 night (owner: "3d rotation antha mari elam panu"): the six dots live in 3D (an octahedron has six
+    // corners); each kind of work has its own solid and turn, projected with perspective, and the dots fly between
+    // solids (sixFrame).
+    // 2026-11-18 night (owner: "6 dots vendam 4 pothum, patterns maathite iru, fixed pattern vendam, random ah 15
+    // generate pani vechuka"): four dots, and no shape is tied to a kind of work: 15 generated 3D patterns (PAT4) play
+    // in a random order, a new one every 2.6 s and on every change of work, the dots flying between them.
+    this.nextPattern();
+    if (!this.sixT && this.run.status === 'running') this.sixT = setInterval(() => this.sixFrame(), 33);
+    this.glyphEl.dataset.kind = k;
+  }
+
+  /** The live mark's core beats when new words stream in (at most ~6 a second, so it reads as a pulse, not a buzz). */
+  beat(chars) {
+    if (chars === this.lastChars) return;
+    this.lastChars = chars;
+    const now = performance.now();
+    if (now - (this.beatAt || 0) < 160) return;
+    this.beatAt = now;
+    this.glyphEl.classList.remove('beat'); void this.glyphEl.offsetWidth; this.glyphEl.classList.add('beat');
   }
 
   /** The running step's own elapsed time, once a second (Claude Code: the spinner line carries the elapsed time of the
@@ -281,13 +414,77 @@ export class RunView {
 
   setConn(state) { this.conn = state; this.update(); }
 
-  destroy() { clearInterval(this.timer); cancelAnimationFrame(this.raf); this.mark.destroy(); }
+  destroy() { clearInterval(this.timer); clearInterval(this.sixT); cancelAnimationFrame(this.raf); this.mark.destroy(); }
+
+  /** One frame of the 3D six: ease each dot toward the current solid, turn it the way this kind of work turns, and
+   *  project it (perspective: nearer dots larger and brighter, drawn on top). Braille dots not raised stay faint. */
+  /** Pick another of the 15 patterns at random (never the same one twice running). Each dot flies to the nearest
+   *  corner of the new pattern, and a pattern is taken only if the 0.55 s flight to it never lines three dots up level
+   *  or upright (PAT4_ROW); in a 10-minute simulation (cycle4q.cjs) no frame, held or in flight, showed one. */
+  nextPattern() {
+    const now = performance.now();
+    if (this.patIdx == null) { this.patIdx = Math.floor(Math.random() * PAT4.length); this.patAt = now; this.patPerm = [0, 1, 2, 3]; return; }
+    if (now - this.patAt < PAT4_FADE) return;                        // mid-flight: finish it first
+    const fi = this.patIdx, fa = this.patAt, at = (now - fa) / 1000;
+    const order = PAT4.map((_, n) => n).filter((n) => n !== fi).sort(() => Math.random() - 0.5);
+    const A = PAT4_AT(fi, this.patPerm, at);
+    let pick = null;
+    for (const n of order) {
+      const B = PAT4_WORLD(PAT4[n], 0);
+      let best = Infinity, perm = null;
+      for (const pm of PERMS4) {
+        const d = pm.reduce((sum, jj, ii) => sum + Math.hypot(A[ii][0] - B[jj][0], A[ii][1] - B[jj][1], A[ii][2] - B[jj][2]), 0);
+        if (d < best) { best = d; perm = pm; }
+      }
+      let clean = true;
+      for (let u = 0; u <= PAT4_FADE / 1000 + 1e-9 && clean; u += 0.033) {
+        if (PAT4_ROW(PAT4_BLEND(PAT4_AT(fi, this.patPerm, at + u), PAT4_AT(n, perm, u), u * 1000 / PAT4_FADE))) clean = false;
+      }
+      if (!pick) pick = [n, perm];
+      if (clean) { pick = [n, perm]; break; }
+    }
+    this.patFrom = fi; this.patFromAt = fa; this.patFromPerm = this.patPerm;
+    [this.patIdx, this.patPerm] = pick; this.patAt = now;
+  }
+
+  sixFrame() {
+    if (this.run.status !== 'running') { clearInterval(this.sixT); this.sixT = 0; return; }
+    const g = this.glyphEl;
+    if (!g.isConnected || !g.offsetParent) return;
+    const now = performance.now();
+    if (now - (this.patAt || 0) > 2600) this.nextPattern();
+    // a held pattern is drawn exactly as it was scored, from its own t = 0; a change is a 0.55 s flight between the
+    // two patterns' dots in 3D (both moving). Easing toward a turning target lagged and squeezed shapes into lines
+    // (10-minute simulation), so there is no easing otherwise.
+    const cur = PAT4_AT(this.patIdx, this.patPerm, (now - this.patAt) / 1000);
+    const k = (now - this.patAt) / PAT4_FADE;
+    const pts = this.patFrom != null && k < 1
+      ? PAT4_BLEND(PAT4_AT(this.patFrom, this.patFromPerm, (now - this.patFromAt) / 1000), cur, k) : cur;
+    const amber = g.dataset.kind === 'needs-input';
+    [...g.children].forEach((d, i) => {
+      const [x, y, z] = pts[i] || [0, 0, 0];
+      const R = 7, D = 4.2, sc = D / (D - z);                       // radius in px, viewer distance in radii
+      d.style.transform = `translate(${(x * R * sc).toFixed(2)}px, ${(y * R * sc).toFixed(2)}px) scale(${sc.toFixed(3)})`;
+      if (amber) d.style.setProperty('--c', '#d08a1e'); else d.style.removeProperty('--c');
+      d.style.opacity = (0.72 + 0.28 * Math.min(1, Math.max(0, (z + 1.2) / 2.4))).toFixed(3);   // far dots dim only a little (owner: brighter)
+      d.style.zIndex = String(Math.round((z + 2) * 10));
+    });
+  }
+
 
   renderNow() {
     const r = this.run;
     if (r.status !== 'running') { clearInterval(this.timer); this.timer = null; }
+    // 2026-11-18 owner ("still two thinking"): an answer without tool steps shows one line, as Claude does: the live
+    // status while it works, then only "Thought for Ns" (CSS .no-steps)
+    this.el.classList.toggle('no-steps', !Object.keys(r.steps).length);
+    // once the answer streams, its text is the live sign: the status line steps aside (comet.css .is-writing)
+    // (the text left after narration moved to the timeline can be just a line break: that is not writing; owner
+    // 2026-11-18 "athenna grey dot?" was the typing dot of an empty answer, with the live line hidden)
+    // is-writing is set in renderAnswer, from what is actually drawn
     this.renderHead();
     this.renderTimeline();
+    this.renderTodos();
     this.renderApproval();
     this.renderSources();
     this.renderAnswer();
@@ -319,6 +516,9 @@ export class RunView {
     this.actLabel.classList.toggle('shimmer', running);
     let label, meta = '';
     const elapsed = ((r.endedAt || Date.now() / 1000) - r.startedAt);
+    // 2026-11-18 owner ("finished ku keela ethuku again thought?"): Claude's finished turn has no "Finished" line; the
+    // steps, notes and answer stay as they were. The line stays for a stopped or failed run, where it says what happened.
+    this.actHead.hidden = !running && r.status === 'done';
     if (running) {
       const pa = pendingApproval(r);
       const cur = currentStep(r);
@@ -333,14 +533,31 @@ export class RunView {
       else if (r.phase === 'reading_files') {
         const f = Object.values(r.ingest).find((x) => x.status !== 'done');
         label = f ? `Reading ${f.file}` : PHASE_LABEL.reading_files; this.mark.set('reading');
-      } else { label = PHASE_LABEL[r.phase] || 'Working'; this.mark.set(PHASE_MARK[r.phase] || 'thinking'); }
+      } else {
+        // between steps: the phase ("Thinking"), not the task list's item in progress. The model does not always
+        // update its list, so that item went stale ("Load cinematic-visuals skill 26m" while it ran check_page,
+        // owner 2026-11-18); the task list above already shows the plan, the live line shows what is happening now
+        label = PHASE_LABEL[r.phase] || 'Working'; this.mark.set(PHASE_MARK[r.phase] || 'thinking');
+      }
       if (this.conn === 'reconnecting') label = 'Reconnecting';
+      // between steps, while it thinks: the tail of its thinking, live (only text the run already streamed)
+      let ghost = '';
+      if (!pa && !(r.phase === 'working' && cur) && r.thinking && r.thinkingEnd && Date.now() / 1000 - r.thinkingEnd < 4) {
+        ghost = r.thinking.replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim().slice(-110).replace(/^\S*\s/, '');
+      }
+      if (this.ghostText.textContent !== ghost) { this.ghostText.textContent = ghost; this.ghostEl.classList.toggle('has', !!ghost); }
       // Perplexity's working line: plain words, then the seconds, muted ("Working 2s"); no icon, no "0:00" clock
       meta = fmtDuration(Math.max(1, Math.floor(elapsed)));
+      // Claude Code's live line counts the tokens as it works ("(10m 27s · ↓ 5.5k tokens)"): the output so far, from
+      // the bridge's per-call usage plus the words streaming now (~4 characters a token) (owner 2026-11-18 evening)
+      const out = ((r.usage && r.usage.completion_tokens) || 0) + Math.round((r.streamChars || 0) / 4);
+      this.beat(r.streamChars || 0);
+      if (out > 0) meta += ` · ↓ ${fmtTokens(out)} tokens`;
     } else {
       // Perplexity: "Finished" in the text colour, the time muted after it ("Finished 17s ▾")
       const dur = fmtDuration(elapsed);
       label = 'Finished';
+      this.ghostText.textContent = ''; this.ghostEl.classList.remove('has');
       const bits = [dur];
       if (r.status === 'cancelled') label = 'Stopped';
       if (r.status === 'error') { label = 'Stopped by an error'; bits.length = 0; }
@@ -397,8 +614,13 @@ export class RunView {
     const running = r.status === 'running';
     const open = this.userOpen === true || this.openGroups.has(sg.key);
     const cur = running && last ? sg.items.map((it) => it.type === 'step' && r.steps[it.key]).find((s) => s && s.status === 'running') : null;
-    const label = cur ? cur.title : groupLabel(r, sg.items, running && last);
-    const live = !!cur || (running && last && sg.items.some((it) => it.type === 'thinking') && !Object.keys(r.steps).length);
+    // 2026-11-18 (owner: "rendu thinking varuthu"): the thinking row stays "Thinking" only until the thinking ends or
+    // the answer starts, and it never spins: the status line above already shows the live state (Claude shows one)
+    const thinkingLive = running && last && r.phase !== 'answering' && !(r.answer && r.answer.length);
+    const label = cur ? cur.title : groupLabel(r, sg.items, thinkingLive);
+    const live = !!cur;
+    // the step running now is told by the live line under the steps (picture + time); its own row would say it twice
+    node.classList.toggle('is-live', live);
     const failed = sg.items.some((it) => it.type === 'step' && r.steps[it.key].status === 'failed');
     const sig = [label, open, live, failed, sg.items.length].join('|');
     if (node._gsig !== sig) {
@@ -459,13 +681,27 @@ export class RunView {
     } else if (it.type === 'step') {
       const s = r.steps[it.key];
       ic = TOOL_ICON[s.tool] || 'wrench';
-      title = s.title;
+      title = s.status === 'running' ? s.title : pastTitle(s);
       state = s.status;
       meta = s.status === 'running' ? fmtDuration(Math.max(1, Math.floor(Date.now() / 1000 - s.start))) : s.status === 'stopped' ? 'stopped' : fmtDuration(s.duration);
       expandable = !!(s.args || s.output);
       body = () => {
+        // Claude's opened step (owner's screenshot 2026-11-18): the command in a code block with its words coloured and
+        // a copy button, the output right under it in the same box, quieter. The task list's raw JSON is not shown:
+        // its output already reads as the list.
         const box = el('div', 'tl-io');
-        if (s.args) { const a = el('div', 'tl-args'); a.appendChild(el('span', 'tl-prompt', s.tool === 'bash' ? '$' : '›')); a.appendChild(el('code', '', s.args)); box.appendChild(a); }
+        const shell = s.tool === 'bash' || s.tool === 'shell';
+        if (s.args && s.tool !== 'todo_write' && !/^Task(Create|Update|List|Get)$/.test(s.tool)) {
+          const a = el('div', 'tl-args' + (shell ? ' is-shell' : ''));
+          a.appendChild(el('span', 'tl-prompt', shell ? '$' : '›'));
+          const code = el('code', '');
+          if (shell) code.appendChild(hlShell(s.args)); else code.textContent = s.args;
+          a.appendChild(code);
+          const cp = iconBtn('copy', 'Copy', { size: 14, cls: 'ib tl-copy' });
+          cp.addEventListener('click', (e) => { e.stopPropagation(); copyText(s.args); flash(cp); });
+          a.appendChild(cp);
+          box.appendChild(a);
+        }
         if (s.output) box.appendChild(el('pre', 'tl-out', s.output));
         if (s.files && s.files.length) {
           const f = el('div', 'tl-files');
@@ -713,19 +949,61 @@ export class RunView {
     }
     const text = target.slice(0, this.shown);
     const typing = streaming || this.shown < target.length;
-    this.answerEl.hidden = !text;
+    this.answerEl.hidden = !text.trim();
     this.answerEl.classList.toggle('typing', typing);
     if (text !== this.lastText || typing !== this.lastTyping) {
       this.answer.set(text, typing);
       this.lastText = text; this.lastTyping = typing;
       this.ctx.onGrow && this.ctx.onGrow(this);
     }
+    // shown only once something is drawn: words held back while streaming (an unclosed ` or **) leave the box empty,
+    // and then the live line, not a lone dot, says it is working (owner 2026-11-18 "antha grey point inu blink aaguthu")
+    const drawn = this.answer.segs.length > 0;
+    this.answerEl.hidden = !drawn;
+    this.el.classList.toggle('is-writing', streaming && drawn);
     if (this.shown < target.length) this.update();
+  }
+
+  /* ---------------- the plan (todo_write) */
+  renderTodos() {
+    const r = this.run, todos = r.todos || [];
+    const running = r.status === 'running';
+    const sig = todos.map((t) => t.status + t.content).join('|') + '|' + r.status + '|' + this.planOpen;
+    if (this.todoEl.dataset.sig === sig) return;
+    this.todoEl.dataset.sig = sig;
+    this.todoEl.textContent = '';
+    // Claude's task list is a working aid: it goes away once every item is done or the turn ends (owner 2026-11-18:
+    // "plan mudinja atha plan ah chat la kaamika vendam"); the finished plan stays in Details > Plan
+    const allDone = todos.length && todos.every((t) => t.status === 'completed');
+    this.todoEl.hidden = !todos.length || !running || allDone;
+    if (this.todoEl.hidden) return;
+    const finished = !running;
+    const done = todos.filter((t) => t.status === 'completed' || finished).length;
+    // open while it works; folded to one line once the answer is in (the user can open it again)
+    const open = this.planOpen ?? running;
+    // Claude's task list (owner's screenshot 2026-11-18, "antha mari crisp ah panu"): only the rows, no title bar;
+    // a filled tick when done, a spinner on the one in hand, an empty ring for the rest
+    void open; void done;
+    const ol = el('ol', 'plan-list');
+    ol.setAttribute('aria-label', `Task list, ${done} of ${todos.length} done`);
+    for (const t of todos) {
+      const st = t.status === 'completed' || finished ? 'done' : t.status === 'in_progress' ? 'now' : 'todo';
+      const li = el('li', 'plan-item ' + st);
+      const mark = el('span', 'plan-mark');
+      if (st === 'done') mark.appendChild(icon('check', { size: 13 }));
+      else if (st === 'now') mark.appendChild(spinner(14));
+      li.append(mark, el('span', 'plan-text', t.content.replace(/\*\*|__|`/g, '')));
+      ol.appendChild(li);
+    }
+    this.todoEl.appendChild(ol);
   }
 
   /* ---------------- files the agent made */
   renderFiles() {
-    const fs = this.run.artifacts;
+    // pictures and videos first, side by side, then the other files (Claude's reply: the pictures, then the cards;
+    // owner 2026-11-18 "always media formats 1st")
+    const isMedia = (f) => /\.(png|jpe?g|gif|webp|svg|mp4|webm)$/i.test(f.path);
+    const fs = [...this.run.artifacts.filter(isMedia), ...this.run.artifacts.filter((f) => !isMedia(f))];
     const sig = fs.map((f) => f.path + f.size).join('|');
     if (this.filesEl.dataset.sig === sig) return;
     this.filesEl.dataset.sig = sig;
@@ -761,25 +1039,24 @@ export class RunView {
         card.classList.add('has-video');
         card.appendChild(box);
       }
+      // 2026-11-18 owner ("ivalo periya download card vendam, fixed ah vechuka ovoru format kum", Claude's screenshot):
+      // a short card of one size, the format's icon, the name and "Table · CSV"; the card opens the file in the side
+      // panel, the download button shows on hover. A picture is shown as itself, with no card around it.
       const row = el('div', 'file-row');
       const open = el('button', 'file-open'); open.type = 'button';
       open.setAttribute('aria-label', `Open ${f.path}`);
       const meta = el('span', 'file-meta');
-      meta.append(el('span', 'file-name', name), el('span', 'file-sub', `${k.label}${f.size != null ? ' · ' + fmtBytes(f.size) : ''}`));
-      const ic = fileTile(name, f.mime, 40);           // coloured type tile (ChatGPT / Claude file cards)
-      open.append(ic, meta);
+      const ext = (name.match(/\.([^.]+)$/) || [])[1] || '';
+      meta.append(el('span', 'file-name', name), el('span', 'file-sub', `${k.label}${ext ? ' · ' + ext.toUpperCase() : ''}`));
+      const thumb = el('span', 'file-thumb');
+      thumb.appendChild(fileTile(name, f.mime, 22));     // one fixed icon per format, as Claude's file card
+      open.append(thumb, meta);
       open.addEventListener('click', () => this.ctx.openFile(f.path));
-      const more = iconBtn('more', 'File options', { size: 16, cls: 'ib file-more' });
-      more.addEventListener('click', () => menu(more, [
-        { label: 'Open', icon: 'externalLink', onClick: () => this.ctx.openFile(f.path) },
-        { label: 'Download', icon: 'downloadLine', onClick: () => { const a = el('a'); a.href = href; a.download = name; document.body.appendChild(a); a.click(); a.remove(); } },
-        { label: 'Copy name', icon: 'copy', onClick: () => copyText(f.path) },
-      ], { align: 'end' }));
       const dl = el('a', 'ib file-dl');
       dl.href = href; dl.setAttribute('download', name);
       dl.setAttribute('aria-label', `Download ${name}`); dl.dataset.tip = 'Download';
-      dl.append(icon('downloadLine', { size: 15 }), el('span', 'file-dl-label', 'Download'));
-      row.append(open, more, dl);
+      dl.append(icon('downloadLine', { size: 16 }));
+      row.append(open, dl);
       card.appendChild(row);
       list.appendChild(card);
     }
@@ -801,8 +1078,8 @@ export class RunView {
         p.append(icon('circleAlert', { size: 12 }), el('span', '', 'The agent finished without writing an answer. Open the steps above to see what it did, then try again or ask differently.'));
         this.noteEl.appendChild(p);
       }
-      const line = receiptLine(r);
-      if (line) this.noteEl.appendChild(el('p', 'receipt', line));
+      // no "9 steps · 1 file made · 55s" line under the answer (owner 2026-11-18: "ethuku?"); Claude ends a turn with
+      // the answer itself. The counts stay in the Details panel (Time working, Files).
     } else if (r.status === 'blocked') {
       const c = el('div', 'care');
       const h = el('div', 'care-head'); h.append(icon('heartHandshake', { size: 18 }), el('span', '', 'I can’t help with this one'));
@@ -896,9 +1173,87 @@ export class RunView {
 function markForTool(tool) {
   if (tool === 'write' || tool === 'edit') return 'creating';
   if (tool === 'read' || tool === 'view_pages') return 'reading';
-  if (tool === 'search' || tool === 'grep' || tool === 'glob' || tool === 'wide_research') return 'searching';
+  if (tool === 'web_search' || tool === 'web_fetch' || tool === 'browser') return 'web';
+  if (/subagent|wide_research/.test(tool || '')) return 'agents';
+  if (tool === 'search' || tool === 'grep' || tool === 'glob') return 'searching';
   return 'running';
 }
+
+// The live mark's 14 patterns of four dots in 3D (owner 2026-11-18 night: "dots brighter ah ila, 3D patterns onne
+// repeat aagra mari iruku, like traditional ah rotation mari, konjam different ah panu"): the dots chase each other
+// round 9 Lissajous knots and 5 torus knots, no two with the same frequency ratios and no flat rings; the camera only
+// tilts and drifts. Generated at random (gen5.cjs, deleted 2026-11-22) and kept only if, in its 3.4 s
+// on screen (from its own t = 0), three dots never sit within 2.2 px of a level or upright (20 deg) row for more than
+// 2 frames (66 ms) or in more than 4 frames, it never goes flat, and every dot stays inside the mark. Free-drifting,
+// spiral, juggling, binary-star and pulsing dots were tried and could not meet that (best5.cjs).
+// [family, motion params, camera = [tip, tip wobble, wobble speed, drift, slant]]
+const PAT4 = [["lissa",[4,4,1,1.02,0.39,1.59],[0.39,0.17,1.01,0.01,0.14]],["lissa",[2,2,1,1.27,0.65,1.12],[0.56,0.05,0.48,-0.17,0.56]],["lissa",[3,3,1,1,0.53,0.82],[0.55,0.07,1.08,-0.09,0.55]],["lissa",[4,4,3,1.49,0.37,1.18],[0.41,0.1,0.86,0.09,0.37]],["lissa",[3,3,2,1.15,0.39,1.5],[0.47,0.01,1.11,-0.22,0.54]],["lissa",[3,3,4,0.83,0.5,0.95],[0.37,0.15,0.41,-0.03,0.11]],["lissa",[2,2,4,1.27,0.74,1.38],[0.4,0.03,0.56,0.03,0.55]],["lissa",[2,1,3,0.86,0.68,0.83],[0.68,0,0.59,-0.07,0.56]],["lissa",[1,2,2,0.48,0.66,0.85],[0.42,0.08,0.76,0.31,0.39]],["torus",[3,2,0.72,0.2,0.49,0.82],[0.79,0.16,0.89,-0.29,0.56]],["torus",[5,2,0.8,0.25,0.31,0.62],[0.53,0.19,1.06,0.28,0.37]],["torus",[5,3,0.71,0.21,0.3,0.5],[0.8,0.06,1.05,-0.05,0.39]],["torus",[4,3,0.79,0.23,0.37,0.53],[0.72,0.2,0.53,-0.3,0.19]],["torus",[3,4,0.79,0.24,0.56,1.11],[0.8,0.14,1.11,0.14,0.56]]];
+// Four-dot pattern maths, the same text as core4.js (deleted 2026-11-22; gen5.cjs scored it).
+// Families move the dots themselves, not a turning object (owner 2026-11-18 night: "traditional ah rotation mari,
+// konjam different ah panu"); the camera only tilts and drifts slowly:
+//   wander  - each dot drifts on its own smooth path (a sum of sines, the cheap stand-in for Perlin noise)
+//   lissa   - the dots chase each other round a 3D Lissajous knot
+//   torus   - the dots chase each other round a torus knot (a knot wound on a doughnut)
+//   binary  - two pairs, each circling its own centre, the two centres circling each other (binary stars)
+//   pulse   - a tetrahedron that bursts outward with an elastic overshoot and gathers again (a heartbeat)
+//   spiral  - dots ride a cone inward and are thrown back out, one after another (a vortex)
+//   juggle  - dots thrown from the centre on arcs in different directions, landing back in turn
+const TET4 = [[0, -1, 0], [0.94, 0.33, 0], [-0.47, 0.33, 0.82], [-0.47, 0.33, -0.82]];
+function PAT4_SHAPE([f, p], t) {
+  if (f === 'wander') return [0, 1, 2, 3].map((i) => [0, 1, 2].map((c) => {
+    const q = p[i * 3 + c]; return 0.62 * Math.sin(t * q[0] + q[1]) + 0.38 * Math.sin(t * q[2] + q[3]) + TET4[i][c] * 0.35; }));
+  if (f === 'lissa') { const [a, b, c, d, ph, sp] = p;
+    return [0, 1, 2, 3].map((i) => { const u = t * sp - i * ph; return [Math.sin(a * u + d), Math.sin(b * u), Math.sin(c * u + 1.1) * 0.9]; }); }
+  if (f === 'torus') { const [P, Q, R, r, ph, sp] = p;              // dots chasing round a (P, Q) torus knot
+    return [0, 1, 2, 3].map((i) => { const u = t * sp - i * ph, w = R + r * Math.cos(Q * u);
+      return [w * Math.cos(P * u), r * Math.sin(Q * u) * 1.2, w * Math.sin(P * u)]; }); }
+  if (f === 'binary') { const [R, r, W, w1, w2, tilt] = p, cs = [Math.cos(t * W) * R, Math.sin(t * W) * R];
+    const pair = (cx, cz, w, k) => [0, 1].map((s) => { const a = t * w + s * Math.PI + k; return [cx + Math.cos(a) * r, Math.sin(a) * r * Math.sin(tilt) * (k ? -1 : 1), cz + Math.sin(a) * r * Math.cos(tilt)]; });
+    return [...pair(cs[0], cs[1], w1, 0), ...pair(-cs[0], -cs[1], w2, 1)]; }
+  if (f === 'pulse') { const [per, amp, tw] = p, ph = (t % per) / per;
+    const k = ph < 0.35 ? 1 + amp * Math.sin((ph / 0.35) * Math.PI / 2) * (1 + 0.25 * Math.sin(ph * 40) * (1 - ph / 0.35)) : 1 + amp * Math.pow(Math.cos(((ph - 0.35) / 0.65) * Math.PI / 2), 2);
+    const a = t * tw, ca = Math.cos(a), sa = Math.sin(a);
+    return TET4.map(([x, y, z]) => [(x * ca - z * sa) * k * 0.8, y * k * 0.8, (x * sa + z * ca) * k * 0.8]); }
+  if (f === 'spiral') { const [per, turns, h] = p;
+    return [0, 1, 2, 3].map((i) => { const ph = ((t / per + i / 4) % 1), r = 1.15 * (1 - ph) + 0.15, a = ph * turns * 2 * Math.PI + i * 1.57;
+      return [Math.cos(a) * r, h * (ph - 0.5) * 2, Math.sin(a) * r]; }); }
+  const [per, hgt, spread] = p;                                   // juggle
+  return [0, 1, 2, 3].map((i) => { const ph = ((t / per + i / 4) % 1), dir = i * 1.57 + spread, d = Math.sin(ph * Math.PI) * 1.1;
+    return [Math.cos(dir) * d, 0.9 - hgt * 4 * ph * (1 - ph) * 1.6, Math.sin(dir) * d]; });
+}
+/** A pattern's dots at time t: its own motion, then the camera: tip toward the viewer, a slow drift, a slant. */
+function PAT4_WORLD(pat, t) {
+  const [ax0, aAmp, w1, drift, az] = pat[2], ax = ax0 + aAmp * Math.sin(t * w1), ay = t * drift;
+  const cx = Math.cos(ax), sx = Math.sin(ax), cy = Math.cos(ay), sy = Math.sin(ay), cz = Math.cos(az), sz = Math.sin(az);
+  return PAT4_SHAPE(pat, t).map(([x, y, z]) => {
+    const x1 = x * cy + z * sy, z1 = -x * sy + z * cy, y2 = y * cx - z1 * sx, z2 = y * sx + z1 * cx;
+    return [x1 * cz - y2 * sz, x1 * sz + y2 * cz, z2];
+  });
+}
+
+const PAT4_FADE = 550;
+const PERMS4 = []; (function perms(a, r) { if (!r.length) PERMS4.push(a); r.forEach((x, n) => perms([...a, x], r.filter((_, m) => m !== n))); })([], [0, 1, 2, 3]);
+/** Pattern n at its own time t, its dots in the order `perm`. */
+function PAT4_AT(n, perm, t) { const w = PAT4_WORLD(PAT4[n], t); return perm.map((j) => w[j]); }
+function PAT4_BLEND(a, b, k) { const e = k * k * (3 - 2 * k); return a.map((q, i) => q.map((v, c) => v + (b[i][c] - v) * e)); }
+/** True when three of the dots, as drawn, sit within 2.2 px of a level or upright (20 deg) row. */
+function PAT4_ROW(pts) {
+  const P = pts.map(([x, y, z]) => { const sc = 4.2 / (4.2 - z); return [x * 7 * sc, y * 7 * sc]; });
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let m = 0; m < 4; m++) {
+    if (i === j || j === m || i === m) continue;
+    const L = Math.hypot(P[j][0] - P[i][0], P[j][1] - P[i][1]); if (L < 4) continue;
+    const tt = ((P[m][0] - P[i][0]) * (P[j][0] - P[i][0]) + (P[m][1] - P[i][1]) * (P[j][1] - P[i][1])) / (L * L);
+    if (tt < 0 || tt > 1) continue;
+    const h = Math.abs((P[j][0] - P[i][0]) * (P[i][1] - P[m][1]) - (P[i][0] - P[m][0]) * (P[j][1] - P[i][1])) / L;
+    const ang = Math.abs(Math.atan2(P[j][1] - P[i][1], P[j][0] - P[i][0]) * 180 / Math.PI) % 180;
+    if (h < 2.2 && Math.min(ang, Math.abs(ang - 90), 180 - ang) < 20) return true;
+  }
+  return false;
+}
+
+
+/* The live mark's formations (comet.css .act-dots[data-kind]): the kinds of work the status line names. */
+const GLYPH_KINDS = new Set(['thinking', 'running', 'creating', 'reading', 'searching', 'web', 'writing', 'agents', 'needs-input']);
 
 function errorHint(code) {
   return ({ MODEL_DOWN: 'Check that the model server is running, then try again.', TIMEOUT: 'Try again, or pick Quick mode for a shorter answer.',

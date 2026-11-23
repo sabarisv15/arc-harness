@@ -3,6 +3,7 @@
 // path as `folder`, and the sidebar groups them under it (as Claude's desktop app groups sessions by folder).
 import { store, el, menu, toast } from './util.js';
 import { icon } from './icons.js';
+import { getTheme } from '../../brand/js/theme.js';
 
 // ARCNAVE 2026-11-07: the Android app (android/app, WebView) exposes the same object with platform 'android' for the
 // VM switch only. Folders, the title bar overlay and "Disconnect" are laptop things, so `desktop` stays null there.
@@ -23,9 +24,12 @@ export function initDesktop() {
   if (!desktop) return;
   const root = document.documentElement;
   root.classList.add('is-desktop', 'os-' + desktop.platform);
-  const sync = () => desktop.setTheme((root.dataset.theme === 'dark' ? 'dark' : 'light') + (document.querySelector('dialog[open]') ? '-dim' : ''));
+  // the preference goes too: the app sets the native theme from it, so the window buttons' hover shows (main.cjs theme:set)
+  const sync = () => desktop.setTheme((root.dataset.theme === 'dark' ? 'dark' : 'light') + (document.querySelector('dialog[open]') ? '-dim' : ''), getTheme());
   dimSync = sync;
   new MutationObserver(sync).observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+  // Light -> System can leave data-theme unchanged while the native theme is still forced; theme.js says when the choice changes
+  document.addEventListener('arcnave:themepref', sync);
   sync();
   if (desktop.setKeepAwake && store.get('keepAwake', false)) desktop.setKeepAwake(true);
 }

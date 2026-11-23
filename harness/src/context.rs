@@ -1,0 +1,923 @@
+//! Port of harness/context.py: assembles the messages for each step and keeps the prompt under the window.
+//! Observation masking, Anthropic-style tool-result clearing, Claude Code-style auto-compaction (the user's messages
+//! kept verbatim, the rest summarised in chunks) with its thrash guard, and the last-resort minimal context.
+//! Messages are OpenAI-style JSON objects, as in Python.
+
+use crate::config::Settings;
+use crate::llm::{estimate_tokens, py_dumps, LlmClient, RequestOpts};
+use crate::pystr::{splitlines, strip};
+use crate::pytext::{py, pyfmt};
+use base64::Engine;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
+
+pub const PROTECTED_TOOLS: [&str; 1] = ["load_skill"];
+pub const AUTO_SUMMARY_TOKENS: i64 = 4096;
+pub const THRASH_ROW: i64 = 3;
+pub const THRASH_MIN_FRAC: f64 = 0.10;
+pub const ATTACHED_KEEP_MESSAGES: usize = 12;
+/// A17: stored notes that stay in force for the rest of the chat (denials, unchecked scan pages)
+pub const STANDING_NOTE_PREFIXES: [&str; 2] = ["[Harness note] The user has denied", "[Harness note] transcribe_pages could not read"];
+
+/// A19: what the model is told when older messages were dropped to fit the window.
+pub fn dropped_note(n: usize) -> String {
+    format!("[Harness note] To fit the context window, {n} older message{} (earlier steps and their tool results) were left \
+             out. The user's messages and the latest summary are kept; if you need a result from an earlier step, open its \
+             file again or redo that step.", if n == 1 { "" } else { "s" })
+}
+
+/// A14: base64 runs, data: URLs and inline <svg> blocks of 2,000+ characters replaced by a short stub.
+pub fn strip_dense(t: &str) -> String {
+    static R: std::sync::OnceLock<(Regex, Regex)> = std::sync::OnceLock::new();
+    let (b64, svg) = R.get_or_init(|| (Regex::new(r"(?:data:[\w/+.-]+;base64,)?[A-Za-z0-9+/=\r\n]{2000,}").unwrap(),
+                                       Regex::new(r"(?s)<svg\b.{2000,}?</svg>").unwrap()));
+    let stub = |n: usize| format!("[dense data removed at compaction: {n} characters]");
+    let t = svg.replace_all(t, |c: &regex::Captures| stub(c[0].len()));
+    b64.replace_all(&t, |c: &regex::Captures| stub(c[0].len())).into_owned()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactionThrashing(pub String);
+
+fn role(m: &Value) -> &str {
+    m.get("role").and_then(Value::as_str).unwrap_or("")
+}
+
+fn text_of(m: &Value) -> &str {
+    m.get("content").and_then(Value::as_str).unwrap_or("")
+}
+
+fn is_list(m: &Value) -> bool {
+    m.get("content").is_some_and(Value::is_array)
+}
+
+/// Python str(m.get("content", "")): what the startswith checks see.
+fn content_str(m: &Value) -> String {
+    match m.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        None => String::new(),
+        Some(v) => py_dumps(v),
+    }
+}
+
+fn is_typed_user(m: &Value) -> bool {
+    role(m) == "user" && m.get("content").is_some_and(Value::is_string)
+}
+
+fn is_summary(m: &Value) -> bool {
+    content_str(m).starts_with("[Conversation summary")
+}
+
+fn is_image_part(p: &Value) -> bool {
+    matches!(p.get("type").and_then(Value::as_str), Some("image_url") | Some("image"))
+}
+
+fn int_or(v: Option<&Value>, d: i64) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).filter(|&x| x != 0).unwrap_or(d),
+        Some(Value::String(s)) => s.trim().parse().ok().filter(|&x: &i64| x != 0).unwrap_or(d),
+        _ => d,
+    }
+}
+
+fn label_of(p: &Value) -> String {
+    p.get("_label").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("image").to_string()
+}
+
+pub fn image_stub(p: &Value) -> Value {
+    json!({"type": "text", "text": pyfmt(py("context.IMAGE_STUB_FMT"), &[("label", label_of(p).into())])})
+}
+
+/// Copy of messages with every image part replaced by its text stub (saved state never stores image bytes).
+pub fn stub_images(messages: &[Value]) -> Vec<Value> {
+    messages.iter().map(|m| {
+        match m.get("content") {
+            Some(Value::Array(c)) if c.iter().any(is_image_part) => {
+                let mut m = m.clone();
+                m["content"] = Value::Array(c.iter().map(|p| if is_image_part(p) { image_stub(p) } else { p.clone() }).collect());
+                m
+            }
+            _ => m.clone(),
+        }
+    }).collect()
+}
+
+/// Give every assistant tool call that has no tool result one (right after the results the step already has), so the
+/// history is valid for the chat template and the server. Edits in place; returns how many results were added.
+pub fn repair_open_tool_calls(messages: &mut Vec<Value>, text: Option<&str>) -> usize {
+    let text = text.unwrap_or_else(|| py("context.INTERRUPTED_RESULT"));
+    let (mut added, mut i) = (0, 0);
+    while i < messages.len() {
+        let m = messages[i].clone();
+        i += 1;
+        let calls = match m.get("tool_calls") {
+            Some(Value::Array(a)) if role(&m) == "assistant" && !a.is_empty() => a.clone(),
+            _ => continue,
+        };
+        let mut done: Vec<Value> = vec![];
+        while i < messages.len() && role(&messages[i]) == "tool" {
+            done.push(messages[i].get("tool_call_id").cloned().unwrap_or(Value::Null));
+            i += 1;
+        }
+        for tc in calls {
+            let cid = tc.get("id").cloned().unwrap_or(Value::Null);
+            if done.contains(&cid) {
+                continue;
+            }
+            done.push(cid.clone());
+            let name = tc.get("function").and_then(|f| f.get("name")).cloned().unwrap_or(json!("tool"));
+            messages.insert(i, json!({"role": "tool", "tool_call_id": cid, "name": name, "content": text}));
+            i += 1;
+            added += 1;
+        }
+    }
+    added
+}
+
+pub fn msg_tokens(m: &Value) -> i64 {
+    if let Some(Value::Array(c)) = m.get("content") {
+        let mut n = 0;
+        for p in c {
+            if p.get("type").and_then(Value::as_str) == Some("text") {
+                n += estimate_tokens(p.get("text").and_then(Value::as_str).unwrap_or(""));
+            } else {
+                n += int_or(p.get("_tokens"), 1200); // the tool's estimate; 1,200 = old placeholder cost
+            }
+        }
+        return n + 4;
+    }
+    let mut n = estimate_tokens(text_of(m));
+    if let Some(Value::Array(tcs)) = m.get("tool_calls") {
+        for tc in tcs {
+            n += match tc.get("function").and_then(|f| f.get("arguments")) {
+                Some(Value::String(s)) => estimate_tokens(s),
+                None => 0,
+                Some(v) => estimate_tokens(&py_dumps(v)),
+            };
+        }
+    }
+    if let Some(r) = m.get("reasoning_content").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+        n += estimate_tokens(r); // stored thinking goes back on every assistant turn, so it is always counted
+    }
+    n + 4
+}
+
+/// What one attached image is: mime, bytes, label, token estimate.
+pub struct Image {
+    pub mime: String,
+    pub data: Vec<u8>,
+    pub label: String,
+    pub tokens: i64,
+}
+
+pub struct PageImage {
+    pub mime: String,
+    pub data: Vec<u8>,
+    pub label: String,
+    pub tokens: i64,
+    pub text: String,
+}
+
+pub struct Context {
+    pub system: String,
+    pub skills_index: String,
+    pub env_tail: String,
+    /// the user's Settings instructions (prompts::instructions_block)
+    pub instructions: String,
+    pub memory: String,
+    pub messages: Vec<Value>,
+    pub compactions: i64,
+    pub masked: i64,
+    pub cleared: i64,
+    thrash: i64,
+    clear_warned: bool,
+    /// server-counted tokens of the last request covering messages[..n]; newer messages are estimated
+    anchor: Option<(usize, i64)>,
+    settings: Arc<Settings>,
+    /// A12: room one step's output needs (the effort's max_tokens + margin); the auto-compact trigger keeps it free
+    pub out_reserve: i64,
+    /// A11: compact at the next enforce whatever the size (a reply was cut by the window limit)
+    pub force_compact: bool,
+    /// A8: summarizer calls since the orchestrator last took them: (prompt, completion, cached)
+    pub aux_usage: (i64, i64, i64),
+    /// A15: the one "summary coming" notice before an auto-compaction was given
+    compact_warned: bool,
+    /// A18: labels of the images that were in the range the last summary replaced
+    pub dropped_images: Vec<String>,
+}
+
+impl Context {
+    pub fn new(settings: Arc<Settings>, system_prompt: &str, skills_index: &str, memory: &str, env_tail: &str,
+               instructions: &str) -> Self {
+        let cto = settings.fixes.claude_tools_only;
+        let (system_prompt, env_tail) = if cto { (crate::pytext::cto_text(system_prompt), crate::pytext::cto_text(env_tail)) }
+                                        else { (system_prompt.to_string(), env_tail.to_string()) };
+        Self { system: system_prompt, skills_index: skills_index.into(), env_tail,
+               instructions: instructions.into(),
+               memory: memory.into(), messages: vec![], compactions: 0, masked: 0, cleared: 0, thrash: 0,
+               clear_warned: false, anchor: None, settings, out_reserve: 0, force_compact: false, aux_usage: (0, 0, 0),
+               compact_warned: false, dropped_images: vec![] }
+    }
+
+    // ---------------- assembly ----------------
+    pub fn system_messages(&self) -> Vec<Value> {
+        let mut sys = self.system.clone();
+        if !self.skills_index.is_empty() {
+            sys += &format!("\n\n{}", self.skills_index);
+        }
+        let mut out = vec![json!({"role": "system", "content": sys})];
+        if !self.instructions.is_empty() {
+            out.push(json!({"role": "system", "content": crate::prompts::instructions_block(&self.instructions)}));
+        }
+        if !self.memory.is_empty() {
+            out.push(json!({"role": "system", "content": crate::prompts::memory_block(&self.memory)}));
+        }
+        // 2026-11-16: the per-chat <environment> block (this chat's folder and scratch paths) goes in the conversation
+        // as a user-role note, not in the system message. Source: Agent SDK docs (SDK-19-37: environment details
+        // "do not affect the system-prompt cache because they are delivered in the conversation"; CC1-30-25: Claude
+        // Code sends such context inside a user message). Measured on the VM's vLLM (Flash-Next, hybrid GDN,
+        // mamba_cache_mode align, recurrent-checkpoint-policy auto = request_boundaries, which retains only the
+        // "leading instructions"): a new chat with the folder inside the system message got 0 cached tokens; with an
+        // identical system message and the folder in the user turn it got 23,218 of 23,244 (first token 4.3 s -> 1.8 s).
+        // normalize_messages merges this note into the first user turn.
+        if !self.env_tail.is_empty() {
+            out.push(json!({"role": "user", "content": format!("[Harness note] {}", self.env_tail)}));
+        }
+        out
+    }
+
+    pub fn build(&self, extra_notes: &[String]) -> Vec<Value> {
+        let mut msgs = self.system_messages();
+        msgs.extend(self.messages.iter().cloned());
+        msgs.extend(extra_notes.iter().map(|n| json!({"role": "system", "content": n})));
+        msgs
+    }
+
+    pub fn total_tokens(&self) -> i64 {
+        match self.anchor {
+            Some((n, real)) if n <= self.messages.len() => real + self.messages[n..].iter().map(msg_tokens).sum::<i64>(),
+            _ => self.estimated_tokens(),
+        }
+    }
+
+    pub fn estimated_tokens(&self) -> i64 {
+        self.system_messages().iter().chain(self.messages.iter()).map(msg_tokens).sum()
+    }
+
+    pub fn set_anchor(&mut self, n_messages: usize, prompt_tokens: i64) {
+        if prompt_tokens > 0 {
+            self.anchor = Some((n_messages, prompt_tokens));
+        }
+    }
+
+    pub fn drop_anchor(&mut self) {
+        self.anchor = None;
+    }
+
+    pub fn anchored(&self) -> bool {
+        self.anchor.is_some_and(|(n, _)| n <= self.messages.len())
+    }
+
+    pub fn anchor_tokens(&self) -> i64 {
+        if self.anchored() { self.anchor.map(|a| a.1).unwrap_or(0) } else { 0 }
+    }
+
+    /// Replace the whole history (load_state, rewind): the anchor no longer describes it.
+    pub fn set_messages(&mut self, messages: Vec<Value>) {
+        self.messages = messages;
+        self.anchor = None;
+    }
+
+    // ---------------- mutation ----------------
+    pub fn add_user(&mut self, text: &str) {
+        let f = &self.settings.fixes;
+        if f.keep_loop_thinking && !f.keep_prior_thinking {
+            self.drop_turn_thinking();
+        }
+        let text = if self.settings.fixes.claude_tools_only { crate::pytext::cto_text(text) } else { text.to_string() };
+        self.messages.push(json!({"role": "user", "content": text}));
+    }
+
+    /// N (BUILD-01-16): a new user message closes the finished turn, so its thinking is dropped. Returns tokens freed.
+    pub fn drop_turn_thinking(&mut self) -> i64 {
+        let idx: Vec<usize> = self.messages.iter().enumerate()
+            .filter(|(_, m)| role(m) == "assistant" && m.get("reasoning_content").is_some()).map(|(i, _)| i).collect();
+        let Some(&first) = idx.first() else { return 0 };
+        self.invalidate_from(first);
+        let mut saved = 0;
+        for i in idx {
+            if let Some(r) = self.messages[i].as_object_mut().and_then(|o| o.remove("reasoning_content")) {
+                saved += estimate_tokens(r.as_str().unwrap_or(""));
+            }
+        }
+        saved
+    }
+
+    pub fn add_assistant(&mut self, content: &str, tool_calls: Option<Vec<Value>>, reasoning: &str) {
+        let mut m = Map::new();
+        m.insert("role".into(), json!("assistant"));
+        m.insert("content".into(), json!(content));
+        if let Some(tc) = tool_calls.filter(|t| !t.is_empty()) {
+            m.insert("tool_calls".into(), Value::Array(tc));
+        }
+        if !reasoning.is_empty() {
+            // N: the step's thinking goes back whole within the turn; otherwise only 4,000 characters
+            let r: String = if self.settings.fixes.keep_loop_thinking { reasoning.into() } else { reasoning.chars().take(4000).collect() };
+            m.insert("reasoning_content".into(), json!(r));
+        }
+        self.messages.push(Value::Object(m));
+    }
+
+    pub fn add_tool_result(&mut self, call_id: &str, name: &str, result: &str) {
+        // harness-written results only (a note inside them may name a removed tool); what read, bash, grep or a web
+        // page returned is the user's own text and stays as it is
+        let result = if self.settings.fixes.claude_tools_only && !matches!(name, "read" | "bash" | "grep" | "web_fetch" | "write" | "edit")
+            { crate::pytext::cto_text(result) } else { result.to_string() };
+        self.messages.push(json!({"role": "tool", "tool_call_id": call_id, "name": name, "content": result}));
+    }
+
+    /// Keep a harness note in the history where it was sent; a note equal to the message just before is not doubled.
+    pub fn add_note(&mut self, note: &str) {
+        let reworded;
+        let note = if self.settings.fixes.claude_tools_only { reworded = crate::pytext::cto_text(note); reworded.as_str() } else { note };
+        if let Some(last) = self.messages.last() {
+            if role(last) == "system" && last.get("content").and_then(Value::as_str) == Some(note) {
+                return;
+            }
+        }
+        self.messages.push(json!({"role": "system", "content": note}));
+    }
+
+    fn last_user_index(&self) -> Option<usize> {
+        self.messages.iter().rposition(is_typed_user)
+    }
+
+    fn is_note(m: &Value) -> bool {
+        role(m) == "system" && !is_summary(m)
+    }
+
+    /// Where the kept tail begins: the last `keep_last` messages that are not stored notes, plus the notes among them.
+    fn tail_start(&self, keep_last: i64) -> usize {
+        let (mut n, mut i) = (0, self.messages.len());
+        while i > 0 && n < keep_last {
+            i -= 1;
+            if !Self::is_note(&self.messages[i]) {
+                n += 1;
+            }
+        }
+        i
+    }
+
+    /// The images a tool attached, as ONE user message after the tool result, "Image k:" before each.
+    pub fn add_images(&mut self, tool_name: &str, images: &[Image]) -> Value {
+        let mut parts = vec![json!({"type": "text", "text": format!("[Images from {tool_name}]")})];
+        for (k, im) in images.iter().enumerate() {
+            let k = k + 1;
+            let label = if im.label.is_empty() { format!("image {k}") } else { im.label.clone() };
+            let mime = if im.mime.is_empty() { "image/png" } else { &im.mime };
+            let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&im.data));
+            parts.push(json!({"type": "text", "text": format!("Image {k}: {label}")}));
+            parts.push(json!({"type": "image_url", "image_url": {"url": url}, "_label": label,
+                              "_tokens": if im.tokens != 0 { im.tokens } else { 1200 }}));
+        }
+        let m = json!({"role": "user", "content": parts});
+        self.messages.push(m.clone());
+        m
+    }
+
+    /// An attached PDF's pages as ONE user message: the header, then per page its label, image and text.
+    pub fn add_page_images(&mut self, header: &str, pages: &[PageImage]) -> Value {
+        let mut parts = vec![json!({"type": "text", "text": header})];
+        for pg in pages {
+            let mime = if pg.mime.is_empty() { "image/jpeg" } else { &pg.mime };
+            let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&pg.data));
+            parts.push(json!({"type": "text", "text": format!("## {}", pg.label)}));
+            parts.push(json!({"type": "image_url", "image_url": {"url": url}, "_label": pg.label,
+                              "_tokens": if pg.tokens != 0 { pg.tokens } else { 1200 }, "_attached": true}));
+            parts.push(json!({"type": "text", "text": pg.text}));
+        }
+        let m = json!({"role": "user", "content": parts});
+        self.messages.push(m.clone());
+        m
+    }
+
+    /// Keep the newest images; older image parts become a text stub (batch pruning at a high / low mark). Attached
+    /// PDF pages go once the chat is ATTACHED_KEEP_MESSAGES messages past them. Returns tokens saved.
+    pub fn mask_old_images(&mut self, keep_last: i64, keep_low: Option<i64>) -> i64 {
+        let n_msgs = self.messages.len();
+        let mut parts: Vec<(usize, usize, bool)> = vec![];
+        for (i, m) in self.messages.iter().enumerate() {
+            if let Some(Value::Array(c)) = m.get("content") {
+                for (j, p) in c.iter().enumerate() {
+                    if is_image_part(p) {
+                        parts.push((i, j, p.get("_attached").is_some_and(|a| a.as_bool().unwrap_or(!a.is_null()))));
+                    }
+                }
+            }
+        }
+        let mut old: Vec<(usize, usize)> = parts.iter().filter(|(i, _, a)| *a && n_msgs - i > ATTACHED_KEEP_MESSAGES)
+            .map(|(i, j, _)| (*i, *j)).collect();
+        let wh: Vec<(usize, usize)> = parts.iter().filter(|(_, _, a)| !*a).map(|(i, j, _)| (*i, *j)).collect();
+        if keep_last <= 0 {
+            old.extend(wh);
+        } else if wh.len() as i64 > keep_last {
+            let target = match keep_low { Some(l) if l > 0 => l.min(keep_last), _ => keep_last } as usize;
+            old.extend(&wh[..wh.len() - target]);
+        }
+        if old.is_empty() {
+            return 0;
+        }
+        old.sort();
+        self.invalidate_from(old[0].0);
+        let mut saved = 0;
+        for (i, j) in old {
+            let p = &self.messages[i]["content"][j];
+            let stub = image_stub(p);
+            saved += (int_or(p.get("_tokens"), 1200) - estimate_tokens(stub["text"].as_str().unwrap_or(""))).max(0);
+            self.messages[i]["content"][j] = stub;
+        }
+        saved
+    }
+
+    // ---------------- compaction ----------------
+    /// Replace every image part with a text note (`{label}` filled in); returns how many were replaced.
+    pub fn drop_images(&mut self, note: &str) -> usize {
+        let mut n = 0;
+        for m in self.messages.iter_mut() {
+            if let Some(Value::Array(c)) = m.get_mut("content") {
+                if c.iter().any(is_image_part) {
+                    for p in c.iter_mut() {
+                        if is_image_part(p) {
+                            n += 1;
+                            *p = json!({"type": "text", "text": pyfmt(note, &[("label", label_of(p).into())])});
+                        }
+                    }
+                }
+            }
+        }
+        if n > 0 {
+            self.anchor = None;
+        }
+        n
+    }
+
+    /// Replace older tool outputs with stubs; with min_gain nothing changes until the pass frees that many tokens.
+    pub fn mask_old_observations(&mut self, keep_last_turns: i64, min_gain: i64) -> i64 {
+        let f = self.settings.fixes.clone();
+        let tool_idx: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| role(m) == "tool").map(|(i, _)| i).collect();
+        let cut = if keep_last_turns > 0 { &tool_idx[..tool_idx.len().saturating_sub(keep_last_turns as usize)] } else { &tool_idx[..] };
+        let to_mask: Vec<usize> = cut.iter().copied().filter(|&i| {
+            let m = &self.messages[i];
+            let c = m.get("content");
+            let is_str = matches!(c, None | Some(Value::Null) | Some(Value::String(_)));
+            let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+            is_str && !PROTECTED_TOOLS.contains(&name) && !text_of(m).starts_with("[tool output masked")
+                && estimate_tokens(text_of(m)) > 60
+        }).collect();
+        let mut a_idx: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| role(m) == "assistant").map(|(i, _)| i).collect();
+        if f.keep_loop_thinking {
+            // N: the current turn's thinking stays, only earlier turns' goes (Python: i < -1 when there is no user)
+            let lu = self.last_user_index().map(|x| x as i64).unwrap_or(-1);
+            a_idx.retain(|&i| (i as i64) < lu);
+            a_idx.push(self.messages.len());
+        }
+        let mut to_strip: Vec<usize> = a_idx[..a_idx.len().saturating_sub(1)].iter().copied()
+            .filter(|&i| self.messages[i].get("reasoning_content").is_some()).collect();
+        if f.keep_prior_thinking {
+            to_strip.clear();
+        }
+        if min_gain > 0 {
+            let gain: i64 = to_mask.iter().map(|&i| estimate_tokens(text_of(&self.messages[i]))).sum::<i64>()
+                + to_strip.iter().map(|&i| estimate_tokens(self.messages[i]["reasoning_content"].as_str().unwrap_or(""))).sum::<i64>();
+            if gain < min_gain {
+                return 0;
+            }
+        }
+        if let Some(&first) = to_mask.iter().chain(to_strip.iter()).min() {
+            self.invalidate_from(first);
+        }
+        let mut saved = 0;
+        for i in to_mask {
+            let m = &mut self.messages[i];
+            let c = text_of(m).to_string();
+            let t = estimate_tokens(&c);
+            let s = strip(&c);
+            let head: String = if s.is_empty() { String::new() } else { splitlines(s)[0].chars().take(120).collect() };
+            let name = m.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+            m["content"] = json!(format!("[tool output masked: {name}, ~{t} tokens. first line: {head}]"));
+            saved += t;
+            self.masked += 1;
+        }
+        for i in to_strip {
+            if let Some(r) = self.messages[i].as_object_mut().and_then(|o| o.remove("reasoning_content")) {
+                saved += estimate_tokens(r.as_str().unwrap_or(""));
+            }
+        }
+        saved
+    }
+
+    /// fixes-v1 E (Anthropic clear_tool_uses): replace the oldest tool results with a placeholder, keeping the last
+    /// `clear_keep` and the calls. Returns tokens cleared; 0 when less than clear_at_least_tokens would go.
+    pub fn clear_old_tool_results(&mut self) -> i64 {
+        let f = self.settings.fixes.clone();
+        let tool_idx: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| role(m) == "tool").map(|(i, _)| i).collect();
+        let cut = if f.clear_keep > 0 { &tool_idx[..tool_idx.len().saturating_sub(f.clear_keep as usize)] } else { &tool_idx[..] };
+        let mut todo = vec![];
+        for &i in cut {
+            let m = &self.messages[i];
+            let Some(c) = m.get("content").and_then(Value::as_str) else { continue };
+            let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+            if c.starts_with("[tool result cleared") || f.clear_exclude_tools.iter().any(|x| x == name) || PROTECTED_TOOLS.contains(&name) {
+                continue;
+            }
+            todo.push((i, estimate_tokens(c)));
+        }
+        let gain: i64 = todo.iter().map(|x| x.1).sum();
+        if todo.is_empty() || gain < f.clear_at_least_tokens.max(1) {
+            return 0;
+        }
+        self.invalidate_from(todo[0].0);
+        let rx = Regex::new(r"saved to (/spill/\S+?\.txt)").unwrap();
+        let mut saved = 0;
+        let n = todo.len() as i64;
+        for (i, t) in todo {
+            let m = &mut self.messages[i];
+            let how = match rx.captures(text_of(m)) {
+                Some(c) => pyfmt(py("context.CLEARED_SPILL"), &[("path", c[1].to_string().into())]),
+                None => py("context.CLEARED_RERUN").to_string(),
+            };
+            let name = m.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+            let ph = pyfmt(py("context.CLEARED_FMT"), &[("name", name.into()), ("tokens", t.into()), ("how", how.into())]);
+            saved += (t - estimate_tokens(&ph)).max(0);
+            m["content"] = json!(ph);
+        }
+        self.cleared += n;
+        saved
+    }
+
+    /// messages[i] is about to change: keep the server-counted size of the unchanged prefix before it.
+    fn invalidate_from(&mut self, i: usize) {
+        if !self.anchored() {
+            return;
+        }
+        let Some((n, real)) = self.anchor else { return };
+        if i >= n {
+            return;
+        }
+        let tail: i64 = self.messages[i..n].iter().map(msg_tokens).sum();
+        self.anchor = if i == 0 || real - tail <= 0 { None } else { Some((i, real - tail)) };
+    }
+
+    pub async fn window(&self, llm: Option<&LlmClient>) -> i64 {
+        let b = &self.settings.budget;
+        if b.auto_compact_window != 0 {
+            return b.auto_compact_window;
+        }
+        if let Some(l) = llm {
+            let w = l.context_window().await;
+            if w > 0 {
+                return w;
+            }
+        }
+        self.settings.llm.max_model_len
+    }
+
+    /// One message as transcript text for the summariser, uncut.
+    pub fn render(m: &Value) -> String {
+        let r = role(m);
+        let mut c = match m.get("content") {
+            Some(Value::Array(ps)) => ps.iter().filter(|p| p.is_object()).map(|p| {
+                if p.get("type").and_then(Value::as_str) == Some("text") {
+                    p.get("text").and_then(Value::as_str).unwrap_or("").to_string()
+                } else {
+                    format!("[image: {}]", label_of(p))
+                }
+            }).collect::<Vec<_>>().join(" "),
+            Some(Value::String(s)) => s.clone(),
+            None | Some(Value::Null) => String::new(),
+            Some(v) => py_dumps(v),
+        };
+        if let Some(Value::Array(tcs)) = m.get("tool_calls").filter(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
+            let pyv = |v: Option<&Value>| match v {
+                None | Some(Value::Null) => "None".to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => py_dumps(v),
+            };
+            c += &format!(" {}", tcs.iter().map(|tc| {
+                let f = tc.get("function");
+                format!("[call {}({})]", pyv(f.and_then(|f| f.get("name"))), pyv(f.and_then(|f| f.get("arguments"))))
+            }).collect::<Vec<_>>().join(" "));
+        }
+        if r == "tool" {
+            return format!("tool result ({}): {c}", m.get("name").and_then(Value::as_str).unwrap_or("tool"));
+        }
+        format!("{r}: {c}")
+    }
+
+    /// Pieces of at most ~budget tokens; a longer single message is split too, so every part reaches the summariser.
+    pub fn chunks(lines: &[String], budget: i64) -> Vec<String> {
+        let (mut out, mut cur, mut acc): (Vec<String>, Vec<String>, i64) = (vec![], vec![], 0);
+        for line in lines {
+            let t = estimate_tokens(line);
+            let chars: Vec<char> = line.chars().collect();
+            let pieces: Vec<String> = if t > budget {
+                let step = 1000.max((chars.len() as f64 * budget as f64 / t.max(1) as f64) as usize);
+                chars.chunks(step).map(|c| c.iter().collect()).collect()
+            } else {
+                vec![line.clone()]
+            };
+            for p in pieces {
+                let pt = estimate_tokens(&p);
+                if !cur.is_empty() && acc + pt > budget {
+                    out.push(cur.join("\n"));
+                    cur.clear();
+                    acc = 0;
+                }
+                cur.push(p);
+                acc += pt;
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur.join("\n"));
+        }
+        out
+    }
+
+    pub async fn summarize(&mut self, llm: &LlmClient, keep_last: i64) -> Result<i64, String> {
+        self.summarize_all_users(llm, keep_last).await
+    }
+
+    /// Claude Code compaction: every typed user message stays verbatim, the last `keep_last` messages stay, the rest is
+    /// summarised in chunks. Fix (CX1): the summary is made from tool results and web pages but goes back as a system
+    /// message, so it is cleaned like other text that re-enters the context (gates.clean_untrusted: forged harness
+    /// markup neutralised, injection warning when the scan matches), as Python already does for MEMORY.md.
+    pub async fn summarize_all_users(&mut self, llm: &LlmClient, keep_last: i64) -> Result<i64, String> {
+        let mut start = self.tail_start(keep_last);
+        while start > 0 && start < self.messages.len() && (role(&self.messages[start]) == "tool" || is_list(&self.messages[start])) {
+            start -= 1;
+        }
+        let (older, tail) = self.messages.split_at(start.min(self.messages.len()));
+        let users: Vec<Value> = older.iter().filter(|m| is_typed_user(m)).cloned().collect();
+        let middle: Vec<&Value> = older.iter().filter(|m| !is_typed_user(m)).collect();
+        if middle.is_empty() {
+            return Ok(0);
+        }
+        let fx = self.settings.fixes.budget_context_fixes;
+        let mut tail = tail.to_vec();
+        let mut users = users;
+        let before = self.estimated_tokens();
+        let budget = 4000.max((self.window(Some(llm)).await / 4).min(100_000));
+        let parts = Self::chunks(&middle.iter().map(|m| Self::render(m)).collect::<Vec<_>>(), budget);
+        let mut summary = String::new();
+        let n = parts.len();
+        for (k, part) in parts.iter().enumerate() {
+            let text = format!("{}Conversation part {} of {n} (the user's messages are kept separately, verbatim):\n{part}",
+                               if summary.is_empty() { String::new() } else { format!("Summary so far:\n{summary}\n\n") }, k + 1);
+            // A13 (compaction on demand, "when no summary comes back": a summary exists only if the call ended
+            // normally with text; on a max_tokens cut resend with a larger cap): one retry with twice the cap
+            let mut cap = AUTO_SUMMARY_TOKENS;
+            let tries = if fx { 2 } else { 1 };
+            for attempt in 0..tries {
+                let o = RequestOpts { enable_thinking: Some(false), max_tokens: Some(cap),
+                                      reasoning_effort: Some("low".into()), ..Default::default() };
+                let res = llm.chat(&[json!({"role": "system", "content": crate::pytext::py_fx("prompts.SUMMARIZER_AUTO_SYSTEM", fx)}),
+                                     json!({"role": "user", "content": text.clone()})], &o).await.map_err(|e| e.0)?;
+                self.aux_usage.0 += res.prompt_tokens;
+                self.aux_usage.1 += res.completion_tokens;
+                self.aux_usage.2 += res.cached_tokens.unwrap_or(0).max(0).min(res.prompt_tokens);
+                let s = strip(&res.content);
+                let complete = !fx || res.finish_reason != "length";
+                if !s.is_empty() && (complete || attempt + 1 == tries) {
+                    summary = s.to_string();
+                    break;
+                }
+                cap *= 2;
+            }
+        }
+        if summary.is_empty() {
+            if fx {
+                // A13: no summary -> the history is not replaced (the caller falls back to its emergency path)
+                return Err("the summarizer returned no summary (twice); history kept".into());
+            }
+            summary = "(summary unavailable)".into();
+        }
+        let mut restate: Vec<String> = vec![];
+        if fx {
+            // A14 (Claude Code changelog: compaction kept too much dense text such as base64 or SVG): the user's
+            // messages stay verbatim, but dense blobs inside them are replaced by a stub
+            for u in users.iter_mut() {
+                let t2 = u.get("content").and_then(Value::as_str).map(strip_dense);
+                if let Some(t2) = t2 {
+                    if t2.len() != text_of(u).len() {
+                        u["content"] = json!(t2);
+                    }
+                }
+            }
+            // A17 (compaction on demand, "how it fits": instructions in the summarized range are gone; restate
+            // them): the latest denial / scan notes that fell into the summarized part go back verbatim
+            for pfx in STANDING_NOTE_PREFIXES {
+                if let Some(m) = middle.iter().rev().find(|m| role(m) == "system" && text_of(m).starts_with(pfx)) {
+                    restate.push(text_of(m).to_string());
+                }
+            }
+            // A18 (same section: images and documents in the range are gone): remember which, for COMPACTED_NOTE
+            self.dropped_images = middle.iter().filter_map(|m| m.get("content").and_then(Value::as_array))
+                .flat_map(|ps| ps.iter().filter(|p| is_image_part(p)).map(label_of).collect::<Vec<_>>()).collect();
+            // A21 (preserved thinking, "custom compaction on the client"): earlier turns' thinking in the kept tail
+            // goes; the loop in progress (after the last typed user message) keeps its own
+            if let Some(lu) = tail.iter().rposition(is_typed_user) {
+                for m in tail[..lu].iter_mut() {
+                    if let Some(o) = m.as_object_mut() {
+                        o.remove("reasoning_content");
+                    }
+                }
+            }
+        }
+        let g = &self.settings.gates;
+        let summary = crate::gates::clean_untrusted(&summary, "conversation summary", g.injection_scan_enabled);
+        let note = format!("{}\n(The user's messages above are kept verbatim; this summary covers the work done since the \
+                            conversation began, in order.)\n{summary}", py("context.SUMMARY_PREFIX"));
+        let mut msgs = users;
+        msgs.push(json!({"role": "system", "content": note}));
+        msgs.extend(restate.into_iter().map(|t| json!({"role": "system", "content": t})));
+        msgs.extend(tail);
+        self.messages = msgs;
+        self.drop_anchor();
+        self.compactions += 1;
+        Ok(before - self.estimated_tokens())
+    }
+
+    fn auto_clear(&mut self, info: &mut Map<String, Value>, before: i64) -> i64 {
+        let trig = self.settings.budget.clear_tool_results_after_tokens;
+        if !(self.settings.fixes.clear_tool_results && trig > 0 && before >= trig) {
+            return before;
+        }
+        let freed = self.clear_old_tool_results();
+        if freed != 0 {
+            info.insert("cleared".into(), json!(freed));
+            info.insert("tokens_before_clear".into(), json!(before));
+            let b = self.total_tokens();
+            info.insert("tokens_before".into(), json!(b));
+            return b;
+        }
+        before
+    }
+
+    /// O (BUILD-08-15): near the clearing point the model is told once; re-armed by every clear.
+    fn clear_warning(&mut self, info: &mut Map<String, Value>, tokens: i64) {
+        let f = &self.settings.fixes;
+        let trig = self.settings.budget.clear_tool_results_after_tokens;
+        if !(f.clear_warning && f.clear_tool_results && trig > 0) {
+            return;
+        }
+        if info.get("cleared").is_some_and(|v| v.as_i64().unwrap_or(1) != 0) {
+            self.clear_warned = false;
+        } else if !self.clear_warned && tokens as f64 >= f.clear_warning_frac * trig as f64 {
+            self.clear_warned = true;
+            info.insert("clear_warning".into(), json!(true));
+        }
+    }
+
+    async fn enforce_auto(&mut self, llm: Option<&LlmClient>, mut info: Map<String, Value>)
+                          -> Result<Map<String, Value>, CompactionThrashing> {
+        let win = self.window(llm).await;
+        let fx = self.settings.fixes.budget_context_fixes;
+        // A12 (compaction on demand: compact before you outgrow it): the reserve is at least one step's output cap +
+        // margin, so no step starts with less room than its max_tokens
+        let reserve = if fx { self.settings.budget.auto_compact_reserve_tokens.max(self.out_reserve) } else {
+            self.settings.budget.auto_compact_reserve_tokens
+        };
+        let trigger = (win / 2).max(win - reserve);
+        info.insert("trigger".into(), json!(trigger));
+        let tb = info["tokens_before"].as_i64().unwrap_or(0);
+        let before = self.auto_clear(&mut info, tb);
+        self.clear_warning(&mut info, before);
+        let forced = fx && std::mem::take(&mut self.force_compact);
+        if forced {
+            info.insert("forced".into(), json!(true));
+        }
+        // A15 (context editing + memory tool; prompting best practices "save state before the refresh"): one notice
+        // shortly before the compaction, re-armed by it
+        if fx && self.settings.fixes.clear_warning && !forced && !self.compact_warned && before < trigger
+            && before as f64 >= self.settings.fixes.clear_warning_frac * trigger as f64 {
+            self.compact_warned = true;
+            info.insert("compact_warning".into(), json!(true));
+        }
+        if let Some(l) = llm.filter(|_| before >= trigger || forced) {
+            self.compact_warned = false;
+            let n = self.compactions;
+            match self.summarize_all_users(l, self.settings.budget.keep_last_turns_unmasked).await {
+                Ok(_) => {
+                    info.insert("summarized".into(), json!(self.compactions > n));
+                }
+                Err(e) => {
+                    info.insert("summary_error".into(), json!(e));
+                    self.mask_old_observations(2, 0); // emergency, as on the older path
+                }
+            }
+            let freed = before - self.total_tokens();
+            info.insert("freed".into(), json!(freed));
+            self.thrash = if (freed as f64) < THRASH_MIN_FRAC * win as f64 { self.thrash + 1 } else { 0 };
+            if self.thrash >= THRASH_ROW {
+                return Err(CompactionThrashing(format!(
+                    "auto-compaction freed less than {}% of the {win}-token window {THRASH_ROW} times in a row (context ~{} \
+                     tokens); stopped instead of compacting again. Start a new chat, or split the request into smaller parts.",
+                    (THRASH_MIN_FRAC * 100.0) as i64, self.total_tokens())));
+            }
+        }
+        info.insert("tokens_after".into(), json!(self.total_tokens()));
+        Ok(info)
+    }
+
+    /// Last-resort context: the user's messages + the latest summary + the last assistant/tool pair.
+    pub fn minimal(&mut self) {
+        let users: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| is_typed_user(m)).map(|(i, _)| i).collect();
+        let head: Vec<usize> = if users.is_empty() { (0..self.messages.len().min(1)).collect() } else { users };
+        let summ: Vec<usize> = (1..self.messages.len()).filter(|&i| is_summary(&self.messages[i])).last().into_iter().collect();
+        let mut start = if self.messages.len() > 3 { self.tail_start(2).max(1) } else { 1 };
+        while start > 1 && start < self.messages.len() && (role(&self.messages[start]) == "tool" || is_list(&self.messages[start])) {
+            start -= 1;
+        }
+        let keep: Vec<usize> = head.iter().chain(summ.iter()).copied().collect();
+        let mut out: Vec<Value> = keep.iter().map(|&i| self.messages[i].clone()).collect();
+        let tail: Vec<Value> = (start..self.messages.len()).filter(|i| !keep.contains(i)).map(|i| self.messages[i].clone()).collect();
+        let dropped = self.messages.len().saturating_sub(out.len() + tail.len());
+        if self.settings.fixes.budget_context_fixes && dropped > 0 {
+            // A19 (Claude Code changelog: tell Claude when compaction had to leave the oldest messages out)
+            out.push(json!({"role": "system", "content": dropped_note(dropped)}));
+        }
+        out.extend(tail);
+        self.messages = out;
+        self.drop_anchor();
+        self.mask_old_observations(1, 0);
+    }
+
+    pub async fn enforce(&mut self, llm: Option<&LlmClient>) -> Result<Map<String, Value>, CompactionThrashing> {
+        let b = self.settings.budget.clone();
+        let mut info = Map::new();
+        info.insert("tokens_before".into(), json!(self.total_tokens()));
+        info.insert("masked".into(), json!(0));
+        info.insert("summarized".into(), json!(false));
+        if b.auto_compact {
+            return self.enforce_auto(llm, info).await;
+        }
+        if info["tokens_before"].as_i64().unwrap_or(0) > b.mask_observations_after_tokens {
+            let m = self.mask_old_observations(b.keep_last_turns_unmasked, b.mask_observations_after_tokens.div_euclid(20));
+            info.insert("masked".into(), json!(m));
+        }
+        if self.total_tokens() > b.summarize_after_tokens && self.settings.fixes.clear_tool_results {
+            let c = self.clear_old_tool_results();
+            info.insert("cleared".into(), json!(c));
+        }
+        if let Some(l) = llm.filter(|_| self.total_tokens() > b.summarize_after_tokens) {
+            match self.summarize(l, 6).await {
+                Ok(_) => {
+                    info.insert("summarized".into(), json!(true));
+                }
+                Err(e) => {
+                    info.insert("summary_error".into(), json!(e));
+                    self.mask_old_observations(2, 0);
+                }
+            }
+        }
+        let mut hard_dropped = 0usize;
+        // hard limit: drop the oldest steps (an assistant turn with its results and images) until under the cliff;
+        // summaries and the user's own messages are kept
+        while self.total_tokens() > b.hard_context_limit_tokens && self.messages.len() > 3 {
+            let len = self.messages.len();
+            let mut i = 1;
+            while i < len - 2 && (is_summary(&self.messages[i]) || is_typed_user(&self.messages[i])) {
+                i += 1;
+            }
+            if i >= len - 2 {
+                break;
+            }
+            let mut j = i + 1;
+            while j < len && (role(&self.messages[j]) == "tool" || is_list(&self.messages[j])) {
+                j += 1;
+            }
+            if j > len - 2 && j > i + 1 {
+                break;
+            }
+            self.messages.drain(i..j);
+            self.drop_anchor();
+            hard_dropped += j - i;
+        }
+        if self.settings.fixes.budget_context_fixes && hard_dropped > 0 {
+            // A19: one note where the dropped steps were
+            let at = self.messages.iter().rposition(|m| is_summary(m) || is_typed_user(m)).map(|k| k + 1).unwrap_or(0)
+                .min(self.messages.len().saturating_sub(2));
+            self.messages.insert(at, json!({"role": "system", "content": dropped_note(hard_dropped)}));
+            self.drop_anchor();
+            info.insert("dropped".into(), json!(hard_dropped));
+        }
+        info.insert("tokens_after".into(), json!(self.total_tokens()));
+        Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_bcf;

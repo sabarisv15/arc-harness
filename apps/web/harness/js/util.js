@@ -52,6 +52,8 @@ export function fmtClock(s) {
 
 export function fmtTokens(n) {
   if (n == null) return '–';
+  // a million and up as "1M" / "1.2M" (the context window read "1000k", 2026-11-18)
+  if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 || n % 1e6 === 0 ? 0 : 1).replace(/\.0$/, '') + 'M';
   return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n);
 }
 
@@ -106,18 +108,68 @@ export function attCard(a, { sub = '', thumb = '' } = {}) {
   const k = fileKind(a.name || '', a.mime || '');
   const c = el('div', 'att-tile att-' + k.kind);
   c.title = a.name || '';
+  // 2026-11-18 owner ("matha attachments um modern and trendy aah maathu"): a file is a row card, as ChatGPT shows an
+  // attached file: a coloured format square, the name, and the type and size under it. An image in the message box is
+  // a clean square thumbnail (ChatGPT's box); only progress or an error is laid over it.
   if (thumb) {
     c.classList.add('has-thumb');
     const img = el('img', 'att-thumb'); img.src = thumb; img.alt = ''; img.decoding = 'async';
     c.appendChild(img);
+    if (sub) { const foot = el('span', 'att-foot'); foot.appendChild(el('span', 'att-tsub', sub)); c.appendChild(foot); }
+    return c;
   }
-  c.appendChild(el('span', 'att-tname', a.name || 'File'));
-  const foot = el('span', 'att-foot');
-  foot.appendChild(el('span', 'att-badge tile-' + k.tint, (k.ext && k.ext.length <= 5 ? k.ext : k.label).toUpperCase()));
-  const s = sub || [fmtBytes(a.size), a.pages > 1 ? `${a.pages} pages` : ''].filter(Boolean).join(' · ');
-  if (s) foot.appendChild(el('span', 'att-tsub', s));
-  c.appendChild(foot);
+  const ico = el('span', 'att-ico tile-' + k.tint);
+  ico.appendChild(icon(k.icon, { size: 18 }));
+  const body = el('span', 'att-body');
+  body.appendChild(el('span', 'att-tname', a.name || 'File'));
+  const type = (k.ext && k.ext.length <= 5 ? k.ext.toUpperCase() : k.label);
+  const s = sub || [type, fmtBytes(a.size), a.pages > 1 ? `${a.pages} pages` : ''].filter(Boolean).join(' · ');
+  body.appendChild(el('span', 'att-tsub', s));
+  c.append(ico, body);
   return c;
+}
+
+/** The original of an uploaded file (bridge /api/uploads/<hash>/file). */
+export const uploadUrl = (hash) => `/api/uploads/${encodeURIComponent(hash)}/file`;
+
+/** An attachment shown as the picture itself (sent images, as Claude's and ChatGPT's apps show them). */
+export const isImageAtt = (a) => !!a && (/^image\//.test(a.mime || '') || fileKind(a.name || '', a.mime || '').kind === 'image');
+
+/** Full-view of a picture: it grows out of the thumbnail that was clicked (FLIP, Paul Lewis) over a dimmed page;
+ *  Esc, a click outside it or the close button shrinks it back. */
+export function lightbox(src, name, from) {
+  const wrap = el('div', 'lightbox');
+  wrap.setAttribute('role', 'dialog'); wrap.setAttribute('aria-label', name || 'Image');
+  const img = el('img', 'lb-img'); img.src = src; img.alt = name || '';
+  const close = iconBtn('x', 'Close', { size: 18, cls: 'ib lb-close' });
+  const cap = el('div', 'lb-cap', name || '');
+  wrap.append(img, close, cap);
+  document.body.appendChild(wrap);
+  const fromRect = from && from.getBoundingClientRect();
+  const flip = (dir) => {
+    if (!fromRect || prefersReducedMotion()) return null;
+    const r = img.getBoundingClientRect();
+    if (!r.width) return null;
+    const t = `translate(${fromRect.left + fromRect.width / 2 - (r.left + r.width / 2)}px, ${fromRect.top + fromRect.height / 2 - (r.top + r.height / 2)}px) scale(${fromRect.width / r.width})`;
+    const frames = [{ transform: t, borderRadius: '18px' }, { transform: 'none', borderRadius: '12px' }];
+    return img.animate(dir > 0 ? frames : frames.reverse(), { duration: dir > 0 ? 340 : 240, easing: 'cubic-bezier(.2, .9, .25, 1)', fill: 'both' });
+  };
+  const open = () => { wrap.classList.add('in'); flip(1); };
+  if (img.complete) requestAnimationFrame(open); else { img.onload = () => requestAnimationFrame(open); img.onerror = open; }
+  let done = false;
+  const shut = () => {
+    if (done) return; done = true;
+    document.removeEventListener('keydown', onKey, true);
+    wrap.classList.remove('in');
+    const a = flip(-1);
+    setTimeout(() => wrap.remove(), a ? 250 : 180);
+    if (from && from.focus) from.focus({ preventScroll: true });
+  };
+  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); shut(); } };
+  document.addEventListener('keydown', onKey, true);
+  wrap.addEventListener('click', (e) => { if (e.target !== img) shut(); });
+  close.focus({ preventScroll: true });
+  return shut;
 }
 
 export async function copyText(text) {
@@ -152,6 +204,7 @@ export function toast(message, { action, onAction, kind = '', ms = 3200 } = {}) 
 
 /* -------------------------------------------------------------- tooltips (data-tip) */
 let tipEl = null, tipTimer = null, tipFor = null;
+const side0 = (t) => !!t.closest('[data-tip-side]');
 export function initTooltips() {
   tipEl = el('div', 'tip'); tipEl.setAttribute('role', 'tooltip'); document.body.appendChild(tipEl);
   const hide = () => { clearTimeout(tipTimer); tipEl.classList.remove('in'); tipFor = null; };
@@ -167,8 +220,12 @@ export function initTooltips() {
       const w = tipEl.offsetWidth, h = tipEl.offsetHeight;
       let x = r.left + r.width / 2 - w / 2; x = Math.max(8, Math.min(x, innerWidth - w - 8));
       let y = r.top - h - 8; if (y < 8) y = r.bottom + 8;
+      // icon rail (Perplexity in Comet, seen 2026-11-18): the label sits to the right of the icon, vertically centred
+      const side = t.closest('[data-tip-side]')?.dataset.tipSide;
+      if (side === 'right') { x = r.right + 10; y = r.top + r.height / 2 - h / 2; }
+      tipEl.dataset.side = side || '';
       tipEl.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
-    }, 450);
+    }, side0(t) ? 250 : 450);
   });
   document.addEventListener('pointerout', (e) => { if (tipFor && (!e.relatedTarget || !tipFor.contains(e.relatedTarget))) hide(); });
   document.addEventListener('pointerdown', hide, true);
@@ -245,7 +302,8 @@ export function spinner(size = 14) {
 }
 
 export function prefersReducedMotion() {
-  return document.documentElement.dataset.motion === 'reduced' || matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // the app's own Settings > Reduce motion only; motion is on by default whatever the OS says (owner 2026-11-18)
+  return document.documentElement.dataset.motion === 'reduced';
 }
 
 export const store = {

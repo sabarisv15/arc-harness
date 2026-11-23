@@ -20,10 +20,16 @@ class Local {
 
   static available(cfg = {}) {
     const root = (cfg && cfg.root) || DEFAULTS.root;
-    return fs.existsSync(path.join(root, '.venv', 'Scripts', 'python.exe')) && fs.existsSync(path.join(root, 'harness', 'harness', 'api.py'));
+    // 2026-11-22: the Python harness was deleted; the Rust exe is the harness. harness\harness\api.py is still accepted
+    // (a marker file there keeps builds from before this change in local mode).
+    return fs.existsSync(path.join(root, '.venv', 'Scripts', 'python.exe'))
+      && (fs.existsSync(path.join(root, 'tools', 'arc-harness', 'arc-harness.exe')) || fs.existsSync(path.join(root, 'harness', 'harness', 'api.py')));
   }
 
   get origin() { return `http://127.0.0.1:${this.c.bridgePort}`; }
+
+  /** Where the new app is served (the harness itself), once start() has set ui = 'new'. */
+  get harnessOrigin() { return `http://127.0.0.1:${this.c.harnessPort}`; }
 
   env(extra) {
     const r = this.c.root;
@@ -42,8 +48,11 @@ class Local {
 
   /** Start harness + bridge (or attach when the bridge already answers). Resolves true when the bridge is up. */
   async start() {
-    if (await open(this.c.bridgePort)) return true;
-    await freeOwn(this.c);                      // a harness or bridge left by a crashed app holds the ports
+    // the old UI attaches to a bridge that is already up; the new app has no bridge and always starts its own harness
+    if (this.c.ui === 'old' && await open(this.c.bridgePort)) return true;
+    // a harness or bridge left by a crashed app holds the ports. The PowerShell check costs ~2 s (measured 2026-11-18,
+    // most of the time the window stayed blank), so it runs only when one of the ports is actually taken
+    if (await open(this.c.harnessPort) || await open(this.c.bridgePort)) await freeOwn(this.c);
     const r = this.c.root, py = path.join(r, '.venv', 'Scripts', 'python.exe');
     const data = this.c.dataDir || path.join(r, 'data');
     fs.mkdirSync(path.join(data, 'harness'), { recursive: true });
@@ -61,41 +70,78 @@ class Local {
     // BRIDGE_LLM_KEY_FILE.
     const modelUrl = this.c.modelUrl || `http://127.0.0.1:${this.c.modelPort}/v1`;
     const keyFile = this.c.modelKeyFile ? this.c.modelKeyFile.replace(/^~(?=[\\/])/, require('node:os').homedir()) : '';
-    this.procs.push(spawn(py, ['-m', 'harness.api'], {
-      cwd: path.join(r, 'harness'), windowsHide: true, stdio: ['ignore', log('harness.log'), log('harness.log')],
-      env: this.env({ ARCNAVE_CONFIG: path.join(r, 'harness', 'config.desktop.yaml'), ARCNAVE_DATA_DIR: path.join(data, 'harness'),
-        ARCNAVE_API_TOKEN: token, ARCNAVE_PORT: String(this.c.harnessPort), ARCNAVE_HOST: '127.0.0.1',
-        ARCNAVE_LLM_BASE_URL: modelUrl }),   // the model tunnel (vm.cjs model mode) or the HTTPS link
-    }));
-    // ready = the port accepts connections; /health also probes the model and is slow while the VM tunnel is off
-    if (!(await waitOpen(this.c.harnessPort, 60000))) return false;
-    this.procs.push(spawn(py, ['harness_bridge.py', String(this.c.bridgePort)], {
+    const henv = { ARCNAVE_CONFIG: path.join(r, 'harness', 'config.desktop.yaml'), ARCNAVE_DATA_DIR: path.join(data, 'harness'),
+      ARCNAVE_API_TOKEN: token, ARCNAVE_PORT: String(this.c.harnessPort), ARCNAVE_HOST: '127.0.0.1',
+      ARCNAVE_LLM_BASE_URL: modelUrl,   // the model tunnel (vm.cjs model mode) or the HTTPS link
+      ARCNAVE_ROOT: path.join(r, 'harness') };
+    const hopts = () => ({ cwd: path.join(r, 'harness'), windowsHide: true, stdio: ['ignore', log('harness.log'), log('harness.log')], env: this.env(henv) });
+    // 2026-11-16 owner: "desktop app ku switch panu" -> the Rust port of the harness (same routes, same data folder;
+    // source in <root>\harness since 2026-11-22, built exe copied to <root>\tools\arc-harness\arc-harness.exe). config.json
+    // "local": {"harness": "python"} went back to harness/api.py; that Python harness was deleted 2026-11-22 (owner:
+    // "python harness vendam, rust is default"), so the fallback below now finds nothing to start.
+    const exe = path.join(r, 'tools', 'arc-harness', 'arc-harness.exe');
+    // 2026-11-16 owner: "desktop-la podu" -> the new app (source <root>\harness\ui, copied to
+    // <root>\tools\arc-harness\ui). The Rust harness serves it itself (GET /, /static/*), so there is no bridge and no
+    // local UI server: the window loads the harness, and main.cjs adds the harness token to the window's requests.
+    // The bridge was where every message met the safety screen (CLAUDE.md "Screen first"); without it the harness
+    // runs the same Python screen itself (ARCNAVE_SCREEN_CMD -> tools\arc-harness\screen_cli.py) and refuses a
+    // message it cannot screen. config.json "local": {"ui": "old"} brings back the bridge and the old UI; so does a
+    // missing ui folder, and the Python fallback below.
+    const uiDir = path.join(r, 'tools', 'arc-harness', 'ui');
+    const screenCli = path.join(r, 'tools', 'arc-harness', 'screen_cli.py');
+    // 2026-11-18 owner: keep the app's own UI (apps/web/harness) and refine it ("ippo irukradha maathu"); the 2026-11-16
+    // new app needs "ui": "new" now
+    const newUi = this.c.ui === 'new' && fs.existsSync(path.join(uiDir, 'index.html')) && fs.existsSync(screenCli);
+    this.harness = 'python';
+    this.ui = 'old';
+    this.token = token;
+    // the bridge only calls the harness per request, so it starts at the same time as the harness (2026-11-18: it took
+    // ~2.7 s on its own after the harness was up, all of it on a blank window)
+    const bridge = () => this.procs.push(spawn(py, ['harness_bridge.py', String(this.c.bridgePort)], {
       cwd: path.join(r, 'bridge'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
       env: this.env({ BRIDGE_HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`, BRIDGE_HARNESS_TOKEN: token,
         BRIDGE_USER: 'owner', BRIDGE_PASSWORD: this.password,
         BRIDGE_LLM_URL: modelUrl, BRIDGE_LLM_KEY_FILE: keyFile, ARCNAVE_DATA_DIR: path.join(data, 'harness'),
         BRIDGE_DATA: path.join(data, 'bridge'), BRIDGE_WEB: path.join(data, 'web'), BRIDGE_SAFETY_PATH: path.join(r, 'safety') }),
     }));
+    if (!newUi) bridge();
+    if (this.c.harness !== 'python' && fs.existsSync(exe)) {
+      const o = hopts();
+      if (newUi) o.env = this.env({ ...henv, ARCNAVE_UI_DIR: uiDir, ARCNAVE_SCREEN_CMD: `"${py}" "${screenCli}"`, ARCNAVE_SAFETY_PATH: path.join(r, 'safety') });
+      const p = spawn(exe, ['serve'], o);
+      this.procs.push(p);
+      if (await waitOpen(this.c.harnessPort, 20000)) this.harness = 'rust';
+      else { killTree(p); this.procs = this.procs.filter((x) => x !== p); }
+    }
+    if (this.harness === 'rust' && newUi) { this.ui = 'new'; return true; }
+    if (newUi) bridge();                        // the new app fell back to Python: it needs the bridge and the old UI
+    if (this.harness === 'python') {
+      this.procs.push(spawn(py, ['-m', 'harness.api'], hopts()));
+      // ready = the port accepts connections; /health also probes the model and is slow while the VM tunnel is off
+      if (!(await waitOpen(this.c.harnessPort, 60000))) return false;
+    }
     return waitOpen(this.c.bridgePort, 60000);
   }
 
   stop() {
-    for (const p of this.procs) {
-      // the venv python.exe starts the real interpreter as a child: end the whole tree
-      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(p.pid), '/t', '/f'], { windowsHide: true });
-      else p.kill('SIGTERM');
-    }
+    for (const p of this.procs) killTree(p);
     this.procs = [];
   }
 }
 
-/** End a harness or bridge an earlier app run left behind: the python process listening on our ports (and its venv
+// the venv python.exe starts the real interpreter as a child: end the whole tree
+function killTree(p) {
+  if (process.platform === 'win32') spawn('taskkill', ['/pid', String(p.pid), '/t', '/f'], { windowsHide: true });
+  else p.kill('SIGTERM');
+}
+
+/** End a harness or bridge an earlier app run left behind: the arc-harness.exe or python process listening on our ports (and its venv
  *  launcher parent), only when it is a harness/bridge process. */
 function freeOwn(c) {
   if (process.platform !== 'win32') return Promise.resolve();
   const ps = `Get-NetTCPConnection -State Listen -LocalPort ${c.harnessPort},${c.bridgePort} -ErrorAction SilentlyContinue | ForEach-Object {
     $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.OwningProcess)"
-    if ($p -and $p.Name -eq 'python.exe' -and ($p.CommandLine -like '*harness.api*' -or $p.CommandLine -like '*harness_bridge.py*')) {
+    if ($p -and (($p.Name -eq 'arc-harness.exe' -and $p.CommandLine -like '*serve*') -or ($p.Name -eq 'python.exe' -and ($p.CommandLine -like '*harness.api*' -or $p.CommandLine -like '*harness_bridge.py*')))) {
       Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
       $q = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)"
       if ($q -and $q.Name -eq 'python.exe') { Stop-Process -Id $q.ProcessId -Force -ErrorAction SilentlyContinue }

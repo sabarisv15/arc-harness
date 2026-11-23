@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<!-- TECHNIQUE EXAMPLE: the techniques are the point. Colors, text and mood are placeholders.
+     Write your own BRIEF (SKILL.md Step 2), take colors from makePalette, and replace every title. -->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!-- ==== EDIT: TITLE ==== -->
+<title>Cinematic SVG</title>
+<style>
+  :root {
+    /* ==== EDIT: PALETTE ==== */
+    --bg1: #0b0820;
+    --bg2: #1a0f3d;
+    --primary: #ffb36b;
+    --accent: #ff4f8b;
+    --text: #fff3e6;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg1); }
+  svg { width: 100vw; height: 100vh; display: block; }
+  .title { font-family: "Inter", "Segoe UI", system-ui, sans-serif; font-weight: 200; letter-spacing: 0.4em;
+    fill: var(--text); text-transform: uppercase; opacity: 0; animation: rise 2.5s cubic-bezier(.16,1,.3,1) 1s forwards; }
+  .sub { font-family: "Inter", "Segoe UI", system-ui, sans-serif; letter-spacing: 0.35em; fill: var(--primary);
+    opacity: 0; animation: rise 2.5s cubic-bezier(.16,1,.3,1) 1.8s forwards; }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* Layered parallax drift: far layers move slower = depth */
+  .far  { animation: drift 40s ease-in-out infinite alternate; }
+  .mid  { animation: drift 24s ease-in-out infinite alternate; }
+  .near { animation: drift 14s ease-in-out infinite alternate; }
+  @keyframes drift { from { transform: translateX(-2%); } to { transform: translateX(2%); } }
+
+  .sun { animation: pulse 6s ease-in-out infinite; transform-origin: 800px 520px; }
+  @keyframes pulse { 0%,100% { transform: scale(1); } 50% { transform: scale(1.04); } }
+  .twinkle { animation: twinkle 3s ease-in-out infinite; }
+  @keyframes twinkle { 0%,100% { opacity: .2; } 50% { opacity: 1; } }
+  .draw { stroke-dasharray: 2400; stroke-dashoffset: 2400; animation: draw 5s cubic-bezier(.65,0,.35,1) .4s forwards; }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  @media (prefers-reduced-motion: reduce) { * { animation-duration: 0.01s !important; animation-iteration-count: 1 !important; } }
+</style>
+</head>
+<body>
+<!-- viewBox 1600x900 = 16:9 cinema frame. preserveAspectRatio slice = always full-bleed -->
+<svg viewBox="0 0 1600 900" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="var(--bg1)" style="stop-color:var(--bg1)"/>
+      <stop offset="0.65" stop-color="var(--bg2)" style="stop-color:var(--bg2)"/>
+      <stop offset="1" stop-color="var(--accent)" style="stop-color:var(--accent)" stop-opacity="0.55"/>
+    </linearGradient>
+    <radialGradient id="sunGrad">
+      <stop offset="0" style="stop-color:#fff6e0"/>
+      <stop offset="0.35" style="stop-color:var(--primary)"/>
+      <stop offset="1" style="stop-color:var(--accent)" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Glow filter: the SVG equivalent of bloom -->
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="8" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="haze"><feGaussianBlur stdDeviation="3"/></filter>
+    <filter id="grain">
+      <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" stitchTiles="stitch"/>
+      <feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.07 0"/>
+    </filter>
+    <radialGradient id="vig" cx="0.5" cy="0.5" r="0.75">
+      <stop offset="0.55" stop-color="#000" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity="0.8"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1600" height="900" fill="url(#sky)"/>
+
+  <!-- Stars (JS fills these in) -->
+  <g id="stars"></g>
+
+  <!-- ==== EDIT: HERO ELEMENT (sun/planet/logo) ==== -->
+  <g class="sun">
+    <circle cx="800" cy="520" r="260" fill="url(#sunGrad)" opacity="0.55"/>
+    <circle cx="800" cy="520" r="120" fill="url(#sunGrad)" filter="url(#glow)"/>
+  </g>
+
+  <!-- ==== EDIT: LAYERS far → near (darker + sharper as they come closer) ==== -->
+  <g class="far" filter="url(#haze)" opacity="0.55">
+    <path d="M-100 640 L120 520 L300 600 L520 470 L720 590 L900 500 L1120 610 L1320 480 L1520 580 L1700 520 L1700 900 L-100 900 Z" style="fill:var(--bg2)"/>
+  </g>
+  <g class="mid" opacity="0.85">
+    <path d="M-100 720 L200 600 L420 690 L640 580 L860 700 L1080 610 L1300 710 L1500 620 L1700 690 L1700 900 L-100 900 Z" fill="#120a2a"/>
+  </g>
+  <g class="near">
+    <path d="M-100 800 L260 700 L560 790 L860 720 L1160 800 L1460 730 L1700 790 L1700 900 L-100 900 Z" fill="#06040f"/>
+  </g>
+
+  <!-- Line-draw accent across the frame -->
+  <path class="draw" d="M80 830 C 500 760, 1100 900, 1520 820" fill="none" style="stroke:var(--primary)" stroke-width="1.5" filter="url(#glow)" opacity="0.8"/>
+
+  <!-- ==== EDIT: TEXT ==== -->
+  <text class="title" x="800" y="210" text-anchor="middle" font-size="64">Horizon</text>
+  <text class="sub" x="800" y="262" text-anchor="middle" font-size="16">Where the light begins</text>
+
+  <!-- Cinematic finishing: vignette, grain, letterbox -->
+  <rect width="1600" height="900" fill="url(#vig)" pointer-events="none"/>
+  <rect width="1600" height="900" filter="url(#grain)" pointer-events="none"/>
+  <rect y="0" width="1600" height="60" fill="#000"/>
+  <rect y="840" width="1600" height="60" fill="#000"/>
+</svg>
+
+<script>
+// Procedural stars — avoids hand-writing 100 <circle> tags
+(function () {
+  const g = document.getElementById('stars');
+  const NS = 'http://www.w3.org/2000/svg';
+  const COUNT = 140; // ==== EDIT: star count ====
+  for (let i = 0; i < COUNT; i++) {
+    const c = document.createElementNS(NS, 'circle');
+    c.setAttribute('cx', (Math.random() * 1600).toFixed(1));
+    c.setAttribute('cy', (Math.random() * 520).toFixed(1));
+    c.setAttribute('r', (Math.random() * 1.4 + 0.3).toFixed(2));
+    c.setAttribute('fill', '#ffffff');
+    c.setAttribute('class', 'twinkle');
+    c.style.animationDelay = (Math.random() * 3).toFixed(2) + 's';
+    c.style.animationDuration = (2 + Math.random() * 3).toFixed(2) + 's';
+    g.appendChild(c);
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,710 @@
+{
+ "html": [
+  {
+   "html": "<html><head><title>My  Page</title><style>p{}</style></head><body><h1>Head</h1><p>Hello <b>bold</b> and <i>it</i> &amp; <a href='/x'>link</a>.</p><script>var x=1;</script></body></html>",
+   "base": "https://site.example/dir/page.html",
+   "md": "# Head\n\nHello **bold** and *it* & [link](https://site.example/x)."
+  },
+  {
+   "html": "<ul><li>one</li><li>two<ol><li>a</li><li>b</li></ol></li></ul>",
+   "base": "https://site.example/dir/page.html",
+   "md": "- one\n- two\n\n  1. a\n  2. b"
+  },
+  {
+   "html": "<table><tr><th>A</th><th>B|C</th></tr><tr><td>1</td><td> 2 \n x</td></tr></table>",
+   "base": "https://site.example/dir/page.html",
+   "md": "| A | B\\|C |\n| --- | --- |\n| 1 | 2 x |"
+  },
+  {
+   "html": "<pre>  code\n   kept  </pre><p>after</p>",
+   "base": "https://site.example/dir/page.html",
+   "md": "```\n  code\n   kept\n```\n\nafter"
+  },
+  {
+   "html": "<p>x<br>y<br/>z</p><hr><blockquote>quote</blockquote>",
+   "base": "https://site.example/dir/page.html",
+   "md": "x\ny\nz\n\n---\n\n> quote"
+  },
+  {
+   "html": "<img src='a.png' alt='pic'><img src='data:xx' alt='inline'><a href='javascript:1'>js</a><a href='#top'>top</a>",
+   "base": "https://site.example/dir/page.html",
+   "md": "![pic](https://site.example/dir/a.png)inlinejstop"
+  },
+  {
+   "html": "<div><p>   lots    of\n\n   space   </p></div>\n\n\n<div>next</div>",
+   "base": "https://site.example/dir/page.html",
+   "md": "lots of space\n\nnext"
+  },
+  {
+   "html": "<p>&lt;tag&gt; &copy; &nbsp;nb &#2949; &#x0B85; &unknown; &amp</p>",
+   "base": "https://site.example/dir/page.html",
+   "md": "<tag> © nb அ அ &unknown; &"
+  },
+  {
+   "html": "<h2>Title2</h2><title>Late title</title>",
+   "base": "https://site.example/dir/page.html",
+   "md": "# Late title\n\n## Title2"
+  },
+  {
+   "html": "a < b and c > d <notatag",
+   "base": "https://site.example/dir/page.html",
+   "md": "a < b and c > d <notatag"
+  },
+  {
+   "html": "<p><code>x = 1</code> and <strong>s</strong></p><!-- comment --><p>after comment</p>",
+   "base": "https://site.example/dir/page.html",
+   "md": "`x = 1` and **s**\n\nafter comment"
+  },
+  {
+   "html": "<body><nav><a href='https://e.com/a'>A</a> | <a href=\"b\">B</a></nav><main><h3>T</h3><p>தமிழ் உரை</p></main></body>",
+   "base": "https://site.example/dir/page.html",
+   "md": "[A](https://e.com/a) | [B](https://site.example/dir/b)\n\n### T\n\nதமிழ் உரை"
+  },
+  {
+   "html": "<table><tr><td><a href='/in'>cell link</a></td></tr></table>",
+   "base": "https://site.example/dir/page.html",
+   "md": "| [cell link](https://site.example/in) |\n| --- |"
+  },
+  {
+   "html": "<svg><text>hidden</text></svg><p>shown</p><select><option>o</option></select>",
+   "base": "https://site.example/dir/page.html",
+   "md": "shown"
+  },
+  {
+   "html": "<ol><li>first</li></ol><ul><li>x</li></ul>",
+   "base": "https://site.example/dir/page.html",
+   "md": "1. first\n\n- x"
+  },
+  {
+   "html": "",
+   "base": "https://site.example/dir/page.html",
+   "md": ""
+  }
+ ],
+ "urls": [
+  {
+   "url": "example.com",
+   "out": [
+    "https://example.com/",
+    ""
+   ]
+  },
+  {
+   "url": "http://example.com/a?b=1",
+   "out": [
+    "https://example.com/a?b=1",
+    ""
+   ]
+  },
+  {
+   "url": "https://user:pw@example.com/",
+   "out": [
+    "",
+    "[error] web_fetch does not send credentials in URLs"
+   ]
+  },
+  {
+   "url": "ftp://example.com/x",
+   "out": [
+    "",
+    "[error] web_fetch reads http and https pages only, not ftp: URLs"
+   ]
+  },
+  {
+   "url": "https://localhost/",
+   "out": [
+    "",
+    "[error] web_fetch cannot fetch localhost: it refuses localhost, private addresses and hostnames without a dot. For a server on this machine, use curl in bash."
+   ]
+  },
+  {
+   "url": "https://app.localhost/",
+   "out": [
+    "",
+    "[error] web_fetch cannot fetch app.localhost: it refuses localhost, private addresses and hostnames without a dot. For a server on this machine, use curl in bash."
+   ]
+  },
+  {
+   "url": "https://intranet/",
+   "out": [
+    "",
+    "[error] web_fetch cannot fetch intranet: it refuses localhost, private addresses and hostnames without a dot. For a server on this machine, use curl in bash."
+   ]
+  },
+  {
+   "url": "https://10.0.0.1/",
+   "out": [
+    "",
+    "[error] web_fetch cannot fetch 10.0.0.1: it refuses localhost, private addresses and hostnames without a dot. For a server on this machine, use curl in bash."
+   ]
+  },
+  {
+   "url": "https://[::1]/",
+   "out": [
+    "",
+    "[error] web_fetch cannot fetch ::1: it refuses localhost, private addresses and hostnames without a dot. For a server on this machine, use curl in bash."
+   ]
+  },
+  {
+   "url": "https://example.com/?api_key=abcdefgh123",
+   "out": [
+    "",
+    "[error] web_fetch does not fetch URLs that carry a credential (the 'api_key' parameter). Ask the user to open that link themselves."
+   ]
+  },
+  {
+   "url": "https://example.com/?key=short",
+   "out": [
+    "https://example.com/?key=short",
+    ""
+   ]
+  },
+  {
+   "url": "https://example.com/?token=",
+   "out": [
+    "https://example.com/?token=",
+    ""
+   ]
+  },
+  {
+   "url": "https://EXAMPLE.com./path#frag",
+   "out": [
+    "https://EXAMPLE.com./path",
+    ""
+   ]
+  },
+  {
+   "url": "https://example.com:8443/x",
+   "out": [
+    "https://example.com:8443/x",
+    ""
+   ]
+  },
+  {
+   "url": "",
+   "out": [
+    "",
+    "[error] web_fetch needs a url"
+   ]
+  },
+  {
+   "url": "https://",
+   "out": [
+    "",
+    "[error] web_fetch: no host in 'https://'"
+   ]
+  },
+  {
+   "url": "https://192.168.1.5:80/",
+   "out": [
+    "",
+    "[error] web_fetch cannot fetch 192.168.1.5: it refuses localhost, private addresses and hostnames without a dot. For a server on this machine, use curl in bash."
+   ]
+  },
+  {
+   "url": "https://100.100.100.100/",
+   "out": [
+    "https://100.100.100.100/",
+    ""
+   ]
+  },
+  {
+   "url": "https://8.8.8.8/",
+   "out": [
+    "https://8.8.8.8/",
+    ""
+   ]
+  },
+  {
+   "url": "https://example.com/?Signature=0123456789abc",
+   "out": [
+    "",
+    "[error] web_fetch does not fetch URLs that carry a credential (the 'Signature' parameter). Ask the user to open that link themselves."
+   ]
+  },
+  {
+   "url": "javascript:alert(1)",
+   "out": [
+    "",
+    "[error] web_fetch cannot fetch javascript: it refuses localhost, private addresses and hostnames without a dot. For a server on this machine, use curl in bash."
+   ]
+  },
+  {
+   "url": "https://ta.wikipedia.org/wiki/ஒளிச்சேர்க்கை",
+   "out": [
+    "https://ta.wikipedia.org/wiki/ஒளிச்சேர்க்கை",
+    ""
+   ]
+  }
+ ],
+ "texts": [
+  {
+   "ctype": "text/html; charset=utf-8",
+   "body": "<p>hi</p>",
+   "enc": "utf-8",
+   "text": "hi",
+   "kind": "html"
+  },
+  {
+   "ctype": "text/plain",
+   "body": "plain",
+   "enc": "utf-8",
+   "text": "plain",
+   "kind": "text/plain"
+  },
+  {
+   "ctype": "application/json",
+   "body": "{\"a\":1}",
+   "enc": "utf-8",
+   "text": "{\"a\":1}",
+   "kind": "application/json"
+  },
+  {
+   "ctype": "application/pdf",
+   "body": "%PDF",
+   "enc": "utf-8",
+   "text": null,
+   "kind": "application/pdf"
+  },
+  {
+   "ctype": "",
+   "body": "<!DOCTYPE html><p>x</p>",
+   "enc": "utf-8",
+   "text": "x",
+   "kind": "html"
+  },
+  {
+   "ctype": "",
+   "body": "just text",
+   "enc": "utf-8",
+   "text": "just text",
+   "kind": "text"
+  },
+  {
+   "ctype": "text/html; charset=bogus-xyz",
+   "body": "<p>b</p>",
+   "enc": "utf-8",
+   "text": "b",
+   "kind": "html"
+  },
+  {
+   "ctype": "text/markdown",
+   "body": "# md",
+   "enc": "utf-8",
+   "text": "# md",
+   "kind": "text/markdown"
+  },
+  {
+   "ctype": "image/png",
+   "body": "x",
+   "enc": "utf-8",
+   "text": null,
+   "kind": "image/png"
+  },
+  {
+   "ctype": "text/html; charset=ISO-8859-1",
+   "body": "<p>café</p>",
+   "enc": "latin-1",
+   "text": "café",
+   "kind": "html"
+  }
+ ],
+ "retry": [
+  {
+   "v": null,
+   "out": null
+  },
+  {
+   "v": "",
+   "out": null
+  },
+  {
+   "v": "5",
+   "out": 5.0
+  },
+  {
+   "v": " 12 ",
+   "out": 12.0
+  },
+  {
+   "v": "abc",
+   "out": null
+  },
+  {
+   "v": "-3",
+   "out": null
+  },
+  {
+   "v": "1.5",
+   "out": null
+  }
+ ],
+ "named": [
+  {
+   "host": "en.wikipedia.org",
+   "user": [
+    "see https://en.wikipedia.org/wiki/X"
+   ],
+   "out": true
+  },
+  {
+   "host": "wikipedia.org",
+   "user": [
+    "en.wikipedia.org"
+   ],
+   "out": false
+  },
+  {
+   "host": "en.wikipedia.org",
+   "user": [
+    "wikipedia.org please"
+   ],
+   "out": true
+  },
+  {
+   "host": "evil.com",
+   "user": [
+    "notevil.com"
+   ],
+   "out": false
+  },
+  {
+   "host": "x.com",
+   "user": [
+    "box.com"
+   ],
+   "out": false
+  },
+  {
+   "host": "ncert.nic.in",
+   "user": [
+    "NCERT.NIC.IN book"
+   ],
+   "out": true
+  },
+  {
+   "host": "a.b.c",
+   "user": [],
+   "out": false
+  },
+  {
+   "host": "",
+   "user": [
+    "x"
+   ],
+   "out": false
+  }
+ ],
+ "domains": [
+  {
+   "in": null,
+   "out": []
+  },
+  {
+   "in": "Example.com",
+   "out": [
+    "example.com"
+   ]
+  },
+  {
+   "in": [
+    "https://www.Wiki.org/x",
+    " sub.a.com ",
+    ""
+   ],
+   "out": [
+    "wiki.org",
+    "sub.a.com"
+   ]
+  },
+  {
+   "in": [
+    "www.x.com"
+   ],
+   "out": [
+    "x.com"
+   ]
+  },
+  {
+   "in": "http://y.org:8080/p",
+   "out": [
+    "y.org"
+   ]
+  }
+ ],
+ "host_matches": [
+  {
+   "host": "en.wikipedia.org",
+   "domains": [
+    "wikipedia.org"
+   ],
+   "out": true
+  },
+  {
+   "host": "wikipedia.org.evil.com",
+   "domains": [
+    "wikipedia.org"
+   ],
+   "out": false
+  },
+  {
+   "host": "x.org",
+   "domains": [
+    "x.org"
+   ],
+   "out": true
+  },
+  {
+   "host": "notx.org",
+   "domains": [
+    "x.org"
+   ],
+   "out": false
+  }
+ ],
+ "guard": [
+  {
+   "ip": "8.8.8.8",
+   "local_kind": "",
+   "private_or_local": false,
+   "parse": "8.8.8.8"
+  },
+  {
+   "ip": "10.1.2.3",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "10.1.2.3"
+  },
+  {
+   "ip": "127.0.0.1",
+   "local_kind": "loopback",
+   "private_or_local": true,
+   "parse": "127.0.0.1"
+  },
+  {
+   "ip": "169.254.169.254",
+   "local_kind": "link-local (cloud metadata)",
+   "private_or_local": true,
+   "parse": "169.254.169.254"
+  },
+  {
+   "ip": "0.0.0.0",
+   "local_kind": "unspecified",
+   "private_or_local": true,
+   "parse": "0.0.0.0"
+  },
+  {
+   "ip": "0.1.2.3",
+   "local_kind": "unspecified",
+   "private_or_local": true,
+   "parse": "0.1.2.3"
+  },
+  {
+   "ip": "172.16.0.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "172.16.0.1"
+  },
+  {
+   "ip": "172.32.0.1",
+   "local_kind": "",
+   "private_or_local": false,
+   "parse": "172.32.0.1"
+  },
+  {
+   "ip": "192.168.0.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "192.168.0.1"
+  },
+  {
+   "ip": "192.0.2.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "192.0.2.1"
+  },
+  {
+   "ip": "198.18.0.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "198.18.0.1"
+  },
+  {
+   "ip": "198.51.100.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "198.51.100.1"
+  },
+  {
+   "ip": "203.0.113.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "203.0.113.1"
+  },
+  {
+   "ip": "224.0.0.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "224.0.0.1"
+  },
+  {
+   "ip": "240.0.0.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "240.0.0.1"
+  },
+  {
+   "ip": "255.255.255.255",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "255.255.255.255"
+  },
+  {
+   "ip": "::1",
+   "local_kind": "loopback",
+   "private_or_local": true,
+   "parse": "::1"
+  },
+  {
+   "ip": "::",
+   "local_kind": "unspecified",
+   "private_or_local": true,
+   "parse": "::"
+  },
+  {
+   "ip": "fe80::1",
+   "local_kind": "link-local (cloud metadata)",
+   "private_or_local": true,
+   "parse": "fe80::1"
+  },
+  {
+   "ip": "fc00::1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "fc00::1"
+  },
+  {
+   "ip": "fd20:ce::254",
+   "local_kind": "link-local (cloud metadata)",
+   "private_or_local": true,
+   "parse": "fd20:ce::254"
+  },
+  {
+   "ip": "2001:db8::1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "2001:db8::1"
+  },
+  {
+   "ip": "ff02::1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "ff02::1"
+  },
+  {
+   "ip": "fec0::1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "fec0::1"
+  },
+  {
+   "ip": "::ffff:10.0.0.1",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "10.0.0.1"
+  },
+  {
+   "ip": "::ffff:8.8.8.8",
+   "local_kind": "",
+   "private_or_local": false,
+   "parse": "8.8.8.8"
+  },
+  {
+   "ip": "2606:4700::1111",
+   "local_kind": "",
+   "private_or_local": false,
+   "parse": "2606:4700::1111"
+  },
+  {
+   "ip": "[::1]",
+   "local_kind": "loopback",
+   "private_or_local": true,
+   "parse": "::1"
+  },
+  {
+   "ip": "::1%eth0",
+   "local_kind": "loopback",
+   "private_or_local": true,
+   "parse": "::1"
+  },
+  {
+   "ip": "example.com",
+   "local_kind": "",
+   "private_or_local": false,
+   "parse": null
+  },
+  {
+   "ip": "1.1.1.1",
+   "local_kind": "",
+   "private_or_local": false,
+   "parse": "1.1.1.1"
+  },
+  {
+   "ip": "100.64.0.1",
+   "local_kind": "",
+   "private_or_local": false,
+   "parse": "100.64.0.1"
+  },
+  {
+   "ip": "192.0.0.8",
+   "local_kind": "",
+   "private_or_local": true,
+   "parse": "192.0.0.8"
+  }
+ ],
+ "host_allowed": [
+  {
+   "host": "pypi.org",
+   "domains": [
+    "pypi.org"
+   ],
+   "out": true
+  },
+  {
+   "host": "files.pypi.org",
+   "domains": [
+    "pypi.org"
+   ],
+   "out": true
+  },
+  {
+   "host": "evilpypi.org",
+   "domains": [
+    "pypi.org"
+   ],
+   "out": false
+  },
+  {
+   "host": "X.ORG.",
+   "domains": [
+    "x.org"
+   ],
+   "out": true
+  },
+  {
+   "host": "a.com",
+   "domains": [
+    "*"
+   ],
+   "out": true
+  },
+  {
+   "host": "a.com",
+   "domains": [],
+   "out": false
+  }
+ ],
+ "user_agent": "ArcNave-User/1.0 (+https://github.com/sabarisv15/seva1stchallenge; web_fetch)",
+ "accept": "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.8, */*;q=0.5",
+ "forwarder": "import os, socket, threading\nsrv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\nsrv.bind((\"127.0.0.1\", 3128)); srv.listen(64); open(\"/tmp/.arcnave_proxy_ready\", \"w\").close()\ndef pipe(a, b):\n    try:\n        while True:\n            d = a.recv(65536)\n            if not d: break\n            b.sendall(d)\n    except OSError: pass\n    for s in (a, b):\n        try: s.shutdown(socket.SHUT_RDWR)\n        except OSError: pass\nwhile True:\n    c, _ = srv.accept()\n    u = socket.socket(socket.AF_UNIX); u.connect(\"/run/arcnave-proxy/proxy.sock\")\n    threading.Thread(target=pipe, args=(c, u), daemon=True).start()\n    threading.Thread(target=pipe, args=(u, c), daemon=True).start()\n"
+}

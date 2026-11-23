@@ -88,6 +88,24 @@ Owner: "Yes, look into it" (same rule: proven fixes only).
   where this model supports `mamba_cache_mode all`, or the fine-grained align checkpoints newer vLLM docs describe
   for MTP; check that version's docs first.
 
+## Fixed 2026-11-16: the environment block leaves the system message
+Owner: "proven fix venum" / "ne guess panatha, fix thedu".
+- Server now: VM v6 serves nvidia/Qwen3.8-Flash-Next-FP4-Local with the NVIDIA card's flags (`--mamba-cache-mode
+  align`, block 64, chunked prefill 6,019, MTP 3). Its startup log says: "Request-boundary recurrent checkpoint caching
+  is enabled. Supported chat requests retain leading instructions, the complete prompt, and the response endpoint."
+  (`--recurrent-checkpoint-policy auto` -> `request_boundaries`; vLLM issue #45238 explains why align mode misses a
+  shared prefix whose checkpoint falls in request-unique tokens.) So the reusable state ends where the whole system
+  message ends: anything chat-specific inside it makes every new chat a miss, wherever it sits.
+- Direct test (23K-token static system message): folder at the end of the system message, new chat: 0 cached; folder
+  in the user message instead, new chat: 23,218 of 23,244 cached, first token 4.3 s -> 1.8 s.
+- Fix (source: Agent SDK docs SDK-19-37, "environment details ... do not affect the system-prompt cache because they
+  are delivered in the conversation"; CC1-30-25, Claude Code puts such context inside a user message): Context sends
+  the per-chat `<environment>` block as a user-role `[Harness note]`, merged into the first user turn
+  (`harness/context.py`, Rust `src/context.rs`). Tests: Python 820/821 (one unrelated timing test, passes alone),
+  Rust 115/115 (context fixture regenerated).
+- Through the harness (spare port, same VM, desktop config): old binary, two new chats: 0 and 0 cached of ~16,900;
+  new binary: 15,924 of ~16,927 cached on each new chat after the first.
+
 ## Still open
 - If the VM's served context length changes while the harness runs, the cached window is stale until the harness
   restarts (the app restarts it on Turn on).

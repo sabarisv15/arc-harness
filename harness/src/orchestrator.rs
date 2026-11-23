@@ -1,0 +1,2440 @@
+//! Port of harness/orchestrator.py: the deterministic loop. Per step: hooks.before_step -> build messages -> model
+//! (streamed) -> parse action -> policy (approval gate, hooks.before_tool) -> tool -> hooks.after_tool ->
+//! context.enforce -> repeat, until a final answer, finalize or stop.
+//!
+//! Differences from Python by design: messages queued during a run live in a shared [`RunControl`] (the API holds it
+//! while a run holds the orchestrator); a chat and its subagents share one atomic token counter; a stopped run is a
+//! dropped future, after which the caller calls [`Orchestrator::on_cancelled`].
+
+pub mod text;
+
+use crate::approvals::ApprovalGate;
+use crate::config::{EffortProfile, Settings};
+use crate::context::{msg_tokens, repair_open_tool_calls, stub_images, CompactionThrashing, Context, Image, PageImage};
+use crate::data;
+use crate::events::bus;
+use crate::fixes::{scan_check, CompletionGate, EpisodeLog, NoteArbiter};
+use crate::hooks::{stop_block_cap, CommandHooks, HookState, Hooks, Intervention};
+use crate::llm::{estimate_tokens, py_dumps, LlmClient, LlmResult, RequestOpts, StreamEvent, ToolCall, STREAM_CUT};
+use crate::pystr::strip;
+use crate::pytext::{py, pyfmt};
+use crate::readonly::{command_keys, names_work, net_command, read_only_command};
+use crate::sandbox::{make_sandbox, Sandbox, SandboxUnavailable};
+use crate::skills::SkillRegistry;
+use crate::tools::{default_registry, docs, existing_path, in_call_scope, invalid_json_args, invalid_json_result, misc,
+                   BudgetShare, ToolContext, ToolRegistry};
+use crate::trajectory::{now_s, Trajectory};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use text::*;
+
+pub const DENIALS_ROW: i64 = 3;
+pub const DENIALS_TOTAL: i64 = 20;
+pub const SKILL_REINJECT_CHARS: usize = 20_000;
+pub const SKILL_REINJECT_TOTAL: usize = 100_000;
+pub const STOP_HOOK_MAX_BLOCKS: i64 = 8;
+pub const FILE_TOOLS: [&str; 3] = ["read", "write", "edit"];
+pub const EMPTY_NUDGE_MAX: i64 = 3;
+pub const ANNOUNCE_RETRY_MAX: i64 = 2;
+pub const OPEN_TODO_MAX: i64 = 2;
+pub const DEFAULT_DECODE_TOK_S: f64 = 40.0;
+/// notes sent with one request only (they restate counters that reset each message, or end the run)
+pub const TRANSIENT_NOTES: [&str; 7] = ["budget_note", "budget_warn", "budget_stop", "time_note", "time_90", "verify_cap", "loop_stop"];
+const SKIP_DIRS: [&str; 9] = ["node_modules", "__pycache__", ".git", ".venv", "venv", ".cache", "site-packages", "dist", "build"];
+
+/// A harness note for the next request: stored in the history, or sent with that request only (transient).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub text: String,
+    pub transient: bool,
+}
+
+fn note(name: &str, text: &str) -> Note {
+    Note { text: text.into(), transient: TRANSIENT_NOTES.contains(&name) }
+}
+
+const TODO_STALE_CALLS: i64 = 6;
+const TODO_REMINDER: &str = "[Harness note] Your task list has not been updated for several steps and still shows open items. \
+If an item is done or the work has moved on, update the list with todo_write now (the user follows it); if it is still \
+accurate, carry on. Do not mention this note to the user.";
+
+/// 2026-11-18 owner ("to do task en load aagala"): DeepSeek V4.1 Flash ran 33 tools on a multi-step PDF task without
+/// ever calling todo_write. Claude Code sends a reminder when the todo list is empty ("your todo list is currently
+/// empty ... if you are working on tasks that would benefit from a todo list please use the TodoWrite tool to create
+/// one", not to be mentioned to the user); same meaning, our words, once per message after a few tool calls.
+const TODO_EMPTY_CALLS: i64 = 3;
+const TODO_EMPTY: &str = "[Harness note] Your task list is empty. If this work has several steps, create the list with todo_write now and keep it updated as you go (the user follows it in the app); for a short task, carry on. Do not mention this note to the user.";
+
+fn stored(text: impl Into<String>) -> Note {
+    Note { text: text.into(), transient: false }
+}
+
+/// What the /goal check at the end of a turn decided: go on with this note, or end the turn (with a line to add
+/// to the answer, possibly empty).
+enum GoalStep {
+    Continue(String),
+    End(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunResult {
+    pub session_id: String,
+    pub final_text: String,
+    pub steps: i64,
+    pub tool_calls: i64,
+    pub receipt: String,
+    pub stopped_by: String,
+    pub files: Vec<String>,
+    pub interventions: Vec<String>,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub wall_s: f64,
+    pub cached_tokens: i64,
+}
+
+/// The saved chat of a session cannot be read: the session is not run and the file is left as it is (CC1-21-38).
+#[derive(Debug, Clone)]
+pub struct SessionStateError(pub String);
+
+/// What the API can do to a running chat: queue a message (the loop takes it at the next step boundary) or ask for
+/// the queued messages now ("Send now": the model call in progress is cut and called again with them).
+#[derive(Default)]
+pub struct RunControl {
+    inbox: Mutex<Vec<String>>,
+    send_now: AtomicBool,
+    traj: Mutex<Option<Trajectory>>,
+    session_id: String,
+}
+
+impl RunControl {
+    /// Returns how many messages are waiting.
+    pub fn queue_message(&self, text: &str) -> usize {
+        let n = {
+            let mut q = self.inbox.lock().unwrap();
+            q.push(text.into());
+            q.len()
+        };
+        if let Some(t) = self.traj.lock().unwrap().as_ref() {
+            t.record("queued_message", json!({"text": head(text, 2000), "waiting": n}));
+        }
+        bus().emit(&self.session_id, "message_queued", data!("text" => head(text, 500), "waiting" => n));
+        n
+    }
+    pub fn has_queued(&self) -> bool {
+        !self.inbox.lock().unwrap().is_empty()
+    }
+    pub fn pop_queued(&self) -> Option<String> {
+        let mut q = self.inbox.lock().unwrap();
+        (!q.is_empty()).then(|| q.remove(0))
+    }
+    pub fn send_now(&self) -> bool {
+        let n = self.inbox.lock().unwrap().len();
+        if n == 0 {
+            return false;
+        }
+        self.send_now.store(true, Ordering::SeqCst);
+        if let Some(t) = self.traj.lock().unwrap().as_ref() {
+            t.record("send_now_requested", json!({"waiting": n}));
+        }
+        true
+    }
+    fn wants_now(&self) -> bool {
+        self.send_now.load(Ordering::SeqCst) && self.has_queued()
+    }
+    fn take_all(&self) -> Vec<String> {
+        std::mem::take(&mut *self.inbox.lock().unwrap())
+    }
+}
+
+fn head(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn s_arg(a: &Map<String, Value>, k: &str) -> String {
+    match a.get(k) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) if crate::llm::is_falsy(Some(v)) => String::new(),
+        Some(v) => py_dumps(v),
+    }
+}
+
+fn cmd_of(a: &Map<String, Value>) -> String {
+    let c = s_arg(a, "cmd");
+    if c.is_empty() { s_arg(a, "command") } else { c }
+}
+
+/// Everything Python's Orchestrator(...) took as keywords.
+pub struct OrchOpts {
+    pub settings: Arc<Settings>,
+    pub workdir: String,
+    pub effort: String,
+    pub llm: Option<LlmClient>,
+    pub tools: Option<Arc<ToolRegistry>>,
+    pub tool_allowlist: Option<Vec<String>>,
+    pub skills: Option<Arc<SkillRegistry>>,
+    pub system_prompt: Option<String>,
+    pub memory_text: String,
+    pub instructions_text: String,
+    pub session_id: Option<String>,
+    pub user: String,
+    pub approvals: Option<Arc<ApprovalGate>>,
+    /// only a subagent gets its parent's sandbox
+    pub sandbox: Option<Arc<tokio::sync::RwLock<Sandbox>>>,
+    pub stream_content: bool,
+    pub deadline_s: Option<f64>,
+    /// a subagent's parent budget (shared token counter)
+    pub budget: Option<BudgetShare>,
+    /// B2: the subagent's turn cap, 0 = none (Claude Code subagent `maxTurns`)
+    pub max_turns: i64,
+}
+
+impl OrchOpts {
+    pub fn new(settings: Arc<Settings>, workdir: &str) -> Self {
+        Self { settings, workdir: workdir.into(), effort: "standard".into(), llm: None, tools: None, tool_allowlist: None,
+               skills: None, system_prompt: None, memory_text: String::new(), instructions_text: String::new(),
+               session_id: None, user: "local".into(), approvals: None, sandbox: None, stream_content: true,
+               deadline_s: None, budget: None, max_turns: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Usage {
+    prompt: i64,
+    completion: i64,
+    reasoning: i64,
+    cached: i64,
+}
+
+enum RunErr {
+    Thrash(CompactionThrashing),
+    Other(String),
+}
+
+pub struct Orchestrator {
+    pub settings: Arc<Settings>,
+    pub session_id: String,
+    pub effort_name: String,
+    pub effort: EffortProfile,
+    pub llm: LlmClient,
+    pub workdir: String,
+    pub tools: Arc<ToolRegistry>,
+    pub tool_allow: Option<Vec<String>>,
+    /// the todo_write call a stale-list reminder was last sent for (fixes.todo_reminder), so it is sent once
+    todo_reminded_at: i64,
+    pub skills: Arc<SkillRegistry>,
+    pub approvals: Arc<ApprovalGate>,
+    pub stream_content: bool,
+    pub ctx: Context,
+    pub traj: Trajectory,
+    pub hooks: Hooks,
+    pub tctx: Arc<ToolContext>,
+    pub control: Arc<RunControl>,
+    pub had_answer: bool,
+    pub invoked_skills: Vec<String>,
+    /// weighted tokens of this message, shared with the subagents it starts (and with the parent, in a subagent)
+    pub spent: BudgetShare,
+    is_sub: bool,
+    /// B2: see OrchOpts::max_turns
+    max_turns: i64,
+    denials_row: i64,
+    denials_total: i64,
+    denied_what: Vec<String>,
+    pub log: EpisodeLog,
+    gate: Option<CompletionGate>,
+    arb: NoteArbiter,
+    cmd_hooks: CommandHooks,
+    stop_blocks: i64,
+    tool_calls_n: i64,
+    state_failed: bool,
+    recent_files: Vec<String>,
+    probed: bool,
+    len_rounds: i64,
+    guard_fired: bool,
+    /// A1: budget tokens this orchestrator's own model calls added (a subagent's spend, for the parent's estimate)
+    pub own_spent: i64,
+    /// A10: the next step may use up to twice the effort's max_tokens (a length cut dropped a tool call)
+    len_boost: bool,
+    /// max_tokens of the last step call (A11 tells a window-limit cut from an output-cap cut)
+    last_max_tokens: i64,
+    task_text: String,
+    pending_task: Option<String>,
+    scan_checked: bool,
+    usage: Usage,
+    usage0: Usage,
+    decode: (i64, f64),
+    run_t0: f64,
+    changed_cache: Option<(f64, BTreeSet<String>)>,
+    /// /goal: the chat's active completion condition (Claude Code's session-scoped prompt-based Stop hook); None = no
+    /// check at the end of a turn
+    pub goal: Option<crate::goal::Goal>,
+    /// how the chat's previous goal ended ("met", "impossible", "cleared")
+    pub goal_last: Option<(String, crate::goal::Goal)>,
+}
+
+impl Orchestrator {
+    pub async fn new(o: OrchOpts) -> Result<Self, SandboxUnavailable> {
+        let s = o.settings.clone();
+        let session_id = o.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
+        let effort_name = if s.efforts.contains_key(&o.effort) { o.effort.clone() } else { "standard".into() };
+        let effort = s.efforts.get(&effort_name).cloned().unwrap_or_else(|| s.efforts.values().next().cloned().unwrap());
+        let llm = o.llm.clone().unwrap_or_else(|| LlmClient::new(s.clone()));
+        let workdir = crate::sandbox::resolve(Path::new(&o.workdir)).display().to_string();
+        let shared_sandbox = o.sandbox.is_some();
+        let sandbox = match o.sandbox.clone() {
+            Some(sb) => sb,
+            None => Arc::new(tokio::sync::RwLock::new(make_sandbox(s.clone(), &workdir).await?)),
+        };
+        let tools = o.tools.clone().unwrap_or_else(|| Arc::new(default_registry()));
+        let skills = o.skills.clone().unwrap_or_else(|| Arc::new(SkillRegistry::new(Path::new(&s.paths.skills_dir))));
+        let approvals = o.approvals.clone()
+            .unwrap_or_else(|| Arc::new(ApprovalGate::new(None, None, s.gates.clone(), bus().clone())));
+        let offered = |name: &str| tools.get(name).is_some_and(|t| t.is_available(&s))
+            && o.tool_allowlist.as_ref().is_none_or(|a| a.iter().any(|x| x == name));
+
+        let all: Vec<&crate::skills::Skill> = skills.all().iter().collect();
+        let skills_index = crate::prompts::skills_index_block(&all);
+        let mut system = o.system_prompt.clone().unwrap_or_else(|| crate::pytext::py_fx("prompts.SYSTEM", s.fixes.budget_context_fixes).to_string());
+        let b = &s.budget;
+        if b.max_tool_calls_per_step > 1 {
+            let rule = if b.parallel_read_only { py("prompts.PARALLEL_TOOLS_RULE") } else { py("prompts.MANY_TOOLS_RULE") };
+            system = system.replace(py("prompts.ONE_TOOL_RULE"), rule);
+        }
+        if offered("web_search") {
+            system = system.replace(py("prompts.WEB_LINE"), py("prompts.WEB_SEARCH_LINE"));
+        } else if offered("web_fetch") {
+            system = system.replace(py("prompts.WEB_LINE"), py("prompts.WEB_TOOLS_LINE"));
+        }
+        {
+            let mut sb = sandbox.write().await;
+            if s.fixes.container_env_line && sb.backend == "unsafe" {
+                let real = std::fs::canonicalize(&workdir).map(|p| p.display().to_string()).unwrap_or(workdir.clone());
+                let r = if real != "/work" { format!("(its real path is {real})") } else { String::new() };
+                system = system.replacen(py("prompts.WORKSPACE_LINE"), &pyfmt(py("prompts.CONTAINER_WORKSPACE_LINE"), &[("real", r.into())]), 1);
+                let net = if sb.network { py("prompts.CONTAINER_NET_LINE") } else { py("prompts.CONTAINER_NONET_LINE") };
+                system = system.replacen(py("prompts.WEB_SEARCH_LINE"), net, 1).replacen(py("prompts.WEB_TOOLS_LINE"), net, 1)
+                    .replacen(py("prompts.WEB_LINE"), net, 1);
+            }
+            if sb.backend == "native" {
+                // Claude Code's scratchpad: a session folder in the system temp folder; a subagent uses its parent's
+                let scratch = match (&sb.scratch, shared_sandbox) {
+                    (Some(sc), true) => sc.clone(),
+                    _ => {
+                        let sc = std::env::temp_dir().join("arcnave").join(&session_id).join("scratchpad");
+                        let _ = std::fs::create_dir_all(&sc);
+                        sb.scratch = Some(sc.clone());
+                        sc
+                    }
+                };
+                let env = native_env_line(s.fixes.budget_context_fixes && sb.isolated, &workdir, &sb.bash_path(None),
+                    &scratch.display().to_string(), &sb.bash_path(Some(&scratch.display().to_string())));
+                if system.contains(py("prompts.WORKSPACE_LINE")) {
+                    system = system.replacen(py("prompts.WORKSPACE_LINE"), &env, 1);
+                } else {
+                    system += &format!("\n\n<environment>\n{env}\n</environment>");
+                }
+                system = system.replacen(py("prompts.SAFETY_WORK_LINE"), py("prompts.NATIVE_SAFETY_WORK_LINE"), 1);
+                system = system.replacen(py("prompts.IDENTITY_LINUX"), py("prompts.IDENTITY_NATIVE"), 1);
+                let pl = if sb.isolated { py("prompts.PYTHON_LINE_WSL") } else { py("prompts.PYTHON_LINE_NATIVE") };
+                system = system.replacen(py("prompts.PYTHON_LINE"), pl, 1);
+            }
+        }
+        if s.ingest.scan_route == "image" {
+            let bl = py("prompts.BRACKETS_LINE");
+            system = system.replacen(bl, &format!("{}\n{bl}", py("prompts.IMAGES_LINE")), 1);
+        }
+        system = crate::prompts::with_round_lines(&system, &s.fixes, effort.max_tokens);
+        let mut env_tail = String::new();
+        if sandbox.read().await.backend == "native" {
+            // 2026-11-15: the per-chat <environment> block goes after the static rules (prompt-cache prefix)
+            if let Some(a) = system.find("<environment>") {
+                if let Some(bb) = system[a..].find("</environment>").map(|x| x + a + "</environment>".len()) {
+                    env_tail = system[a..bb].to_string();
+                    system = strip(&format!("{}\n\n{}", system[..a].trim_end(), system[bb..].trim_start())).to_string();
+                }
+            }
+        }
+        let ctx = Context::new(s.clone(), &system, &skills_index, &o.memory_text, &env_tail, &o.instructions_text);
+        let traj = Trajectory::new(&session_id, &o.user, None, &s).map_err(|e| SandboxUnavailable(format!("trajectory: {e}")))?;
+        let mut hstate = HookState::new(&s, &effort_name, o.deadline_s);
+        hstate.soft = s.fixes.soft_budget;
+        let hooks = Hooks::new(s.clone(), hstate);
+        let mut tc = ToolContext::with_sandbox(s.clone(), sandbox.clone(), &session_id);
+        tc.workdir = workdir.clone();
+        tc.skills = Some(skills.clone());
+        tc.events = Some(bus().clone());
+        tc.approvals = Some(approvals.clone());
+        tc.llm = Some(llm.clone());
+        let spent = o.budget.clone().unwrap_or_else(|| Arc::new(AtomicI64::new(0)));
+        {
+            let mut st = tc.state.lock().unwrap();
+            st.effort_name = effort_name.clone();
+            st.budget = Some(spent.clone());
+        }
+        let tctx = Arc::new(tc);
+        let control = Arc::new(RunControl { session_id: session_id.clone(), traj: Mutex::new(Some(traj.clone())), ..Default::default() });
+        let log = EpisodeLog::new(&session_id, None, &s.paths.data_dir, s.fixes.progress_draft);
+        let cmd_hooks = CommandHooks::new(s.hooks.clone(), &session_id, &workdir, &traj.path.display().to_string(), &s.paths.data_dir);
+        let backend = sandbox.read().await.backend.clone();
+        let me = Self {
+            settings: s.clone(), session_id: session_id.clone(), effort_name: effort_name.clone(), effort, llm, workdir: workdir.clone(),
+            todo_reminded_at: -1, tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
+            control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0,
+            denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, stop_blocks: 0, tool_calls_n: 0,
+            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, last_max_tokens: 0, task_text: String::new(),
+            pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
+            run_t0: now_s(), changed_cache: None, goal: None, goal_last: None,
+        };
+        me.tctx.state.lock().unwrap().wall_deadline = me.wall_deadline();
+        bus().emit(&session_id, "session_start", data!("effort" => effort_name, "workdir" => workdir, "sandbox" => backend));
+        Ok(me)
+    }
+
+    fn allow_refs(&self) -> Option<Vec<&str>> {
+        self.tool_allow.as_ref().map(|a| a.iter().map(String::as_str).collect())
+    }
+
+    fn schemas(&self) -> Vec<Value> {
+        let allow = self.allow_refs();
+        let mut all = self.tools.schemas(&self.settings, Some(&self.skills), allow.as_deref());
+        if self.settings.fixes.claude_tools_only {
+            // descriptions that name a removed tool (read: "use view_pages") are reworded like every other harness text
+            fn walk(v: &mut Value) {
+                match v {
+                    Value::Object(m) => {
+                        for (k, x) in m.iter_mut() {
+                            match x {
+                                Value::String(t) if k == "description" => *t = crate::pytext::cto_text(t),
+                                _ => walk(x),
+                            }
+                        }
+                    }
+                    Value::Array(a) => a.iter_mut().for_each(walk),
+                    _ => {}
+                }
+            }
+            all.iter_mut().for_each(walk);
+        }
+        // deferred tools (Claude Code's tool search): only where tool_search is offered; a deferred tool joins the list
+        // once tool_search named it or the model called it (read from the chat, so it holds after a restart)
+        let offered = all.iter().any(|s| s["function"]["name"].as_str() == Some("tool_search"));
+        if !self.settings.fixes.defer_tools || !offered {
+            return all;
+        }
+        let loaded = self.loaded_deferred();
+        all.into_iter().filter(|s| {
+            let n = s["function"]["name"].as_str().unwrap_or("");
+            !crate::tools::misc::deferred_for(&self.settings).iter().any(|(d, _)| *d == n) || loaded.contains(n)
+        }).collect()
+    }
+
+    fn loaded_deferred(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for m in &self.ctx.messages {
+            for tc in m.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten() {
+                let f = &tc["function"];
+                let n = f["name"].as_str().unwrap_or("");
+                if n == "tool_search" {
+                    let args: Value = match &f["arguments"] {
+                        Value::String(t) => serde_json::from_str(t).unwrap_or(Value::Null),
+                        v => v.clone(),
+                    };
+                    for x in crate::tools::misc::match_deferred_in(crate::tools::misc::deferred_for(&self.settings), args["query"].as_str().unwrap_or("")) {
+                        out.insert(x.to_string());
+                    }
+                } else if crate::tools::misc::deferred_for(&self.settings).iter().any(|(d, _)| *d == n) {
+                    out.insert(n.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn emit(&self, kind: &str, d: Map<String, Value>) {
+        bus().emit(&self.session_id, kind, d);
+    }
+
+    fn depth(&self) -> i64 {
+        self.tctx.state.lock().unwrap().depth
+    }
+
+    // ------------------------------------------------------------------ persistence
+    pub fn state_path(&self) -> PathBuf {
+        Path::new(&self.settings.paths.trajectories_dir).join(format!("{}.state.json", self.session_id))
+    }
+
+    /// Write the chat state next to the trajectory (temp file, then rename). A failed write is recorded and sent as
+    /// state_save_failed; the next good write sends state_saved.
+    pub fn save_state(&mut self) {
+        let mut data = {
+            let st = self.tctx.state.lock().unwrap();
+            let scan: Map<String, Value> = st.scan_pages.iter().map(|(f, r)| (f.clone(), json!({
+                "ocr": r.ocr.iter().collect::<Vec<_>>(), "unclear": r.unclear.iter().collect::<Vec<_>>(),
+                "seen": r.seen.iter().collect::<Vec<_>>()}))).collect();
+            let stamps: Map<String, Value> = st.read_stamps.iter().map(|(k, (m, h))| (k.clone(), json!([*m as f64 / 1e9, h]))).collect();
+            let texts = st.user_texts.clone().unwrap_or_default();
+            json!({"messages": stub_images(&self.ctx.messages), "had_answer": self.had_answer, "effort": self.effort_name,
+                   "skills_loaded": st.skills_loaded, "files_touched": st.files_touched, "files_read": st.files_read,
+                   "files_ranged": st.files_ranged, "files_partial": st.files_partial, "read_stamps": stamps, "todos": st.todos,
+                   "tasks": st.tasks, "task_n": st.task_n, "plan_mode": st.plan_mode,
+                   "scan_pages": scan, "subagent_handles": st.subagent_handles, "subagent_n": st.subagent_n,
+                   "user_texts": texts[texts.len().saturating_sub(200)..], "recent_files": self.recent_files[self.recent_files.len().saturating_sub(50)..]})
+        };
+        if self.goal.is_some() || self.goal_last.is_some() {
+            // only a chat that used /goal carries these keys (Python's state file has none)
+            data["goal"] = serde_json::to_value(&self.goal).unwrap_or(Value::Null);
+            data["goal_last"] = self.goal_last.as_ref().map(|(h, g)| json!({"how": h, "goal": g})).unwrap_or(Value::Null);
+        }
+        let p = self.state_path();
+        let tmp = p.with_file_name(format!("{}.tmp", p.file_name().unwrap().to_string_lossy()));
+        let r = std::fs::write(&tmp, py_dumps(&data)).and_then(|_| std::fs::rename(&tmp, &p));
+        match r {
+            Ok(_) => {
+                if self.state_failed {
+                    self.state_failed = false;
+                    self.emit("state_saved", Map::new());
+                }
+            }
+            Err(e) => {
+                self.state_failed = true;
+                let err = head(&format!("OSError: {e}"), 300);
+                self.traj.record("state_save_error", json!({"error": err}));
+                self.emit("state_save_failed", data!("error" => err));
+            }
+        }
+    }
+
+    /// True when a saved chat was loaded, false when there is none; an unreadable file is an error and nothing loads.
+    pub fn load_state(&mut self) -> Result<bool, SessionStateError> {
+        let p = self.state_path();
+        if !p.exists() {
+            return Ok(false);
+        }
+        let parsed = std::fs::read_to_string(&p).map_err(|e| format!("OSError: {e}")).and_then(|t| {
+            let d: Value = serde_json::from_str(&t).map_err(|e| format!("JSONDecodeError: {e}"))?;
+            let ok = d.is_object() && d.get("messages").is_none_or(|m| m.as_array().is_some_and(|a| a.iter().all(Value::is_object)));
+            if !ok {
+                return Err("ValueError: not a saved chat (expected an object with a list of messages)".into());
+            }
+            Ok(d)
+        });
+        let d = match parsed {
+            Ok(d) => d,
+            Err(err) => {
+                let err = head(&err, 300);
+                self.traj.record("state_load_error", json!({"error": err, "file": p.display().to_string()}));
+                self.emit("state_load_error", data!("error" => err.clone()));
+                return Err(SessionStateError(format!("The saved chat of session {} could not be read ({err}). The session was not run \
+                    and the file {} was left as it is. Fix or remove that file, or use another session id.", self.session_id, p.display())));
+            }
+        };
+        let strs = |k: &str| -> BTreeSet<String> {
+            d.get(k).and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).unwrap_or_default()
+        };
+        let mut msgs: Vec<Value> = d.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        {
+            let mut st = self.tctx.state.lock().unwrap();
+            st.skills_loaded = strs("skills_loaded");
+            st.files_touched = strs("files_touched");
+            st.files_read = strs("files_read");
+            st.files_ranged = strs("files_ranged");
+            st.files_partial = strs("files_partial");
+            st.read_stamps = d.get("read_stamps").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| {
+                let a = v.as_array()?;
+                Some((k.clone(), ((a.first()?.as_f64()? * 1e9) as i128, a.get(1)?.as_str()?.to_string())))
+            }).collect()).unwrap_or_default();
+            st.todos = d.get("todos").and_then(Value::as_array).cloned().unwrap_or_default();
+            st.tasks = d.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default();
+            st.task_n = d.get("task_n").and_then(Value::as_u64).unwrap_or(0);
+            st.plan_mode = d.get("plan_mode").and_then(Value::as_bool).unwrap_or(false);
+            st.subagent_handles = d.get("subagent_handles").and_then(Value::as_object).map(|m| m.clone().into_iter().collect()).unwrap_or_default();
+            st.subagent_n = d.get("subagent_n").and_then(Value::as_i64).unwrap_or(0);
+            st.user_texts = Some(d.get("user_texts").and_then(Value::as_array).map(|a| a.iter()
+                .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).unwrap_or_default());
+            st.scan_pages = d.get("scan_pages").and_then(Value::as_object).map(|m| m.iter().filter_map(|(f, r)| {
+                let r = r.as_object()?;
+                let set = |k: &str| r.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+                Some((f.clone(), crate::tools::ScanRec { ocr: set("ocr"), unclear: set("unclear"), seen: set("seen") }))
+            }).collect()).unwrap_or_default();
+        }
+        self.recent_files = strs("recent_files").into_iter().collect();
+        if let Some(a) = d.get("recent_files").and_then(Value::as_array) {
+            self.recent_files = a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect();
+        }
+        let fixed = repair_open_tool_calls(&mut msgs, None);
+        if fixed > 0 {
+            self.traj.record("interrupted_calls", json!({"count": fixed, "why": "load_state"}));
+        }
+        self.ctx.set_messages(msgs);
+        self.had_answer = !crate::llm::is_falsy(d.get("had_answer"));
+        // /goal: a goal still active is restored with its count and timer reset; a met or cleared one is not
+        self.goal = d.get("goal").and_then(|g| serde_json::from_value::<crate::goal::Goal>(g.clone()).ok())
+            .filter(|g| !g.condition.is_empty()).map(|g| crate::goal::Goal { set_at: now_s(), turns: 0, ..g });
+        self.goal_last = d.get("goal_last").and_then(|v| {
+            Some((v.get("how")?.as_str()?.to_string(), serde_json::from_value::<crate::goal::Goal>(v.get("goal")?.clone()).ok()?))
+        });
+        Ok(true)
+    }
+
+    /// Cut the conversation to just before user message number `user_turn` (0-based; negative from the end) and save.
+    pub fn rewind(&mut self, user_turn: i64) -> Result<Value, String> {
+        if self.ctx.messages.is_empty() {
+            self.load_state().map_err(|e| e.0)?;
+        }
+        let idx: Vec<usize> = self.ctx.messages.iter().enumerate()
+            .filter(|(_, m)| m.get("role").and_then(Value::as_str) == Some("user") && m.get("content").is_some_and(Value::is_string))
+            .map(|(i, _)| i).collect();
+        if idx.is_empty() {
+            return Err("IndexError: no user message to rewind to".into());
+        }
+        let n = idx.len() as i64;
+        if !(-n <= user_turn && user_turn < n) {
+            return Err(format!("IndexError: user_turn {user_turn} out of range: this chat has {n} user messages"));
+        }
+        let mut cut = idx[user_turn.rem_euclid(n) as usize];
+        while cut > 0 && self.ctx.messages[cut - 1].get("role").and_then(Value::as_str) == Some("user")
+            && self.ctx.messages[cut - 1].get("content").is_some_and(Value::is_array) {
+            cut -= 1;
+        }
+        let removed = stub_images(&self.ctx.messages[cut..]);
+        let kept: Vec<Value> = self.ctx.messages[..cut].to_vec();
+        self.ctx.set_messages(kept);
+        self.had_answer = self.ctx.messages.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("assistant")
+            && crate::llm::is_falsy(m.get("tool_calls")));
+        self.traj.record("rewind", json!({"user_turn": user_turn, "removed": removed.len(), "kept": self.ctx.messages.len()}));
+        self.emit("rewind", data!("user_turn" => user_turn, "removed" => removed.len()));
+        self.save_state();
+        let typed = removed.iter().find_map(|m| m.get("content").and_then(Value::as_str)).unwrap_or("").to_string();
+        Ok(json!({"ok": true, "user_turn": user_turn, "message": typed, "removed_count": removed.len(),
+                  "kept_count": self.ctx.messages.len(), "removed": removed}))
+    }
+
+    // ------------------------------------------------------------------ queued messages, effort
+    fn take_steering(&mut self) -> usize {
+        let msgs = self.control.take_all();
+        for text in &msgs {
+            self.ctx.add_user(text);
+            self.task_text += &format!("\n{text}");
+            self.tctx.state.lock().unwrap().user_texts.get_or_insert_with(Vec::new).push(text.clone());
+            self.traj.record("steer", json!({"text": head(text, 2000)}));
+            self.emit("steer", data!("text" => head(text, 500)));
+        }
+        self.control.send_now.store(false, Ordering::SeqCst);
+        msgs.len()
+    }
+
+    /// Switch effort from the next model call on; the step cap follows the new effort.
+    pub fn set_effort(&mut self, name: Option<&str>) -> bool {
+        let Some(name) = name.filter(|n| !n.is_empty() && *n != self.effort_name && self.settings.efforts.contains_key(*n)) else {
+            return false;
+        };
+        let old = std::mem::replace(&mut self.effort_name, name.to_string());
+        self.effort = self.settings.efforts[name].clone();
+        self.hooks.s.effort_name = name.into();
+        self.hooks.s.max_steps = [self.settings.budget.max_steps, self.effort.max_steps].into_iter().filter(|c| *c > 0).min().unwrap_or(0);
+        self.tctx.state.lock().unwrap().effort_name = name.into();
+        self.traj.record("effort_changed", json!({"old": old, "new": name}));
+        self.emit("effort_changed", data!("old" => old, "new" => name));
+        true
+    }
+
+    // ------------------------------------------------------------------ public
+    pub async fn run(&mut self, task: &str) -> Result<RunResult, String> {
+        self.run_t0 = now_s();
+        self.traj.record("task", json!({"text": task}));
+        self.emit("task", data!("text" => task));
+        let iv = self.hooks.on_user_message(task, self.had_answer);
+        let fx = self.settings.fixes.clone();
+        self.task_text = task.into();
+        {
+            let mut st = self.tctx.state.lock().unwrap();
+            st.user_task = task.into();
+            st.user_texts.get_or_insert_with(Vec::new).push(task.into());
+            for h in st.picture_tasks.drain(..) {
+                h.abort();
+            }
+            st.written_this_run.clear();
+            st.scan_run.clear();
+        }
+        self.stop_blocks = 0;
+        self.scan_checked = false;
+        self.log.begin_episode();
+        self.log.write_notes = fx.progress_draft;
+        self.gate = fx.completion_gate.then(CompletionGate::new);
+        self.tool_calls_n = 0;
+        self.arb = NoteArbiter::new();
+        self.usage0 = self.usage;
+        let r = self.run_inner(task, iv).await;
+        self.kill_jobs().await;
+        for h in self.tctx.state.lock().unwrap().picture_tasks.drain(..) {
+            h.abort();
+        }
+        match r {
+            Ok(res) => {
+                self.had_answer = true;
+                self.save_state();
+                Ok(res)
+            }
+            Err(RunErr::Thrash(e)) => {
+                let msg = "This chat has grown too large to continue: the context could not be compacted enough. Start a new chat, or \
+                           split the request into smaller parts. Files made so far are kept.";
+                self.end_interrupted("context_full", msg, &head(&e.0, 300));
+                self.had_answer = true;
+                self.save_state();
+                let u = self.run_usage();
+                Ok(RunResult { session_id: self.session_id.clone(), final_text: msg.into(), steps: self.hooks.s.steps,
+                    tool_calls: self.tool_calls_n, receipt: self.receipt(self.tool_calls_n), stopped_by: "context_full".into(),
+                    files: self.tctx.state.lock().unwrap().files_touched.iter().cloned().collect(),
+                    interventions: self.hooks.s.interventions.iter().map(|i| i.name.clone()).collect(), prompt_tokens: u.prompt,
+                    completion_tokens: u.completion, reasoning_tokens: u.reasoning, wall_s: now_s() - self.run_t0, cached_tokens: u.cached })
+            }
+            Err(RunErr::Other(e)) => {
+                let err = head(&e, 500);
+                self.end_interrupted("error", &format!("Run stopped by an error: {err}"), &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// The caller dropped a running run() (the user's Stop): close it as Python's CancelledError path did.
+    pub async fn on_cancelled(&mut self) {
+        if let Some(t) = self.pending_task.take() {
+            self.ctx.add_user(&t);
+        }
+        self.end_interrupted("cancelled", "Run stopped by the user before it finished.", "");
+        self.kill_jobs().await;
+        for h in self.tctx.state.lock().unwrap().picture_tasks.drain(..) {
+            h.abort();
+        }
+    }
+
+    async fn run_inner(&mut self, task: &str, iv: Option<Intervention>) -> Result<RunResult, RunErr> {
+        let fx = self.settings.fixes.clone();
+        let mut files = if self.settings.workspace_files { crate::workspace::files_note(Path::new(&self.workdir)) } else { String::new() };
+        let (backend, scratch_set) = {
+            let sb = self.tctx.sandbox.read().await;
+            (sb.backend.clone(), sb.scratch.is_some())
+        };
+        let _ = scratch_set;
+        if !files.is_empty() && backend == "native" {
+            let sb = self.tctx.sandbox.read().await;
+            files = misc::native_paths(&sb, &files.replace("Files in /work,", "Files in the folder,"));
+        }
+        let suffix = format!("{}{}", if fx.progress_draft && !self.had_answer { format!("\n\n{}", py("fixes.DRAFT_NOTE")) } else { String::new() },
+                             if files.is_empty() { String::new() } else { format!("\n\n{files}") });
+        self.pending_task = Some(format!("{task}{suffix}"));
+        let attached = self.attach_pdf_pages(task).await;
+        self.pending_task = None;
+        let task = if attached.is_empty() { task.to_string() } else { attached_task_text(task, &attached) };
+        self.ctx.add_user(&format!("{task}{suffix}"));
+        let mut notes: Vec<Note> = vec![];
+        if let Some(iv) = iv {
+            notes.push(stored(iv.note.clone()));
+            self.log_hook(&iv);
+        }
+        if let Some(n) = self.invoked_skill_note().await {
+            notes.push(stored(n));
+        }
+        if let Some(n) = self.attached_skill_note(&task).await {
+            notes.push(stored(n));
+        }
+        if fx.env_probe && !self.probed && !self.had_answer && self.tool_allow.as_ref().is_none_or(|a| a.iter().any(|x| x == "bash")) {
+            self.probe().await;
+        }
+        if self.effort.plan_preview && !self.had_answer && self.tool_allow.as_ref().is_none_or(|a| !a.is_empty()) {
+            self.plan_preview().await.map_err(RunErr::Other)?;
+        }
+        self.run_loop(notes).await
+    }
+
+    pub async fn follow_up(&mut self, text: &str) -> Result<RunResult, String> {
+        self.new_message_budget();
+        self.run(text).await
+    }
+
+    /// The task, then every message queued after the loop took its last step, one after another.
+    pub async fn run_session(&mut self, task: &str) -> Result<RunResult, String> {
+        let s = &self.hooks.s;
+        let mut r = if self.had_answer || s.steps != 0 || s.tokens != 0 { self.follow_up(task).await? } else { self.run(task).await? };
+        while let Some(text) = self.control.pop_queued() {
+            self.traj.record("steer", json!({"text": head(&text, 2000), "how": "next_run"}));
+            self.emit("steer", data!("text" => head(&text, 500)));
+            r = self.follow_up(&text).await?;
+        }
+        Ok(r)
+    }
+
+    /// ARCNAVE-UI: each user message gets its own steps / time / token budget; the session keeps its context.
+    fn new_message_budget(&mut self) {
+        let interval = self.settings.budget.budget_reminder_interval;
+        let h = &mut self.hooks.s;
+        h.steps = 0;
+        h.tokens = 0;
+        h.t0 = std::time::Instant::now();
+        h.budget_warned = false;
+        h.next_reminder = interval;
+        h.time = crate::fixes::TimeNotes::new();
+        h.calls.clear();
+        h.stuck_count = 0;
+        h.verifications = 0;
+        h.same_error = 0;
+        h.solve_runs = 0;
+        h.solve_active = false;
+        h.last_error = None;
+        h.interventions.clear();
+        h.seen_tokens = 0;
+        if !self.is_sub {
+            self.spent.store(0, Ordering::SeqCst);
+            let mut st = self.tctx.state.lock().unwrap();
+            st.subagent_spends.clear();
+            st.subagent_reserved = 0;
+        }
+        let wd = self.wall_deadline();
+        self.tctx.state.lock().unwrap().wall_deadline = wd;
+    }
+
+    fn wall_deadline(&self) -> Option<f64> {
+        let h = &self.hooks.s;
+        (h.max_wall_s != 0.0).then(|| now_s() - h.t0.elapsed().as_secs_f64() + h.max_wall_s)
+    }
+
+    fn end_interrupted(&mut self, stopped_by: &str, header: &str, error: &str) {
+        let n = repair_open_tool_calls(&mut self.ctx.messages, None);
+        if n > 0 {
+            self.traj.record("interrupted_calls", json!({"count": n, "why": stopped_by}));
+        }
+        self.take_steering();
+        let receipt = format!("{header}\n{}", self.receipt(self.tool_calls_n));
+        let mut rec = json!({"text": "", "stopped_by": stopped_by, "receipt": receipt});
+        if !error.is_empty() {
+            rec["error"] = json!(error);
+        }
+        self.traj.record("final", rec);
+        self.emit("final", data!("text" => "", "stopped_by" => stopped_by));
+        self.emit("receipt", data!("text" => receipt));
+        self.save_state();
+    }
+
+    // ------------------------------------------------------------------ native backend checks
+    async fn native_no_work(&self, tc: &ToolCall) -> Option<String> {
+        let sb = self.tctx.sandbox.read().await;
+        if sb.backend != "native" || tc.name != "bash" || !names_work(&cmd_of(&tc.arguments)) {
+            return None;
+        }
+        Some(format!("[error] not run: bash on this computer has no /work. Every command starts in the user's folder ({}), so use \
+                      paths relative to it (for example rows/p1.txt instead of /work/rows/p1.txt).", sb.bash_path(None)))
+    }
+
+    async fn native_no_web(&self, tc: &ToolCall) -> Option<String> {
+        let sb = self.tctx.sandbox.read().await;
+        if sb.backend != "native" || tc.name != "bash" || sb.network {
+            return None;
+        }
+        let m = net_command(&cmd_of(&tc.arguments))?;
+        Some(format!("[error] not run: Web is off for this message, so commands that use the internet ({}) are refused. Do not try \
+                      another way to reach the internet; use what is installed and the files here, or tell the user that this needs Web on.",
+                     strip(&m)))
+    }
+
+    /// Native backend: no sandbox, so ask first (read-only commands and new files the agent makes run without asking).
+    async fn native_approval(&self, tc: &ToolCall) -> (Option<String>, Option<Vec<String>>) {
+        let sb = self.tctx.sandbox.read().await;
+        if tc.name == "PowerShell" {
+            // outside the sandbox with the user's own rights: asked every time, with no "always allow"
+            return (Some(format!("Run a PowerShell command on your computer, outside the sandbox: {}", head(strip(&s_arg(&tc.arguments, "command")), 200))), None);
+        }
+        if tc.name == "bash" || tc.name == "Monitor" {
+            let cmd = cmd_of(&tc.arguments);
+            if strip(&cmd).is_empty() || sb.runs_isolated(&cmd) {
+                return (None, None);
+            }
+            let mut roots = vec![sb.bash_path(None)];
+            if let Some(sc) = &sb.scratch {
+                roots.push(sb.bash_path(Some(&sc.display().to_string())));
+            }
+            roots.push(sb.bash_path(Some(&sb.skills_root().display().to_string())));
+            if read_only_command(&cmd, &roots) {
+                return (None, None);
+            }
+            let keys = command_keys(&cmd);
+            if !keys.is_empty() && keys.iter().all(|k| self.approvals.always_allowed(&self.session_id, k)) {
+                return (None, None);
+            }
+            return (Some(format!("Run a command on your computer: {}", head(strip(&cmd), 200))), (!keys.is_empty()).then_some(keys));
+        }
+        if tc.name == "write" || tc.name == "edit" || tc.name == "NotebookEdit" {
+            let arg = if tc.name == "NotebookEdit" && tc.arguments.contains_key("notebook_path") { "notebook_path" } else { "path" };
+            let Ok(hp) = sb.host_path(&s_arg(&tc.arguments, arg)) else { return (None, None) };
+            let key = hp.display().to_string();
+            let mut st = self.tctx.state.lock().unwrap();
+            if !hp.exists() {
+                st.native_made.insert(key);
+                return (None, None);
+            }
+            if st.native_made.contains(&key) || self.approvals.always_allowed(&self.session_id, "edit") {
+                return (None, None);
+            }
+            let name = hp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return (Some(format!("Change your file {name}")), Some(vec!["edit".into()]));
+        }
+        (None, None)
+    }
+
+    fn read_only(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|t| t.read_only)
+    }
+
+    // ------------------------------------------------------------------ tools and hooks
+    async fn exec_tool(&self, tc: &ToolCall) -> (String, f64, Vec<docs::AttachedImage>) {
+        self.emit("tool_start", data!("id" => tc.id.clone(), "name" => tc.name.clone(), "args" => Value::Object(tc.arguments.clone()), "step" => self.hooks.s.steps));
+        let t1 = now_s();
+        let (mut obs, scope) = in_call_scope(self.tools.call(&tc.name, &self.tctx, Value::Object(tc.arguments.clone()))).await;
+        {
+            let sb = self.tctx.sandbox.read().await;
+            if sb.backend == "native" && tc.name != "read" {
+                obs = misc::native_paths(&sb, &obs);
+            }
+        }
+        if let Some(tb) = scope.traceback {
+            let t: Vec<char> = tb.chars().collect();
+            self.traj.record("tool_error", json!({"name": tc.name, "args": tc.arguments,
+                                                  "traceback": t[t.len().saturating_sub(8000)..].iter().collect::<String>()}));
+        }
+        (obs, now_s() - t1, scope.images.into_iter().filter(|i| !i.data.is_empty()).collect())
+    }
+
+    async fn pre_tool_hook(&mut self, tc: &ToolCall, pending: &mut Vec<Note>) -> Option<String> {
+        self.stop_blocks = 0;
+        if !self.cmd_hooks.active("PreToolUse") {
+            return None;
+        }
+        let mut f = Map::new();
+        f.insert("tool_input".into(), Value::Object(tc.arguments.clone()));
+        let r = self.cmd_hooks.run("PreToolUse", Some(&tc.name), f).await;
+        self.record_hook_runs(&r.runs);
+        for c in &r.context {
+            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", "PreToolUse".into()), ("text", c.clone().into())])));
+        }
+        if r.blocked {
+            let mut iv = Intervention::new("hook_pre_tool", &head(&r.reason, 300), "continue");
+            iv.meta.insert("tool".into(), json!(tc.name));
+            self.push_iv(iv);
+            return Some(pyfmt(py("prompts.HOOK_BLOCKED_TOOL"), &[("reason", r.reason.clone().into())]));
+        }
+        if r.ask {
+            let why = head(&format!("hook asks before {}: {}", tc.name,
+                                    if r.ask_reason.is_empty() { "a PreToolUse hook wants your confirmation" } else { &r.ask_reason }), 300);
+            self.traj.record("approval", json!({"why": why, "hook": true}));
+            let ok = self.approvals.confirm(&self.session_id, &why, &approval_details(&tc.name, &tc.arguments), true, None).await;
+            if let Some(n) = self.count_denial(!ok, &why) {
+                pending.push(stored(n));
+            }
+            if !ok {
+                let mut iv = Intervention::new("hook_pre_tool", &format!("the user did not approve: {}", head(&why, 260)), "continue");
+                iv.meta.insert("tool".into(), json!(tc.name));
+                iv.meta.insert("ask".into(), json!(true));
+                self.push_iv(iv);
+                return Some("[denied by user] do not perform this action; choose an alternative or finish".into());
+            }
+        }
+        None
+    }
+
+    async fn post_tool_hook(&mut self, tc: &ToolCall, obs: &str, pending: &mut Vec<Note>) {
+        if !self.cmd_hooks.active("PostToolUse") {
+            return;
+        }
+        let mut f = Map::new();
+        f.insert("tool_input".into(), Value::Object(tc.arguments.clone()));
+        f.insert("tool_response".into(), json!(obs));
+        let r = self.cmd_hooks.run("PostToolUse", Some(&tc.name), f).await;
+        self.record_hook_runs(&r.runs);
+        if r.blocked {
+            let mut iv = Intervention::new("hook_post_tool", &head(&r.reason, 300), "continue");
+            iv.meta.insert("tool".into(), json!(tc.name));
+            self.push_iv(iv);
+            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", "PostToolUse".into()), ("text", r.reason.clone().into())])));
+        }
+        for c in &r.context {
+            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", "PostToolUse".into()), ("text", c.clone().into())])));
+        }
+    }
+
+    /// Stop / SubagentStop hooks: a block or feedback keeps the agent working, at most the block cap in a row.
+    async fn stop_hook(&mut self, final_text: &str) -> Option<String> {
+        let event = if self.depth() > 0 { "SubagentStop" } else { "Stop" };
+        if !self.cmd_hooks.active(event) {
+            return None;
+        }
+        let pending_pic = !self.tctx.state.lock().unwrap().picture_tasks.is_empty();
+        let mut f = Map::new();
+        f.insert("last_assistant_message".into(), json!(final_text));
+        f.insert("stop_hook_active".into(), json!(self.stop_blocks > 0));
+        f.insert("picture_pending".into(), json!(pending_pic));
+        let r = self.cmd_hooks.run(event, None, f).await;
+        self.record_hook_runs(&r.runs);
+        if !(r.blocked || !r.context.is_empty()) {
+            return None;
+        }
+        let cap = stop_block_cap(STOP_HOOK_MAX_BLOCKS);
+        if self.stop_blocks >= cap {
+            let mut iv = Intervention::new("hook_stop_cap", &format!("{event} hook overridden after {cap} blocks in a row with no tool call between them"), "continue");
+            iv.meta.insert("blocks".into(), json!(self.stop_blocks));
+            iv.meta.insert("event".into(), json!(event));
+            self.push_iv(iv);
+            return None;
+        }
+        self.stop_blocks += 1;
+        let text = if r.reason.is_empty() { r.context.join("; ") } else { r.reason.clone() };
+        let mut iv = Intervention::new("hook_stop", &head(&text, 300), "continue");
+        iv.meta.insert("blocks".into(), json!(self.stop_blocks));
+        iv.meta.insert("event".into(), json!(event));
+        self.push_iv(iv);
+        let mut notes = vec![];
+        if r.blocked {
+            notes.push(pyfmt(py("prompts.HOOK_NOTE"), &[("event", event.into()), ("text", r.reason.clone().into())]));
+        }
+        notes.extend(r.context.iter().map(|c| format!("[Harness note] {event} hook feedback: {c}")));
+        Some(notes.join("\n"))
+    }
+
+    /// `/goal` without a model call: show the goal or clear it (Some(reply)), or set it (None: the condition then
+    /// starts a turn as the directive). A new goal replaces the active one.
+    pub fn goal_command(&mut self, cmd: &crate::goal::GoalCmd) -> Option<String> {
+        use crate::goal::{status_text, Goal, GoalCmd, GOAL_MAX_CHARS};
+        let reply = match cmd {
+            GoalCmd::Status => Some(status_text(self.goal.as_ref(), self.goal_last.as_ref(), now_s())),
+            GoalCmd::Clear => Some(match self.goal.take() {
+                Some(g) => {
+                    let line = format!("Goal cleared: {}", g.condition);
+                    self.goal_last = Some(("cleared".into(), g));
+                    line
+                }
+                None => "No goal set".to_string(),
+            }),
+            GoalCmd::Set(c) if c.chars().count() > GOAL_MAX_CHARS => {
+                Some(format!("The goal was not set: a condition can be up to {GOAL_MAX_CHARS} characters, this one has {}.", c.chars().count()))
+            }
+            GoalCmd::Set(c) => {
+                self.goal = Some(Goal { condition: c.clone(), set_at: now_s(), turns: 0, last_reason: String::new() });
+                None
+            }
+        };
+        self.traj.record("goal", json!({"command": format!("{cmd:?}").chars().take(300).collect::<String>(), "active": self.goal.is_some()}));
+        self.emit("goal", data!("status" => if self.goal.is_some() { "active" } else { "none" }));
+        self.save_state();
+        reply
+    }
+
+    /// The end of a turn with a goal set: a separate model call judges the condition against the conversation
+    /// (Claude Code /goal, "How evaluation works"). Not yet met -> the reason is the next instruction; met or
+    /// impossible -> the goal is cleared; background work still running -> no evaluation this turn. The loop
+    /// protection is the Stop hook's: after STOP_HOOK_MAX_BLOCKS continuations in a row with no tool call the turn
+    /// ends with the goal still set.
+    async fn goal_check(&mut self) -> Result<GoalStep, String> {
+        use crate::goal::Verdict;
+        let Some(mut g) = self.goal.clone() else { return Ok(GoalStep::End(String::new())) };
+        if self.is_sub {
+            return Ok(GoalStep::End(String::new()));
+        }
+        if !self.tctx.jobs.lock().await.jobs.is_empty() {
+            self.traj.record("goal_check", json!({"skipped": "background work is still running"}));
+            return Ok(GoalStep::End(String::new()));
+        }
+        let question = crate::goal::check_message(&g.condition);
+        let (mut verdict, mut raw) = (None, String::new());
+        for attempt in 0..2 {
+            // first the same request as a step with tools refused, so the prompt cache holds the conversation; this
+            // server can answer "" under tool_choice "none" (A3), so the second try sends no tools at all
+            let tools = if attempt == 0 { self.schemas() } else { vec![] };
+            let msgs = self.ctx.build(&[question.clone()]);
+            let res = self.llm_call(msgs, tools, None, "goal_check", Some("none")).await?;
+            raw = res.content.clone();
+            verdict = crate::goal::parse_verdict(&res.content);
+            if verdict.is_some() {
+                break;
+            }
+        }
+        g.turns += 1;
+        let (status, reason, step) = match verdict {
+            None => {
+                g.last_reason = "the check gave no verdict".into();
+                self.goal = Some(g.clone());
+                ("no_verdict", head(&raw, 300), GoalStep::End("[Goal check gave no verdict this turn; the goal is still set.]".to_string()))
+            }
+            Some(Verdict::Met(r)) => {
+                g.last_reason = r.clone();
+                self.goal = None;
+                self.goal_last = Some(("met".into(), g.clone()));
+                let line = if r.is_empty() { "[Goal met]".to_string() } else { format!("[Goal met: {r}]") };
+                ("met", r, GoalStep::End(line))
+            }
+            Some(Verdict::Impossible(r)) => {
+                g.last_reason = r.clone();
+                self.goal = None;
+                self.goal_last = Some(("impossible".into(), g.clone()));
+                let why = if r.is_empty() { String::new() } else { format!(": {r}") };
+                ("impossible", r, GoalStep::End(format!("[Goal cleared: the check judged it impossible{why}. Set it again with /goal <condition> if that is wrong.]")))
+            }
+            Some(Verdict::NotYet(r)) => {
+                g.last_reason = r.clone();
+                self.goal = Some(g.clone());
+                let cap = stop_block_cap(STOP_HOOK_MAX_BLOCKS);
+                if self.stop_blocks >= cap {
+                    let why = if r.is_empty() { String::new() } else { format!(" Latest check: {r}") };
+                    ("stalled", r, GoalStep::End(format!("[Goal still set: stopped after {cap} checks in a row with no tool use.{why} Send a message to continue, or /goal clear.]")))
+                } else {
+                    self.stop_blocks += 1;
+                    let note = crate::goal::continue_note(&g.condition, &r);
+                    ("not_yet", r, GoalStep::Continue(note))
+                }
+            }
+        };
+        self.traj.record("goal_check", json!({"status": status, "reason": head(&reason, 500), "turns": g.turns, "blocks": self.stop_blocks}));
+        self.emit("goal", data!("status" => status, "reason" => head(&reason, 500), "turns" => g.turns));
+        if status != "not_yet" {
+            self.save_state();
+        } else {
+            let mut iv = Intervention::new("goal_continue", &head(&reason, 300), "continue");
+            iv.meta.insert("turns".into(), json!(g.turns));
+            self.push_iv(iv);
+        }
+        Ok(step)
+    }
+
+    fn record_hook_runs(&self, runs: &[Value]) {
+        for r in runs {
+            self.traj.record("hook_command", r.clone());
+        }
+    }
+
+    fn push_iv(&mut self, iv: Intervention) {
+        self.log_hook(&iv);
+        self.hooks.s.interventions.push(iv);
+    }
+
+    fn log_hook(&self, iv: &Intervention) {
+        let mut rec = json!({"name": iv.name, "control": iv.control,
+                             "note": if self.settings.fixes.full_trace { iv.note.clone() } else { head(&iv.note, 300) }});
+        for (k, v) in &iv.meta {
+            rec[k] = v.clone();
+        }
+        self.traj.record("hook", rec);
+        self.emit("hook", data!("name" => iv.name.clone(), "control" => iv.control.clone(), "note" => iv.note.clone()));
+    }
+
+    // ------------------------------------------------------------------ skills
+    async fn invoked_skill_note(&mut self) -> Option<String> {
+        let names = std::mem::take(&mut self.invoked_skills);
+        if names.is_empty() || self.skills.all().is_empty() {
+            return None;
+        }
+        let mut texts = vec![];
+        for n in names.iter().filter(|n| self.skills.get(n).is_some()) {
+            let t = misc::load_into(&self.tctx, n).await;
+            if !t.is_empty() {
+                texts.push((n.clone(), t));
+            }
+        }
+        if texts.is_empty() {
+            return None;
+        }
+        self.traj.record("skill_invoked", json!({"names": texts.iter().map(|x| &x.0).collect::<Vec<_>>()}));
+        Some(pyfmt(py("prompts.USER_SKILL_NOTE"), &[("names", texts.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ").into()),
+            ("body", texts.iter().map(|x| x.1.clone()).collect::<Vec<_>>().join("\n\n").into())]))
+    }
+
+    async fn attached_skill_note(&mut self, task: &str) -> Option<String> {
+        self.skill_note_for(&attached_paths(task), "attached").await
+    }
+
+    /// Claude Code path-scoped skills: a skill whose `paths` globs match a file the agent opens loads automatically.
+    async fn path_skill_note(&mut self, tc: &ToolCall) -> Option<String> {
+        let path = if FILE_TOOLS.contains(&tc.name.as_str()) || tc.name == "view_pages" {
+            tc.arguments.get("path").and_then(Value::as_str).map(String::from)
+        } else if tc.name == "bash" {
+            static R: std::sync::OnceLock<(regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
+            let (bad, rd) = R.get_or_init(|| (regex::Regex::new(r"[|<>;&]").unwrap(), regex::Regex::new(
+                r"^\s*(?:cat|nl|bat|batcat|head|tail|sed\s+-n\s+\S+|grep|egrep|fgrep|rg)\s+(?:\S+\s+)*?(/work/\S+)\s*$").unwrap()));
+            let cmd = s_arg(&tc.arguments, "cmd");
+            if bad.is_match(&cmd) { None } else { rd.captures(&cmd).map(|c| c[1].to_string()) }
+        } else {
+            return None;
+        };
+        self.skill_note_for(&path.into_iter().collect::<Vec<_>>(), "opened").await
+    }
+
+    async fn skill_note_for(&mut self, paths: &[String], how: &str) -> Option<String> {
+        let rels: Vec<String> = paths.iter().filter_map(|p| p.strip_prefix("/work/").map(String::from)).collect();
+        if rels.is_empty() || self.skills.all().is_empty() {
+            return None;
+        }
+        let loaded = self.tctx.state.lock().unwrap().skills_loaded.clone();
+        let names: Vec<String> = self.skills.for_paths(&rels).into_iter().filter(|n| !loaded.contains(n)).collect();
+        let mut texts = vec![];
+        for n in names {
+            let t = misc::load_into(&self.tctx, &n).await;
+            if !t.is_empty() {
+                texts.push((n, t));
+            }
+        }
+        if texts.is_empty() {
+            return None;
+        }
+        self.traj.record("skill_auto", json!({"names": texts.iter().map(|x| &x.0).collect::<Vec<_>>(), "path": paths[0], "how": how}));
+        Some(pyfmt(py("prompts.PATH_SKILL_NOTE"), &[("path", paths.join(", ").into()), ("how", how.into()),
+            ("names", texts.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ").into()),
+            ("body", texts.iter().map(|x| x.1.clone()).collect::<Vec<_>>().join("\n\n").into())]))
+    }
+
+    // ------------------------------------------------------------------ attachments
+    async fn attach_image_upload(&mut self, path: &str, side: u32, room: i64) -> bool {
+        let Ok((Some(p), _)) = existing_path(&self.tctx, path).await else { return false };
+        let ing = &self.settings.ingest;
+        let prep = std::fs::read(&p).map_err(|e| e.to_string())
+            .and_then(|d| docs::prepare_image(&d, side, 0, None, 1.0, ing.agent_image_max_bytes));
+        let (data, mime) = match prep {
+            Ok((d, m, _)) => (d, m),
+            Err(_) => return false,
+        };
+        let (w, h) = docs::image_size(&data);
+        let tokens = docs::image_tokens(w, h, self.settings.llm.image_max_tokens);
+        if tokens > room {
+            self.traj.record("attach_skipped", json!({"path": path, "pages": 1, "est_tokens": tokens, "room": room}));
+            return false;
+        }
+        let header = format!("[Attached image] {path}: the uploaded picture is below. It is already here, so do not open it again \
+                              with read or view_pages; use view_pages only to zoom into a region of it.");
+        let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.ctx.add_page_images(&header, &[PageImage { mime, data, label: label.clone(), tokens, text: String::new() }]);
+        self.traj.record("images_attached", json!({"tool": "attach", "labels": [label], "tokens": tokens, "stubbed_tokens": 0}));
+        self.emit("images_attached", data!("tool" => "attach", "labels" => json!([label])));
+        true
+    }
+
+    /// Claude PDF support: an attached PDF of at most ingest.attach_pdf_pages pages goes in page by page (image + text)
+    /// before the question, when it fits. Returns the paths whose pages were attached.
+    async fn attach_pdf_pages(&mut self, task: &str) -> Vec<String> {
+        let ing = self.settings.ingest.clone();
+        let cap = ing.attach_pdf_pages.max(0) as usize;
+        let mut done = vec![];
+        if cap == 0 {
+            return done;
+        }
+        let mut room = (self.llm.context_window().await as f64 * ing.attach_max_window_frac) as i64;
+        if ing.attach_max_tokens > 0 {
+            room = room.min(ing.attach_max_tokens);
+        }
+        let side = ing.agent_image_long_side_px.max(200) as u32;
+        let per_page = docs::image_tokens(side, (side as f64 / 1.414) as u32, self.settings.llm.image_max_tokens) + 800;
+        for path in attached_paths(task) {
+            let low = path.to_lowercase();
+            if docs::IMAGE_EXTS.iter().any(|e| low.ends_with(e)) {
+                if self.attach_image_upload(&path, side, room).await {
+                    done.push(path);
+                }
+                continue;
+            }
+            if !low.ends_with(".pdf") {
+                continue;
+            }
+            let Ok((Some(p), _)) = existing_path(&self.tctx, &path).await else { continue };
+            let n = docs::pdf_page_count(&p) as i64;
+            if n * per_page > room {
+                self.traj.record("attach_skipped", json!({"path": path, "pages": n, "est_tokens": n * per_page, "room": room}));
+                continue;
+            }
+            let pages = docs::pdf_pages_for_message(&self.tctx, &p, cap).await;
+            if pages.is_empty() {
+                continue;
+            }
+            let tokens: i64 = pages.iter().map(|pg| pg.4 + estimate_tokens(&pg.5)).sum();
+            if tokens > room {
+                self.traj.record("attach_skipped", json!({"path": path, "pages": pages.len(), "est_tokens": tokens, "room": room}));
+                continue;
+            }
+            let header = format!("[Attached pages] {path}: all {} pages, each as an image followed by that page's text (the same text as \
+                                  pages/NNN.md, so there is no need to read those files). They are already here, so do not view them again \
+                                  with view_pages or read; use view_pages only to zoom into a region of a page.", pages.len());
+            let labels: Vec<String> = pages.iter().map(|p| p.1.clone()).collect();
+            let img_tokens: i64 = pages.iter().map(|p| p.4).sum();
+            let pis: Vec<PageImage> = pages.into_iter().map(|(_, label, mime, data, tokens, text)| PageImage { mime, data, label, tokens, text }).collect();
+            self.ctx.add_page_images(&header, &pis);
+            self.traj.record("images_attached", json!({"tool": "attach", "labels": labels, "tokens": img_tokens, "stubbed_tokens": 0}));
+            self.emit("images_attached", data!("tool" => "attach", "labels" => json!(labels)));
+            done.push(path);
+        }
+        done
+    }
+
+    fn note_files(&mut self, tc: &ToolCall, before: &BTreeSet<String>) {
+        let now = self.tctx.state.lock().unwrap().files_touched.clone();
+        let mut new: Vec<String> = now.difference(before).cloned().collect();
+        if FILE_TOOLS.contains(&tc.name.as_str()) {
+            if let Some(Value::String(p)) = tc.arguments.get("path") {
+                new.push(p.clone());
+            }
+        }
+        for f in new.into_iter().filter(|f| f.starts_with("/work/")) {
+            self.recent_files.retain(|x| x != &f);
+            self.recent_files.push(f);
+        }
+        let n = self.recent_files.len();
+        self.recent_files.drain(..n.saturating_sub(50));
+    }
+
+    fn add_images(&mut self, tool_name: &str, imgs: Vec<docs::AttachedImage>) {
+        let labels: Vec<String> = imgs.iter().map(|i| i.label.clone()).collect();
+        let tokens: i64 = imgs.iter().map(|i| i.tokens).sum();
+        let ims: Vec<Image> = imgs.into_iter().map(|i| Image { mime: i.mime, data: i.data, label: i.label, tokens: i.tokens }).collect();
+        self.ctx.add_images(tool_name, &ims);
+        let (keep, low) = (self.settings.ingest.agent_images_keep_last, self.settings.ingest.agent_images_keep_low);
+        let saved = if keep > 0 { self.ctx.mask_old_images(keep, Some(low)) } else { 0 };
+        self.traj.record("images_attached", json!({"tool": tool_name, "labels": labels, "tokens": tokens, "stubbed_tokens": saved}));
+        self.emit("images_attached", data!("tool" => tool_name, "labels" => json!(labels)));
+    }
+
+    // ------------------------------------------------------------------ fixes-v1 helpers
+    /// L: one probe at task start, given to the model as a harness note.
+    async fn probe(&mut self) {
+        self.probed = true;
+        let obs = self.tools.call("bash", &self.tctx, json!({"cmd": py("fixes.PROBE_CMD")})).await;
+        self.ctx.add_note(&format!("[Harness note] Environment probe run by the application (pwd, files, tools on PATH):\n{}", head(&obs, 6000)));
+        self.traj.record("probe", json!({"result": if self.settings.fixes.full_trace { obs.clone() } else { head(&obs, 2000) }}));
+        self.emit("probe", data!("result" => head(&obs, 1500)));
+    }
+
+    /// make_picture: wait for the background picture job and add its picture under the answer.
+    async fn add_picture(&mut self, final_text: String) -> String {
+        let task = {
+            let mut st = self.tctx.state.lock().unwrap();
+            if st.picture_tasks.is_empty() { None } else { Some(st.picture_tasks.remove(0)) }
+        };
+        let Some(task) = task else { return final_text };
+        self.emit("status", data!("text" => "Drawing the picture"));
+        let t0 = now_s();
+        let r = match task.await {
+            Ok(v) => v,
+            Err(e) => json!({"text": "", "problems": [head(&format!("JoinError: {e}"), 300)], "rounds": [], "shown": false, "s": 0}),
+        };
+        self.traj.record("picture", json!({"waited_s": ((now_s() - t0) * 10.0).round() / 10.0, "job_s": r.get("s"), "shown": r.get("shown"),
+                                           "problems": r.get("problems"), "rounds": r.get("rounds")}));
+        let text = r.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+        if !text.is_empty() {
+            self.emit("content", data!("text" => text.clone()));
+        }
+        final_text + &text
+    }
+
+    /// C: run end kills every background job; V: in a task container they stay up.
+    async fn kill_jobs(&mut self) {
+        let backend = self.tctx.sandbox.read().await.backend.clone();
+        let mut jobs = self.tctx.jobs.lock().await;
+        if jobs.jobs.is_empty() {
+            return;
+        }
+        if self.settings.fixes.keep_services && backend == "unsafe" {
+            self.traj.record("bg_kept", json!({"running": jobs.jobs.len()}));
+            return;
+        }
+        let n = jobs.kill_all();
+        let o = jobs.orphans();
+        self.traj.record("bg_cleanup", json!({"killed": n, "orphans": o}));
+    }
+
+    fn gate_note(&mut self, final_by: &str, force_final: bool, write_only: bool) -> Option<String> {
+        if self.gate.is_none() || self.hooks.s.pushback_active {
+            return None;
+        }
+        let loop_stopped = if final_by == "loop_stop" { true } else if !final_by.is_empty() || force_final || write_only { return None } else { false };
+        let late = self.hooks.s.time.late_issued;
+        let keep = self.settings.fixes.clear_keep.max(0) as usize;
+        let fx = self.settings.fixes.clone();
+        let hit = self.gate.as_mut()?.check(&self.log, &fx, &self.task_text, loop_stopped, late, keep)?;
+        let mut iv = Intervention::new("completion_gate", &hit.1, "continue");
+        iv.meta.insert("check".into(), json!(hit.0));
+        iv.meta.insert("rejections".into(), json!(self.gate.as_ref().map(|g| g.rejections)));
+        self.push_iv(iv);
+        Some(hit.1)
+    }
+
+    fn scan_note(&mut self, final_text: &str, final_by: &str, force_final: bool, write_only: bool) -> Option<String> {
+        if !self.settings.fixes.scan_check || self.scan_checked || !final_by.is_empty() || force_final || write_only {
+            return None;
+        }
+        let (scan, run) = {
+            let st = self.tctx.state.lock().unwrap();
+            (st.scan_pages.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>(), st.scan_run.clone())
+        };
+        let hit = scan_check(&scan, final_text, &run)?;
+        self.scan_checked = true;
+        let mut iv = Intervention::new("scan_check", &hit.1, "continue");
+        iv.meta.insert("check".into(), json!(hit.0));
+        self.push_iv(iv);
+        Some(hit.1)
+    }
+
+    fn arb_active(&self) -> bool {
+        let f = &self.settings.fixes;
+        f.truncation_guard || f.repetition_trigger || f.completion_gate || f.soft_budget
+    }
+
+    async fn plan_preview(&mut self) -> Result<(), String> {
+        let msgs = self.ctx.build(&[py("prompts.PLAN_PREVIEW_REQUEST").to_string()]);
+        let tools = self.schemas();
+        let res = self.llm_call(msgs, tools, None, "plan", Some("none")).await?;
+        let plan = strip(&res.content).to_string();
+        if !plan.is_empty() {
+            self.ctx.add_assistant(&plan, None, "");
+            self.emit("plan", data!("text" => plan.clone()));
+            self.traj.record("plan", json!({"text": plan}));
+        }
+        Ok(())
+    }
+
+    /// The text of the latest assistant message of this run (the words it wrote beside its last tool calls).
+    fn last_assistant_text(&self) -> String {
+        self.ctx.messages.iter().rev().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+            .find_map(|m| m.get("content").and_then(Value::as_str).map(strip).filter(|t| !t.is_empty()).map(String::from))
+            .unwrap_or_default()
+    }
+
+    // ------------------------------------------------------------------ main loop
+    async fn run_loop(&mut self, mut pending: Vec<Note>) -> Result<RunResult, RunErr> {
+        let mut final_text: String;
+        let mut stopped_by = "final".to_string();
+        let mut final_by = String::new();
+        let mut tool_calls_n = 0i64;
+        let mut force_final = false;
+        let mut write_only = false;
+        let fx = self.settings.fixes.clone();
+        self.len_rounds = 0;
+        let (mut empty_nudges, mut announce_retries, mut open_todo_rounds) = (0i64, 0i64, 0i64);
+        let mut final_no_tools = false;
+        let bcf = fx.budget_context_fixes;
+        loop {
+            self.guard_fired = false;
+            if self.is_sub || self.spent.load(Ordering::SeqCst) > self.hooks.s.tokens {
+                // the shared budget: this message's and its subagents' spend
+                self.hooks.s.tokens = self.hooks.s.tokens.max(self.spent.load(Ordering::SeqCst));
+            }
+            if self.max_turns > 0 && self.hooks.s.steps >= self.max_turns {
+                // B2, Claude Code subagent `maxTurns`: "Maximum number of agentic turns before the subagent stops. When
+                // the subagent reaches the limit, Claude Code returns its output marked as partial" (sub-agents,
+                // frontmatter table). No extra turn: the Agent SDK counts "each turn with tool calls, plus one for the
+                // final text-only response", and without that turn the run ends "with no final response" (agent loop).
+                final_text = self.last_assistant_text();
+                stopped_by = "max_turns".into();
+                self.traj.record("max_turns", json!({"turns": self.hooks.s.steps, "max_turns": self.max_turns}));
+                break;
+            }
+            if let Some(iv) = self.hooks.before_step() {
+                self.log_hook(&iv);
+                if bcf && iv.name == "budget_stop" && (force_final || !final_by.is_empty()) {
+                    // bug from logs (t_9a4bc496bd): after the one write/edit step the stop note still said "only write
+                    // and edit remain ... save it now", so the model kept calling write in a step that had no tools
+                    pending.push(note(&iv.name, py("prompts.BUDGET_FINAL_NOTE")));
+                } else {
+                    pending.push(note(&iv.name, &iv.note));
+                }
+                if iv.control == "stop" || iv.control == "finalize" {
+                    if iv.name == "budget_stop" && !(force_final || !final_by.is_empty()) {
+                        write_only = true;
+                    } else {
+                        force_final = true;
+                        write_only = false;
+                    }
+                    if final_by.is_empty() {
+                        final_by = iv.name.clone();
+                    }
+                }
+            }
+            if self.hooks.s.soft {
+                for siv in self.hooks.soft_notes() {
+                    self.log_hook(&siv);
+                    if siv.name == "time_90" {
+                        self.arb.offer("time_90", &siv.note, false);
+                    } else {
+                        pending.push(note(&siv.name, &siv.note));
+                    }
+                }
+            }
+            // Claude Code's task-list reminder: when the list still has open items and many tool calls went by
+            // without todo_write, a note asks the model to bring it up to date (the user follows that list; it showed
+            // "Load cinematic-visuals skill" in progress for 26 minutes, owner 2026-11-18). Once per todo_write.
+            // Monitor (Claude Code tools reference): "receives each output line as it arrives"; "at the deadline the
+            // watch ends. Claude gets one notice, so it can start the watch again if it's still needed"
+            let watches = self.tctx.state.lock().unwrap().monitors.clone();
+            if !watches.is_empty() {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                let mut jobs = self.tctx.jobs.lock().await;
+                let mut keep = vec![];
+                for (jid, what, deadline) in watches {
+                    let Some((out, rc)) = jobs.drain(&jid) else { continue };
+                    let label = if what.is_empty() { jid.clone() } else { format!("{jid}: {what}") };
+                    if !strip(&out).is_empty() {
+                        let c: Vec<char> = out.chars().collect();
+                        let shown: String = if c.len() > 6000 { format!("...\n{}", c[c.len() - 6000..].iter().collect::<String>()) } else { out.clone() };
+                        pending.push(stored(format!("[Monitor {label}] new output:\n{}", crate::pystr::rstrip(&shown))));
+                    }
+                    if let Some(rc) = rc {
+                        pending.push(stored(format!("[Monitor {label}] the command ended with exit {rc}; the watch is over.")));
+                    } else if now >= deadline {
+                        jobs.kill(&jid);
+                        pending.push(stored(format!("[Monitor {label}] reached its time limit and was stopped. Start it again if you still need it.")));
+                    } else {
+                        keep.push((jid, what, deadline));
+                    }
+                }
+                drop(jobs);
+                self.tctx.state.lock().unwrap().monitors = keep;
+            }
+            if self.settings.fixes.todo_reminder {
+                let lt = self.log.last_index(&["todo_write", "TaskCreate", "TaskUpdate"]);
+                let since = self.log.events.len() as i64 - 1 - lt;
+                let open = self.tctx.state.lock().unwrap().todos.iter()
+                    .any(|t| t.get("status").and_then(Value::as_str) != Some("completed"));
+                if lt >= 0 && open && since >= TODO_STALE_CALLS && self.todo_reminded_at != lt {
+                    self.todo_reminded_at = lt;
+                    pending.push(stored(TODO_REMINDER));
+                }
+                let made = (self.log.events.len() - self.log.base.min(self.log.events.len())) as i64;
+                if lt < 0 && !self.is_sub && made >= TODO_EMPTY_CALLS && self.todo_reminded_at != -2 {
+                    self.todo_reminded_at = -2;
+                    pending.push(stored(TODO_EMPTY));
+                }
+            }
+            let (offers, deferred) = self.arb.take();
+            for o in &offers {
+                if !o.note.is_empty() {
+                    pending.push(note(&o.name, &o.note));
+                }
+                if o.name == "time_90" {
+                    self.hooks.s.time.late_issued = true;
+                }
+            }
+            if !deferred.is_empty() {
+                self.traj.record("hook_deferred", json!({"names": deferred, "by": offers.iter().map(|o| &o.name).collect::<Vec<_>>()}));
+            }
+            // context policy
+            let llm = self.llm.clone();
+            if bcf {
+                self.ctx.out_reserve = self.effort.max_tokens + self.settings.budget.context_margin_tokens;
+            }
+            let info = self.ctx.enforce(Some(&llm)).await.map_err(RunErr::Thrash)?;
+            self.take_aux_usage();
+            if bcf && truthy_v(info.get("compact_warning")) {
+                pending.push(stored(py("prompts.COMPACT_WARNING_NOTE").to_string()));
+                self.traj.record("compact_warning", json!({"tokens": info.get("tokens_before"), "trigger": info.get("trigger")}));
+                self.emit("hook", data!("name" => "compact_warning"));
+            }
+            let truthy = |k: &str| !crate::llm::is_falsy(info.get(k));
+            if truthy("masked") || truthy("summarized") || truthy("cleared") {
+                let mut d = info.clone();
+                d.remove("summary_error");
+                self.emit("compaction", d);
+                self.traj.record("compaction", Value::Object(info.clone()));
+                if fx.progress_draft && self.log.write_notes && (truthy("summarized") || truthy("cleared")) {
+                    let tail = self.log.notes_tail(15);
+                    if !tail.is_empty() {
+                        pending.push(stored(format!("[Harness note] Progress so far (kept by the harness):\n{tail}")));
+                    }
+                }
+                if truthy("summarized") {
+                    pending.push(stored(self.compacted_note().await));
+                }
+            }
+            if truthy("clear_warning") {
+                let mut n = pyfmt(py("prompts.CLEAR_WARNING_NOTE"), &[("keep", self.settings.fixes.clear_keep.into())]);
+                let sb = self.tctx.sandbox.read().await;
+                if let Some(sc) = &sb.scratch {
+                    n = n.replace("a file in /work", &format!("a file in your scratch folder ({})", sb.bash_path(Some(&sc.display().to_string()))));
+                }
+                drop(sb);
+                pending.push(stored(n));
+                self.traj.record("clear_warning", json!({"tokens": info.get("tokens_before")}));
+                self.emit("hook", data!("name" => "clear_warning"));
+            }
+            for n in &pending {
+                if !n.transient {
+                    self.ctx.add_note(&n.text);
+                }
+            }
+            self.take_steering();
+            let transient: Vec<String> = pending.iter().filter(|n| n.transient).map(|n| n.text.clone()).collect();
+            let msgs = self.ctx.build(&transient);
+            pending.clear();
+            // A3 (reproduced: the VM's vLLM swallows a tool call under tool_choice "none" and returns "\n\n"; Define
+            // tools: "none" is the default when no tools are given; Stop reasons: never resend an empty reply
+            // unchanged): after an empty forced-final reply the request goes without tools
+            let tools = if final_no_tools && force_final && !write_only { vec![] } else { self.schemas() };
+            let tool_choice = (force_final && !write_only).then_some("none");
+            let eff_override = self.hooks.s.pushback_active.then_some("medium");
+            let res = self.llm_call(msgs, tools, eff_override, "step", tool_choice).await.map_err(RunErr::Other)?;
+            // ---- F: output cut at the token limit -> no tool call from this response runs; ask to resume
+            if res.finish_reason != "length" {
+                self.len_rounds = 0;
+            } else if fx.truncation_guard && self.len_rounds < fx.truncation_max_rounds {
+                self.len_rounds += 1;
+                if !strip(&res.content).is_empty() {
+                    self.ctx.add_assistant(&res.content, None, "");
+                }
+                if bcf {
+                    if self.last_max_tokens < self.effort.max_tokens {
+                        // A11 (context windows, overflow behaviour): the cut came from the window, not the output cap,
+                        // so the context is compacted before the step is resumed
+                        self.ctx.force_compact = true;
+                    } else if !res.tool_calls.is_empty() {
+                        // A10 (Stop reasons: max_tokens with an incomplete tool_use -> retry with a higher max_tokens)
+                        self.len_boost = true;
+                    }
+                }
+                let mut iv = Intervention::new("length_recovery", py("fixes.LENGTH_NOTE"), "continue");
+                iv.meta.insert("round".into(), json!(self.len_rounds));
+                iv.meta.insert("tool_calls_dropped".into(), json!(res.tool_calls.len()));
+                self.push_iv(iv);
+                self.arb.offer("length_recovery", py("fixes.LENGTH_NOTE"), false);
+                self.hooks.s.last_reasoning_windows.clear();
+                continue;
+            }
+            if self.guard_fired && self.arb_active() {
+                self.arb.offer("reasoning_stall", "", false);
+            }
+            // ---- C1: no tool call and no text: re-prompt at most EMPTY_NUDGE_MAX times in a row
+            if !res.tool_calls.is_empty() {
+                announce_retries = 0;
+            }
+            if !res.tool_calls.is_empty() || !strip(&res.content).is_empty() {
+                empty_nudges = 0;
+            } else {
+                if empty_nudges < EMPTY_NUDGE_MAX {
+                    empty_nudges += 1;
+                    if bcf && force_final && !write_only {
+                        final_no_tools = true;
+                    }
+                    let mut iv = Intervention::new("empty_reply", py("orchestrator.EMPTY_REPLY_NOTE"), "continue");
+                    iv.meta.insert("round".into(), json!(empty_nudges));
+                    iv.meta.insert("reasoning_chars".into(), json!(res.reasoning.chars().count()));
+                    iv.meta.insert("finish".into(), json!(res.finish_reason));
+                    self.push_iv(iv);
+                    pending.push(stored(py("orchestrator.EMPTY_REPLY_NOTE")));
+                    self.hooks.s.last_reasoning_windows.clear();
+                    continue;
+                }
+                let touched = self.tctx.state.lock().unwrap().files_touched.clone();
+                final_text = format!("(No answer: the model sent an empty reply {} times in a row, even after being asked to continue. Work \
+                                      done so far: {tool_calls_n} tool calls{}. Please ask again, or rephrase the question.)", empty_nudges + 1,
+                                     if touched.is_empty() { String::new() } else { format!("; files: {}", touched.iter().cloned().collect::<Vec<_>>().join(", ")) });
+                self.ctx.add_assistant(&final_text, None, "");
+                if self.stream_content {
+                    self.emit("content", data!("text" => final_text.clone()));
+                }
+                stopped_by = "empty_reply".into();
+                break;
+            }
+            // ---- no tool call -> final answer
+            if res.tool_calls.is_empty() {
+                final_text = strip(&res.content).to_string();
+                self.ctx.add_assistant(&final_text, None, &res.reasoning);
+                if let Some(z) = self.scan_note(&final_text, &final_by, force_final, write_only) {
+                    pending.push(stored(z));
+                    self.hooks.s.last_reasoning_windows.clear();
+                    continue;
+                }
+                if let Some(g) = self.gate_note(&final_by, force_final, write_only) {
+                    self.arb.offer("completion_gate", &g, false);
+                    self.hooks.s.last_reasoning_windows.clear();
+                    continue;
+                }
+                if fx.announce_retry && final_by.is_empty() && !force_final && !write_only && announce_retries < ANNOUNCE_RETRY_MAX
+                    && announces_action(&final_text) {
+                    announce_retries += 1;
+                    let mut iv = Intervention::new("announce_retry", py("orchestrator.ANNOUNCE_NOTE"), "continue");
+                    iv.meta.insert("round".into(), json!(announce_retries));
+                    self.push_iv(iv);
+                    pending.push(stored(py("orchestrator.ANNOUNCE_NOTE")));
+                    self.hooks.s.last_reasoning_windows.clear();
+                    continue;
+                }
+                let mut tnote = None;
+                if fx.open_todo_check && final_by.is_empty() && !force_final && !write_only && open_todo_rounds < OPEN_TODO_MAX
+                    && self.log.last_index(&["todo_write", "TaskCreate", "TaskUpdate"]) >= self.log.base as i64 {
+                    let todos = self.tctx.state.lock().unwrap().todos.clone();
+                    tnote = open_todo_note(&todos, &final_text);
+                }
+                if let Some(t) = tnote {
+                    open_todo_rounds += 1;
+                    let mut iv = Intervention::new("open_todos", &head(&t, 300), "continue");
+                    iv.meta.insert("round".into(), json!(open_todo_rounds));
+                    self.push_iv(iv);
+                    pending.push(stored(t));
+                    self.hooks.s.last_reasoning_windows.clear();
+                    continue;
+                }
+                if !(force_final || write_only) {
+                    if let Some(s) = self.stop_hook(&final_text).await {
+                        pending.push(stored(s));
+                        continue;
+                    }
+                }
+                // /goal: only a chat with a goal set gets this check (and its model call)
+                let mut goal_tail = String::new();
+                if self.goal.is_some() && final_by.is_empty() && !(force_final || write_only) {
+                    match self.goal_check().await.map_err(RunErr::Other)? {
+                        GoalStep::Continue(note) => {
+                            pending.push(stored(note));
+                            self.hooks.s.last_reasoning_windows.clear();
+                            continue;
+                        }
+                        GoalStep::End(tail) => goal_tail = tail,
+                    }
+                }
+                if self.control.has_queued() && !(force_final || write_only) {
+                    continue; // C4: a message came in during the run: the next step hands it to the model
+                }
+                if force_final || write_only {
+                    stopped_by = if final_by.is_empty() { "budget".into() } else { final_by.clone() };
+                } else if bcf && res.finish_reason == "length" {
+                    stopped_by = "length".into();
+                }
+                if bcf && !self.is_sub && stopped_by != "final" {
+                    // A4 (Stop reasons, "ensuring complete responses"; Agent SDK result subtypes): an answer the run
+                    // did not finish says so, and how to go on (the next message gets a fresh budget)
+                    let n = incomplete_note(&stopped_by);
+                    final_text = format!("{}\n\n{n}", final_text.trim_end());
+                    if let Some(last) = self.ctx.messages.last_mut() {
+                        if last.get("role").and_then(Value::as_str) == Some("assistant") {
+                            last["content"] = json!(final_text.clone());
+                        }
+                    }
+                    if self.stream_content {
+                        self.emit("content", data!("text" => format!("\n\n{n}")));
+                    }
+                }
+                if !goal_tail.is_empty() {
+                    // the verdict is an entry in the transcript, after the answer
+                    final_text = format!("{}\n\n{goal_tail}", final_text.trim_end());
+                    if let Some(last) = self.ctx.messages.last_mut() {
+                        if last.get("role").and_then(Value::as_str) == Some("assistant") {
+                            last["content"] = json!(final_text.clone());
+                        }
+                    }
+                    if self.stream_content {
+                        self.emit("content", data!("text" => format!("\n\n{goal_tail}")));
+                    }
+                }
+                break;
+            }
+            // ---- tool calls
+            let cap_n = self.settings.budget.max_tool_calls_per_step.max(1) as usize;
+            let all_calls = res.tool_calls.clone();
+            let msg_calls: Vec<Value> = all_calls.iter().map(|tc| json!({"id": tc.id, "type": "function",
+                "function": {"name": tc.name, "arguments": py_dumps(&Value::Object(tc.arguments.clone()))}})).collect();
+            self.ctx.add_assistant(&res.content, Some(msg_calls), &res.reasoning);
+            let mut skip = String::new();
+            let over_calls: Vec<ToolCall> = all_calls.iter().skip(cap_n).cloned().collect();
+            let mut calls: Vec<ToolCall> = all_calls.into_iter().take(cap_n).collect();
+            let parallel = calls.len() > 1 && self.settings.budget.parallel_read_only;
+            let mut prerun: BTreeMap<usize, (String, f64, Vec<docs::AttachedImage>, bool)> = BTreeMap::new();
+            let mut images_after: Vec<(String, Vec<docs::AttachedImage>)> = vec![];
+            for k in 0..calls.len() {
+                let mut pre = prerun.remove(&k);
+                let (mut last_write, mut is_poll) = (false, false);
+                if pre.is_none() {
+                    let tc = calls[k].clone();
+                    if !skip.is_empty() {
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &skip);
+                        continue;
+                    }
+                    if force_final || (write_only && tc.name != "write" && tc.name != "edit") {
+                        let why = if final_by.is_empty() { "budget" } else { &final_by };
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &format!("[harness] tool execution refused ({why}). Give the final answer now."));
+                        pending.push(Note { text: "[Harness note] Final answer required now. No more tools.".into(), transient: true });
+                        force_final = true;
+                        write_only = false;
+                        skip = "[harness] not executed: the run is finishing. Give the final answer now.".into();
+                        continue;
+                    }
+                    last_write = write_only;
+                    if write_only {
+                        force_final = true;
+                        write_only = false;
+                    }
+                    is_poll = tc.name == "bash" && (!crate::llm::is_falsy(tc.arguments.get("poll")) || !crate::llm::is_falsy(tc.arguments.get("kill")));
+                    let iv = if is_poll { None } else { self.hooks.before_tool(&tc.name) };
+                    if let Some(iv) = iv {
+                        self.log_hook(&iv);
+                        let msg = format!("[harness] action not executed: {}", iv.note);
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &msg);
+                        force_final = true;
+                        if final_by.is_empty() {
+                            final_by = iv.name.clone();
+                        }
+                        pending.push(note(&iv.name, &iv.note));
+                        skip = msg;
+                        continue;
+                    }
+                    if let Some(blocked) = self.pre_tool_hook(&tc, &mut pending).await {
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &blocked);
+                        self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": blocked, "blocked": true}));
+                        continue;
+                    }
+                    let (fixed, bad) = self.tools.precheck(&tc.name, &tc.arguments, &self.settings, Some(&self.skills));
+                    if let Some(bad) = bad {
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &bad);
+                        self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": bad, "blocked": true}));
+                        continue;
+                    }
+                    calls[k].arguments = fixed;
+                    let tc = calls[k].clone();
+                    if invalid_json_args(&tc.arguments) {
+                        let bad = invalid_json_result(&tc.name, &tc.arguments);
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &bad);
+                        self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": bad, "blocked": true}));
+                        continue;
+                    }
+                    let nowork = match self.native_no_work(&tc).await { Some(x) => Some(x), None => self.native_no_web(&tc).await };
+                    if let Some(nw) = nowork {
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &nw);
+                        self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": nw, "blocked": true}));
+                        continue;
+                    }
+                    let mut why = self.approvals.needs_approval(&tc.name, &tc.arguments);
+                    // deletes only inside this chat's own scratchpad: no prompt (approvals::deletes_only_in_scratch)
+                    if why.is_some() && tc.name == "bash" {
+                        let scratch = self.tctx.sandbox.read().await.scratch.clone();
+                        if let (Some(sc), Some(cmd)) = (scratch, tc.arguments.get("cmd").and_then(Value::as_str)) {
+                            if crate::approvals::deletes_only_in_scratch(cmd, &sc.display().to_string()) {
+                                self.traj.record("approval_skipped", json!({"why": why, "reason": "deletes only in the chat's scratchpad"}));
+                                why = None;
+                            }
+                        }
+                    }
+                    let mut akey = None;
+                    if why.is_none() && self.tctx.sandbox.read().await.backend == "native" {
+                        (why, akey) = self.native_approval(&tc).await;
+                    }
+                    if let Some(why) = why {
+                        self.traj.record("approval", json!({"why": why}));
+                        let ok = self.approvals.confirm(&self.session_id, &why, &approval_details(&tc.name, &tc.arguments), false, akey).await;
+                        if let Some(n) = self.count_denial(!ok, &why) {
+                            pending.push(stored(n));
+                        }
+                        if !ok {
+                            let obs = "[denied by user] do not perform this action; choose an alternative or finish";
+                            self.ctx.add_tool_result(&tc.id, &tc.name, obs);
+                            self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": obs, "denied": true}));
+                            continue;
+                        }
+                    }
+                    // read-only calls (Read / Glob / Grep) run in parallel; subagent calls with their own output files too
+                    let mut group = vec![k];
+                    if parallel && !last_write && self.read_only(&tc.name) {
+                        for g in k + 1..calls.len() {
+                            if !self.read_only(&calls[g].name) || self.approvals.needs_approval(&calls[g].name, &calls[g].arguments).is_some() {
+                                break;
+                            }
+                            group.push(g);
+                        }
+                    } else if parallel && tc.name == "run_subagent" {
+                        let mut outs = BTreeSet::from([subagent_out(&tc.arguments)]);
+                        for g in k + 1..calls.len() {
+                            let c = &calls[g];
+                            if c.name != "run_subagent" || outs.contains(&subagent_out(&c.arguments))
+                                || self.approvals.needs_approval(&c.name, &c.arguments).is_some() {
+                                break;
+                            }
+                            outs.insert(subagent_out(&c.arguments));
+                            group.push(g);
+                        }
+                    }
+                    if group.len() > 1 {
+                        self.run_group(&calls, &group, &mut prerun, &mut pending).await;
+                        pre = prerun.remove(&k);
+                    }
+                }
+                let tc = calls[k].clone();
+                if let Some((obs, _, _, false)) = &pre {
+                    self.ctx.add_tool_result(&tc.id, &tc.name, obs);
+                    self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": obs, "blocked": true}));
+                    continue;
+                }
+                // execute
+                let before = self.tctx.state.lock().unwrap().files_touched.clone();
+                let (obs, dt, imgs) = match pre {
+                    Some((o, d, i, _)) => (o, d, i),
+                    None => self.exec_tool(&tc).await,
+                };
+                self.note_files(&tc, &before);
+                if !imgs.is_empty() {
+                    images_after.push((tc.name.clone(), imgs));
+                }
+                tool_calls_n += 1;
+                self.tool_calls_n = tool_calls_n;
+                let files: Vec<String> = self.tctx.state.lock().unwrap().files_touched.iter().cloned().collect();
+                self.emit("tool_end", data!("id" => tc.id.clone(), "name" => tc.name.clone(), "duration_s" => (dt * 100.0).round() / 100.0,
+                                            "result" => head(&obs, 1500), "step" => self.hooks.s.steps));
+                self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments,
+                    "result": if self.settings.fixes.full_trace { obs.clone() } else { head(&obs, 4000) }, "duration_s": dt, "files": files}));
+                self.ctx.add_tool_result(&tc.id, &tc.name, &obs);
+                self.log.add(self.hooks.s.steps, &tc.name, &tc.arguments, &obs);
+                self.save_state();
+                if tc.name == "confirm_action" {
+                    if let Some(n) = self.count_denial(obs.starts_with("[denied"), &head(&s_arg(&tc.arguments, "action"), 80)) {
+                        pending.push(stored(n));
+                    }
+                }
+                if last_write {
+                    skip = "[harness] not executed: the run is finishing. Give the final answer now.".into();
+                }
+                static JOB_RUNNING: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let iv = if is_poll && JOB_RUNNING.get_or_init(|| regex::Regex::new(r"\[job \w+ running").unwrap()).is_match(&obs) {
+                    None
+                } else {
+                    self.hooks.s.root = self.depth() == 0;
+                    self.hooks.after_tool(&tc.name, &tc.arguments, &obs)
+                };
+                if let Some(iv) = iv {
+                    self.log_hook(&iv);
+                    if iv.name == "loop_warn" || iv.name == "loop_stop" {
+                        self.arb.offer(&iv.name, &iv.note, iv.control == "finalize");
+                    } else {
+                        pending.push(stored(iv.note.clone()));
+                    }
+                    if iv.control == "finalize" && !force_final {
+                        write_only = true;
+                        if final_by.is_empty() {
+                            final_by = iv.name.clone();
+                        }
+                        skip = format!("[harness] not executed: {}", iv.note);
+                    }
+                }
+                self.post_tool_hook(&tc, &obs, &mut pending).await;
+                if let Some(n) = self.path_skill_note(&tc).await {
+                    pending.push(stored(n));
+                }
+            }
+            for tc in over_calls {
+                self.ctx.add_tool_result(&tc.id, &tc.name, &format!("[harness] not executed: at most {cap_n} tool calls run per turn. Call \
+                                                                     it again in your next turn if you still need it."));
+            }
+            for (name, imgs) in images_after {
+                self.add_images(&name, imgs);
+            }
+        }
+        // ---------------- wrap up
+        let final_text = self.add_picture(final_text).await;
+        self.kill_jobs().await;
+        let wall = now_s() - self.run_t0;
+        let mut files: BTreeSet<String> = self.tctx.state.lock().unwrap().files_touched.clone();
+        files.extend(self.changed_files());
+        let receipt = self.receipt(tool_calls_n);
+        self.traj.record("final", json!({"text": final_text, "stopped_by": stopped_by, "receipt": receipt}));
+        self.emit("final", data!("text" => final_text.clone(), "stopped_by" => stopped_by.clone()));
+        let u = self.run_usage();
+        let cached = u.cached.min(u.prompt);
+        self.emit("receipt", data!("text" => receipt.clone(), "usage" => json!({"input_tokens": u.prompt - cached, "cached_tokens": cached,
+            "output_tokens": u.completion, "reasoning_tokens": u.reasoning})));
+        Ok(RunResult { session_id: self.session_id.clone(), final_text, steps: self.hooks.s.steps, tool_calls: tool_calls_n, receipt,
+                       stopped_by, files: files.into_iter().collect(),
+                       interventions: self.hooks.s.interventions.iter().map(|i| i.name.clone()).collect(), prompt_tokens: u.prompt,
+                       completion_tokens: u.completion, reasoning_tokens: u.reasoning, wall_s: wall, cached_tokens: cached })
+    }
+
+    /// Consecutive read-only calls (or subagent calls with their own output files) run concurrently; calls[group[0]]
+    /// passed its checks, the others get their PreToolUse hooks here. Results go into prerun by index.
+    async fn run_group(&mut self, calls: &[ToolCall], group: &[usize], prerun: &mut BTreeMap<usize, (String, f64, Vec<docs::AttachedImage>, bool)>,
+                       pending: &mut Vec<Note>) {
+        let mut todo = vec![group[0]];
+        for &g in &group[1..] {
+            match self.pre_tool_hook(&calls[g], pending).await {
+                Some(b) => {
+                    prerun.insert(g, (b, 0.0, vec![], false));
+                }
+                None => todo.push(g),
+            }
+        }
+        let me: &Self = self;
+        let outs = futures_util::future::join_all(todo.iter().map(|&g| me.exec_tool(&calls[g]))).await;
+        for (g, (obs, dt, imgs)) in todo.iter().zip(outs) {
+            prerun.insert(*g, (obs, dt, imgs, true));
+        }
+        self.traj.record("parallel_tools", json!({"names": todo.iter().map(|&g| &calls[g].name).collect::<Vec<_>>()}));
+    }
+
+    fn run_usage(&self) -> Usage {
+        Usage { prompt: self.usage.prompt - self.usage0.prompt, completion: self.usage.completion - self.usage0.completion,
+                reasoning: self.usage.reasoning - self.usage0.reasoning, cached: self.usage.cached - self.usage0.cached }
+    }
+
+    fn receipt(&mut self, tool_calls_n: i64) -> String {
+        let wall = now_s() - self.run_t0;
+        let u = self.run_usage();
+        let mut files: BTreeSet<String> = self.tctx.state.lock().unwrap().files_touched.clone();
+        files.extend(self.changed_files());
+        let last_task = self.ctx.messages.iter().rev().find_map(|m| {
+            let c = m.get("content").and_then(Value::as_str)?;
+            (m.get("role").and_then(Value::as_str) == Some("user") && !c.starts_with("[Harness note]")).then(|| c.to_string())
+        }).unwrap_or_default();
+        let fl = files.into_iter().collect::<Vec<_>>().join(", ");
+        let ivs = self.hooks.s.interventions.iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(", ");
+        crate::prompts::receipt(&head(&last_task, 120), self.hooks.s.steps, tool_calls_n, (u.prompt - u.cached).max(0), u.cached.min(u.prompt),
+                                u.completion, u.reasoning, wall, &self.effort_name, if fl.is_empty() { "-" } else { &fl },
+                                if ivs.is_empty() { "none" } else { &ivs })
+    }
+
+    // ------------------------------------------------------------------ the model call: streaming, stall cut, recovery
+    async fn llm_call(&mut self, mut msgs: Vec<Value>, tools: Vec<Value>, effort_override: Option<&str>, stage: &str,
+                      tool_choice: Option<&str>) -> Result<LlmResult, String> {
+        let eff = self.effort.clone();
+        let fx = self.settings.fixes.clone();
+        let mut o = RequestOpts { effort: Some(eff.clone()), ..Default::default() };
+        if !tools.is_empty() {
+            o.tools = Some(tools.clone());
+            if let Some(tc) = tool_choice {
+                o.tool_choice = Some(json!(tc));
+            }
+        }
+        let mut llm = self.llm.clone();
+        if self.depth() == 0 {
+            let sid = self.session_id.clone();
+            llm.on_retry = Some(Arc::new(move |a, of, w, why| {
+                bus().emit(&sid, "retrying", data!("attempt" => a, "of" => of, "wait_s" => w, "reason" => why));
+            }));
+        }
+        if let Some(e) = effort_override {
+            o.reasoning_effort = Some(e.into());
+        }
+        if stage == "step" && !tools.is_empty() && (self.effort_name == "standard" || self.effort_name == "high")
+            && !self.hooks.s.pushback_active && !fx.medium_effort {
+            o.reasoning_effort = Some(if self.hooks.s.steps > 1 { "low".into() } else { eff.reasoning_effort.clone() });
+        }
+        if fx.medium_effort && self.effort_name == "standard" && effort_override.is_none() {
+            o.reasoning_effort = Some("medium".into());
+        }
+        let base = self.ctx.system_messages().len() + self.ctx.messages.len();
+        let extra: Vec<Value> = msgs.get(base..).map(|x| x.to_vec()).unwrap_or_default();
+        let mut recoveries = vec!["mask", "summarize", "minimal"];
+        let (mut images_dropped, mut stream_retries, mut content_seen) = (false, 0, false);
+        let (mut res, mut stall_cut, mut stall_trigger, mut reasoning_len, mut n_ctx, mut cached);
+        loop {
+            n_ctx = self.ctx.messages.len();
+            cached = self.ctx.anchor_tokens();
+            let want = if stage == "step" && std::mem::take(&mut self.len_boost) { eff.max_tokens * 2 } else { eff.max_tokens };
+            o.max_tokens = Some(self.time_cap(self.output_budget(want, &extra, &tools).await));
+            if stage == "step" {
+                self.last_max_tokens = o.max_tokens.unwrap_or(0);
+            }
+            stall_cut = false;
+            stall_trigger = String::new();
+            self.hooks.new_stream();
+            let stall = AtomicBool::new(false);
+            let control = self.control.clone();
+            let should_stop = || stall.load(Ordering::SeqCst) || control.wants_now();
+            let mut reasoning_buf = String::new();
+            let sid = self.session_id.clone();
+            let show = self.stream_content && stage != "plan" && stage != "goal_check";
+            let hooks = &mut self.hooks;
+            let rep = fx.repetition_trigger;
+            let mut on_event = |ev: StreamEvent| match ev {
+                StreamEvent::Reasoning(t) => {
+                    reasoning_buf.push_str(&t);
+                    bus().emit(&sid, "reasoning", data!("text" => t.clone()));
+                    let mut hit = "";
+                    let (bl, tl) = (reasoning_buf.chars().count(), t.chars().count());
+                    if bl % 1500 < tl && !stall_cut {
+                        let tail: String = reasoning_buf.chars().skip(bl.saturating_sub(1500)).collect();
+                        if hooks.on_reasoning_chunk(&tail) {
+                            hit = "ngram";
+                        }
+                    }
+                    if rep && hooks.on_reasoning_delta(&t) && hit.is_empty() {
+                        hit = "repeat50x10";
+                    }
+                    if !hit.is_empty() && !stall_cut {
+                        stall_cut = true;
+                        stall.store(true, Ordering::SeqCst);
+                        stall_trigger = hit.into();
+                    }
+                }
+                StreamEvent::Content(t) => {
+                    if !strip(&t).is_empty() {
+                        content_seen = true;
+                    }
+                    if show {
+                        bus().emit(&sid, "content", data!("text" => t));
+                    }
+                }
+                StreamEvent::ToolCall { .. } => {}
+            };
+            let r = llm.stream(&msgs, &o, &should_stop, &mut on_event).await;
+            reasoning_len = reasoning_buf.chars().count();
+            match r {
+                Ok(x) => res = x,
+                Err(e) => {
+                    let es = e.0.clone();
+                    if fx.stream_retry && stream_retries < 2 && es.contains(STREAM_CUT) && !content_seen {
+                        stream_retries += 1;
+                        self.traj.record("stream_retry", json!({"error": head(&es, 300), "reasoning_chars": reasoning_len, "attempt": stream_retries}));
+                        self.emit("hook", data!("name" => "stream_retry"));
+                        continue;
+                    }
+                    if !images_dropped && !content_seen && is_image_refusal(&es) && self.ctx.drop_images(py("orchestrator.IMAGE_REFUSED_FMT")) > 0 {
+                        images_dropped = true;
+                        self.traj.record("image_refusal_recovery", json!({"error": head(&es, 300)}));
+                        self.emit("hook", data!("name" => "image_refusal_recovery"));
+                        msgs = self.ctx.build(&[]);
+                        msgs.extend(extra.iter().filter(|m| !has_image(m)).cloned());
+                        continue;
+                    }
+                    if !is_context_overflow(&es) || recoveries.is_empty() {
+                        return Err(format!("RuntimeError: {es}"));
+                    }
+                    let how = recoveries.remove(0);
+                    let before = self.ctx.total_tokens();
+                    match how {
+                        "mask" => {
+                            self.ctx.mask_old_observations(2, 0);
+                        }
+                        "summarize" => {
+                            let l = self.llm.clone();
+                            if self.ctx.summarize(&l, 4).await.is_err() {
+                                self.ctx.mask_old_observations(1, 0);
+                            }
+                        }
+                        _ => self.ctx.minimal(),
+                    }
+                    self.traj.record("overflow_recovery", json!({"how": how, "error": head(&es, 300), "tokens_before": before,
+                                                                  "tokens_after": self.ctx.total_tokens()}));
+                    self.emit("compaction", data!("overflow_recovery" => how));
+                    msgs = self.ctx.build(&[]);
+                    msgs.extend(extra.iter().cloned());
+                    continue;
+                }
+            }
+            if self.control.wants_now() && res.aborted {
+                let n = self.take_steering();
+                self.traj.record("send_now", json!({"messages": n, "reasoning_chars": reasoning_len}));
+                self.emit("hook", data!("name" => "send_now"));
+                msgs = self.ctx.build(&[]);
+                msgs.extend(extra.iter().cloned());
+                continue;
+            }
+            break;
+        }
+        if res.prompt_tokens != 0 && self.ctx.messages.len() == n_ctx {
+            self.ctx.set_anchor(n_ctx, res.prompt_tokens);
+        }
+        if stall_cut && fx.truncation_guard && res.finish_reason == "length" {
+            stall_cut = false; // F owns a length cut
+        }
+        if stall_cut {
+            let mut iv = Intervention::new("reasoning_stall", STALL_NOTE, "continue");
+            iv.meta.insert("trigger".into(), json!(stall_trigger));
+            self.push_iv(iv);
+            self.guard_fired = true;
+        }
+        if stall_cut && (res.aborted || (res.tool_calls.is_empty() && strip(&res.content).is_empty())) {
+            // thinking in circles: ask for a direct answer with thinking off, with the step's own tool_choice
+            let mut m2 = msgs.clone();
+            m2.push(json!({"role": "system", "content": STALL_REASK_NOTE}));
+            // A9 (extended thinking with tool use: thinking cannot be toggled inside one tool loop): the re-ask keeps
+            // thinking on. It keeps the step's own effort too (2026-11-17, chat t_0947cf4a85): the Qwen template writes
+            // a non-default effort ("Reasoning effort is set to low...") at the start of the system prompt, so "low"
+            // changed the prefix and the re-ask missed the whole prompt cache (61,710 tokens, 52 s prefill). Prompt
+            // caching needs an identical prefix (Anthropic prompt caching; effort docs: an effort change in the prefix
+            // breaks the cache). The appended STALL_REASK_NOTE does the steering.
+            let o2 = if fx.budget_context_fixes {
+                RequestOpts { tools: o.tools.clone(), effort: o.effort.clone(), reasoning_effort: o.reasoning_effort.clone(),
+                              max_tokens: o.max_tokens, tool_choice: o.tool_choice.clone(), ..Default::default() }
+            } else {
+                RequestOpts { tools: o.tools.clone(), enable_thinking: Some(false), max_tokens: o.max_tokens,
+                              tool_choice: o.tool_choice.clone(), ..Default::default() }
+            };
+            res = llm.chat(&m2, &o2).await.map_err(|e| format!("RuntimeError: {}", e.0))?;
+        }
+        let cached_est = cached.min(res.prompt_tokens);
+        let cached_used = match res.cached_tokens { None => cached_est, Some(c) => c.max(0).min(res.prompt_tokens) };
+        if res.completion_tokens != 0 && res.latency_s > 0.0 {
+            self.decode.0 += res.completion_tokens;
+            self.decode.1 += (res.latency_s - res.ttft_s).max(0.0);
+        }
+        self.usage.prompt += res.prompt_tokens;
+        self.usage.completion += res.completion_tokens;
+        self.usage.reasoning += res.reasoning_tokens;
+        self.usage.cached += cached_used;
+        let budget_add = self.hooks.add_usage(res.prompt_tokens, res.completion_tokens, cached_used);
+        self.spent.fetch_add(budget_add, Ordering::SeqCst);
+        self.own_spent += budget_add;
+        let full = fx.full_trace;
+        let mut rec = json!({"stage": stage, "prompt_tokens": res.prompt_tokens, "completion_tokens": res.completion_tokens,
+            "cached_tokens": res.cached_tokens, "cached_est": cached_est, "budget_add": budget_add, "budget_total": self.hooks.s.tokens,
+            "reasoning_tokens": res.reasoning_tokens, "latency_s": (res.latency_s * 100.0).round() / 100.0,
+            "ttft_s": (res.ttft_s * 100.0).round() / 100.0, "finish": res.finish_reason,
+            "tool_calls": res.tool_calls.iter().map(|t| &t.name).collect::<Vec<_>>(),
+            "effort": o.reasoning_effort.clone().unwrap_or(eff.reasoning_effort.clone()), "stall_cut": stall_cut,
+            "content": if full { res.content.clone() } else { head(&res.content, 2000) }});
+        if full {
+            rec["reasoning"] = json!(res.reasoning);
+            rec["tool_args"] = json!(res.tool_calls.iter().map(|t| json!({"name": t.name, "args": t.arguments})).collect::<Vec<_>>());
+        }
+        self.traj.record("llm", rec);
+        // the served window, for the app's context meter (Claude Code /context: used of the window); cached per process
+        let window = self.llm.context_window().await;
+        if window > 0 {
+            self.tctx.state.lock().unwrap().context_room = Some(window - res.prompt_tokens - res.completion_tokens);
+        }
+        self.emit("llm", data!("stage" => stage, "prompt_tokens" => res.prompt_tokens, "completion_tokens" => res.completion_tokens, "context_window" => window,
+            "cached_tokens" => cached_used, "input_tokens" => (res.prompt_tokens - cached_used).max(0),
+            "cached_source" => if res.cached_tokens.is_some() { "server" } else { "estimate" }, "reasoning_tokens" => res.reasoning_tokens,
+            "latency_s" => (res.latency_s * 100.0).round() / 100.0, "ttft_s" => (res.ttft_s * 100.0).round() / 100.0));
+        Ok(res)
+    }
+
+    /// X: with a wall budget a call may produce only what fits in the time left at this run's decode rate.
+    fn time_cap(&self, mt: i64) -> i64 {
+        let h = &self.hooks.s;
+        if !self.settings.fixes.time_capped_calls || h.max_wall_s == 0.0 {
+            return mt;
+        }
+        let now = h.t0.elapsed().as_secs_f64();
+        let dl = if h.deadline_s != 0.0 { h.deadline_s } else { h.max_wall_s };
+        let end = if now < h.max_wall_s { h.max_wall_s } else { h.max_wall_s.max(dl - 10.0) };
+        let (tokens, secs) = self.decode;
+        let rate = if secs >= 5.0 { tokens as f64 / secs } else { DEFAULT_DECODE_TOK_S };
+        1024i64.max(mt.min(((end - now).max(0.0) * rate) as i64))
+    }
+
+    /// max_tokens that fits the server window (window - prompt - margin), at least 1024.
+    async fn output_budget(&self, want: i64, extra: &[Value], tools: &[Value]) -> i64 {
+        let mut prompt = self.ctx.total_tokens() + extra.iter().map(msg_tokens).sum::<i64>();
+        if !tools.is_empty() && !self.ctx.anchored() {
+            prompt += estimate_tokens(&py_dumps(&Value::Array(tools.to_vec())));
+        }
+        let room = self.llm.context_window().await - prompt - self.settings.budget.context_margin_tokens;
+        1024i64.max(want.min(room))
+    }
+
+    /// Files in the workspace modified since this run started (one pruned walk, at most 2,000 folders, cached per run).
+    fn changed_files(&mut self) -> BTreeSet<String> {
+        if let Some((t, c)) = &self.changed_cache {
+            if *t == self.run_t0 {
+                return c.clone();
+            }
+        }
+        let root = PathBuf::from(&self.workdir);
+        let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64((self.run_t0 - 1.0).max(0.0));
+        let mut out = BTreeSet::new();
+        let mut stack = vec![root.clone()];
+        let mut visited = 0;
+        'walk: while let Some(d) = stack.pop() {
+            visited += 1;
+            if visited > 2000 {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            let mut subdirs = vec![];
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    if !SKIP_DIRS.contains(&name.as_str()) {
+                        subdirs.push(e.path());
+                    }
+                    continue;
+                }
+                if e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|m| m >= since) {
+                    if let Ok(rel) = e.path().strip_prefix(&root) {
+                        out.insert(format!("/work/{}", rel.to_string_lossy().replace('\\', "/")));
+                    }
+                }
+                if out.len() > 50 {
+                    break 'walk;
+                }
+            }
+            subdirs.reverse();
+            stack.extend(subdirs);
+        }
+        self.changed_cache = Some((self.run_t0, out.clone()));
+        out
+    }
+
+    /// Claude Code auto mode: after 3 denials in a row or 20 in a session, hand back to the user.
+    fn count_denial(&mut self, denied: bool, why: &str) -> Option<String> {
+        if !denied {
+            self.denials_row = 0;
+            return None;
+        }
+        self.denials_row += 1;
+        self.denials_total += 1;
+        self.denied_what.push(why.into());
+        if self.denials_row == DENIALS_ROW || self.denials_total == DENIALS_TOTAL {
+            let n = if self.denials_row == DENIALS_ROW { self.denials_row } else { self.denials_total };
+            let last: Vec<String> = self.denied_what.iter().rev().take(3).rev().cloned().collect();
+            let mut iv = Intervention::new("denials", &pyfmt(py("prompts.DENIALS_NOTE"), &[("n", n.into()), ("why", last.join("; ").into())]), "continue");
+            iv.meta.insert("row".into(), json!(self.denials_row));
+            iv.meta.insert("total".into(), json!(self.denials_total));
+            let text = iv.note.clone();
+            self.push_iv(iv);
+            return Some(text);
+        }
+        None
+    }
+
+    /// After a summary the harness re-attaches the plan, the loaded skills and (auto mode) recent files and jobs.
+    async fn compacted_note(&mut self) -> String {
+        let (todos, loaded) = {
+            let st = self.tctx.state.lock().unwrap();
+            (st.todos.clone(), st.skills_loaded.clone())
+        };
+        let todo = if todos.is_empty() { String::new() } else { format!("\nYour task list:\n{}", misc::render(&todos)) };
+        let (mut bodies, mut total) = (vec![], 0usize);
+        for n in &loaded {
+            let Some(sk) = self.skills.get(n) else { continue };
+            let b: String = strip(&sk.body()).chars().take(SKILL_REINJECT_CHARS).collect();
+            let bl = b.chars().count();
+            if total + bl > SKILL_REINJECT_TOTAL {
+                break;
+            }
+            total += bl;
+            bodies.push(format!("<skill_content name=\"{n}\">\n{b}\n</skill_content>"));
+        }
+        let skills = if bodies.is_empty() { String::new() } else {
+            format!("\nSkills you loaded earlier (instructions re-attached; scripts are still in /work/.skills/):\n{}", bodies.join("\n"))
+        };
+        let (mut files, mut jobs) = (String::new(), String::new());
+        if self.settings.budget.auto_compact {
+            files = self.recent_files_block().await;
+            jobs = self.running_jobs_block().await;
+        }
+        let mut n = pyfmt(crate::pytext::py_fx("prompts.COMPACTED_NOTE", self.settings.fixes.budget_context_fixes), &[("todo", todo.into()), ("skills", skills.into()), ("files", files.into()), ("jobs", jobs.into())]);
+        if self.settings.fixes.budget_context_fixes {
+            // A18 (compaction on demand, "how it fits": images and documents in the summarized range are gone)
+            let mut imgs: Vec<String> = vec![];
+            for l in std::mem::take(&mut self.ctx.dropped_images) {
+                if !imgs.contains(&l) {
+                    imgs.push(l);
+                }
+            }
+            if !imgs.is_empty() {
+                let shown: Vec<String> = imgs.iter().take(30).cloned().collect();
+                n += &format!("\n\nPage images that were in the summarized part are no longer in your context: {}{}. Look at a \
+                               page again with view_pages (or read the image file) before you rely on what it shows.",
+                              shown.join(", "), if imgs.len() > 30 { format!(" and {} more", imgs.len() - 30) } else { String::new() });
+            }
+        }
+        n
+    }
+
+    /// A8 (compaction threshold, "understanding usage": the compaction step is a sampling step of its own, billed and
+    /// counted): summarizer calls go into this run's usage and their output into the budget.
+    fn take_aux_usage(&mut self) {
+        let (p, c, ca) = std::mem::take(&mut self.ctx.aux_usage);
+        if !self.settings.fixes.budget_context_fixes || (p == 0 && c == 0) {
+            return;
+        }
+        self.usage.prompt += p;
+        self.usage.completion += c;
+        self.usage.cached += ca;
+        let add = self.hooks.add_aux_output(c);
+        self.spent.fetch_add(add, Ordering::SeqCst);
+        self.own_spent += add;
+        self.traj.record("aux_usage", json!({"stage": "summarize", "prompt_tokens": p, "completion_tokens": c, "budget_add": add}));
+    }
+
+    async fn recent_files_block(&self) -> String {
+        let b = &self.settings.budget;
+        let (n, cap) = (b.recent_files_after_compaction.max(0) as usize, b.recent_file_max_tokens);
+        let sb = self.tctx.sandbox.read().await;
+        let mut out = vec![];
+        for f in self.recent_files.iter().rev() {
+            if out.len() >= n {
+                break;
+            }
+            let Ok(p) = sb.host_path(f) else { continue };
+            if !p.is_file() {
+                continue;
+            }
+            match std::fs::read(&p).ok().and_then(|b| String::from_utf8(b).ok()) {
+                None => out.push(format!("- {f} (binary or not UTF-8 text; open it again if you need it)")),
+                Some(text) => {
+                    let t = estimate_tokens(&text);
+                    out.push(if t <= cap { format!("<file path=\"{f}\">\n{text}\n</file>") } else {
+                        format!("- {f} (~{t} tokens, too long to re-attach; read it again if you need it)")
+                    });
+                }
+            }
+        }
+        if out.is_empty() { String::new() } else { pyfmt(py("prompts.COMPACTED_FILES"), &[("body", out.join("\n").into())]) }
+    }
+
+    async fn running_jobs_block(&self) -> String {
+        let mut jobs = self.tctx.jobs.lock().await;
+        let mut rows = vec![];
+        let now = now_s();
+        for (jid, j) in jobs.jobs.iter_mut() {
+            if j.proc.child.try_wait().ok().flatten().is_none() {
+                rows.push(format!("- {jid}: {} (running {:.0}s)", head(&j.cmd, 200), now - j.started));
+            }
+        }
+        if rows.is_empty() { String::new() } else { pyfmt(py("prompts.COMPACTED_JOBS"), &[("body", rows.join("\n").into())]) }
+    }
+
+    pub fn close(&self) {
+        self.emit("session_end", Map::new());
+    }
+}
+
+fn truthy_v(v: Option<&Value>) -> bool {
+    !crate::llm::is_falsy(v)
+}
+
+/// A4: the line added to an answer the run did not finish.
+pub fn incomplete_note(stopped_by: &str) -> String {
+    let why = match stopped_by {
+        "budget" | "budget_stop" => "the token budget for this message ran out",
+        "length" => "the reply hit the output length limit",
+        "loop_stop" => "the harness stopped repeated calls",
+        other => other,
+    };
+    format!("[Incomplete: the work stopped before it was finished ({why}). Parts above that are not marked as checked may not \
+             be verified. Reply \"continue\" to carry on from here with a fresh budget.]")
+}
+
+/// The <environment> lines for the desktop app (the user's folder and this chat's scratch folder). `wsl` (the fixes
+/// are on and bash runs in the WSL sandbox): the scratch folder is named by its bash path, because the Windows form
+/// does not open there (chat t_3a1359e77d, 2026-11-17: two subagents got FileNotFoundError on open("C:/Users/...")).
+pub fn native_env_line(wsl: bool, win: &str, bash: &str, scratch: &str, scratch_bash: &str) -> String {
+    let template = if wsl { py("prompts.NATIVE_WORKSPACE_LINE_WSL") } else { py("prompts.NATIVE_WORKSPACE_LINE") };
+    pyfmt(template, &[("win", win.into()), ("bash", bash.into()), ("scratch", scratch.into()), ("scratch_bash", scratch_bash.into())])
+}
+
+/// The original uploads (/work/docs/<id>/<file>.<ext>, not their pages/ text) named by the [Attached] lines.
+pub fn attached_paths(task: &str) -> Vec<String> {
+    static R: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    let rx = R.get_or_init(|| fancy_regex::Regex::new(r"/work/docs/[^/\s]+/(?!pages/)[^/\s]+\.\w+").unwrap());
+    let mut paths: Vec<String> = vec![];
+    for line in crate::pystr::splitlines(task) {
+        if line.starts_with("[Attached]") {
+            for m in rx.find_iter(line).flatten() {
+                let p = m.as_str().trim_end_matches(['.', ',', ';', ')', '\'', '"']).to_string();
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_bcf;

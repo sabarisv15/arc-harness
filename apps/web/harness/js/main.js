@@ -6,8 +6,9 @@ import { UserTurn, RunView } from './runview.js';
 import { Composer } from './composer.js';
 import { Sidebar } from './sidebar.js';
 import { Panel } from './panel.js';
-import { openMemory, openSettings, openShortcuts, confirmDialog, applyMotion, projectDialog, openArtifacts } from './dialogs.js';
-import { el, iconBtn, toast, initTooltips, menu, closeMenu, greeting, store, spinner, fmtTokens, fileKind, fileTile, fmtBytes } from './util.js';
+import { openMemory, openSettings, openShortcuts, confirmDialog, applyMotion, projectDialog } from './dialogs.js';
+import { Pages, openPalette } from './pages.js';
+import { el, iconBtn, toast, initTooltips, menu, closeMenu, greeting, store, spinner, fmtTokens, fmtDuration } from './util.js';
 import { icon, logo, wordmark } from './icons.js';
 import { desktop, initDesktop, pickFolder, forgetFolder, folderName, vmSwitch } from './desktop.js';
 import { gatherBurst } from './fx.js';
@@ -169,19 +170,15 @@ function startApp(me) {
     onFolder: (p) => newChat(p),
     onProject: (id) => { const pr = S.projects.find((x) => x.id === id); if (pr) newChat(pr.folder || null, id); },
     onNewProject: () => editProject(null),
-    onArtifacts: () => { if (innerWidth < 900) setSidebar(false); openArtifacts({ onOpenChat: (id) => { location.hash = '#/c/' + id; }, fileKind, fileTile, fmtBytes }); },
+    onNav: (name) => { location.hash = '#/' + name; },
+    onSearch: () => { if (innerWidth < 900) setSidebar(false); openPalette(pageCtx); },
     onEditProject: (id) => editProject(S.projects.find((x) => x.id === id)),
-    onDeleteProject: async (id) => {
-      const pr = S.projects.find((x) => x.id === id);
-      if (!pr || !await confirmDialog({ title: 'Delete project?', text: `“${pr.name}” and its instructions are deleted. Its chats stay, outside any project.` })) return;
-      try { await api(`/api/projects/${id}`, { method: 'DELETE' }); } catch (e) { toast('Could not delete the project: ' + e.message); return; }
-      if (S.project === id && !S.tid) newChat(null);
-      await refreshThreads();
-    },
+    onDeleteProject: (id) => deleteProject(id),
     onOpenFolder: async () => { const f = await pickFolder(); if (f) { ui.sidebar.render(); newChat(f.path); } },
     onRevealFolder: async (p) => { if (!(desktop && await desktop.revealFolder(p))) toast('Could not open that folder on this computer.'); },
     onForgetFolder: (p) => { forgetFolder(p); ui.sidebar.render(); if (!S.tid && S.folder === p) newChat(null); },
     onCollapse: () => setSidebar(false),
+    onExpand: () => setSidebar(true),
     search: async (q) => (await api('/api/threads?q=' + encodeURIComponent(q))).threads,
     onRename: (id, title) => renameThread(id, title),
     onPin: (id, pinned) => pinThread(id, pinned),
@@ -193,6 +190,7 @@ function startApp(me) {
   });
   const scrim = el('div', 'sb-scrim');
   scrim.addEventListener('click', () => setSidebar(false));
+  const pages = new Pages(pageCtx);
 
   const main = el('main', 'main');
   main.id = 'main';
@@ -207,31 +205,51 @@ function startApp(me) {
   crumb.addEventListener('click', () => { if (S.project) newChat(S.folder, S.project); else if (S.folder) newChat(S.folder); });
   const titleBtn = el('button', 'tb-title'); titleBtn.type = 'button';
   titleBtn.setAttribute('aria-haspopup', 'menu');
-  titleBtn.addEventListener('click', () => renameInTopbar());
-  titleBtn.dataset.tip = 'Rename';
+  // Claude's header (owner 2026-11-18): the title carries a chevron and opens the chat's menu (Pin, Rename, folder,
+  // Delete); the separate "..." button goes
+  titleBtn.addEventListener('click', () => titleMenu(titleBtn));
+  titleBtn.dataset.tip = 'Chat options';
   const spacer = el('span', 'tb-spacer');
   // "…" on the right (Perplexity: the chat's details, then Pin / Rename / folder / Delete)
   const moreBtn = iconBtn('more', 'Chat options', { size: 18, cls: 'ib tb-more' });
   moreBtn.setAttribute('aria-haspopup', 'menu');
   moreBtn.addEventListener('click', () => titleMenu());
+  // Claude's header (owner 2026-11-18): a row of panel buttons on the right, each opening the right bar at its own
+  // view and lit while that view is open; the list icon toggles the bar itself. Only views Arcnave has (no terminal).
   const panelBtn = el('button', 'ib tb-panel'); panelBtn.type = 'button';
-  panelBtn.setAttribute('aria-label', 'Sources and files'); panelBtn.dataset.tip = 'Sources & files';
+  panelBtn.setAttribute('aria-label', 'Details'); panelBtn.dataset.tip = 'Details';
   panelBtn.setAttribute('aria-controls', 'panel');
-  panelBtn.append(icon('panelRight', { size: 18 }), el('span', 'tb-badge'));
+  panelBtn.append(icon('list', { size: 18 }));
+  const panelTab = (tab, ic, label) => {
+    const b = el('button', 'ib tb-panel tb-ptab'); b.type = 'button';
+    b.setAttribute('aria-label', label); b.dataset.tip = label; b.dataset.tab = tab;
+    b.append(icon(ic, { size: 18 }), el('span', 'tb-badge'));
+    b.addEventListener('click', () => {
+      if (ui.panel.isOpen && ui.panel.tab === tab && !ui.panel.detail) togglePanel(false);
+      else openPanelWith({ tab });
+    });
+    return b;
+  };
+  const srcBtn = panelTab('sources', 'bookOpen', 'Sources');
+  const filesBtn = panelTab('files', 'folder', 'Files');
+  const tbGroup = el('div', 'tb-group');
   panelBtn.addEventListener('click', () => {
     // a folded summary card comes back first (wide screens); otherwise the side panel
     // wide: the button shows or hides the summary card beside the chat (owner 2026-11-01: no second, bigger panel
     // with the same Sources / Files); narrow (no room for the card): the side panel
-    if (ui.main.clientWidth >= 960) {
-      if (ui.panel.isOpen) togglePanel(false);
-      store.set('asideFolded', !store.get('asideFolded', false)); renderAside(); return;
-    }
-    togglePanel();
+    // 2026-11-18 bug (owner: "right mela irukra collapse icon stale"): this said 960 px, but the card only shows from
+    // 1440 px of chat area (harness.css @container main), so between the two the button toggled nothing
+    // 2026-11-18: the button opens the Details panel at every width (Claude's right bar); the wide-screen card hides
+    // while it is open (comet.css)
+    if (ui.panel.isOpen && ui.panel.tab === 'overview' && !ui.panel.detail) { store.set('rightBar', 'closed'); togglePanel(false); }
+    else { store.set('rightBar', 'open'); openPanelWith({ tab: 'overview' }); }
   });
-  top.append(openSb, newBtn, backBtn, crumb, titleBtn, spacer, moreBtn, panelBtn);
+  tbGroup.append(panelBtn, srcBtn, filesBtn);
+  top.append(openSb, newBtn, backBtn, crumb, titleBtn, spacer, moreBtn, tbGroup);
   // the VM switch lives in the window's own bar, next to the window controls, on every page (owner 2026-11-01: it moved
   // into the chat header on chat pages)
-  const vmBtn = vmSwitch();
+  // 2026-11-18 owner: "vm on off button thukiru" (the app's model is a cloud API now): no VM pill in the window bar
+  const vmBtn = null;
   if (vmBtn) { const bar = el('div', 'winbar'); bar.appendChild(vmBtn); document.body.appendChild(bar); }
 
   const banner = el('div', 'banner-slot');
@@ -264,15 +282,16 @@ function startApp(me) {
   dropCard.append(icon('upload', { size: 28 }), el('strong', '', 'Drop files to add them'), el('span', '', 'PDF, images, Office files, text and code · up to 25 MB each'));
   drop.appendChild(dropCard);
   drop.hidden = true;
-  main.append(top, banner, scroller, dock, drop);
+  main.append(top, banner, scroller, pages.el, dock, drop);
 
-  const panel = new Panel({ onClose: () => togglePanel(false), webOn: () => !!(ui.composer && ui.composer.web) });
+  const panel = new Panel({ onClose: () => { store.set('rightBar', 'closed'); togglePanel(false); }, webOn: () => !!(ui.composer && ui.composer.web), overview: (box, go) => renderOverview(box, go), onView: () => { if (ui) litPanelBtns(); } });
   const panelScrim = el('div', 'pn-scrim');
   panelScrim.addEventListener('click', () => togglePanel(false));
 
   shell.append(sidebar.el, scrim, main, panelScrim, panel.el);
   $root.appendChild(shell);
-  ui = { shell, sidebar, main, top, backBtn, moreBtn, crumb, titleBtn, panelBtn, banner, scroller, column, landing, thread, aside, jump, dock, composer, panel, drop };
+  sidebar.setRail(shell.dataset.sb === 'closed' && innerWidth >= 900);
+  ui = { shell, sidebar, pages, main, top, backBtn, moreBtn, crumb, titleBtn, panelBtn, srcBtn, filesBtn, tbGroup, banner, scroller, column, landing, thread, aside, jump, dock, composer, panel, drop };
   // Agent mode (Perplexity: Computer): the home question changes and the glyphs gather into the logo
   composer.onKind = (k) => {
     main.classList.toggle('is-agent', k === 'agent');
@@ -302,7 +321,10 @@ function startApp(me) {
     const top = scroller.scrollTop;
     const gap = scroller.scrollHeight - top - scroller.clientHeight;
     if (top < S.lastTop - 1 && (S.dragging || !S.autoScrolling)) letGo();   // moved up, and not by us
-    if (gap <= 4) S.stick = true;                                           // back at the bottom: follow again
+    // back at the bottom: follow again, but only when the reader came DOWN to it (use-stick-to-bottom). 2026-11-19 owner
+    // "end scroll bounce aaguthu": a trackpad scroll up from the bottom starts with moves of 1-3 px, still within 4 px
+    // of the end, so this line stuck again right after letGo() and the next token pulled the view back down.
+    if (gap <= 4 && top >= S.lastTop) S.stick = true;
     S.lastTop = top;
     S.autoScrolling = false;
     ui.jump.hidden = S.stick || !S.tid || gap <= 4;
@@ -318,8 +340,37 @@ function startApp(me) {
   route();
 }
 
+/** What the pages and the search palette (js/pages.js) may read and do. */
+const pageCtx = {
+  threads: () => S.threads,
+  projects: () => S.projects,
+  go: (hash) => { if (location.hash === hash) route(); else location.hash = hash; },
+  search: async (q) => (await api('/api/threads?q=' + encodeURIComponent(q))).threads,
+  onNew: () => newChat(null),
+  onProject: (id) => { const pr = S.projects.find((x) => x.id === id); if (pr) newChat(pr.folder || null, id); },
+  onNewProject: () => editProject(null),
+  onEditProject: (id) => editProject(S.projects.find((x) => x.id === id)),
+  onDeleteProject: (id) => deleteProject(id),
+  onPin: (id, pinned) => pinThread(id, pinned),
+  onDelete: (id, title) => deleteThread(id, title),
+  onMemory: () => openMemory(),
+  onInstructions: () => openSettings({ onChange: () => {}, section: 'instructions' }),
+  // Claude's "Try" on a skill starts a chat with it; here the box gets "/name " (the harness loads a skill named that way)
+  onTrySkill: (name) => { newChat(null); ui.composer.input.value = '/' + name + ' '; ui.composer.input.dispatchEvent(new Event('input', { bubbles: true })); ui.composer.focus(); },
+};
+
+async function deleteProject(id) {
+  const pr = S.projects.find((x) => x.id === id);
+  if (!pr || !await confirmDialog({ title: 'Delete project?', text: `“${pr.name}” and its instructions are deleted. Its chats stay, outside any project.` })) return;
+  try { await api(`/api/projects/${id}`, { method: 'DELETE' }); } catch (e) { toast('Could not delete the project: ' + e.message); return; }
+  if (S.project === id && !S.tid && !ui.pages.name) newChat(null);
+  await refreshThreads();
+}
+
 function setSidebar(open) {
   ui.shell.dataset.sb = open ? 'open' : 'closed';
+  // wide windows keep a 56 px icon rail when the sidebar is closed (Perplexity in Comet); phones close it fully
+  ui.sidebar.setRail(!open && innerWidth >= 900);
   if (innerWidth >= 900) store.set('sidebar', open ? 'open' : 'closed');
   if (open && innerWidth < 900) ui.sidebar.el.querySelector('.sb-new').focus();
 }
@@ -328,16 +379,31 @@ function togglePanel(force) {
   const open = force ?? !ui.panel.isOpen;
   if (open) ui.panel.show({}); else ui.panel.hide();
   ui.shell.classList.toggle('panel-open', open);
-  ui.panelBtn.setAttribute('aria-expanded', String(open));
-  ui.panelBtn.classList.toggle('on', open);
+  litPanelBtns();
   if (!open) ui.composer.focus();
 }
 
 function openPanelWith(opts) {
   ui.panel.show(opts);
   ui.shell.classList.add('panel-open');
-  ui.panelBtn.setAttribute('aria-expanded', 'true');
-  ui.panelBtn.classList.add('on');
+  litPanelBtns();
+}
+
+/** A chat opens with the right bar's Details showing (owner 2026-11-18: "oru chat start aana udane by default rightside
+ *  bar load aairanum"), on windows wide enough to keep the chat beside it; closing it with its button keeps it closed
+ *  for the next chats until it is opened again. */
+function autoRightBar() {
+  if (innerWidth < 1200 || store.get('rightBar', 'open') !== 'open' || ui.panel.isOpen) return;
+  openPanelWith({ tab: 'overview', focus: false });
+}
+
+/** Lights the header button of the right bar's open view (Claude: the open panel's icon is highlighted). */
+function litPanelBtns() {
+  const open = ui.panel.isOpen, tab = open ? (ui.panel.detail ? (ui.panel.detail.type === 'file' ? 'files' : 'sources') : ui.panel.tab) : '';
+  for (const [b, t] of [[ui.panelBtn, 'overview'], [ui.srcBtn, 'sources'], [ui.filesBtn, 'files']]) {
+    b.classList.toggle('on', open && tab === t);
+    b.setAttribute('aria-expanded', String(open && tab === t));
+  }
 }
 
 /* ================================================================== landing */
@@ -360,7 +426,7 @@ function buildLanding() {
   const mark = logo(36, 'rich');
   mark.classList.add('hero-logo');
   hero.append(mark, el('h1', 'hero-title', heroText()));
-  l.append(hero, el('div', 'hero-composer'));
+  l.append(hero, el('div', 'hero-composer'), el('div', 'hero-recent'));
 }
 
 function showLanding() {
@@ -372,14 +438,32 @@ function showLanding() {
   ui.landing.querySelector('.hero-composer').appendChild(ui.composer.el);
   ui.composer.setPlaceholder('landing');
   ui.jump.hidden = true;
+  // no "Recent artifacts" cards on the home page (owner 2026-11-18: "main layout la keela iruka cards ah remove
+  // paniru"); Claude's home is the greeting and the box. Artifacts stay one click away in the sidebar.
+  const strip = ui.landing.querySelector('.hero-recent');
+  if (strip) strip.textContent = '';
 }
 
 function showThread() {
+  // the box glides from the middle of the home page down to its place under the chat (FLIP: measure First and Last,
+  // Invert with a transform, Play it back to none; Paul Lewis, web.dev) instead of jumping (owner 2026-11-18 evening)
+  const card = ui.composer.el.querySelector('.composer-card');
+  const fromHome = ui.main.classList.contains('is-landing') && !ui.landing.hidden && card && document.documentElement.dataset.motion !== 'reduced';
+  const first = fromHome ? card.getBoundingClientRect() : null;
   ui.main.classList.remove('is-landing');
   ui.landing.hidden = true;
   ui.thread.hidden = false;
   ui.dock.appendChild(ui.composer.el);
   ui.composer.setPlaceholder('thread');
+  if (first && first.width) {
+    const last = card.getBoundingClientRect();
+    if (last.width) {
+      card.animate([
+        { transform: `translate(${first.left - last.left}px, ${first.top - last.top}px)`, opacity: 0.85 },
+        { transform: 'none', opacity: 1 },
+      ], { duration: 460, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+    }
+  }
 }
 
 function setTitle(t, pinned = S.pinned) {
@@ -405,11 +489,11 @@ function setTitle(t, pinned = S.pinned) {
   document.title = (t || 'New chat') + ' · Arcnave';
 }
 
-function titleMenu() {
+function titleMenu(anchor) {
   if (!S.tid) return;
   const th = S.threads.find((x) => x.id === S.tid) || {};
   const day = (ts) => (ts ? new Date(ts * 1000).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }) : '–');
-  menu(ui.moreBtn, [
+  menu(anchor || ui.moreBtn, [
     { info: { title: S.title || 'New chat', rows: [['Created by', `${S.user.name} (You)`], ['Last updated', day(th.updated_at || th.created_at)],
       ...(S.folder ? [['Folder', folderName(S.folder)]] : [])] } },
     '-',
@@ -443,6 +527,7 @@ function renameInTopbar() {
 async function refreshProjects() {
   try { S.projects = (await api('/api/projects')).projects || []; } catch (e) { S.projects = []; }
   ui.sidebar.setProjects(S.projects);
+  if (ui.pages.name === 'projects') ui.pages.refresh();
 }
 
 async function editProject(pr) {
@@ -462,7 +547,19 @@ async function refreshThreads() {
     S.threads = d.threads;
     ui.sidebar.setThreads(S.threads);
     ui.sidebar.setActive(S.tid);
+    refreshFileCounts();
+    if (ui.pages.name === 'recents' || ui.pages.name === 'projects') ui.pages.refresh();
   } catch (e) { if (e.status !== 401) toast('Could not load your chats: ' + e.message); }
+}
+
+/** Files made per chat, for the sidebar's files mark (bridge /api/artifacts, the list the Artifacts page shows). */
+async function refreshFileCounts() {
+  try {
+    const d = await api('/api/artifacts');
+    const n = {};
+    for (const a of d.artifacts || []) if (a.thread_id) n[a.thread_id] = (n[a.thread_id] || 0) + 1;
+    ui.sidebar.setFileCounts(n);
+  } catch (e) { /* the mark is optional */ }
 }
 
 async function renameThread(id, title) {
@@ -477,7 +574,9 @@ async function pinThread(id, pinned) {
   try {
     const t = await api(`/api/threads/${id}`, { method: 'PATCH', body: { pinned } });
     ui.sidebar.upsert(t);
+    S.threads = ui.sidebar.threads;
     if (id === S.tid) setTitle(t.title, t.pinned);
+    if (ui.pages.name === 'recents') ui.pages.refresh();
     toast(pinned ? 'Pinned' : 'Unpinned');
   } catch (e) { toast('Could not change the pin: ' + e.message); }
 }
@@ -489,6 +588,7 @@ async function deleteThread(id, title) {
     await api(`/api/threads/${id}`, { method: 'DELETE' });
     ui.sidebar.remove(id);
     S.threads = S.threads.filter((t) => t.id !== id);
+    if (ui.pages.name === 'recents') ui.pages.refresh();
     if (id === S.tid) newChat();
     toast('Chat deleted');
   } catch (e) { toast('Could not delete: ' + e.message); }
@@ -499,7 +599,32 @@ function route() {
   const m = location.hash.match(/^#\/c\/([\w-]+)/);
   closeMenu(); hideCite();
   if (innerWidth < 900) setSidebar(false);
-  if (m) openThread(m[1]); else openNew();
+  const pg = location.hash.match(/^#\/(projects|artifacts|recents|customize)$/);
+  if (m) openThread(m[1]); else if (pg) openPage(pg[1]); else openNew();
+}
+
+/** A full page in the main area (Projects, Artifacts, Recents, Customize) instead of a chat. */
+function openPage(name) {
+  detach();
+  S.tid = null; S.loadSeq++;
+  S.folder = null; S.project = null; ui.sidebar.activeProject = null;
+  setTitle('');
+  ui.panel.setSources([]); ui.panel.setFiles(null, []);
+  updatePanelBadge();
+  if (ui.panel.isOpen) { ui.panel.hide(); ui.shell.classList.remove('panel-open'); litPanelBtns(); }
+  ui.main.classList.remove('is-landing');
+  ui.main.classList.add('is-page');
+  ui.jump.hidden = true; ui.aside.hidden = true;
+  ui.sidebar.setActive(null);
+  ui.sidebar.setNav(name === 'recents' ? null : name);
+  document.title = name[0].toUpperCase() + name.slice(1) + ' · Arcnave';
+  ui.pages.show(name);
+}
+
+function leavePage() {
+  if (!ui.pages.name) return;
+  ui.pages.hide();
+  ui.main.classList.remove('is-page');
 }
 
 function newChat(folder = null, project = null) {
@@ -533,6 +658,8 @@ function restoreDraft(key) {
 }
 
 function openNew(folder = null, project = null) {
+  leavePage();
+  ui.sidebar.setNav(project ? null : 'new');
   detach();
   S.tid = null; S.loadSeq++;
   S.folder = folder;
@@ -551,10 +678,13 @@ function openNew(folder = null, project = null) {
 
 async function openThread(id) {
   if (S.tid === id && S.turns.length) return;
+  leavePage();
+  ui.sidebar.setNav(null);
   detach();
   S.tid = id;
   const seq = ++S.loadSeq;
   ui.sidebar.setActive(id);
+  autoRightBar();
   const known = S.threads.find((t) => t.id === id);
   S.folder = known?.folder || null;
   S.project = known && S.projects.some((x) => x.id === known.project) ? known.project : null;
@@ -641,6 +771,24 @@ function addUser(msg) {
   return v;
 }
 
+/** The sent words fly from the message box up into their bubble (FLIP: the bubble starts where the text was typed
+ *  and eases into place; Paul Lewis, web.dev "FLIP your animations"; iMessage's send). Owner 2026-11-18 evening:
+ *  "out of the box think panu, animations la surprise panu". */
+function flyFromComposer(uv, from) {
+  if (!from || !from.width || document.documentElement.dataset.motion === 'reduced') return;
+  const b = uv.el.querySelector('.bubble');
+  if (!b) return;
+  uv.el.classList.remove('enter');                     // the flight is its entrance
+  const to = b.getBoundingClientRect();
+  if (!to.width) return;
+  const dx = from.left + 6 - to.left, dy = from.top - 4 - to.top;
+  b.animate([
+    { transform: `translate(${dx}px, ${dy}px) scale(.94)`, opacity: 0.35, filter: 'blur(1.5px)' },
+    { transform: 'translate(0, -6px) scale(1.015)', opacity: 1, filter: 'blur(0)', offset: 0.78 },
+    { transform: 'none', opacity: 1, filter: 'blur(0)' },
+  ], { duration: 620, easing: 'cubic-bezier(.2, .9, .25, 1)' });
+}
+
 function aiCtx(live, showThinking) {
   return {
     live, showThinking,
@@ -681,9 +829,55 @@ function scrollToEnd(force) {
   if (!(force || S.stick)) return;
   const end = s.scrollHeight - s.clientHeight;
   if (Math.abs(s.scrollTop - end) < 1) return;
-  S.autoScrolling = true;            // the scroll event this causes is ours, not the reader's
-  s.scrollTop = end;
+  // a chat opened or a message sent jumps straight to the end; while an answer grows the view glides after it
+  if (force || document.documentElement.dataset.motion === 'reduced') {
+    cancelAnimationFrame(follow.raf); follow.raf = 0; follow.v = 0;
+    S.autoScrolling = true;            // the scroll event this causes is ours, not the reader's
+    s.scrollTop = end;
+    S.lastTop = s.scrollTop;
+    return;
+  }
+  if (!follow.raf) follow.raf = requestAnimationFrame(followStep);
+}
+
+/* 2026-11-18 evening (owner: "transitions scrolling elam smooth ah irukanum"): following a streaming answer moved the
+   view in jumps, one per new block. use-stick-to-bottom (StackBlitz, the Vercel AI chat templates) follows with a
+   spring by default: velocity = (damping * velocity + stiffness * distance) / mass, with damping 0.7, stiffness 0.05,
+   mass 1.25, each frame, until the bottom is reached; scrolling up by the reader still lets go at once (S.stick). */
+const follow = { raf: 0, v: 0 };
+function followStep() {
+  follow.raf = 0;
+  const s = ui.scroller;
+  if (!S.stick) { follow.v = 0; return; }
+  const end = s.scrollHeight - s.clientHeight, gap = end - s.scrollTop;
+  if (gap < 1) { follow.v = 0; return; }
+  follow.v = (0.7 * follow.v + 0.05 * gap) / 1.25;
+  S.autoScrolling = true;
+  s.scrollTop = Math.min(end, s.scrollTop + Math.max(1, follow.v));
   S.lastTop = s.scrollTop;
+  follow.raf = requestAnimationFrame(followStep);
+}
+
+/** The question just sent moves to the top of the chat and its answer grows in the room under it; earlier replies
+ *  scroll away above (owner 2026-11-18: "puthu reply kudutha automatic ah replies top ku poirnum", as Claude and
+ *  ChatGPT do). The answer's turn gets the height of the view so the question can sit at the top; the chat then stops
+ *  following the bottom, so a long answer is read from its start (the jump button takes you down). */
+function pinToTop(uv, view) {
+  const s = ui.scroller;
+  for (const t of S.turns) if (t.view && t.view !== view && t.view.el) t.view.el.style.minHeight = '';
+  const roomFor = () => Math.max(0, s.clientHeight - uv.el.offsetHeight - 48 - (ui.dock ? ui.dock.offsetHeight : 0));
+  view.el.style.minHeight = roomFor() + 'px';
+  S.stick = false;
+  requestAnimationFrame(() => {
+    const top = uv.el.getBoundingClientRect().top - s.getBoundingClientRect().top + s.scrollTop - 16;
+    S.autoScrolling = true;
+    s.scrollTo({ top: Math.max(0, top), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches && document.documentElement.dataset.motion === 'reduced' ? 'auto' : 'smooth' });
+    S.lastTop = top;
+    // the turn fills the view, so its bottom is where the question sits at the top; following the bottom from here
+    // keeps the newest text, the task list and the live line in view once the turn outgrows the screen, and the
+    // question scrolls away above (owner 2026-11-18: "task scroll aaga kudathu", Claude Code follows the work)
+    S.stick = true;
+  });
 }
 
 /* ================================================================== sending */
@@ -694,14 +888,15 @@ function send({ text, mode, attachments, web = ui.composer.web, folder = null, l
   if (S.live) { toast('Wait for this answer to finish, or stop it first.'); return false; }
   if (!navigator.onLine) { toast('You are offline.'); return false; }
   const first = !S.tid;
+  const from = ui.composer.input.getBoundingClientRect();   // where the words are typed, before the box moves
   if (first) showThread();
   const userMsg = { id: null, text, attachments: attachments || [] };
   const uv = addUser(userMsg);
   uv.el.classList.add('enter');
+  flyFromComposer(uv, from);
   const run = newRun({ mode });
   const view = addAi(run, { live: true, showThinking: store.get('showThinking', false) });
-  S.stick = true;
-  scrollToEnd(true);
+  pinToTop(uv, view);
   // the folder is fixed when the chat is made; later messages in the chat do not send it
   if (first) { S.folder = folder; ui.composer.setFolder(folder, { locked: true }); }
   const body = { text, mode, web, attachments: (attachments || []).map((a) => a.hash), ...(first && folder ? { folder } : {}),
@@ -818,6 +1013,7 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
           ui.sidebar.upsert({ id: ev.thread_id, title: 'New chat', updated_at: Date.now() / 1000, pinned: false, running: true, folder: S.folder, project: S.project || 'default' });
           ui.sidebar.setActive(ev.thread_id);
           setTitle('New chat', false);
+          autoRightBar();
         } else ui.sidebar.upsert({ id: S.tid, updated_at: Date.now() / 1000, running: true });
       }
       if (ev.event === 'thread.title') { ui.sidebar.upsert({ id: live.tid, title: ev.title }); if (live.tid === S.tid) setTitle(ev.title); }
@@ -825,7 +1021,12 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
       if (ev.event === 'approval.resolved' || TERMINAL.has(ev.event)) approvalCleared(live.tid);
       if (ev.event === 'message.delivered') delivered(live.tid);
       if (ev.event === 'artifact') refreshPanel();
-      if (/^(plan|todos|step\.|source)/.test(ev.event) && live.tid === S.tid) asideSoon();
+      // the chat's files, the attached ones included, as soon as the chat exists and after each step (owner
+      // 2026-11-18 "files la na onu attach paniruken but files la 0 nu kaatuthu")
+      if ((ev.event === 'run.started' || ev.event === 'step.finished') && live.tid === S.tid) refreshPanelSoon();
+      if (/^(plan|todos|step\.|source|usage)/.test(ev.event) && live.tid === S.tid) asideSoon();
+      // streamed words count into Tokens used as they arrive; the Details panel redraws at most once a second for them
+      else if (/delta$/.test(ev.event) && live.tid === S.tid && Date.now() - (live.ovAt || 0) > 1000) { live.ovAt = Date.now(); asideSoon(); }
       if (ev.event === 'source' && ui.panel.isOpen) ui.panel.setSources(run.sources);
       if (ev.event === 'memory.updated') toast('Saved to memory', { action: 'View', onAction: () => openMemory() });
       view.update();
@@ -1006,11 +1207,18 @@ async function refreshPanel() {
   updatePanelBadge();
 }
 
+let panelTimer = 0;
+function refreshPanelSoon() { clearTimeout(panelTimer); panelTimer = setTimeout(refreshPanel, 400); }
+
 function updatePanelBadge() {
   const n = ui.panel.files.length;
-  const b = ui.panelBtn.querySelector('.tb-badge');
+  const b = ui.filesBtn.querySelector('.tb-badge');
   b.textContent = n ? String(n) : '';
   b.hidden = !n;
+  const runs = S.turns.filter((t) => t.kind === 'ai').map((t) => t.view.run);
+  const ns = new Set(runs.flatMap((r) => r.sources.map((x) => x.doc + '|' + x.page))).size;
+  const bs = ui.srcBtn.querySelector('.tb-badge');
+  bs.textContent = ns ? String(ns) : ''; bs.hidden = !ns;
   ui.panelBtn.hidden = false;      // always there in a chat: it brings the folded summary card back (CSS hides it on the home page)
   renderAside();
 }
@@ -1139,8 +1347,182 @@ function renderAside() {
   a.append(fold, card);
 }
 
+/** The Details panel (owner 2026-11-18, against Claude's right bar: "organised, meaningful information"): what this
+ *  chat runs on and what it holds, one row each, label left, value right; Sources and Files open as lists. Only facts
+ *  the app has: the context fill is not shown because the harness does not report it per call. */
+function renderOverview(box, go) {
+  const runs = S.turns.filter((t) => t.kind === 'ai').map((t) => t.view.run);
+  const files = ui.panel.files;
+  const seen = new Set(), sources = [];
+  for (const r of runs) for (const s of r.sources) { const k = s.doc + '|' + s.page; if (!seen.has(k)) { seen.add(k); sources.push(s); } }
+  ui.panel.sources = sources;
+  // data-key: the panel keeps a node across redraws only for the same key, so a kept row keeps the right click handler
+  const group = (title) => { const g = el('section', 'ov-group'); g.dataset.key = 'g:' + (title || ''); if (title) g.appendChild(el('div', 'ov-title', title)); box.appendChild(g); return g; };
+  const row = (g, ic, label, value, onClick, extra) => {
+    const r = el(onClick ? 'button' : 'div', 'ov-row' + (onClick ? ' is-link' : ''));
+    r.dataset.key = 'r:' + label;
+    if (onClick) { r.type = 'button'; r.addEventListener('click', onClick); }
+    r.append(icon(ic, { size: 17 }), el('span', 'ov-label', label));
+    if (extra) r.appendChild(extra);
+    r.appendChild(el('span', 'ov-value', value));
+    if (onClick) r.appendChild(icon('chevronRight', { size: 15 }));
+    g.appendChild(r);
+    return r;
+  };
+  const env = group('Environment');
+  const vm = document.querySelector('.tb-vm');
+  if (vm && !vm.hidden) {
+    const dot = el('span', 'ov-dot ov-' + (vm.dataset.state || 'none'));
+    row(env, 'globe', 'Model server', vm.querySelector('.tb-vm-label')?.textContent || '', () => vm.click(), dot);
+  }
+  row(env, 'folder', 'Folder', S.folder ? folderName(S.folder) : 'None', null);
+  const pr = S.project && S.projects.find((x) => x.id === S.project);
+  row(env, 'briefcase', 'Project', pr ? pr.name : 'None', null);
+  row(env, 'search', 'Web search', ui.composer && ui.composer.web ? 'On' : 'Off', null);
+
+  const work = group('This chat');
+  const todoRun = [...runs].reverse().find((r) => r.todos && r.todos.length);
+  if (todoRun) {
+    const finished = todoRun.status !== 'running';
+    const done = finished ? todoRun.todos.length : todoRun.todos.filter((t) => t.status === 'completed').length;
+    const list = el('ol', 'plan-list ov-plan'); list.hidden = !ovPlanOpen; list.dataset.key = 'plan';
+    const r = row(work, 'list', 'Plan', `${done}/${todoRun.todos.length}`, () => { ovPlanOpen = !ovPlanOpen; r.classList.toggle('open', ovPlanOpen); list.hidden = !ovPlanOpen; });
+    r.classList.toggle('open', ovPlanOpen);
+    for (const t of todoRun.todos) {
+      const st = t.status === 'completed' || finished ? 'done' : t.status === 'in_progress' ? 'now' : 'todo';
+      const li = el('li', 'plan-item ' + st), mark = el('span', 'plan-mark');
+      if (st === 'done') mark.appendChild(icon('check', { size: 13 })); else if (st === 'now') mark.appendChild(spinner(14));
+      li.append(mark, el('span', 'plan-text', t.content.replace(/\*\*|__|`/g, '')));
+      list.appendChild(li);
+    }
+    work.appendChild(list);
+  }
+  // 2026-11-19 owner ("claude la right side bar la kaatum enena agents ena work nu with stop option"): each helper agent
+  // with what it does now, its tool uses, tokens and time, and a Stop for a running one. Adapts the Agent SDK's
+  // task_started / task_progress (description, usage.tool_uses / total_tokens / duration, last tool) and stop_task, which
+  // ends one task with a "stopped" notification (SDK-30-299, SDK-30-300, SDK-32-38, SDK-32-153). Chats from before
+  // this keep the plain count.
+  const helpers = runs.flatMap((r) => Object.values(r.agents || {}).map((a) => ({ a, r })));
+  if (helpers.length) {
+    const live = helpers.filter(({ a }) => a.status === 'running').length;
+    const list = el('div', 'ov-agents'); list.hidden = !ovAgentsOpen; list.dataset.key = 'agents';
+    const pulse = live ? el('span', 'ov-pulse') : null;
+    const r = row(work, 'users', 'Agents', live ? `${live} running` : String(helpers.length),
+      () => { ovAgentsOpen = !ovAgentsOpen; r.classList.toggle('open', ovAgentsOpen); list.hidden = !ovAgentsOpen; }, pulse);
+    r.classList.toggle('open', ovAgentsOpen);
+    r.classList.toggle('is-live', !!live);
+    for (const { a, r: run } of helpers) list.appendChild(agentCard(a, run));
+    work.appendChild(list);
+  } else {
+    const agents = runs.flatMap((r) => Object.values(r.steps).filter((s) => /subagent|wide_research/.test(s.tool || '')));
+    if (agents.length) row(work, 'users', 'Agents', String(agents.length), null);
+  }
+  row(work, 'bookOpen', 'Sources', String(sources.length), () => go('sources'));
+  row(work, 'fileText', 'Files', String(files.length), () => go('files'));
+  const used = runs.filter((r) => r.usage);
+  // new tokens only: every model call re-sends the whole chat, and the cached part of it is not new work (owner
+  // 2026-11-18 "oru image ku 392K tokens en?": 14 calls of 18-36K, 90% cache hits). Context = the last call's size,
+  // as Claude's context meter shows it.
+  // 2026-11-18 evening (owner: "live tokens spend ithula varanum", "context kaaikamve ila right side la"): the bridge
+  // now sends the running totals after every model call, so both rows move while it works. Context is Claude Code's
+  // /context meter (the last call's size against the model's window, with a ring); Tokens used opens to Claude Code's
+  // /cost split (new input, cache reads, output). While a call streams, its words count in as an estimate (~4 chars).
+  const sum = (k) => used.reduce((n, r) => n + (r.usage[k] || 0), 0);
+  const cached = sum('cached_tokens'), input = Math.max(0, sum('prompt_tokens') - cached);
+  const streaming = runs.reduce((n, r) => n + (r.status === 'running' ? Math.round((r.streamChars || 0) / 4) : 0), 0);
+  const output = sum('completion_tokens') + streaming;
+  const total = input + output;
+  const last = used.length ? used[used.length - 1].usage : null;
+  // the answer in progress counts too (owner 2026-11-18: "time working stuck aairuchu" while a run went on)
+  const secs = runs.reduce((n, r) => n + (r.startedAt ? Math.max(0, (r.endedAt || (r.status === 'running' ? Date.now() / 1000 : r.startedAt)) - r.startedAt) : 0), 0);
+  const ctx = last && last.context_tokens ? last.context_tokens : 0;
+  const win = last && last.context_window ? last.context_window : 0;
+  const ring = el('span', 'ov-ring');
+  const pct = win ? Math.min(1, ctx / win) : 0;
+  ring.style.setProperty('--p', String(Math.round(pct * 1000) / 10));
+  ring.classList.toggle('is-high', pct >= 0.8);
+  if (ctx && win) ring.dataset.tip = `${Math.round(pct * 1000) / 10}% of the model's ${fmtTokens(win)} window`;
+  row(work, 'gauge', 'Context', ctx ? (win ? `${fmtTokens(ctx)} / ${fmtTokens(win)}` : fmtTokens(ctx)) : '—', null, ctx && win ? ring : null);
+  if (total) {
+    const split = el('ul', 'ov-split'); split.hidden = !ovTokensOpen; split.dataset.key = 'split';
+    for (const [k, v] of [['New input', input], ['Read from cache', cached], ['Output', output]]) {
+      const li = el('li'); li.append(el('span', '', k), el('span', 'ov-split-v', fmtTokens(v))); split.appendChild(li);
+    }
+    const r = row(work, 'chartColumn', 'Tokens used', fmtTokens(total), () => { ovTokensOpen = !ovTokensOpen; r.classList.toggle('open', ovTokensOpen); split.hidden = !ovTokensOpen; });
+    r.classList.toggle('open', ovTokensOpen);
+    r.classList.toggle('is-live', runs.some((x) => x.status === 'running'));
+    work.appendChild(split);
+  } else row(work, 'chartColumn', 'Tokens used', '—', null);
+  if (secs) row(work, 'clock', 'Time working', fmtDuration(Math.round(secs)), null);
+  row(work, 'messageSquare', 'Answers', String(runs.length), null);
+}
+
+let ovTokensOpen = false;
+let ovAgentsOpen = true;
+let ovPlanOpen = false;          // the redraw keeps an opened Plan open
+const ovAgentOpen = new Set();     // helper cards showing their full brief
+
+
+function agentName(a) {
+  // the Agent tool's 3-5 word description names the agent (SDK-32-181); older runs fall back to the brief's first line
+  if (a.description) return a.description;
+  const t = String(a.task || '').replace(/[*_`#>]/g, '').split(/\n|(?<=[.!?])\s/)[0].trim();
+  return t ? (t.length > 64 ? t.slice(0, 63) + '…' : t) : `${a.kind[0].toUpperCase()}${a.kind.slice(1)} helper`;
+}
+
+const AGENT_END = { done: 'Done', partial: 'Stopped at its step limit · partial result', stopped: 'Stopped by you',
+  error: 'Stopped by an error', cancelled: 'Stopped with the answer' };
+
+function agentCard(a, run) {
+  const now = Date.now() / 1000, running = a.status === 'running';
+  const open = ovAgentOpen.has(a.id);
+  const c = el('div', `ag-card ag-${a.status}` + (open ? ' open' : '') + (a.stopping ? ' is-stopping' : ''));
+  c.dataset.key = 'a:' + a.id;
+  // the panel keeps this node across redraws (panel.js keyed reconciliation), so the entrance plays once
+  if (now - a.start < 0.7) c.classList.add('is-new');
+  const ended = !running && a.end && now - a.end < 0.7;
+  c.setAttribute('role', 'button'); c.tabIndex = 0;
+  const toggle = () => { if (ovAgentOpen.has(a.id)) ovAgentOpen.delete(a.id); else ovAgentOpen.add(a.id); asideSoon(); };
+  c.addEventListener('click', toggle);
+  c.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+  const mark = el('span', 'ag-mark');
+  if (running) mark.appendChild(spinner(13));
+  else if (a.status === 'done') mark.appendChild(icon('check', { size: 11 }));
+  else mark.appendChild(el('span', 'ag-mark-sq'));
+  const head = el('div', 'ag-head');
+  // compact (owner 2026-11-19 "chinnatha crisp ah vei too large vendam"): two lines, the kind in the tooltip
+  const secs = Math.max(0, Math.round((a.end || now) - a.start));
+  const name = el('span', 'ag-name', agentName(a)); name.title = `${a.kind} helper`;
+  head.append(mark, name, el('span', 'ag-time', fmtDuration(secs)));
+  if (running && run.status === 'running') {
+    const b = el('button', 'ag-stop'); b.type = 'button'; b.dataset.key = 'stop:' + a.id;
+    b.dataset.tip = 'Stop this agent'; b.setAttribute('aria-label', 'Stop ' + agentName(a));
+    b.disabled = !!a.stopping;
+    b.appendChild(el('span', 'ag-stop-sq'));
+    b.addEventListener('click', (e) => { e.stopPropagation(); stopAgent(a, run); });
+    head.appendChild(b);
+  }
+  const line = el('div', 'ag-line');
+  const act = el('span', 'ag-act' + (running ? ' is-live' : ''), running ? (a.stopping ? 'Stopping…' : a.activity || 'Working') : AGENT_END[a.status] || 'Finished');
+  line.append(act, el('span', 'ag-meta', `${a.tools} tool${a.tools === 1 ? '' : 's'} · ${fmtTokens(a.tokens || 0)}`));
+  if (ended) c.classList.add('just-ended');
+  c.append(head, line);
+  if (open) c.appendChild(el('div', 'ag-task', a.task || ''));
+  return c;
+}
+
+async function stopAgent(a, run) {
+  if (a.stopping || !run.id) return;
+  a.stopping = true; asideSoon();
+  let ok = false;
+  try { const r = await api(`/api/runs/${run.id}/agents/${encodeURIComponent(a.id)}/stop`, { method: 'POST' }); ok = !!(r && r.ok); }
+  catch (e) { ok = false; }
+  if (!ok && a.status === 'running') { a.stopping = false; toast('Could not stop this agent; it may have just finished.'); asideSoon(); }
+}
+// while an answer is live the Details numbers (time working, tokens) move once a second; the panel keeps unchanged rows
+setInterval(() => { try { if (S.live && ui && ui.panel.isOpen) asideSoon(); } catch (e) { /* before boot */ } }, 1000);
 let asideRaf = 0;
-function asideSoon() { if (!asideRaf) asideRaf = requestAnimationFrame(() => { asideRaf = 0; renderAside(); }); }
+function asideSoon() { if (!asideRaf) asideRaf = requestAnimationFrame(() => { asideRaf = 0; renderAside(); if (ui.panel.isOpen && ui.panel.tab === 'overview' && !ui.panel.detail) ui.panel.render(); }); }
 
 /** Opens the summary card at its Sources section (the "N sources" chip under an answer). */
 function showSources(view) {
@@ -1215,7 +1597,7 @@ function setupKeys() {
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
     if (document.querySelector('dialog[open]')) return;
     if (mod && e.shiftKey && k === 'o') { e.preventDefault(); newChat(S.folder); }
-    else if (mod && !e.shiftKey && k === 'k') { e.preventDefault(); if (ui.shell.dataset.sb !== 'open') setSidebar(true); ui.sidebar.focusSearch(); }
+    else if (mod && !e.shiftKey && k === 'k') { e.preventDefault(); openPalette(pageCtx); }
     else if (mod && !e.shiftKey && e.key === ',') { e.preventDefault(); openSettings({ onChange: () => {} }); }
     // Perplexity: Ctrl+M switches Search / Computer, Ctrl+1 / Ctrl+2 pick one (Arcnave: Quick / Agent)
     else if (mod && !e.shiftKey && k === 'm') { e.preventDefault(); ui.composer.setMode(ui.composer.kind() === 'quick' ? store.get('effort', 'think') : 'quick'); ui.composer.focus(); }
@@ -1239,6 +1621,7 @@ function setupKeys() {
     if (!ui || (innerWidth < 900) === small) return;
     small = innerWidth < 900;
     ui.shell.dataset.sb = small ? 'closed' : store.get('sidebar', 'open');
+    ui.sidebar.setRail(!small && ui.shell.dataset.sb === 'closed');
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.tid) document.title = (S.title || 'New chat') + ' · Arcnave'; });
 }

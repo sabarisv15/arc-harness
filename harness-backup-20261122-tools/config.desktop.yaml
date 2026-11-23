@@ -1,0 +1,323 @@
+# ARCNAVE-DESKTOP: config.ui.yaml for the Windows desktop app (native backend, model on the VM through the tunnel).
+# Arcnave harness config for the chat UI (the live bridge is D:\arcnave\bridge\harness_bridge.py; the copy in the
+# arcnave repo's scripts/ folder is the 2026-11-05 snapshot and the mock is scripts/harness_mock.py).
+# Start: ARCNAVE_CONFIG=config.ui.yaml ARCNAVE_API_TOKEN=<secret> python3 -m harness.api   (no ARCNAVE_FIXES_ALL:
+# the fixes are listed here, and env flags would override this file).
+# The benchmark runs (TB, ARC) keep config.yaml and their own flags; nothing here changes them.
+#
+# Chat UI = how Claude Code and ChatGPT work: tools are offered on every model call and the model decides whether to
+# use them; no forced plan call, no checking pass after the answer; independent tool calls run in one turn.
+llm:
+  # 2026-11-12 owner: "qwencloud api key iruku, deepseek v4.1 flash model ah connect panu nama harness la" and chose it
+  # as the desktop app's model = a CLOUD model at runtime (the owner's exception to CLAUDE.md "Stay offline").
+  # Alibaba Model Studio (Qwen Cloud), US endpoint (the key is refused on intl / cn), OpenAI-compatible; template
+  # dashscope = that page's DeepSeek parameters (llm.py _build_dashscope). Key in ~/.arcnave/qwencloud_api_key.
+  # The app passes the URL from %APPDATA%\Arcnave\config.json local.modelUrl (env overrides base_url here).
+  # 2026-11-12 21:45 owner: "qwen 4 max preview ah connect panu" + "singapore": Token Plan key (a Token Plan key works
+  # only on the Token Plan base URL), model qwen4-max-preview (preview ends 2026-11-25 24:00 UTC+8, then retired).
+  # Model Studio's qwen4-max-preview page: 1M context, 393,216 max output (thinking + answer), effort low|medium|xhigh,
+  # no sampling values given (llm.py _build_dashscope sends none for qwen4). Checked: text, thinking, tool calls.
+  # ---- back to DeepSeek: base_url https://dashscope-us.aliyuncs.com/compatible-mode/v1, model deepseek-v4.1-flash,
+  # max_model_len 131072 (needs a pay-as-you-go Model Studio key; the Token Plan key is refused there).
+  # ---- Qwen 4 Max (Token Plan SG): base_url https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1,
+  # api_key_file ~/.arcnave/qwencloud_api_key, model qwen4-max-preview, template dashscope, top_p 1.0, max_model_len 1000000.
+  # 2026-11-14 owner: "vm start pani qwen 27B model ah connect panu" -> the VM's 27B again (below).
+  # 2026-11-14 18:24: us-central1 SPOT stocked out -> Mumbai VM arcnave-model-v7 (asia-south1-c, IP arcnave-model-ip-mumbai);
+  # Iowa v6 link was https://34-45-250-171.sslip.io/v1
+  # 2026-11-15 owner: "vm la qwen 3.8 40b ultimate heretic uncensored ... load pani app la kudu": VM 40B Heretic
+  # (base_url https://34-100-231-181.sslip.io/v1, api_key_file ~/.arcnave/model_api_key, model Qwen3.8-40B-Heretic,
+  # template qwen, temperature 1.0, top_p 0.95; VM ~/run40b.sh, 65,536 window, MTP 3).
+  # 2026-11-15 owner: "qwen 4 max api conect pani app open panu" -> Qwen 4 Max on Token Plan Singapore again: base_url
+  # https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1, api_key_file ~/.arcnave/qwencloud_api_key,
+  # model qwen4-max-preview, template dashscope, top_p 1.0, max_model_len 1000000.
+  # 2026-11-15 21:20 owner: "claude haiku api connect panu" -> Claude Haiku 5.5 (Anthropic Messages API) through the
+  # T7 test-bench adapter (D:\arcnave\tools\model-adapter\adapter.py, port 18100;
+  # tested with this harness 2026-11-04/10): it turns these OpenAI-style requests into Messages API calls with prompt
+  # caching, adaptive thinking + output_config.effort (from chat_template_kwargs, hence template qwen; the vLLM-only
+  # fields are dropped there) and the tool-use thinking blocks sent back. Key in ~/.arcnave/anthropic_api_key (read by
+  # the adapter; api_key_file below is unused by it). The adapter must be running for the app to answer.
+  # ---- back to Claude Haiku 5.5 (adapter :18100 must run): base_url http://127.0.0.1:18100/v1, api_key_file
+  # ~/.arcnave/model_api_key, model claude-haiku-5-5, template qwen, temperature 1.0, top_p 0.95, max_model_len 1000000.
+  # 2026-11-16 owner: "qwen 4 max api connect panu" -> Qwen 4 Max on Token Plan Singapore again (Rust harness).
+  # ---- Qwen 4 Max: same base_url / key, model qwen4-max-preview, template dashscope, top_p 1.0, max_model_len 1000000.
+  # 2026-11-16 owner: "qwen 3.8 flash ku maathu" -> qwen3.8-flash on the same Token Plan (Singapore) = the settings the
+  # GAIA runs 11-12..11-14 used (make_cloud_config.py: this file with only the model swapped; 134/165 val).
+  # ---- qwen3.8-flash (cloud): same base_url / key as Qwen 4 Max, model qwen3.8-flash, template dashscope,
+  # temperature 1.0, top_p 1.0, max_model_len 1000000.
+  # 2026-11-16 owner: "nvidia flash next load panu nama vm la" + "ready aanathum app la connect paniru": VM
+  # arcnave-model-v6 (us-central1-b, Spot ~Rs 164/h) serves nvidia/Qwen3.8-Flash-Next-FP4-Local @b9ce18a6 (QAD
+  # NVFP4+MXFP8, container qwen38-fnext from ~/runfnext.sh = the NVIDIA card's RTX PRO 6000 command), 262,144 window,
+  # MTP 3. Sampling = the Flash-Next card's thinking values (below: 1.0 / 0.95 / top_k 20 / min_p 0).
+  # 2026-11-16 night owner: "qwencloud api connect panika app la" (the app shows the model as "Arc 1") -> Qwen Cloud
+  # again: qwen3.8-flash on Token Plan Singapore, the last cloud model the owner chose (same day, above).
+  # ---- back to the VM's Flash-Next: base_url https://34-45-250-171.sslip.io/v1, api_key_file ~/.arcnave/model_api_key,
+  # model Qwen3.8-Flash-Next-FP4, template qwen, temperature 1.0, top_p 0.95; drop max_model_len.
+  # 2026-11-16 owner: "vm on pani model connect panu" -> the VM's Flash-Next again (qwen3.8-flash cloud: Token Plan SG,
+  # base_url https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1, api_key_file ~/.arcnave/qwencloud_api_key,
+  # model qwen3.8-flash, template dashscope, top_p 1.0, max_model_len 1000000).
+  # 2026-11-18 owner: "qwen api connect panu, max preview va i will test now" -> Qwen 4 Max preview on Token Plan
+  # Singapore again (preview ends 2026-11-25 24:00 UTC+8). Back to the VM's Flash-Next: base_url
+  # https://34-45-250-171.sslip.io/v1, api_key_file ~/.arcnave/model_api_key, model Qwen3.8-Flash-Next-FP4, template qwen,
+  # temperature 1.0, top_p 0.95, max_model_len 262144.
+  # 2026-11-18 16:53 owner: "vm on panni app oda connect panu" -> the VM's Flash-Next FP4 again (Qwen 4 Max preview:
+  # base_url https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1, api_key_file
+  # ~/.arcnave/qwencloud_api_key, model qwen4-max-preview, template dashscope, top_p 1.0, max_model_len 1000000).
+  # 2026-11-18 17:25 owner: "deepseek v41 flash ku connect panu" while VM v6 is stocked out after its 17:03 preemption:
+  # deepseek-v4.1-flash on the same Token Plan (Singapore; it is listed there now). Back to the VM: base_url
+  # https://34-45-250-171.sslip.io/v1, api_key_file ~/.arcnave/model_api_key, model Qwen3.8-Flash-Next-FP4, template qwen,
+  # top_p 0.95, max_model_len 1048576 (VM set to the 1M YaRN window 2026-11-18).
+  # 2026-11-18 23:55 owner: "model app kuda connect panu" + "Rust harness-la podu" -> Tencent Hy4 flash Q4_K_M GGUF
+  # (AngelSlim) on llama.cpp PR #32517, TEMP Spot VM arcnave-hy4-test (asia-south2-a Delhi, ephemeral IP, Caddy +
+  # ~/.arcnave/model_api_key), alias hy4-flash, 1,048,576 window, vision via mmproj. Template hy4 (Rust llm.rs): the
+  # model's chat_template accepts only reasoning_effort max | high | no_think. Sampling = Hy4 card / generation_config
+  # (0.9 / 1.0 / top_k off). The VM is temporary: when it is deleted, switch back to Qwen 4 Max: base_url
+  # https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1, api_key_file ~/.arcnave/qwencloud_api_key,
+  # model qwen4-max, template dashscope, temperature 1.0, top_p 1.0, max_model_len 1000000, top_k 20.
+  # 2026-11-19 owner: "us la vm spot and connect nvida nvpf4" -> VM v6 (us-central1-b Spot) Flash-Next FP4 again.
+  # Back to Hy4 (VM arcnave-hy4-test): base_url https://34-131-245-191.sslip.io/v1 (ephemeral IP), model hy4-flash,
+  # template hy4, temperature 0.9, top_p 1.0, max_model_len 1048576.
+  # 2026-11-19 20:50 owner: "mumbai, hyderabad la on panu" (us-central1-b Spot preempted 4 times that day; GCP has no
+  # Hyderabad region) -> VM arcnave-model-v8, asia-south1-c Spot, from snapshot arcnave-model-v6-snap-1119, static IP
+  # arcnave-model-ip-mumbai. Back to v6 (us-central1-b): base_url https://34-45-250-171.sslip.io/v1.
+  # 2026-11-21 owner: "nama arcnave app la haiku 5.5 connect panu not arcnave school" (jury is using the school server;
+  # that server is NOT touched) -> Claude Haiku 5.5 through the T7 adapter on 127.0.0.1:18100 (same setup as
+  # 2026-11-15 above; effort follows the app). The adapter must be running. Back to VM v8 Flash-Next: base_url
+  # https://34-180-59-240.sslip.io/v1, model Qwen3.8-Flash-Next-FP4, template qwen, top_p 0.95, max_model_len 1048576.
+  # 2026-11-22 owner: "deepsek 1017 flash connect panu app la" -> deepseek-v4.1-flash-1017 on Token Plan Singapore
+  # (listed in /models there; direct call "ok" in 0.6 s). Haiku back: base_url http://127.0.0.1:18100/v1,
+  # api_key_file ~/.arcnave/model_api_key, model claude-haiku-5-5, template qwen, top_p 0.95, max_model_len 1000000.
+  base_url: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+  api_key_file: ~/.arcnave/qwencloud_api_key
+  # 2026-11-17 owner: "app la connect panu unsloth ah" -> unsloth/Qwen3.8-Flash-Next-GGUF UD-Q4_K_XL on llama.cpp
+  # (VM service arcnave-gguf, same link and key; Unsloth card sampling = the values below). Back to the vLLM FP4:
+  # on the VM `sudo systemctl disable --now arcnave-gguf && sudo docker start qwen38-fnext`, model Qwen3.8-Flash-Next-FP4.
+  # 2026-11-17 17:10 owner: "intha model vendam nvidia quans ah load paniru" -> back to the vLLM FP4 container (GGUF
+  # service arcnave-gguf disabled; its 111 GB weights stay in ~/models on the VM).
+  # 2026-11-18 evening owner: "glm 5.3 flash iruntha atha connect panu" -> Token Plan lists glm-5.3 (no Flash); it is
+  # text-only (Model Studio page; test image -> 400 "only supports text modality"), so images and page views would fail.
+  # Owner then: "token plan la qwen 4 max iruka?" -> qwen4-max (stable; a 32x32 test image answered "Red", images must
+  # be over 10 px a side). Model Studio qwen4-max page: context 1,000,000, max output 131,072 (non-thinking).
+  # ---- back to DeepSeek: model deepseek-v4.1-flash, same base_url / key / template / top_p, max_model_len 1000000.
+  # ---- GLM 5.3 (text only): model glm-5.3, same base_url / key, max_model_len 1048576.
+  # 2026-11-20 owner: "gemma connect panu best model ah" -> google/gemma-4-31B-it bf16 on VM v8 (~/rungemma4.sh,
+  # container gemma4-31b, same link/key). Template gemma4 (Rust llm.rs): enable_thinking only; card "Best Practices"
+  # sampling 1.0 / 0.95 / top_k 64 for all use cases; 256K window. Back to Flash-Next: on the VM
+  # `docker rm -f gemma4-31b && docker start qwen38-fnext`, model Qwen3.8-Flash-Next-FP4, template qwen, top_p 0.95,
+  # top_k 0, max_model_len 1048576.
+  # 2026-11-20 owner: "nvfp4 download pani 256K la podu" -> nvidia/Gemma-4-31B-IT-NVFP4 (card: vllm --quantization
+  # modelopt; GPQA 85.35 vs bf16 85.80); bf16 needed 28-33 GiB KV for 192-256K and only ~25 GiB was free.
+  # 2026-11-20 later owner: "qwen ye connect panu" -> back to the VM's Flash-Next FP4 (gemma4-31b container removed;
+  # Gemma back: ~/rungemma4.sh, model gemma-4-31B-it-NVFP4, template gemma4, top_k 64, max_model_len 262144).
+  # 2026-11-20 13:58 owner: "gemma model ah connect panu, original full version" -> bf16 google/gemma-4-31B-it on
+  # VM v8 (~/rungemma4.sh), 160K window (bf16 weights leave ~27 GiB KV; 192K needed 28.3). Template gemma4, card sampling.
+  # bf16 measured ~23 tok/s per stream. 2026-11-20 owner: "NVFP4 + MTP" -> nvidia/Gemma-4-31B-IT-NVFP4 + Google's MTP
+  # drafter gemma-4-31B-it-assistant; the drafter failed to load in this vLLM build (KeyError draft_model...attn, 3
+  # tries), so NVFP4 alone, 256K. Back to bf16: ~/rungemma4.sh.bak-bf16, model gemma-4-31B-it, max_model_len 163840.
+  # 2026-11-20 15:00 owner: "gemma va speed pannu" -> kelnei/vllm-gemma4 setup (same GPU): vllm/vllm-openai:v0.30.0,
+  # unsloth/gemma-4-31B-it-NVFP4, fp8 KV, DFlash z-lab/gemma-4-31B-it-DFlash x8 (same served name). Measured: thinking /
+  # maths 120-223 tok/s, short answers ~50-56, 8 parallel 400 tok/s total (was 42 / 300). Old: ~/rungemma4.sh.bak-nvidia-nvfp4.
+  # 2026-11-20 evening owner: "flash next la connect panu" -> the VM's Qwen3.8-Flash-Next FP4 again (gemma4-31b container
+  # removed; Gemma back: bash ~/rungemma4.sh, model gemma-4-31B-it-NVFP4, template gemma4, top_k 64, max_model_len 262144).
+  # 2026-11-20 night owner: "maya hy 4 flash load panu" + "vision venum" + "switch pannu" -> Hy4 flash Maya-L
+  # (peasantsmith/Hy4-Flash-Maya-GGUF, IQ4_XS) + mmproj on VM v8, llama.cpp PR #32517 commit cf9b76f (the PR head
+  # dropped the hy_v4_flash projector), ~/vl.sh, alias hy4-flash, 131,072 window. Gemma weights deleted from v8.
+  # Back to Flash-Next: docker start qwen38-fnext, model Qwen3.8-Flash-Next-FP4, template qwen, temperature 1.0,
+  # top_p 0.95, max_model_len 1048576.
+  # Same night, owner: "qwen ah connect panu" -> Flash-Next again. Hy4 Maya-L stays on disk: Hy4 back = docker stop
+  # qwen38-fnext, bash ~/vl.sh, model hy4-flash, template hy4, temperature 0.9, top_p 1.0, max_model_len 131072.
+  # Hy4 open issue: the app's 16.7K-token first prompt prefilled at only ~133 tok/s (125 s) on cf9b76f; cause not found.
+  # 2026-11-21 later owner: "apa sonnet 5.5 kuduthru haiku vendam" -> claude-sonnet-5-5, same adapter / URL
+  # (adapter lists it with a 1,000,000 window). Haiku back: model claude-haiku-5-5.
+  # 2026-11-21 owner: "seri argon" -> Gemini 4 Argon on Vertex (global endpoint) through the same adapter, project
+  # vldeena2008@gmail.com project-678508f1 (adapter env VERTEX_PROJECT / VERTEX_ACCOUNT). gemini-4-neon was asked
+  # first: Vertex refuses it with 403 "eligible paid billing account" (India-billed accounts, forum 2026-11-20).
+  # Window not published: 1,048,576 assumed (Gemini Flash's). Sonnet back: model claude-sonnet-5-5, max_model_len 1000000.
+  # 2026-11-22 owner: "claude haiku 5.5 ah nama desktop app kuda connect panu" -> claude-haiku-5-5 through the same
+  # T7 adapter (desktop key, ANTHROPIC_KEY_FILE). Argon back: model gemini-4-argon, max_model_len 1048576.
+  model: deepseek-v4.1-flash-1017
+  template: dashscope
+  temperature: 1.0
+  top_p: 1.0
+  max_model_len: 131072          # API reports no window; same guess as deepseek-v4.1-flash on 2026-11-12/18
+  # ---- switch back to the VM's 27B: base_url https://34-45-250-171.sslip.io/v1, api_key_file ~/.arcnave/model_api_key,
+  # model Qwen3.8-27B, template qwen, top_p 0.95 (+ config.json local.modelUrl / modelKeyFile to match); drop max_model_len.
+  # The 27B: VM arcnave-model-v6, Qwen/Qwen3.8-27B bf16 + z-lab/Qwen3.8-27B-DFlash2 draft (72 / 51-57 / 145 tok/s
+  # English / Tamil / math vs MTP 37 / 48 / 53). HTTPS link vs IAP tunnel, new connection: 1.7 s vs 2.8 s.
+  default_effort: medium
+  use_thinking_budget: true      # tested 2026-11-02 on Flash-Next with MTP 3: budget 150 -> answer in ~1 s
+  # Qwen3.8-Flash-Next card "Best Practices": thinking 1.0 / 0.95 / top_k 20 / min_p 0 / presence 0;
+  # instruct (non-thinking) 0.7 / 0.80 / 20 / presence 1.5. Thinking controls: enable_thinking, preserve_thinking,
+  # reasoning_effort (low | medium | xhigh) = template qwen. No separate vision sampling; images cost w*h/1024 tokens
+  # with no ceiling (measured: 1980x2800 = 5,458).
+  # Nemotron 3.5 Super VL (~/vllm-nemotron35vl.sh): template nemotron, model qwen3.8-27b, temperature 1.0, top_k 0,
+  # vision_temperature 0.6, image_max_tokens 3328, nothink 1.0 / 0.95 / presence 0.
+  top_k: 0                       # Flash-Next: 0; Gemma 4 card: 64. Hy4: top_k -1 (off) per generation_config; Qwen templates use 20 (not sent by dashscope)
+  min_p: 0.0
+  presence_penalty: 0.0
+  nothink_temperature: 0.7
+  nothink_top_p: 0.8
+  nothink_presence_penalty: 1.5
+  max_retries: 10                # 2026-11-06: Claude Code retries up to 10 times with backoff to 32 s (errors page); was 2 (~3 s)
+sandbox:
+  backend: native                # ARCNAVE-DESKTOP: Windows desktop app, Git Bash in the user's folder, no sandbox (approvals)
+  # 2026-11-10 (owner): bash runs in bubblewrap inside WSL2 (distro Ubuntu-24.04 on D:\wsl\arcnave, interop off);
+  # sandboxed commands need no approval; Windows programs/paths run unsandboxed and ask (CC2-15-46, CC2-17-57)
+  native_isolation: wsl
+  wsl_distro: Ubuntu-24.04
+  # 2026-11-17 (owner "Aama, pannu"; chat t_befcdb109e: `cat > /tmp/fed.py` -> "Read-only file system"): each chat gets
+  # its own writable /tmp in the WSL sandbox, kept for the whole chat, not shared with other chats (as /tmp is private
+  # and writable in the bwrap backend and Claude Code's sandbox, CC2-24-163). Rust harness only; Python ignores it with a warning
+  wsl_private_tmp: true
+  # 2026-11-18 (owner "strict + log"; chat t_7300d9352b ran on Windows after a silent WSL probe failure): Claude Code's
+  # sandbox.failIfUnavailable. A failed WSL probe stops the chat with the reason (also in data\harness.log) instead of
+  # running bash on Windows. Rust harness only; Python ignores it with a warning
+  wsl_fail_if_unavailable: true
+  fail_closed: true
+  network: true                   # Web toggle may turn the internet on (owner's decision, 2026-10-28; needs offline_mode: false below).
+  # Web on never shares the VM's network: bwrap always runs --unshare-net and the internet goes through the allowlist
+  # proxy (harness/netproxy.py, Claude Code's sandbox-runtime design). Loopback (vLLM :8000, harness API :8900),
+  # link-local (169.254.169.254 cloud metadata) and the VM's own addresses are refused even under "*". Web off = no network.
+  web_domains: ["*"]              # Web on: every public host; or a list, e.g. [pypi.org, files.pythonhosted.org, cdn.jsdelivr.net]
+  # proxy_domains: [pypi.org]     # optional: hosts reachable while Web is off (default none = no network at all)
+browser:
+  # ARCNAVE-DESKTOP 2026-11-02: Playwright 1.64.1 + Chromium 1248 in their own venv (check_page was off on the desktop:
+  # no browser.python, so the agent could not open or see the pages it made)
+  python: D:/arcnave/.venv-browser/Scripts/python.exe
+  allowed_domains: ["*"]          # check_page pages may load from any public site (loopback, link-local, private: blocked)
+manim:
+  # 2026-11-05 owner: study doubts get a Manim explainer video (render_animation, tools/animation.py); Manim
+  # Community 0.22.1 in its own venv (PyAV brings ffmpeg; no LaTeX: scenes use Text)
+  python: ""   # OFF 2026-11-05 owner: "manim vendam, just interactive HD animation" (was D:/arcnave/.venv-manim/Scripts/python.exe)
+budget:
+  # owner 2026-11-02: no step cap (Claude Code has none; the junction run stopped at step 36 of 40 with tokens at ~65%).
+  # The 600K token budget, stuck/loop detectors and the stop button stay. Was 80 here and 40/40/60/80 per effort.
+  max_steps: 0
+  max_wall_s: 0                   # no session time cap (Claude: none); the stop button and the token budget stay
+  max_total_tokens: 600000        # owner decision 2026-10-28 (was 150000; = config_bench.yaml)
+  # owner 2026-11-02: 20 (was 8): calls past the cap were dropped unseen (every tool call needs a result, TOOLS-16-13),
+  # and 20 subagents can run at once
+  max_tool_calls_per_step: 20     # independent tool calls from one model turn run in order (benchmarks: 1)
+  parallel_read_only: true        # read-only calls in one turn run together (Claude: Read/Glob/Grep)
+  read_tool_max_tokens: 25000     # Claude Read: up to 25K tokens per call
+  # Claude Code compaction near the window (VM vLLM since 2026-11-04: 974,592 with YaRN, read from /v1/models): summarise at window - 33K; every user
+  # message kept, recent files re-read. The three thresholds below are used only when auto_compact is false.
+  auto_compact: true
+  # Tool-result clearing (Anthropic context editing) also runs in auto mode: from 100K tokens, last 3 results kept
+  # 2026-11-15 owner OK: OFF (0 = never). Measured on Qwen 4 Max: one clear at 132K freed 9,470 tokens but dropped the
+  # next call's cache 93% -> 27% (first token 5.7 -> 10.4 s), and it re-fires on every step above 100K. Claude Code
+  # with a 1M window only auto-compacts near the limit (~967K, model-config docs; "stop managing the window
+  # aggressively", best practices), and the Claude app summarises only as a chat nears its window.
+  clear_tool_results_after_tokens: 0
+  max_verifications: 2
+  # 2026-11-19 owner: "Cap off pannu (Claude maari)". The neet-solver per-question cap (3 bash runs, then finalize)
+  # counted every bash call of a whole-paper run (page mapping, merge) and ended two NEET "answers for all" chats
+  # incomplete. Claude Code has no per-command cap (only token/turn budgets and stopping by the user); the dispute
+  # cap max_verifications and the stuck/loop guards stay on. 0 = off.
+  max_solve_runs: 0
+  stuck_action_observation: 4
+  stuck_action_error: 3
+  mask_observations_after_tokens: 60000
+  summarize_after_tokens: 85000
+  hard_context_limit_tokens: 100000
+# plan_preview off: no separate plan call before the first step (the worker prompt still says to plan in its thinking)
+# 2026-11-15 owner: "token settings claude mari vei". Claude Code: one output limit whatever the effort (effort changes
+# only thinking); Opus 4.6+ default 64k (changelog 2.1.77), Claude 5.x cap 128k; Anthropic prompting guide: at
+# xhigh/max "start at 64k tokens and tune". So light/standard/high = 64,000 (were 8,192 / 32,768 / 32,768; a Qwen 4
+# Max call on 2026-11-15 used 27,611); ultra keeps 81,920 (already above 64k). Qwen 4 Max (template dashscope) gets no
+# thinking_budget, only reasoning_effort = Claude 5.x adaptive thinking; the budgets below apply to vLLM models only.
+efforts:
+  light:    {reasoning_effort: low,    thinking_budget: 2048,  max_tokens: 64000, max_steps: 0, subagents_allowed: 0, plan_preview: false}
+  # 2026-10-30 owner test: standard and high think up to 24K (was 6K / 12K: GATE 6K 33/100 vs 24K 60/100 on Qwen3.8);
+  # standard allows 4 subagents (was 2: a 3-subject NEET solve lost its third subagent, t_1997dc474b)
+  # owner 2026-11-02: subagents_allowed = subagents running AT ONCE (more wait for a slot), no total per chat; 20 =
+  # Claude Code default (CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, LOG-01-044; its per-session spawn cap was removed)
+  # owner 2026-10-31 (Qwen tester advice): hard 4K thinking per step + a visible short plan before any tool call
+  # ARCNAVE-DESKTOP 2026-11-01: plan_preview off (it planned even for "hi"); the model decides, as in Claude Code:
+  # todo_write for 3+ steps, none for a greeting or a simple question; the list shows in Progress
+  standard: {reasoning_effort: medium, thinking_budget: 4000, max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  high:     {reasoning_effort: medium, thinking_budget: 8000, max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  # ultra max_tokens 81,920: Qwen3.6 card, "highly complex problems such as math and programming competitions"
+  ultra:    {reasoning_effort: xhigh,  thinking_budget: 24000, max_tokens: 81920, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+ingest:
+  vlm_parallel: 6
+  vlm_long_side_px: 2800
+  scan_route: image               # Claude PDF design: no transcription at upload; the agent sees page image + text
+  layout_text: true               # pages/NNN.layout.txt (pdftotext -layout) keeps table columns
+  auto_rotate: true               # turn sideways scanned pages upright
+  # an attached PDF goes into the message as every page image + its text, up to Claude's 600-page request limit
+  # (BUILD-25-01) while the pages fit in half the served window (BUILD-25-02); a bigger one keeps the view_pages route
+  # 2026-11-07 (audit F03): 20 pages = Claude Read's per-call page cap, and at most 60K tokens of attached pages; a
+  # bigger PDF keeps the view_pages route. Was 100 pages / half the 974K window: ~356K tokens of base64 images in every
+  # request of the chat, tens of MB per step through the tunnel.
+  attach_pdf_pages: 20
+  attach_max_window_frac: 0.5
+  attach_max_tokens: 60000
+web:
+  fetch_enabled: true             # web_fetch while the message has Web on
+  # web_search (owner 2026-11-10): SearXNG installed in the WSL distro (D:\wsl\searxng_install.sh, settings
+  # D:\wsl\searxng_settings.yml), 127.0.0.1:8888; started on the first search, stopped with the harness
+  search_url: http://127.0.0.1:8888
+  search_start_cmd: [wsl.exe, -d, Ubuntu-24.04, -u, searxng, --cd, /usr/local/searxng/searxng-src, --exec, /usr/bin/env,
+                     SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml, /usr/local/searxng/searx-pyenv/bin/python,
+                     -m, searx.webapp]
+  search_stop_cmd: [wsl.exe, -d, Ubuntu-24.04, -u, root, --exec, pkill, -TERM, -f, searx.webapp]
+gates:
+  pii_enabled: true
+  injection_scan_enabled: true
+  require_approval_for: [delete, send]   # network: the allowlist proxy decides (Claude Code: no prompt inside it)
+# fixes-v1 as the UI used them with ARCNAVE_FIXES_ALL=1, except completion_gate (it forced a tool call before any
+# answer, so "hi" got a plan, and it ran a checking pass after the answer: 8-70 s before the next message could be sent)
+fixes:
+  # 2026-11-18 owner ("claude mari defer pannu, explicit cache um podu"): Claude Code's tool search (7 rarely used
+  # tools load through tool_search) and cache_control breakpoints on the system prompt and the last message
+  defer_tools: true
+  explicit_cache: true
+  todo_reminder: true    # 2026-11-18 Claude Code's stale task-list reminder (after 6 calls without todo_write)
+  # L and B off (owner 2026-11-02): both come from Anthropic's long-running-agent post (TB-style tasks). In chat the
+  # probe sat in history as the model's own tool call and the draft note came with "hi", so Qwen3.8-Flash-Next went on
+  # probing python/packages for a greeting. Claude Code states the environment as text (NATIVE_WORKSPACE_LINE here).
+  env_probe: false
+  medium_effort: true
+  truncation_guard: true
+  repetition_trigger: true
+  background_exec: false          # needs the unsafe sandbox; on bwrap it only returned an error
+  spill_steering: true
+  clear_tool_results: true
+  progress_draft: false
+  soft_budget: true               # time notes; since 2026-11-07 (audit F10) the 600K token budget is a hard stop again
+  completion_gate: false
+  bash_benign_exit1: true         # grep/find/diff exit 1 is not an error (Claude Bash)
+  # 2026-10-29 round (eval/harness_fulltest/failure_classification_20261029.md in the arcnave repo); see FixesConfig
+  keep_loop_thinking: true        # N  BUILD-01-14 / BUILD-10-12 + Qwen3.6 card "Preserve Thinking"
+  keep_prior_thinking: true       #    2026-11-06: earlier turns' thinking kept (Claude 5.x keeps all prior turns; append-only)
+  clear_warning: true             # O  BUILD-08-15
+  stream_retry: true              # P  LOG-01-431
+  prompt_reflect: false            # Q  BUILD-34-32  (owner 2026-10-31: off, invited re-checks)
+  prompt_output_limit: true       # R  BUILD-36-15
+  prompt_visual_explain: true     # owner 2026-11-05: picture rule in the system prompt (no study-visual skill); 2026-11-06 interactive: Lab or widget:html step player
+  prompt_student_safety: true    # 2026-11-07 audit item 20: wellbeing, child dosing, a decline stands (Claude system prompt)
+  picture_job: true              # 2026-11-07 owner: explanation first, the picture drawn + browser-checked in the background (tools/picture.py)
+  prompt_claim_check: false        # S  BUILD-37-03  (owner 2026-10-31: off, invited re-checks)
+  # Y off (owner 2026-11-02): blocking a rewrite made the model delete the file (rm, an approval) and write it again
+  patch_in_place: false           # Y  owner 2026-10-31: a file written in this message is patched with edit, not rewritten whole
+  scan_check: true                # Z  2026-11-02 E-waste: cut-off scanned pages unseen / "image-verified" claim on OCR-only pages
+  budget_context_fixes: true      # 2026-11-17 owner "proven fix elathaume panu": A1-A24 of docs/reference/anthropic-raw/research_notes/Agent budget and context limits audit/00-merged-gap-list.md (Rust harness only; Python ignores it with a warning)
+  # 2026-10-31 round (TB 2.1 BF16 analysis, F1-F5); T-W act only on the unsafe backend (TB)
+  container_paths: true           # T  F1
+  container_env_line: true        # U  F2
+  keep_services: true             # V  F3
+  bash_shell: true                # W  F4
+  time_capped_calls: true         # X  F5
+  full_trace: false               #    2026-11-07 (audit F02): on, every request body (page images included) went to
+                                  #    llm_requests.jsonl, which reached 4.39 GB; the trajectory keeps replies and tool
+                                  #    arguments cut at 2,000 / 4,000 characters. Turn on for a benchmark run only.
+port: 47900
+host: 127.0.0.1
+offline_mode: false               # the UI harness has internet (sandbox.network above); config.yaml (benchmarks) stays offline
+workspace_files: true             # exact /work paths + files made earlier, under every user message (ChatGPT /mnt/data)
+# 2026-11-06: an answer that promises a picture must contain one (scripts/picture_stop_hook.py; Claude Code Stop hook:
+# exit 2 keeps the agent working with the reason; blocks at most once in a row via stop_hook_active)
+hooks:
+  Stop:
+    - hooks:
+        - {type: command, command: "D:/arcnave/.venv/Scripts/python.exe D:/arcnave/harness/scripts/picture_stop_hook.py", timeout: 15}

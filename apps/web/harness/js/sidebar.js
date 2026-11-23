@@ -1,10 +1,9 @@
-// Left sidebar, laid out like the Perplexity desktop app: a top icon row (collapse, search, back, forward), a "New" row,
-// nav (Memory), Folders (local folders the agent works in; chats nest under each, as Claude's desktop app groups
-// sessions by folder) and History (the other chats, newest first), each section collapsible; the account at the bottom.
-import { el, iconBtn, debounce, menu, store } from './util.js';
-import { icon } from './icons.js';
-import { desktop, folders, folderName } from './desktop.js';
-import { setTheme, getTheme } from '../../brand/js/theme.js';
+// Left sidebar, laid out like Claude's app (seen live 2026-11-16): the name on top, nav rows with icons (New, Search,
+// Projects, Artifacts, Customize), a collapsible Pinned list (projects and pinned chats) and Recents, the account at
+// the bottom. Projects, Artifacts and Customize open as full pages (js/pages.js); Search opens the palette.
+import { el, iconBtn, menu, store } from './util.js';
+import { icon, logo } from './icons.js';
+import { folderName } from './desktop.js';
 
 /** "2m", "3h", "5d" for the hover preview */
 function ago(ts) {
@@ -12,7 +11,7 @@ function ago(ts) {
   return s < 3600 ? Math.max(1, Math.round(s / 60)) + 'm' : s < 86400 ? Math.round(s / 3600) + 'h' : Math.round(s / 86400) + 'd';
 }
 
-const FOLDER_PEEK = 5;                 // chats shown under a folder before "Show all"
+const RECENTS_PEEK = 30;               // chats listed in the sidebar before "All chats" (the Recents page has them all)
 
 export class Sidebar {
   constructor(h) {
@@ -21,60 +20,54 @@ export class Sidebar {
     this.threads = [];
     this.active = null;
     this.activeFolder = null;
-    this.query = '';
-    this.results = null;
-    this.openFolders = store.get('folderOpen', {});
-    this.sections = store.get('sbSections', { folders: true, history: true });
-    this.showAll = new Set();
+    this.sections = store.get('sbSections', { pinned: true, history: true });
 
     this.el = el('aside', 'sidebar');
     this.el.id = 'sidebar';
     this.el.setAttribute('aria-label', 'Chats');
 
-    // top icon row
+    // top row, as in Claude's app (seen live 2026-11-16): the sidebar toggle and the name on the left; Back / Forward
+    // on the right (the desktop window has no browser bar)
     const top = el('div', 'sb-top');
-    const collapse = iconBtn('panelLeft', 'Close sidebar', { size: 18 });
-    collapse.addEventListener('click', () => h.onCollapse());
-    this.appBtn = iconBtn('menu', 'Menu', { size: 18 });
-    this.appBtn.setAttribute('aria-haspopup', 'menu');
-    this.appBtn.addEventListener('click', () => this.appMenu());
+    // the toggle: the panel icon while open; on the collapsed icon rail it shows the logo and turns into the panel icon
+    // on hover (Perplexity in Comet, seen 2026-11-18)
+    const collapse = el('button', 'ib sb-toggle'); collapse.type = 'button';
+    collapse.setAttribute('aria-label', 'Close sidebar');
+    const mark = el('span', 'sb-toggle-logo'); mark.appendChild(logo(22, 'rich'));
+    const pic = el('span', 'sb-toggle-icon'); pic.appendChild(icon('panelLeft', { size: 18 }));
+    collapse.append(mark, pic);
+    collapse.addEventListener('click', () => (this.rail ? h.onExpand() : h.onCollapse()));
+    this.toggle = collapse;
+    const word = el('a', 'sb-word', 'Arcnave'); word.href = '#/';
+    word.addEventListener('click', (e) => { e.preventDefault(); h.onNew(); });
     const sp = el('span', 'sb-top-space');
-    const find = iconBtn('search', 'Search chats (Ctrl+K)', { size: 18 });
-    find.addEventListener('click', () => this.focusSearch());
-    const back = iconBtn('arrowLeft', 'Back', { size: 18 });
+    const back = iconBtn('arrowLeft', 'Back', { size: 17 });
     back.addEventListener('click', () => history.back());
-    const fwd = iconBtn('arrowLeft', 'Forward', { size: 18, cls: 'ib sb-fwd' });
+    const fwd = iconBtn('arrowLeft', 'Forward', { size: 17, cls: 'ib sb-fwd' });
     fwd.addEventListener('click', () => history.forward());
-    top.append(collapse, this.appBtn, sp, find, back, fwd);
+    top.append(collapse, word, sp, back, fwd);
 
-    // search field: hidden until the search icon or Ctrl+K
-    this.searchBox = el('label', 'sb-search');
-    this.searchBox.hidden = true;
-    this.searchBox.appendChild(icon('search', { size: 16 }));
-    this.searchInput = el('input');
-    this.searchInput.type = 'search'; this.searchInput.placeholder = 'Search chats';
-    this.searchInput.setAttribute('aria-label', 'Search chats');
-    this.searchBox.appendChild(this.searchInput);
-    const run = debounce(async (q) => {
-      if (!q) { this.results = null; this.render(); return; }
-      try { this.results = await h.search(q); } catch (e) { this.results = []; }
-      if (q === this.query) this.render();
-    }, 180);
-    this.searchInput.addEventListener('input', () => { this.query = this.searchInput.value.trim(); run(this.query); });
-    this.searchInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { this.closeSearch(); }
-      if (e.key === 'ArrowDown') { e.preventDefault(); this.list.querySelector('.sb-row')?.focus(); }
-    });
-    this.searchInput.addEventListener('blur', () => { if (!this.searchInput.value) this.closeSearch(); });
-
+    // nav rows (Claude: New, Search, Projects, Artifacts, Scheduled, Customize; Arcnave has no scheduled tasks page yet)
     const nav = el('nav', 'sb-nav');
     const nw = el('button', 'sb-navbtn sb-new'); nw.type = 'button';
     nw.append(icon('plus', { size: 17 }), el('span', '', 'New'), kbd('Ctrl', 'Shift', 'O'));
     nw.addEventListener('click', () => h.onNew());
-    // Claude's sidebar: New, then Projects, Artifacts and Recents (owner 2026-11-01: no Folders section; Memory stays in ≡)
-    const arts = navBtn('dashboard', 'Artifacts');
-    arts.addEventListener('click', () => h.onArtifacts());
-    nav.append(nw, arts);
+    nw.dataset.nav = 'new';
+    const find = navBtn('search', 'Search');
+    find.appendChild(kbd('Ctrl', 'K'));
+    find.addEventListener('click', () => h.onSearch());
+    this.navBtns = { new: nw };
+    nav.append(nw, find);
+    // Recents is a page too; on the open sidebar the list below stands for it, so its row shows only on the icon rail
+    for (const [key, ic, label] of [['recents', 'clock', 'Recents'], ['projects', 'briefcase', 'Projects'], ['artifacts', 'dashboard', 'Artifacts'], ['customize', 'wrench', 'Customize']]) {
+      const b = navBtn(ic, label);
+      b.dataset.nav = key;
+      if (key === 'recents') b.classList.add('sb-rail-only');
+      b.addEventListener('click', () => h.onNav(key));
+      this.navBtns[key] = b;
+      nav.appendChild(b);
+    }
+    this.labels = new Map([[nw, 'New chat'], [find, 'Search'], ...Object.entries(this.navBtns).filter(([k]) => k !== 'new').map(([, b]) => [b, b.textContent])]);
 
     this.list = el('div', 'sb-list');
     this.list.setAttribute('role', 'navigation');
@@ -92,7 +85,7 @@ export class Sidebar {
     this.userBtn.addEventListener('click', () => this.accountMenu());
     foot.appendChild(this.userBtn);
 
-    this.el.append(top, this.searchBox, nav, this.list, foot);
+    this.el.append(top, nav, this.list, foot);
     this.setUser(h.user);
   }
 
@@ -105,20 +98,6 @@ export class Sidebar {
     who.append(el('span', 'sb-name', u ? u.name : ''), el('span', 'sb-role', u ? (u.role === 'admin' ? 'Admin · all features' : u.role) : ''));
     this.userBtn.append(av, who);
     this.userBtn.setAttribute('aria-label', `Account: ${u ? u.name : ''}`);
-  }
-
-  /** ≡ menu (Perplexity: Help, Feedback, Settings; Appearance and Language as sub-menus with the current value). */
-  appMenu() {
-    const pref = getTheme();
-    const THEMES = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
-    menu(this.appBtn, [
-      { label: 'Settings', icon: 'settings', kbd: 'Ctrl+,', onClick: () => this.h.onSettings() },
-      { label: 'Keyboard shortcuts', icon: 'keyboard', onClick: () => this.h.onShortcuts() },
-      { label: 'Memory', icon: 'bookMarked', onClick: () => this.h.onMemory() },
-      '-',
-      { label: 'Appearance', hint: (THEMES.find(([k]) => k === pref) || THEMES[0])[1], icon: 'sun',
-        sub: THEMES.map(([k, l]) => ({ label: l, checked: k === pref, onClick: () => setTheme(k) })) },
-    ]);
   }
 
   /** Account menu (Perplexity: the signed-in account with a check; Claude desktop: Settings from the account row), then
@@ -135,14 +114,31 @@ export class Sidebar {
     ]);
   }
 
-  focusSearch() { this.searchBox.hidden = false; this.searchInput.focus(); this.searchInput.select(); }
+  focusSearch() { this.h.onSearch(); }
 
-  closeSearch() {
-    this.searchInput.value = ''; this.query = ''; this.results = null;
-    this.searchBox.hidden = true; this.render();
+  /** The collapsed icon rail (wide windows) or the full sidebar. On the rail each icon names itself in a tooltip to
+   *  its right, the way Perplexity's rail does. */
+  setRail(on) {
+    this.rail = on;
+    this.el.classList.toggle('is-rail', on);
+    this.el.toggleAttribute('data-tip-side', on);
+    if (on) this.el.dataset.tipSide = 'right';
+    this.toggle.setAttribute('aria-label', on ? 'Open sidebar' : 'Close sidebar');
+    this.toggle.dataset.tip = on ? 'Open sidebar' : 'Close sidebar';
+    for (const [b, label] of this.labels) { if (on) b.dataset.tip = label; else delete b.dataset.tip; }
+    if (on) this.userBtn.dataset.tip = 'Account & settings'; else delete this.userBtn.dataset.tip;
+    this.hidePreview();
+  }
+
+  /** Which nav row is the open page: 'new', 'projects', 'artifacts', 'customize', or null inside a chat. */
+  setNav(name) {
+    this.nav = name;
+    for (const [k, b] of Object.entries(this.navBtns)) { b.classList.toggle('active', k === name); b.toggleAttribute('aria-current', k === name); }
   }
 
   setThreads(list) { this.threads = list; this.render(); }
+
+  setFileCounts(n) { this.fileCounts = n || {}; this.render(); }
 
   setProjects(list) { this.projects = list || []; this.render(); }
 
@@ -163,43 +159,59 @@ export class Sidebar {
       n.classList.toggle('active', on);
       n.querySelector('.sb-row')?.toggleAttribute('aria-current', on);
     });
-    this.list.querySelectorAll('.sb-folder').forEach((n) => n.classList.toggle('active', n.dataset.path === this.activeFolder
-      || (!id && this.activeProject && n.dataset.path === 'p:' + this.activeProject)));
+    this.list.querySelectorAll('.sb-folder').forEach((n) => n.classList.toggle('active', !id && !!this.activeProject && n.dataset.path === 'p:' + this.activeProject));
   }
 
   render() {
     const focusId = document.activeElement && document.activeElement.closest('.sb-item')?.dataset.id;
     this.list.textContent = '';
-    if (this.results) {
-      const sec = el('section', 'sb-group');
-      sec.appendChild(el('h2', 'sb-section-title sb-static', 'Results'));
-      if (!this.results.length) sec.appendChild(el('p', 'sb-empty', `No chats match “${this.query}”`));
-      else sec.appendChild(this.ul(this.results));
-      this.list.appendChild(sec);
-      this.setActive(this.active, this.activeFolder);
-      return;
-    }
-
-    // Projects (Claude): their chats are listed under them, not under Folders or History
+    // Pinned (Claude: projects and pinned chats, each with its icon), then Recents (plain titles, newest first)
     const projects = this.projects || [];
-    const byProject = new Map(projects.map((pr) => [pr.id, []]));
-    this.list.appendChild(this.projectSection(projects, byProject));
-    // Folders: the ones opened here plus any a chat came from (another device, or a cleared list)
-    const byFolder = new Map(folders().map((f) => [f.path, []]));
-    const loose = [];
-    for (const t of this.threads) {
-      if (t.project && byProject.has(t.project)) { byProject.get(t.project).push(t); continue; }
-      loose.push(t);                                    // folder chats are in Recents too (the folder shows in the chat)
+    const pinnedChats = this.threads.filter((t) => t.pinned);
+    if (projects.length || pinnedChats.length) {
+      const pin = this.section('pinned', 'Pinned');
+      if (this.sections.pinned !== false) {
+        const ul = el('ul', 'sb-ul');
+        for (const pr of projects) ul.appendChild(this.projectRow(pr));
+        for (const t of pinnedChats) ul.appendChild(this.row(t, 'messageSquare'));
+        pin.appendChild(ul);
+      }
+      this.list.appendChild(pin);
     }
+    const rest = this.threads.filter((t) => !t.pinned);
     const hist = this.section('history', 'Recents');
     if (this.sections.history !== false) {
-      if (!loose.length) hist.appendChild(el('p', 'sb-empty', this.threads.length ? 'Every chat is in a project.' : 'No chats yet.'));
-      const pinned = loose.filter((t) => t.pinned);
-      hist.appendChild(this.ul([...pinned, ...loose.filter((t) => !t.pinned)]));
+      if (!rest.length) hist.appendChild(el('p', 'sb-empty', this.threads.length ? 'Every chat is pinned.' : 'No chats yet.'));
+      hist.appendChild(this.ul(rest.slice(0, RECENTS_PEEK)));
+      if (rest.length > RECENTS_PEEK) {
+        const all = el('a', 'sb-showall sb-allchats', 'All chats'); all.href = '#/recents';
+        hist.appendChild(all);
+      }
     }
     this.list.appendChild(hist);
     this.setActive(this.active, this.activeFolder);
     if (focusId) this.list.querySelector(`.sb-item[data-id="${focusId}"] .sb-row`)?.focus({ preventScroll: true });
+  }
+
+  /** A project in the Pinned list: opens a new chat in it; its menu edits or deletes it. */
+  projectRow(pr) {
+    const li = el('li', 'sb-item sb-folder'); li.dataset.path = 'p:' + pr.id;
+    const b = el('button', 'sb-row sb-project-row'); b.type = 'button';
+    b.append(icon('briefcase', { size: 16 }), el('span', 'sb-title', pr.name));
+    b.addEventListener('click', () => this.h.onProject(pr.id));
+    const more = iconBtn('more', 'Project options', { size: 16, cls: 'ib sb-more' });
+    more.setAttribute('aria-haspopup', 'menu');
+    more.addEventListener('click', (e) => {
+      e.stopPropagation();
+      menu(more, [
+        { label: 'New chat in project', icon: 'squarePen', onClick: () => this.h.onProject(pr.id) },
+        { label: 'Edit project…', icon: 'pencil', onClick: () => this.h.onEditProject(pr.id) },
+        '-',
+        { label: 'Delete project…', icon: 'trash', danger: true, onClick: () => this.h.onDeleteProject(pr.id) },
+      ], { align: 'start' });
+    });
+    li.append(b, more);
+    return li;
   }
 
   /** A collapsible section: "Name ⌄" (click toggles) with optional buttons on the right. */
@@ -222,127 +234,21 @@ export class Sidebar {
     return ul;
   }
 
-  projectSection(projects, byProject) {
-    const add = iconBtn('plus', 'New project', { size: 16, cls: 'ib sb-section-btn' });
-    add.addEventListener('click', () => this.h.onNewProject());
-    const sec = this.section('projects', 'Projects', [add]);
-    if (this.sections.projects === false) return sec;
-    if (!projects.length) {
-      const b = el('button', 'sb-folder-empty'); b.type = 'button';
-      b.append(icon('briefcase', { size: 16 }), el('span', '', 'Create a project'));
-      b.addEventListener('click', () => this.h.onNewProject());
-      sec.appendChild(b);
-      return sec;
-    }
-    for (const pr of projects) {
-      const items = byProject.get(pr.id) || [];
-      const key = 'p:' + pr.id;
-      const open = this.openFolders[key] === true;
-      const box = el('div', 'sb-folder sb-project' + (open ? ' open' : ''));
-      box.dataset.path = key;
-      const row = el('div', 'sb-folder-head');
-      const tw = el('button', 'sb-twist'); tw.type = 'button';
-      tw.setAttribute('aria-label', open ? 'Hide chats' : 'Show chats'); tw.setAttribute('aria-expanded', String(open));
-      tw.append(el('span', 'sb-tile sb-tile-project', ''), icon(open ? 'chevronDown' : 'chevronRight', { size: 14 }));
-      tw.firstChild.appendChild(icon('briefcase', { size: 13 }));
-      tw.addEventListener('click', () => { this.openFolders[key] = !open; store.set('folderOpen', this.openFolders); this.render(); });
-      const btn = el('button', 'sb-folder-row'); btn.type = 'button';
-      btn.title = pr.instructions ? pr.instructions.slice(0, 200) : pr.name;
-      btn.appendChild(el('span', 'sb-title', pr.name));
-      btn.addEventListener('click', () => this.h.onProject(pr.id));
-      const more = iconBtn('more', 'Project options', { size: 16, cls: 'ib sb-more' });
-      more.setAttribute('aria-haspopup', 'menu');
-      more.addEventListener('click', (e) => {
-        e.stopPropagation();
-        menu(more, [
-          { label: 'New chat in project', icon: 'squarePen', onClick: () => this.h.onProject(pr.id) },
-          { label: 'Edit project…', icon: 'pencil', onClick: () => this.h.onEditProject(pr.id) },
-          '-',
-          { label: 'Delete project…', icon: 'trash', danger: true, onClick: () => this.h.onDeleteProject(pr.id) },
-        ], { align: 'start' });
-      });
-      row.append(tw, btn, more);
-      box.appendChild(row);
-      if (open) {
-        if (!items.length) box.appendChild(el('p', 'sb-empty sb-nested-empty', 'No chats yet'));
-        const shown = this.showAll.has(key) ? items : items.slice(0, FOLDER_PEEK);
-        if (shown.length) { const ul = this.ul(shown); ul.classList.add('sb-nested'); box.appendChild(ul); }
-        if (items.length > shown.length) {
-          const all = el('button', 'sb-showall', `Show all ${items.length}`); all.type = 'button';
-          all.addEventListener('click', () => { this.showAll.add(key); this.render(); });
-          box.appendChild(all);
-        }
-      }
-      sec.appendChild(box);
-    }
-    return sec;
-  }
-
-  folderSection(byFolder) {
-    const btns = [];
-    if (desktop) {
-      const add = iconBtn('plus', 'Open a folder', { size: 16, cls: 'ib sb-section-btn' });
-      add.addEventListener('click', () => this.h.onOpenFolder());
-      btns.push(add);
-    }
-    const sec = this.section('folders', 'Folders', btns);
-    if (this.sections.folders === false) return sec;
-    if (!byFolder.size) {
-      const b = el('button', 'sb-folder-empty'); b.type = 'button';
-      b.append(icon('folderPlus', { size: 16 }), el('span', '', 'Open a folder to work in'));
-      b.addEventListener('click', () => this.h.onOpenFolder());
-      sec.appendChild(b);
-      return sec;
-    }
-    for (const [p, items] of byFolder) {
-      const open = this.openFolders[p] === true;
-      const box = el('div', 'sb-folder' + (open ? ' open' : ''));
-      box.dataset.path = p;
-      const row = el('div', 'sb-folder-head');
-      const tw = el('button', 'sb-twist'); tw.type = 'button';
-      tw.setAttribute('aria-label', open ? 'Hide chats' : 'Show chats'); tw.setAttribute('aria-expanded', String(open));
-      tw.append(el('span', 'sb-tile', ''), icon(open ? 'chevronDown' : 'chevronRight', { size: 14 }));
-      tw.firstChild.appendChild(icon('folder', { size: 13 }));
-      tw.addEventListener('click', () => { this.openFolders[p] = !open; store.set('folderOpen', this.openFolders); this.render(); });
-      const btn = el('button', 'sb-folder-row'); btn.type = 'button';
-      btn.title = p;
-      btn.appendChild(el('span', 'sb-title', folderName(p)));
-      btn.addEventListener('click', () => this.h.onFolder(p));
-      const more = iconBtn('more', 'Folder options', { size: 16, cls: 'ib sb-more' });
-      more.setAttribute('aria-haspopup', 'menu');
-      more.addEventListener('click', (e) => {
-        e.stopPropagation();
-        menu(more, [
-          { label: 'New chat here', icon: 'squarePen', onClick: () => this.h.onFolder(p) },
-          ...(desktop ? [{ label: desktop.platform === 'darwin' ? 'Show in Finder' : 'Show in Explorer', icon: 'externalLink', onClick: () => this.h.onRevealFolder(p) }] : []),
-          '-',
-          { label: 'Remove from list', icon: 'x', onClick: () => this.h.onForgetFolder(p) },
-        ], { align: 'start' });
-      });
-      row.append(tw, btn, more);
-      box.appendChild(row);
-      if (open) {
-        if (!items.length) box.appendChild(el('p', 'sb-empty sb-nested-empty', 'No chats yet'));
-        const shown = this.showAll.has(p) ? items : items.slice(0, FOLDER_PEEK);
-        if (shown.length) { const ul = this.ul(shown); ul.classList.add('sb-nested'); box.appendChild(ul); }
-        if (items.length > shown.length) {
-          const all = el('button', 'sb-showall', `Show all ${items.length}`); all.type = 'button';
-          all.addEventListener('click', () => { this.showAll.add(p); this.render(); });
-          box.appendChild(all);
-        }
-      }
-      sec.appendChild(box);
-    }
-    return sec;
-  }
-
-  row(t) {
+  row(t, ic = null) {
     const li = el('li', 'sb-item'); li.dataset.id = t.id;
     const a = el('a', 'sb-row'); a.href = '#/c/' + t.id;
-    a.title = t.title;
+    if (ic) a.appendChild(icon(ic, { size: 16 }));
     a.appendChild(el('span', 'sb-title', t.title || 'New chat'));
     // Claude Code Projects: the Overview lists threads "Waiting on you" (need your reply or approval) apart from
     // "Working"; here the row says so instead of the plain answering dot (audit 2026-11-07 U04)
+    // what is in the chat at a glance (Claude's sidebar marks chats with artifacts): the files it made, its project
+    const nf = (this.fileCounts || {})[t.id];
+    if (nf && !t.running && !t.needs_input) {
+      const m = el('span', 'sb-files'); m.append(icon('file', { size: 14 }), el('span', '', String(nf)));
+      m.setAttribute('aria-label', `${nf} file${nf > 1 ? 's' : ''}`); a.appendChild(m);
+    }
+    const pr = t.project && (this.projects || []).find((x) => x.id === t.project);
+    if (pr && !t.running && !t.needs_input) a.appendChild(el('span', 'sb-proj-tag', pr.name));
     if (t.needs_input) a.appendChild(el('span', 'sb-needs', 'Needs your OK'));
     else if (t.running) { const s = el('span', 'sb-live'); s.setAttribute('aria-label', 'answering'); a.appendChild(s); }
     li.appendChild(a);

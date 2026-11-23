@@ -1,24 +1,772 @@
-# Arcnave — current status (2026-11-14)
+# Arcnave — current status (2026-11-22)
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
+
+**2026-11-22 night, budget ran out in the NEET "solve all" chat `t_ebaf9f5602` (owner: "budget issue varuthu",
+"proven fix"):** 28 scanned pages, 180 questions, six page-range subagents sharing the 600K budget. Part A (Q1-25)
+ran 116 steps and spent ~294K (61 image reads, 245K reasoning; Q3 alone 14 crop-zoom reads, ~64K) though its brief
+said "about 10-15 tool calls"; Part F was refused by the A1 headroom gate; Q116-127 and Q160-168 and the Word file
+were not done. Fix = list B2, per-subagent turn cap, docs only (owner: "docs la irukratha matum apply panu"; the four
+Claude Code / Agent SDK pages re-checked live 2026-11-22, same as the local copies): Claude Code subagent `maxTurns` -
+the subagent stops at the limit and "returns its output marked as partial"; the parent can resume it. Wired as
+`budget.subagent_max_steps: 30` -> `OrchOpts::max_turns`: after N turns the subagent ends with no extra turn (no
+write-only step, no forced final, no budget notes; Agent SDK: without the final text turn there is "no final
+response"), returns its latest text, stopped_by `max_turns`, "PARTIAL" + resume hint. The docs give no default and no
+subagent value; 30 is the only maxTurns value they show (agent-loop example "Prevent runaway sessions"). Docs say
+nothing on whether the cap restarts on resume ("Resuming starts a new run of the agent under the same ID"); the harness
+already counts steps per run, unchanged. Main chat stays uncapped. Tests: `b2_subagent_stops_at_its_turn_cap...` (2
+turns, no 3rd request, output + resume returned) and `desktop_config_loads`; all 147 pass with `--test-threads=1`
+(parallel: the old shared-env race). Installed 2026-11-23 16:23: app closed (last chat had finished), old exe kept
+as `tools\arc-harness\arc-harness.old-20261122f.exe`, new one copied (sha1 48f52b32), app restarted through
+Explorer: :47900 = the new exe (health 200), bridge :47866 up, window open, no config warning at this start (the
+16:17 start of the old exe had warned "unknown setting budget.subagent_max_steps"). **Not yet seen on a real chat**
+(a subagent run hitting 30 turns).
+
+**2026-11-22 cleanup (owner: "oru app oru working folder, python harness vendam, rust is default, mathathu elam
+vendam"):** `D:\arcnave` is the only working folder. The Rust harness source moved into `harness\` (from
+`D:\Testing arcnaves\arc-harness`, incl. its 10 uncommitted files; built there in 2 min 53 s, same exe size as the
+running one, 138 tests pass — 2 only when run alone, the old shared-env issue; `serve` on :47911 healthy with all
+skills). The Python harness code and tests were deleted; `harness\` keeps only what the Rust exe reads (config, skills,
+helper scripts, netguard.py, picture stop hook). The model adapter for :18100 moved to `tools\model-adapter\adapter.py`.
+`D:\Testing arcnaves` keeps only the jury work (`arcnave-google-submission`, `startup-buildathon-2026`); every other
+`D:\Testing arcnaves\...` path named below is gone. Deleting `harness\harness\api.py` first sent the
+installed app into VM mode ("Arcnave is off"): its `Local.available()` checks that file. Fixed in
+`apps\desktop\local.cjs` (`Local.available()` now accepts `tools\arc-harness\arc-harness.exe`); app rebuilt
+(`npm run dist` 17:27, also ships the 11-19 "end scroll bounce" `main.js` fix) and reinstalled silently
+(`/S /allusers`, HKLM, 17:28). The temporary marker `harness\harness\api.py` was removed after that. Checked after
+reinstall: :47900 = `tools\arc-harness\arc-harness.exe`, bridge :47866 up, "photosynthesis na enna? 2 lines la sollu"
+answered in 9 s with a skill loaded and the equation (in Tamil script, not Tanglish); model = DeepSeek V4.1 Flash on the
+Token Plan API key (131k window). The app's Python fallback no longer exists.
+
+**2026-11-22 skills (owner: "webapp-testing skill add panu, then namaloda own skills ah remove paniru"):**
+`harness\skills` now holds 13 skills, all Anthropic's: `webapp-testing` added byte for byte from
+`docs\reference\anthropic-raw\skills-repo-2c5958e` (Apache-2.0, `diff -r` identical); the five own skills (chart,
+cinematic-visuals, neet-solver, research, tamil-terms; 32 files) were moved to `harness\skills-removed-20261122`
+(cinematic-visuals was never in git, so that folder is its only copy). Skills golden fixture and `ui\js\state.js`
+labels updated (fixture backup `.bak-20261122`). Rust tests 138 pass (2 only when run alone, as before); a test
+`serve` on :47911 lists the 13. **Open:** the running app still lists the old 17 until restarted, and loading one of
+the five fails until then; the neet-solver bash cap in `hooks.rs` is now dead code (already off in config).
+Playwright for `webapp-testing` (owner: "Yes, install pannu"): `playwright` 1.65.2 in `/opt/arcnave/venv`, Chromium +
+headless shell 1255 + system libraries in `/opt/arcnave/ms-playwright` (700 MB, installed as root). Rust `sandbox.rs`
+sets `PLAYWRIGHT_BROWSERS_PATH` for WSL commands (Playwright docs "Managing browser binaries"; HOME there is the
+per-chat tmp) and `prompts.PYTHON_LINE_WSL` lists playwright (Claude code-execution "Pre-installed libraries").
+Checked in the harness sandbox with the new exe: the skill's `with_server.py` started a local server, headless
+Chromium loaded it, clicked a button and saved a screenshot. Exe installed 18:55 (previous
+`arc-harness.old-20261122.exe`, the 11-21 11:44 build, 316 KB bigger: difference not explained). App restarted
+18:56 through Explorer (new exe on :47900, 13 skills). Chat test on a test `serve` :47911 (same exe and config; the
+app's own harness needs its API token), DeepSeek V4.1 Flash, Tanglish "counter web page pannu ... browser la test
+pannu": `load_skill webapp-testing` first, page written, `with_server.py` + headless Chromium, 7 checks pass, 3
+screenshots read back by the model; 42 s, 9 model calls, 12 tool calls, no tool error, 181K input tokens (156K
+cached). Files in `D:\Testing arcnaves\webapp-test-20261122`. The answer came in Tamil script though the question
+was Tanglish. **Not seen in the app window itself.**
+
+**2026-11-22 evening, harness vs today's Claude Code docs (owner: "palaya pattern la inum enevalm irukunu paaru",
+"8 um fix panu", "proven fixes matum"):** the four official pages (tools-reference, sandboxing, skills, sub-agents)
+were fetched and compared with the 10-29 copies and the Rust source. Six fixes, all behind
+`fixes.budget_context_fixes`, each from the named doc section:
+1. **bash failure output** (Bash "Output limits"): a command that failed (non-zero exit; exit 1 of grep, diff, test
+   and the like stays valid) shows up to 10,000 characters, past that the first 5,000 + last 5,000 with no file path.
+   Before, every long result showed only its first 2,000 characters, so the error at the end was hidden.
+2. **`general` subagent prompt** (sub-agents "What loads at startup": own prompt, not the main system prompt): it got
+   the whole pre-fix main prompt (30K characters, telling it to use `run_subagent`, which it lacks); now a short own
+   prompt like the other kinds (`bcf:subagents.SUBAGENT_PROMPTS[general]`).
+3. **`load_skill` description** no longer says "or needs a chart or Tamil answers" (those skills are gone).
+4. **web_fetch redirects** (WebFetch): a redirect that only adds or drops `www.` is followed.
+5. **read `allow_large`** (Read "Large files", v2.1.296): whole file or long range in one call, sized to the room
+   left in the model's window (unknown window: no change). Notebooks, PDFs, images keep their limits.
+6. **web_search refill** (WebSearch "Session search limit", v2.1.290): the 200 per chat refill at 100 an hour.
+Not done, on purpose: **Task tools** instead of `todo_write` (the doc keeps TodoWrite as a supported mode, gives no
+task tools at all to unrecognised models by default, and states no benefit; it would also change the bridge and UI
+plan card) and **background subagents** (foreground is a documented mode; "result arrives in a later turn" has no
+delivery path in a one-request chat). Tests 140: 138 pass in one run, the 2 old order-dependent ones pass alone
+(3 new: failure excerpt, allow_large, www redirect). Live on :47911 (DeepSeek V4.1 Flash): a 56K-character failing
+command gave the model head + tail with the FATAL line and it answered in one tool call. Exe installed 20:34
+(previous `arc-harness.old-20261122b.exe`). App restarted 20:35 through Explorer: :47900 runs the new exe, 13 skills,
+bridge up; no chat sent in the app window yet. Not checked live: allow_large, the www
+redirect, the refill, a general subagent run. Not verified: whether `srt` 0.0.82 has the v2.1.315 change that
+renames a top-level `objects` / `refs` folder instead of deleting it.
+
+**2026-11-22 night, Arcnave-only tools off (owner: "arcnave only tools ah remove paniru"):** new flag
+`fixes.claude_tools_only: true` in `config.desktop.yaml`. The chat is offered 12 tools: bash, read, write, edit, grep,
+glob, load_skill, todo_write, ask_user, run_subagent, web_fetch, web_search. Not offered: view_pages,
+transcribe_pages, check_page, make_picture, render_animation, wide_research, confirm_action, and tool_search (all
+six deferred tools were Arcnave-only, so nothing is left to load). Their code stays in the exe; `false` brings them
+back. With them: `prompt_visual_explain` and `picture_job` are false and the picture Stop hook is commented out, so
+**study answers no longer get an interactive picture or a Manim video**. PDF pages and images go through `read`
+(`scan_route: image`, Claude's Read); pages are tested with the webapp-testing skill; a risky action asks through
+ask_user. Harness texts that named the removed tools (system prompt, upload notices, harness notes, tool
+descriptions) are reworded on the way to the model (`pytext::cto_text`). Tests 141: 140 pass in one run, the
+order-dependent one alone. Live on :47911 (DeepSeek V4.1 Flash): a 2-page image PDF and a PNG read with `read`,
+numbers right, 2 tool calls, none of the removed names in the model's context. Exe built 20:56 and installed (previous
+`arc-harness.old-20261122c.exe`; files before the change in `D:\arcnave\harness-backup-20261122-tools`). **App
+restart needed.** Not tested: a scanned bank statement or a long PDF without view_pages / transcribe_pages, a
+subagent run, the app window (the UI still has the picture and Plan code; nothing there was changed).
+**Claude Code's other tools added, same flag (owner: "puthu installations thavira matha elathaum paniru
+claude mariye"):** written from the public docs in our words (Claude Code is not open source; only the skills are
+Apache). New module `harness\src\tools\claude.rs`, NotebookEdit in `fs.rs`, ListAgents / SendMessage in
+`subagents.rs`. The chat is now offered 27 names: tool_search, bash, read, write, edit, grep, glob, load_skill,
+TaskCreate, TaskUpdate, ask_user, run_subagent, web_fetch, web_search up front, and behind tool_search (deferred):
+TaskList, TaskGet, TaskStop, Monitor, NotebookEdit, PowerShell, EnterPlanMode, ExitPlanMode, ListAgents,
+SendMessage, ReportFindings, EnterWorktree, ExitWorktree. `todo_write` is no longer offered: the Task tools keep the
+list and mirror it into the same todos, and the bridge now draws the Plan card from the harness's `todo` event
+(`bridge\harness_bridge.py`, step titles there and in `apps\web\harness\js\runview.js`; backups
+`*.bak-20261122-tools`). How each works here: Monitor = a background job whose new output reaches the model as a
+note between steps, 5 min default / 30 max, stops when the answer ends; PowerShell runs outside the sandbox, so the
+app asks before every call with no "always allow"; plan mode refuses write / edit / NotebookEdit until
+ExitPlanMode is approved through the approval gate; worktrees are made under `.claude\worktrees\` on a new branch
+and the chat's sandbox is switched to that folder; SendMessage continues a subagent (run_subagent's resume).
+Tests 146: 144 pass in one run, the order-dependent one alone, one of my own assertions fixed after that run (5 new
+tests: Task tools, NotebookEdit, plan mode, tool_search list, Monitor + PowerShell). Live on :47911 (DeepSeek V4.1
+Flash, Tanglish three-step task): 3 TaskCreate, TaskUpdate in_progress / completed in order, files right, 17 s, 11
+tool calls. Exe built 21:19 and installed (previous `arc-harness.old-20261122d.exe`). **App restart needed (harness and
+bridge).** **Not run at all:** EnterWorktree / ExitWorktree, ListAgents / SendMessage, ReportFindings (compile only).
+**Not seen live:** Monitor notes in a chat, the PowerShell and plan approval cards in the app, NotebookEdit by the
+model, the Plan card in the app window with the Task tools. **Not built:** Workflow (needs a script runtime that
+calls back into the harness; no design from the docs alone), SubagentHandback (Claude gives it only in auto mode),
+LSP (needs language servers installed), the plugin / skill catalog tools (need a claude.ai account).
+
+**2026-11-22 late, live verification of every tool and skill (owner: "ela tools um ... ella skills um as expected
+work aagutha nu conform panu", "dont mention tool namee or skill name", "proven fixes tha pananum"):** 11 tool chats
+and 13 skill chats on a test harness, DeepSeek V4.1 Flash, Tanglish requests written the way a user asks, with no
+tool or skill named; approvals and questions answered by the test driver (`verify_natural.py` in the session
+scratch; folders `D:\Testing arcnaves\verify2..5-20261122`). An earlier run that named each tool showed every tool
+runs without an error when called.
+- **Skills, 13 of 13 loaded by the model on its own.** Finished with the right file: docx 38 s, pptx 94 s, xlsx
+  108 s, pdf 10 s, webapp-testing 22 s, theme-factory 38 s, skill-creator 172 s, discernment-nudge 36 s,
+  web-artifacts-builder 648 s (bundle.html made). Slow: frontend-design 18 min (101 tool calls), algorithmic-art
+  19 min (74), canvas-design not finished at 25 min (79; a PNG existed; stopped by me). They keep rendering and
+  re-reading screenshots; no proven fix chosen, nothing changed. doc-coauthoring worked for 134 s (questions asked,
+  sections written), then the model provider refused a request (Qwen Cloud `data_inspection_failed`, its content
+  filter) and the run ended with an error.
+- **Tools chosen unprompted and working:** write, edit, read, bash (also background + poll), TaskCreate, TaskUpdate,
+  tool_search, NotebookEdit, run_subagent, ListAgents, SendMessage, web_search, web_fetch, ask_user, EnterWorktree,
+  ExitWorktree. **Not chosen for a natural request (they work when asked for):** EnterPlanMode / ExitPlanMode (the
+  model wrote the plan as text and changed nothing), PowerShell (it ran `powershell` through bash, which asks the
+  user the same way), ReportFindings (review written as text), Monitor (bash in the background + poll), grep / glob
+  (bash), TaskList / TaskGet / TaskStop (not needed). No proven way to make a model pick a deferred tool, so nothing
+  changed.
+- **Bug found and fixed (worktree):** git inside the worktree said "not a git repository" and the model fell back
+  to PowerShell (5 approvals) or GIT_DIR tricks. Two fixes: (1) Claude Code sandboxing, "Filesystem isolation > Git
+  worktrees": in a linked worktree the sandbox also allows the main repository's `.git`, with `hooks/` and `config`
+  still write-denied (`sandbox.rs` wsl_prepare); (2) bug from the logs: the worktree is now made and removed by the
+  sandbox's own git, not the Windows git, whose Windows-style paths the sandbox git could not follow
+  (`tools\claude.rs`). After: 28 s, 7 tool calls, commit made inside the worktree, original folder untouched.
+- **App window** (driven on screen): a 3-step Tanglish request showed the Plan card filling 0/3 -> 3/3 from the Task
+  tools, right answer, file card, 16 s.
+- Tests 146: 145 pass in one run, the order-dependent one alone. Exe installed and the app restarted 22:10
+  (previous `arc-harness.old-20261122e.exe`); :47900 healthy. Not re-run after the last exe: the other scenarios
+  (only sandbox.rs worktree code and claude.rs worktree code changed).
 
 ## Where things run
 | What | Where | State |
 |---|---|---|
-| Working folder | `D:\arcnave` (harness, bridge, tools, data, `apps\`) | git `master` → GitHub `harness-local` (a10f6a1 pushed 2026-11-14: GAIA run fixes) |
+| Working folder | `D:\arcnave` (harness = Rust source + run-time files, bridge, tools, data, `apps\`) | git `master` → GitHub `harness-local` (a10f6a1 pushed 2026-11-14); 2026-11-22 layout changes not committed |
 | Apps | `apps\desktop` (Windows), `apps\android` (phone), `apps\web` (UI both ship), `apps\docs` (history) | moved here 2026-11-10; Android build not run since the move |
 | Sandbox | WSL2 `Ubuntu-24.04` in `D:\wsl\arcnave`; bash under `srt` 0.0.82 (seccomp, allow-only proxy) | working; ~1 s per command |
-| Desktop app | `C:\Program Files\Arcnave` (2026-11-11 00:25 build, installed 00:27); `%APPDATA%\Arcnave\config.json` `local.root = D:\arcnave` | started 00:27: local mode, bridge "model up", harness up, tunnel 200 |
-| Model VM | `arcnave-model-v6`, project `arcnave-model-1112` (account sabarisv06@gmail.com, new promotional credit), zone us-central1-b, SPOT g4-standard-48 + RTX PRO 6000, 16 h max run, ~₹164/h | made 2026-11-12 from snapshot `arcnave-model-v5-snap` (v5 in us-west4-a stocked out on start; v5 + its IP 34.186.8.100 still exist, stopped). Old `arcnave-train-v4` / `arcnave-train-5959`: billing closed |
+| Desktop app | `C:\Program Files\Arcnave` (2026-11-18 23:37 build and install: window buttons' hover follows the app theme via `nativeTheme.themeSource`, dark landing composer no longer white; checked in Arcnave.exe); `%APPDATA%\Arcnave\config.json` `local.root = D:\arcnave`. **Harness = Rust, the only one** (`tools\arc-harness\arc-harness.exe serve`, built from `harness\` with `build.sh`); the Python harness was deleted 2026-11-22, so there is no fallback if :47900 does not open. Bridge is still Python | started 23:56: :47900 = arc-harness.exe, bridge up; Tanglish inertia question answered with the bus simulation (Claude Haiku 5.5 via adapter :18100) |
+| Model VM | **`arcnave-model-v6`, us-central1-b (Iowa)** since 2026-11-16 (owner: cheapest region; us-east1-b/d and us-west1-a/b/c Spot ₹129/h were all STOCKOUT). Spot g4-standard-48 + RTX PRO 6000, 16 h max run, project `arcnave-model-1112`. Spot rate (Billing Catalog): CPU ₹83.5 + RAM ₹37.5 + GPU ₹42.6 = **₹164/h**; Mumbai was ₹248/h. Mumbai `arcnave-model-v7`, its disk and IP `arcnave-model-ip-mumbai` deleted 2026-11-16 (owner). Startup script starts `qwen38-fnext` (old 27B script saved in session scratch only). GPU quota still 1 (requests for 2 filed 2026-11-15, granted 1). **Idle auto-stop (2026-11-17, owner):** systemd timer `arcnave-idle-stop.timer` checks every 5 min and runs `shutdown -h now` after 30 min with no vLLM request (running / waiting / finished counters), GPU ≤ 10 % and no SSH user; log `/var/log/arcnave-idle-stop.log`; script copy `D:\Testing arcnaves\seva1stchallenge\scripts\arcnave-idle-stop.sh` (pattern: Vertex AI Workbench idle shutdown, SageMaker auto-stop-idle) | **running since 2026-11-18 16:36** (two Spot stockouts first; vLLM ready 16:52; idle auto-stop after 30 min); was stopped 2026-11-17 07:06; idle-stop dry-run tested on the VM (idle → would stop; one request → active); cost-watch task watches v6 |
 | Benchmark VM | `arcnave-bench-1`, us-central1-b, e2-standard-8 (CPU, ~₹23/h running), 48 GB disk; harness from a10f6a1 with bwrap + SearXNG; GAIA scripts in `~` (copies in `D:\Testing arcnaves\gaia-run2-20261113`) | stopped 2026-11-14; run scripts power it off when done |
-| Model | `Qwen3.8-27B` (official `Qwen/Qwen3.8-27B` bf16 @1d4bf0f2, docker `qwen38-27b`, `~/run27b.sh`, 262,144 window) + DFlash2 draft `z-lab/Qwen3.8-27B-DFlash2` (7 tokens, lossless). Decode at 1 user: English 72, Tamil 51–57, math 145 tok/s (MTP was 37/48/53). Startup script starts it on boot. Flash-Next container `qwen38-tp1` kept, stopped | serving 2026-11-12; app chat tested |
-| App's answer model (since 2026-11-12 21:45) | **Qwen 4 Max Preview** (`qwen4-max-preview`) on Alibaba Model Studio **Token Plan, Singapore** (`https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1`), owner's Token Plan key in `~\.arcnave\qwencloud_api_key`; harness template `dashscope` with the qwen4 page's rules (effort low/medium/xhigh, earlier thinking kept, no sampling values). Preview ends 2026-11-25 24:00 UTC+8, then the model is retired. Checked through the harness: Tanglish answer 24 s, file tool loop 17 s. Needs config.json `local.modelUrl` = that URL (owner edits). The Token Plan key does not work on the DeepSeek pay-as-you-go endpoint; DeepSeek switch-back is in config comments | working (harness); app after config.json |
+| Model (v6, since 2026-11-16) | **`nvidia/Qwen3.8-Flash-Next-FP4-Local`** @b9ce18a6 (QAD NVFP4 + MXFP8, 96 GB, NVIDIA Open Model Agreement + Qwen Community 1.0), docker `qwen38-fnext` from `~/runfnext.sh` + `~/fnext_inner.sh` = the NVIDIA card's RTX PRO 6000 command, image `ghcr.io/local-inference-lab/vllm:release-10152026`, served `Qwen3.8-Flash-Next-FP4`, 262,144 window, MTP 3, ~94 GB GPU. First start 790 s (b12x autotune). 27B, DFlash2, 40B Heretic and the local-inference-lab Flash-Next weights deleted from the VMs (owner) | link tested: Tanglish OK (~4 s); Tamil 'ஒளிச்சேர்க்கை' (photosynthesis) answered as light/sound superposition, wrong, on both VMs |
+| App's answer model (since 2026-11-21 ~12:30) | **Gemini 4 Argon** (`gemini-4-argon`, Vertex global endpoint, project vldeena2008@gmail.com `project-678508f1-9b5b-4497-925`, Vertex API enabled there with the owner's OK) through the same adapter, started with `VERTEX_PROJECT` / `VERTEX_ACCOUNT` env. Owner asked for gemini-4-neon first: Vertex gives 403 "eligible paid billing account in a supported region" after 1-3 calls on all three accounts (India-billed accounts, Google forum 2026-11-20, no Google answer). Argon test on :47921: marks.csv via read + bash right, Tanglish photosynthesis + example; 5.5-10 s to first token per call, 28-33 s per chat; implicit cache works. Before that the same day: **Claude Sonnet 5.5** (`claude-sonnet-5-5`; owner later the same day: "apa sonnet 5.5 kuduthru haiku vendam"; Sonnet test: marks.csv read and answered right in Tanglish, 9 s, model calls ~2 s). First Haiku 5.5 (owner: "nama arcnave app la haiku 5.5 connect panu not arcnave school"), both through the T7 adapter `D:\arcnave\tools\model-adapter\adapter.py` on 127.0.0.1:18100 (key `~\.arcnave\anthropic_api_key`, effort follows the app). `config.desktop.yaml`: base_url `http://127.0.0.1:18100/v1`, model `claude-haiku-5-5`, template qwen, max_model_len 1000000; back-to-v8 values in its comment. The adapter is NOT started by the app: it runs in a Claude terminal tab and stops when that closes. Since 2026-11-21 ~11:05 the adapter runs with `ANTHROPIC_KEY_FILE=~\.arcnave\anthropic_api_key_desktop` (owner's separate key; the jury server keeps the old one, untouched). Same day fix in the adapter: IPv6 is broken on this network and each new Anthropic connection waited 21 s for IPv6 before IPv4; now RFC 8305 Happy Eyeballs fallback (250 ms per address), first token 1.2-1.6 s every call (backup `adapter.py.bak-20261121`). Before: VM v8 Flash-Next FP4 (v8 TERMINATED 07:25 IST) | Tested 2026-11-21 on a test Rust harness :47921 (not the app): marks.csv question answered right after reading the file; Tanglish photosynthesis answer + lab widget; Haiku first token 0.7-0.9 s, two 22-23 s spikes. Start-menu app needs the real `%APPDATA%\Arcnave\config.json` = `~\.arcnave\config.json.haiku-20261121` + app restart; not yet checked in the app |
+| web_fetch files (2026-11-21) | LOG-01-024 done in the Rust harness (source: Claude Code 2.1.69 changelog, "WebFetch also saves binary responses"): a PDF / Office / image response is saved to `/work/downloads/<name>.<ext>` (never overwrites a different file) and the model gets the path, instead of an error. Over 10 MB: error with the curl hint. Found from app chat t_18c868a4a6 (official JEE key PDF unreadable). `tools\arc-harness\arc-harness.exe` replaced 11:44 (old: `arc-harness.exe.old-20261121`); app needs a restart | Rust tests 138 pass (2 need `ARCNAVE_ALLOW_UNSAFE_SANDBOX` set / unset, as before); live: jeeadv.ac.in p1_solutions_final.pdf (2.36 MB) saved, Sonnet read pages 28-29 and gave Q6 AC, Q7 BC = official key |
 | First-message time | App reaches the model over the HTTPS link (config.json `local.modelUrl` + `modelKeyFile`; app rebuilt and reinstalled 15:35). First token: 3.6 s (IAP tunnel) → 1.6 s. The rest is writing the answer (~36 tok/s on a Tamil greeting) | measured 2026-11-12. Harness tests 811 OK, 29 skipped (2026-11-14, run from Git Bash; from PowerShell 14 bash tests fail because `sh` is not on PATH) |
 | Reach the model | IAP tunnel `127.0.0.1:18000` → VM `:8000` (the app opens it) | — |
 | Phone app | source in `apps\android`; VM switch Cloud Run function (link + key in `~\.arcnave\vm_switch.txt`) | deployed; start/stop not tested |
 | Billed while idle | new VM's 300 GB disk + static IP (on the new credit) | old project's disk + bucket `gs://arcnave-train-5959-data` will be removed by Google (billing closed) |
 | Cost watch | Running ~₹203/h (us-west4 SPOT: 48 cores + 180 GB + RTX PRO 6000), stopped ~₹4.6/h (disk + IP). Budget ₹26,000 (~$300) gross before credits, emails at 10/25/50/75/90/100% + forecast 100%. Task "Arcnave VM cost watch" every 30 min: notification once the VM runs ≥ 4 h (`~\.arcnave\vm-cost-watch.ps1`, log next to it) | set up 2026-11-12 |
-| Public model link | `https://34-45-250-171.sslip.io/v1` (v6 static IP `arcnave-model-ip`, us-central1; Caddy + key `~\.arcnave\model_api_key`). The app's VM switch still opens the IAP tunnel for its status pill. v5's IP 34.186.8.100 (us-west4) still reserved | Phone app / vm-switch still point at the old VM |
+| Public model link | `https://34-45-250-171.sslip.io/v1` (v6 static IP `arcnave-model-ip`, us-central1; Caddy + key `~\.arcnave\model_api_key`) | Phone app / vm-switch still point at older VMs |
+
+## Jury link (2026-11-21): https://136-81-126-106.sslip.io/harness/ — GONE since 2026-11-22
+- 2026-11-22 owner "vm off paniru select aagala": VM `arcnave-school` TERMINATED 09:03 IST (50 GB disk kept). Owner
+  "Delete them": load balancer (forwarding rule, HTTPS proxy, URL map, backend service, health check, Google-managed
+  cert), static IP 136.81.126.106, instance group and router `arcnave-school-router` with Cloud NAT all deleted; the
+  link no longer answers. Then owner "disk um bucket um delete paniru": VM `arcnave-school` with its 50 GB disk and
+  bucket `arcnave-school-deploy-444428692472` (app.tgz, harness-src.tgz, setup/searxng scripts, update.tgz) deleted.
+  Nothing billable left in `cs-project-gjgmvlg2`. The app's source stays in `D:\Testing arcnaves\arcnave-google-submission`
+  (deploy bundles + boot scripts in its `deploy-gemini-20261121`). All model VMs on
+  sabarisv06 (v6, v8, hy4-test, bench-1) are TERMINATED too.
+- Server: VM `arcnave-school` (firedare18 project `cs-project-gjgmvlg2`, asia-south1-a, on-demand e2, no public IP,
+  HTTPS load balancer). Changes go through the VM's startup-script + bucket `arcnave-school-deploy-444428692472`.
+- **Answer model since 2026-11-21 07:19 IST: Claude Haiku 5.5** (owner: "Haiku 5.5", after asking for answers within
+  ~3 s and no downtime). The Spot model VM `arcnave-model-v8` was preempted 03:20 IST (link opened, chats failed).
+  On-demand GPU: quota 0 in every region on all accounts, request on sabarisv06 auto-denied 06:47 IST.
+- How: adapter `app/tools/gemini-adapter/adapter.py` (OpenAI chat API → Anthropic Messages; also routes gemini-* to
+  Vertex) as systemd `arcnave-adapter` on 127.0.0.1:18100, effort pinned `low` (`CLAUDE_EFFORT`); key in
+  `/srv/arcnave/keys` (not in the tools' sandbox); `secrets/env` points harness + bridge at it. Source + bundle:
+  `D:\Testing arcnaves\arcnave-google-submission\tools\gemini-adapter`, `...\deploy-gemini-20261121`.
+- Measured (same Tanglish question, first text): Haiku 5.5 low 0.6-0.8 s, Spot VM 0.4 s, Gemini 4 Argon 3.8-4.9 s
+  (spikes 26-42 s), Qwen 4 Max 5-6 s, Gemini 4 Hydrogen 63 s or 429. Boot check: model call 200 in 0.95 s; a teacher
+  chat on the link answered in Tanglish ("Thought for 2s").
+- Back to the Spot VM: `cp /srv/arcnave/secrets/env.bak-model /srv/arcnave/secrets/env` + restart harness and bridge
+  (through the startup-script). The VM's account also has `roles/aiplatform.user` (granted for Gemini, now unused).
+- 07:25 IST owner "Stop VM and schedule": Spot VM `arcnave-model-v8` TERMINATED, Cloud Scheduler jobs
+  `jury-model-start-0640/-0700/-1300` PAUSED (not deleted), v8 boot script now runs `systemctl enable --now
+  arcnave-idle-stop.timer` (jury-day disable removed; old script `D:\Testing arcnaves\arcnave-google-submission\deploy-gemini-20261121\v8-startup-before.sh`).
+  The desktop app's model link (v8) is off until someone starts v8.
+- 07:31 IST tutor flow for a wrong answer (owner: "student thapa sona ... step by step explain ... real life example ...
+  follow up question kekatuma ila doubt irukanu kekanum", then "neeye reasoning panu"): wrong or half-right answer ->
+  kind line + what was right, 2-4 steps with why it is a common slip, one Tamil Nadu everyday example, then a check-in
+  (doubt? or one more question?), no card; the follow-up card only after the student says ok. The bridge now tells the
+  model whether a card tap is right or wrong (`school.card_verdict`, compares with the card's own answer). Hint-and-retry
+  dropped. Files `bridge/school/school.py`, `bridge/harness_bridge.py`, `apps/web/harness/js/quiz.js` (backups
+  `*.bak-20261121-wrong`). Checked on the jury link (NEET student, Laws of Motion): tap A wrong -> steps with [p.52]
+  cites + Chennai local train example + Tanglish check-in; "ok puriyudhu, kelu" -> new-situation follow-up card.
+- 07:37 IST "judge the student" (owner: "model student ah judge panite irukanum ... epadi follow up pana puriumnu"):
+  bridge sends this chat's card record with every message (`school.chat_record`: right/wrong counts, last 5, streak;
+  this chat only, as demo accounts are shared); tutor prompt "Read the student": NEW / GETTING IT / STRONG plus mood,
+  then smaller steps + easier follow-up, same-level new situation, or harder why / two-step question; keep the kind of
+  example that worked; never show the label. Local test: 2 misses + "puriyala" -> slowed down, asked which part, no
+  test; 3 right + "easy" -> next idea card. Deployed; a right tap on the link got praise + next step with [p.51].
+- 07:46 IST owner "chats elam clear paniru" (8 am submission deadline): all 23 chats of the demo accounts (teacher 17,
+  JEE 1, NEET 2, Class 10 3) deleted through `DELETE /api/threads/{id}` (the bridge marks them deleted; files stay on
+  the server). The simulated sample class is untouched.
+- 09:02 IST owner "web ON panu" (teacher answers had no citations, said "general question"): teacher chats now always
+  send `web: true` (`bridge/harness_bridge.py`, backup `.bak-20261121-teachercite`). Checked on the link: a CBSE vs TN
+  weightage question searched the web 4 times and cited cbseacademic.nic.in (p.2) and pw.live in brackets, and said the
+  TN figure was not found. Sources show as bracket text in the answer, not as numbered source chips (the bridge makes
+  chips for topic chats only). Test chat deleted.
+- 09:14 IST owner "chinnatha chips kaami, antha chat um delete paniru": "Casual Greeting Hello" deleted (teacher has no
+  chats now). Teacher messages carry `school.TEACHER_LINKS` (cite web facts as Markdown links, class facts as "(Class
+  page)") and `cite()` turns the links into numbered source chips for teacher chats too. UI: a web source no longer shows
+  "p. undefined" (page shown only when there is one; citation popup says "Web") in `runview.js`, `main.js`,
+  `panel.js` (backups `*.bak-20261121-chips`). Checked on the link: Sources cards studydecode.com [1], learncbse.net [2].
+  Each reset shows "no healthy upstream" for ~30 s until the load balancer sees the VM again.
+- 13:05 IST jury report "student chat teacher la reflect aagala": the data was there (Student (JEE), 1 chat, summary
+  made), but the teacher home's top-3 "Students to check on" sorted by band, so a new real student with too few answers
+  sat below the simulated ones. `apps/web/harness/js/school.js` now puts real students active in the last 24 h first,
+  newest first (home and Class page; backup `.bak-20261121-live`). Served on the link; the top 3 is now Student (JEE),
+  Suresh K, Vignesh D. The reset cut the link 13:05:50-13:06:27 (owner had asked not to take it down; message came
+  after the reset was sent). Jury so far: one teacher chat ("Class Size and Low Scores", 12:36) and one JEE student
+  chat ("Units and Measurement", 12:42). Seven empty demo class accounts made at 07:45 by my chat-clearing script (it
+  signed in to every class) are left as they are, owner's call; the teacher assistant counted them in "20 students".
+
+## School add-on: teacher + student accounts (2026-11-20; owner: "teacher account and student account ... clone pani build pani test panu")
+- **Lives in the Google submission app** `D:\Testing arcnaves\arcnave-google-submission` (owner 2026-11-20: "ipa irukra
+  harness ah disturb panama, puthusa onu create panu google submission ku" + "desktop la kudu"): its own copy of the
+  Rust harness exe, `harness\` (config, skills), bridge, `apps\web`, `apps\desktop`, safety and data; folder links to
+  `D:\arcnave` only for `.venv`, `.venv-browser`, poppler, LibreOffice, vendor. Harness :47981, bridge :47986, desktop UI
+  :47987, profile `data\desktop-profile`. Start: Desktop shortcut "Arcnave School" (`Arcnave School.cmd`) or
+  `bash start.sh`; stop: `bash stop.sh`. Model = the VM link in its own `config.desktop.yaml` (Flash-Next FP4, answered).
+  Checked 2026-11-20: both desktop windows open side by side, the owner's app (:47900 / :47866 / :47861) untouched.
+  Owner, same day ("pw eduthuru jury ku athellam vendam, landing page teacher, student nu irukanum", "light theme
+  default"): no sign-in form there; landing page = Teacher / Student (student picks JEE, NEET, Regular) → shared demo
+  accounts through `POST /api/auth/demo` (`BRIDGE_DEMO=1` in its `start.sh`; open to anyone who can reach the page);
+  light theme by default; teacher lands on Class. Seen in the browser pane, not re-checked in the desktop window.
+  Round 3, same evening (owner's screenshot: "neraya broken ... switch pana mudiyala ... analytics ... animations ...
+  minimize maximize close always highlight"): checked in the real desktop window through a second test window
+  (`tests\open-test.cmd` + `tests\win.mjs`, screenshots in `tests\shots`). Fixed: the answer is no longer withdrawn
+  and re-sent at the end (pills are drawn from `[p.N]` in place); source card shows the cited passage; a student's
+  chat has no Details / Files / Agent controls; teacher opens on Class with only Class + Topics; a Teacher | Student
+  switch sits in the sidebar (also on the collapsed rail); transcript draws Markdown; two null-`ui` errors after
+  sign-out; window buttons take the colour really under them (screen capture: strip = page colour on the landing
+  page #f8f8f7 and under a dialog #bfbfbf). Added: Students tab with a card per student, a student page (questions,
+  topics studied, check questions right, standing, where the doubts are, what to revisit), motion on the landing
+  page and pages (off with Reduce motion), a sample class of 8 simulated students (banner + tag say so). No pass
+  probability / predicted mark on purpose (no exam data to predict from); README says what is measured.
+  First build folder `D:\Testing arcnaves\arcnave-school-20261120` is stopped (kept; older copy of the same code).
+  Not merged into `D:\arcnave`, not in the installed app, not deployed to Google Cloud (the exe is a Windows build).
+- Bridge: accounts in `users.json` (PBKDF2-SHA256 600,000, OWASP), roles admin (owner) / teacher / student; every chat,
+  run, file, memory and project belongs to its account (harness gets it as `X-User`); `/api/school/*` (catalog,
+  accounts, analytics, read-only student chat). `BRIDGE_HOST`, `BRIDGE_COOKIE_SECURE` for a cloud server. Code:
+  `bridge\school\school.py`, patch applied to `harness_bridge.py` (`harness_bridge.orig.py` = before).
+- Topics: `bridge\school\build_catalog.py` builds JEE (74 chapters), NEET (79), Regular (TN board, 526 chapters, both
+  mediums) from `seva1stchallenge\data\taxonomy`; each chapter has a reading copy of its content pages (exercise pages
+  left out). A topic chat gets a tutor block before its first message (Claude learning mode / Khanmigo pattern), the
+  chapter file in its folder, and Web on.
+- Citations: `[p.N]` of the chapter file and web links become numbered sources (pills); a teaching reply with none
+  gets a "No source cited" line. Teacher's Class page: topics ranked by students struggling / partly, what they asked,
+  wrong ideas, each chat with a model-written summary (one call per chat, like the title call), accounts.
+- Tested live with the VM model (Flash-Next FP4): role limits (403/404), JEE chat in Tanglish cited NCERT p.3-4 and
+  gave a hint instead of the answer after a wrong reply; a Chandrayaan question cited NCERT p.138 + Wikipedia; Class
+  page showed "partly" with the wrong idea. Seen in the browser: Topics, topic chat, pills, Class tabs, Add account.
+- Not tested: Tamil-script chats, the Regular track in a chat, long sessions, many students at once, the desktop app
+  window. Open for the cloud: students reach the agent's tools (bash, files, web) on the server, so it needs the Linux
+  bwrap sandbox there; the "No source cited" rule is a heuristic (it marked one quiz question).
+- Interactive picture review (read-only, nothing changed): 40 of 42 shown, median 36 s; probe never clicks controls
+  (missed "F.reset is not a function"), `faraday_induction` sim missing from the prompt's list (asked 10 times, drawn
+  from scratch), label rules ignored in 27 of 33. Fix list waits for the owner's pick.
+
+## Hy4 flash Q4_K_M test (2026-11-18 night; owner: "gguf q4 try panu", "spot ilaina on demand", "delhi or mumbai la spot kedaikum")
+- v6 (us-central1-b) would not hold: Spot preempted 4 min after the 22:43 start, then Spot and On-Demand both
+  STOCKOUT. Other US regions have no On-Demand RTX PRO 6000 quota. v6 is back on Spot (16 h max run), **stopped**.
+  Its disk is now **400 GB** (owner OK, filesystem not grown yet: run `growpart`/`resize2fs` on next boot). The Qwen
+  GGUF is **still on v6** (it was never booted long enough to delete it).
+- Test ran on a temporary Spot VM `arcnave-hy4-test`, Delhi asia-south2-a (DLVM image, 400 GB). It ran 23:23-23:43
+  and was then **deleted with its disk**. Download used `hf download` (hf_xet): 168 GB in 5.5 min. curl gave 51 MB/s.
+  aria2c fails on the xet CDN (416).
+- Build: llama.cpp PR #32517 (`hy_v4_flash`, draft, not merged) @0a054d0b0, CUDA sm_120.
+  Files: AngelSlim `Hy4-flash-Q4_K_M-0000{1,2}-of-00002.gguf`. Shard 1 is the trunk, 97.8 GiB (experts ~90 GiB).
+  Shard 2 is the Engram table `per_layer_token_embd.weight`, 59 GiB FP8.
+- Run: `llama-server -m <shard1> -c N --jinja` with default `--fit on` + `--lazy-mode auto`. Fit keeps part of the
+  experts on CPU, and the Engram table is read on demand from disk (mmap), not resident. GPU 95-96 GB, RAM ~3 GB +
+  page cache, loads in 8.5 s.
+- Measured at 8K context: decode 61 tok/s (English, Tamil, Tanglish alike), prefill 2,687 tok/s (2.2K prompt),
+  4 concurrent 171 tok/s.
+- Measured at 128K context: decode 57 tok/s, prefill 1,903 tok/s (2.4K) and 1,521 tok/s (36K), 4 concurrent 156 tok/s.
+- Quality: Tamil ஒளிச்சேர்க்கை answered correctly (FP4 Flash-Next got it wrong). Tanglish fine. Tool call correct
+  (`get_weather {"city":"Chennai"}`). Thinking is long: the Tamil answer took 2,765 tokens (45 s).
+- 2026-11-18/19 second run (owner: "1M test", "model app kuda connect panu", "Rust harness-la podu", "dflash podu"):
+  - The temp VM was recreated in Delhi (ephemeral IP 34.131.245.191, tag `arcnave-model-public`). Caddy v2.8.4 serves
+    https://34-131-245-191.sslip.io/v1 with key `~\.arcnave\model_api_key`. llama-server runs with `-c 1048576`,
+    `--mmproj` (vision) and alias `hy4-flash`.
+  - **1M window results:** GPU 95.7 GB. Decode ~30-41 tok/s (vs 57 at 128K): `--fit` keeps more experts on CPU. Prefill
+    683 tok/s. A 10K needle was found. 250K and 950K were cancelled (owner).
+  - **MTP** (the GGUF's own nextn block, `--spec-type draft-mtp`; Hy4 has no separate DFlash drafter, and the card's
+    DFly2 is vLLM/SGLang only): n-max 3 gave English 54.6 tok/s (acceptance 74 %) vs 29.7 without MTP. Numbers are
+    noisy: the first request after each restart is cold (mmap). n-max 5 was slower.
+  - **Rust harness:** template `hy4` added (`llm.rs`). Hy4's chat_template accepts only reasoning_effort
+    max|high|no_think and raises on others. low/medium/high map to high, xhigh to max, no-think to no_think, plus
+    `preserved_thinking` and no thinking budget. Test `hy4_template_sends_only_values_its_chat_template_accepts`.
+    Deployed 23:55 (previous exe `tools\arc-harness\arc-harness.old-202611182355.exe`, built 22:37, 39 KB bigger).
+  - **App:** `config.desktop.yaml` = hy4-flash / template hy4 / 0.9 / 1.0 / top_k 0 / 1,048,576. The Qwen 4 Max
+    values are in the comment above it. The owner copied `~\.arcnave\config.json.hy4` over the real config.json
+    (backup `config.json.bak-20261119`).
+  - **App test (owner, 00:09-00:24):** hi, who r u, tamil and Tanglish all answered, and tool calls worked (load_skill,
+    tool_search, bash, make_picture). Failures: "stream cut: error decoding response body" x3 and a final
+    "HTTP 502". Cause: my MTP benchmark restarted llama-server 4-5 times during the owner's chat; Caddy logged
+    "connect: connection refused". TTFT 38-73 s on the 16K system prompt came from cold restarts plus benchmark load.
+    No template or tool-call errors were seen.
+  - **VM `arcnave-hy4-test` STOPPED 2026-11-19 ~00:30 (owner: "vm off paniru")**, disk (400 GB, model + build) kept.
+    The app still points at it, so it cannot answer until the VM is started again or the app is switched back.
+  - Bridge chat titles send `enable_thinking: false`, which Hy4 ignores, so titles fall back to the first words.
+
+
+## Skills, Blender, sandbox memory (2026-11-18 evening; owner: "1,4, aprm blender mudichutu", "Yes, remove --as")
+- Skills added verbatim from `anthropics/skills` (Apache): `doc-coauthoring` (same as the local GH1 copy) and
+  `web-artifacts-builder` (from GitHub main: LICENSE.txt + `scripts/shadcn-components.tar.gz` that the GH1 copy lacked).
+  web-artifacts-builder needs Web on (pnpm pulls React/Vite/Tailwind/Parcel from npm); `pnpm` 12.21.0 installed
+  globally in the WSL distro (`/usr/local/bin/pnpm`).
+- Blender: `bpy` 5.3.0 needs Python 3.13, so uv → Python 3.13.18 in `/opt/python`, venv `/opt/arcnave/blender-venv`
+  (bpy, numpy, Pillow; ~1.1 GB), run as `bpy-python scene.py` (`/opt/arcnave/bin/bpy-python`; plain `python3` = 3.12,
+  no bpy). Line added to `cinematic-visuals/references/adapters/blender.md`. Test render in the harness sandbox:
+  640×360 Cycles CPU 16 samples in ~3 s. `ffmpeg` 6.1.1 (apt, libx264/x265/vpx; owner OK) in the distro; h264 mp4
+  encode tested in the sandbox.
+- web-artifacts-builder works end to end in the sandbox with Web on (init ~3 min, bundle → single `bundle.html`
+  268 KB), after a Rust `sandbox.rs` fix (owner "proven fix panu claude mari", exe installed 20:36, previous =
+  `arc-harness.old-20261118-swc-live.exe`): WSL env `pnpm_config_strict_dep_builds=false` (pnpm docs
+  settings/build.md: strictDepBuilds default true → `ERR_PNPM_IGNORED_BUILDS`; false still runs no scripts) and
+  `SWC_NATIVE_BINDING_CACHE=/opt/arcnave/cache/swc` (swc docs/native-addon-carriers.md "Absolute directory"; every
+  writable folder was on DrvFS, so `ERR_SWC_NATIVE_CACHE`), that folder write-allowed in srt (Claude Code
+  `sandbox.filesystem.allowWrite`). Known upstream gap: create-vite 9 adds `<link rel="icon" href="/favicon.svg">`,
+  which the skill's sed (vite.svg) misses, so Parcel fails until the model removes that line. Commands over 120 s
+  move to background in the bash tool (model polls).
+- 21:39 environment line fix (chat `t_61eb22a2ca`: model tried `python -c "import bpy"`, then downloaded Blender
+  4.2.23 (351 MB) into that chat's scratchpad because nothing told it about `bpy-python`): Rust `py_prompts.json`
+  `prompts.PYTHON_LINE_WSL` now lists Blender 5.3/bpy via `bpy-python` ("do not download Blender"), ffmpeg and pnpm.
+  Source: Claude code-execution tool doc "Pre-installed libraries" (model uses what is listed instead of
+  downloading). Skills golden fixture regenerated with the Python registry (+doc-coauthoring, +web-artifacts-builder;
+  other 15 unchanged). Rust tests 134/134. Exe installed 21:39 (previous `arc-harness.old-20261118-env-live.exe`);
+  dev app restarted (that chat stopped, owner OK). Not yet checked in a new app chat. The Blender it downloaded was
+  deleted from that chat's scratchpad (owner OK).
+- 22:12 `--cpu=300` also dropped from the WSL `prlimit` (chat `t_37e498d50b`: Blender Cycles render "Killed", exit
+  137; RLIMIT_CPU sums all threads, 16 threads hit 300 CPU-s in ~60 s; no OOM in dmesg; reproduced with
+  `prlimit --cpu=8` + threaded ffmpeg). Source: Claude Code bounds commands by per-call wall-clock timeout with a
+  named stop notice, no CPU rlimit (tools-reference "Timeout and output limits", "Time limit for background
+  commands"). Only `--fsize` stays. Tests 134/134; exe installed 22:12 (previous
+  `arc-harness.old-20261118-cpu-live.exe`); dev app restarted (that chat stopped, owner OK). Checked: a 16-thread
+  encode using ~450 CPU-s finished in the sandbox. Not yet re-run as a Blender render in an app chat.
+- 22:39 strict WSL sandbox (chat `t_7300d9352b`, 22:16: the WSL probe failed, the harness silently ran bash on
+  Windows, the model got the Windows environment line and pip-installed bpy into a Windows venv after 3 approvals;
+  probe reason was never logged, cause unknown). New Rust-only key `sandbox.wsl_fail_if_unavailable` (on in
+  `config.desktop.yaml`) = Claude Code `sandbox.failIfUnavailable`: a failed probe stops the chat with
+  "WSL sandbox unavailable: <reason>" instead of falling back; the reason (UTF-16 NULs stripped) is written to
+  `data\harness.log` as `[sandbox] WSL sandbox unavailable ...` (Claude Code logs why in its debug log). Forced
+  failure (bad distro) and normal pass both checked; tests 134/134; exe installed 22:39 (previous
+  `arc-harness.old-20261118-strict-live.exe`); dev app restarted, `/health` ok. That chat's Windows bpy venv was
+  deleted (owner OK).
+- Rust harness `src/sandbox.rs` (WSL path): dropped `prlimit --as=memory_mb` (RLIMIT_AS caps address space; pnpm
+  aborted with "spawn ... thread: Resource temporarily unavailable"). Source: Claude Code sets no per-command memory
+  rlimit; its cap is an opt-in session memory cgroup (`CLAUDE_CODE_TOOL_MEMORY_LIMIT`, CC1-15-54), not ported (no
+  systemd in the distro). `--cpu`/`--fsize` stay. Sandbox tests 11/11; exe installed 20:15 (`arc-harness.old-20261118-as-live.exe`
+  = previous). Running app = dev electron from `apps\desktop` (not the installed Start-menu build).
+
+## Desktop UI refresh (2026-11-18, owner: "comet la iruka perplexity mari nama UI maathu")
+- Night: app model = **qwen4-max** (Token Plan SG, stable; window 1,000,000, output 131,072 per Model Studio; images
+  work, > 10 px a side). Owner asked for GLM 5.3 Flash: the plan has only `glm-5.3`, which is text-only (a test image
+  got 400), so it was not connected. Sent pictures now show as the picture above the question (one up to 440 x 340,
+  several as 150 px tiles; click = full view growing from the thumbnail); other files are row cards (format square,
+  name, type · size); message-box pictures are 64 px thumbnails (util.js attCard/lightbox, runview.js UserTurn,
+  comet.css; tested headless on `anim-check-20261118\att-test.html`, not yet in the app window). Live mark = four
+  brighter, glowing dots (4.4 px) chasing round 14 generated 3D knots (9 Lissajous, 5 torus; no plain rotation),
+  random order, 2.6 s each, 0.55 s flights; a level/upright row of three (2.2 px / 20 deg) shows at most 66 ms, in
+  0.2 % of frames over a 10-minute simulation (`gen5.cjs`, `cycle4q.cjs`). Headless tests use Comet now, not Edge.
+- Late evening (exe deployed 17:43, old kept as `arc-harness.old-20261118e.exe`; app restart pending; tests 134/134):
+  `bcf:prompts.SYSTEM` <lists_and_bullets> anti-formatting lines replaced by a when-to-format rule (lists when asked or
+  multipart, Markdown table for rows-and-columns data, code blocks only for code; source: Anthropic "Prompting Claude
+  Fable 5.1 > Formatting in chat") after a 118-student arrear list came back as pasted script output. Empty to-do
+  reminder after 3 tool calls (Claude Code's empty TodoWrite reminder). Details panel keeps unchanged rows (no fade
+  replay each second), Time working counts the live run. App model was DeepSeek V4.1 Flash (Token Plan SG) while VM
+  v6 is stocked out (now qwen4-max, above); VM inner script set to 1,048,576 YaRN (untested).
+- Evening pass (tested on test copy `D:\Testing arcnaves\ui-refine-test3`; the app needs a restart for the bridge +
+  exe): replies in Inter (owner's pick; Settings key `answerFont2`, default Modern; harness.css had forced the serif),
+  no streaming dot, 30 px Send/Stop, composer with layered shadow + soft glow on home, tighter row under the chat box.
+  Live line = four dots that re-form per kind of work (no terminal/lens icons) + "Working 14s · ↓ 312 tokens".
+  Bridge emits running `usage` after every model call; Details shows Context "19k / 1M" with a ring and Tokens used
+  (opens to new input / cache / output), both live. Rust harness adds `context_window` to the llm event (exe rebuilt,
+  old kept as `arc-harness.old-20261118c.exe`; Python harness untouched, owner: Rust only). Files list includes the
+  chat's attachments (bridge `/api/uploads/<hash>/file` serves the harness's upload copy). Scroll follows a growing
+  answer with use-stick-to-bottom's spring; the home box glides down into the chat (FLIP); right bar slides in.
+- Latest pass (Claude's turn look, tested live): no "Finished" line and no "N steps · file made" footer on a done turn;
+  plan card hides once all done / turn ends (stays in Details); model prose in Source Serif 4 (Settings > Answer font
+  default now Classic), step rows sans grey; opened step group = one rounded box, past-tense rows, shell command
+  coloured with copy button, todo_write JSON hidden; file card = mini page of the file's first lines + one download
+  button. Harness `py_prompts.json` SYSTEM rule 2 now says call todo_write first for 3+ step work (Claude Code's
+  TodoWrite guidance); rebuilt exe in `tools\arc-harness` (previous kept as `arc-harness.old-20261118b.exe`).
+- Then: task list = Claude's rows-only card (filled ticks), pinned (sticky) above the live line at the chat bottom;
+  while live the turn orders steps → text being written → task list → live line, and the chat follows the bottom
+  after the question is pinned to the top. 14 px rhythm between blocks. File cards: one small size, format icon +
+  "Table · CSV", download on hover; pictures shown bare (no card). Tested live (4-multiples task).
+- Pictures are ~210 px thumbnails (open full size on click); media files listed first, side by side, then cards.
+- Rust harness (2026-11-18, config `fixes.defer_tools`, `fixes.explicit_cache`, both on in config.desktop.yaml):
+  Claude Code-style tool_search with 7 deferred tools (check_page, run_subagent, wide_research, transcribe_pages,
+  make_picture, render_animation, confirm_action) and cache_control breakpoints on the system prompt + last message.
+  First call 17.7K -> 15.7K tokens, 94% cached on a new chat; ttft still 8-10 s that day (server). Prompt edits now
+  only in `bcf:prompts.SYSTEM` (Python-parity copy restored). Tests 134/134 (single-threaded; one sandbox test is
+  flaky in parallel).
+- cinematic-visuals skill: new `references/realism.md` (naked-eye look: ACES + physical lights, Sky/PMREM, FogExp2,
+  GTAO, noise-textured PBR materials, many varied instances, eye-level camera, no film overlay), linked from SKILL.md
+  and the three.js adapter. File card icon re-centred (the old 24 px svg rule overflowed the 18 px tile).
+- Live line between steps shows the phase again, not the task list's in-progress item (it went stale: "Load
+  cinematic-visuals skill 26m"). Harness `fixes.todo_reminder` (on): after 6 tool calls without todo_write while the
+  list has open items, a note asks the model to update it (Claude Code's TodoWrite reminder), once per todo_write.
+  Skills golden fixture updated for realism.md. Tests 134/134.
+- check_page runs Chromium on the GPU (ANGLE d3d11, SwiftShader fallback): heavy three.js check 41 s -> 12-13 s, same
+  picture. Campfire run (36 min) decoded: model 1680 s (one 20K-token file write 549 s; ttft grew to 50-130 s as the
+  chat reached 50-80K tokens), 8 check_page rounds ~9 min.
+- Home like Claude's: no Recent artifacts cards, mark beside a 44 px regular serif greeting, plain white composer
+  with thin border and soft shadow, regular-weight placeholder; replies serif at weight 400, 17 px. Logo deeper green
+  gradient, less grain (brand.js, backup brand.js.bak-20261118). File preview has a Full screen button.
+- three.js offline: npm three@0.170.0 (MIT) in `tools\vendor\three`; check_page (`page_probe.py`) and the desktop
+  app (`main.cjs` vendorThree, protocol.handle) answer jsdelivr/unpkg three@ requests from it; previews rewrite any
+  three@ version to 0.170.0 and always allow that path in the CSP. Tested headless (Playwright + Electron, no network).
+- Details panel: "Tokens used" now counts new tokens only (input minus cache hits, plus output) and a "Context" row
+  shows the last call's size (bridge sends cached_tokens, context_tokens). Hill-image run: 14 calls, 392K summed input,
+  ~90% cached. Prompt: helper notes/philosophy go to scratchpad, no unrequested .md files.
+- Kept the app's own UI (`apps\web\harness`, owner's choice over the 2026-11-16 new app, which now needs config
+  `"local": {"ui": "new"}`). New `comet.css` (loaded last): Inter (OFL, copied from `tools\arc-harness\ui\fonts`),
+  warm off-white surfaces, collapsed sidebar = 56 px icon rail with tooltips to the right (logo turns into the open
+  icon on hover), sans headings, rounded composer with the Agent chip inside and a round send button, soft motion
+  (menus, dialogs, pages, tooltips; Reduce motion / system setting turn it off). Answers default to the sans font.
+  Narration between run steps in normal text colour; step rows stay quiet (owner compared it with Claude's app).
+- Bugs fixed: top-right Sources button did nothing between 960 and 1440 px (it toggled a card that only shows from
+  1440 px); the VM pill covered the side panel's close button; rail toggle 3 px off the icons' line; topbar hairline
+  stopped short under the VM pill (removed).
+- Startup black screen: backend start 4.8 s -> 2.5 s (PowerShell port check only when a port is taken; bridge starts
+  with the harness); the window opens in the last-used page theme (`%APPDATA%\Arcnave\theme.json`) with the logo
+  loader instead of a blank dark page.
+- Second pass (owner, Claude's app beside it): white page (#fff, sidebar #f8f8f7), stronger text, no fade masks,
+  740 px chat column; composer like Claude's (in a chat the box holds text + Send, the Agent chip sits under it on the
+  right); file cards with a big type tile, a download button and Open; the side panel opens wide for a file and now
+  previews .docx / .xlsx / .pptx (`js/ooxml.js`: ZIP read by hand + DecompressionStream, no library); sidebar rows show
+  how many files a chat made and its project; title bar colours match the white page.
+- Plan like Claude Code's task list: the harness already had `todo_write` (TodoWrite) and the model uses it on
+  multi-step tasks (19 of 394 runs), but the UI showed it only in the side card from 1440 px, so never on the laptop.
+  Now a Plan card sits in the answer (open with a spinner while it works, folded "Plan 3/3" when done). Prompt
+  unchanged; not tested on a live run (VM off).
+- Third pass (owner, Claude's right bar beside it): the side panel is a 340 px "Details" bar: Environment (model
+  server state, folder, project, web search) and This chat (plan, agents, sources, files, tokens used, time working,
+  answers); Sources and Files open from it with a back arrow. Context fill is not shown: the harness reports only
+  totals per run. While it is open the VM pill moves into its Environment row. Composer smaller with a visible
+  hairline and a darker focus ring; file cards one per row up to 560 px.
+- Header like Claude's: one header across chat + right bar with a hairline, the bar starts under it (no second X; the
+  highlighted toggle closes it), the title has a chevron and opens the chat menu ("..." button removed in chats).
+  Streaming motion: three twinkling dots before the live status ("•‧• Thinking 1s", seen in the test instance); each
+  new answer block eases in while it streams (not seen live: VM off).
+- Header panel buttons like Claude's cluster: Details (list icon, toggles the right bar), Sources (count), Files (count),
+  the open view's button lit; they stay in place when the bar opens. No terminal/browser buttons: Arcnave has no such
+  views. Motion on by default: Windows' animation setting no longer turns it off (OS media queries in harness.css set
+  to never match, `prefersReducedMotion()` reads only the app setting); the live mark is Arcnave's own (an arc round a
+  ring with a breathing seed), new answer blocks wipe in left to right. Window buttons are Electron's title-bar overlay
+  (same native behaviour as Claude's on Windows); not changed.
+- 2026-11-18 later: app model = **Qwen 4 Max preview** (Token Plan SG; preview ends 2026-11-25); VM pill removed from
+  the window bar; right bar opens with Details when a chat starts (closing it keeps it closed); one status line for
+  answers without tool steps; composer with a clear edge, shadow, green focus ring and a faint moving edge while it
+  works; live mark = gradient dot with a spreading ring + light sweep on the status word.
+- "hi" took 14-15 s: ~5 s of it was the Rust harness's sandbox self-test (Git Bash canary + WSL probe) run for every
+  new chat. Fix in `arc-harness/src/sandbox.rs`: a passing native/WSL self-test is reused for 10 min in the process
+  (Claude Code's sandbox runtime checks once per process); exe rebuilt and installed in `tools\arc-harness`
+  (previous: `arc-harness.old-20261118.exe`). Measured "hello": bridge -> harness start 5.1 s -> 1.6 s, whole reply
+  15 s -> 7.2 s; the rest is Qwen's first token (3.4 s, server side).
+- Composer: hairline border, focus lifts it (1 px up, deeper shadow), no ring. Answer actions (copy, retry, like,
+  dislike) only under the pointer, as Claude. Live mark = a small moving picture of the work in progress
+  (`runview.js` GLYPHS + comet.css: ideas linking for thinking, a typed line for a command, lines written for a file,
+  a scan for reading, a lens for search, a turning globe for web, growing lines for the answer, fanning dots for
+  subagents); seen live for thinking and a command.
+- Live line under the steps (where the work is now), one line only: the running step's own row hides while the live
+  line names it ("Running date 13s"), and the line steps aside once the answer streams. A sent question moves to the
+  top of the chat and its answer grows under it (earlier replies scroll away; the chat no longer follows the bottom).
+  Seen live with a three-command task.
+- Order while working, as Claude's chat: steps and notes, then the Plan card, then the live line last; between steps
+  the live line names the plan item in progress. Seen live with a 4-step task (plan 0/4 -> 4/4, answer under it).
+- Checked in the dev app from source (`apps\desktop`, `electron .`, owner's data) and a test instance in
+  `D:\Testing arcnaves\ui-refine-test` (start.sh + headless-Edge shot.mjs). **Installed app not rebuilt yet.**
+
+## kvbfedral chat with no answer and wrong figures (2026-11-17 evening, chat `t_f4f8ea6a6b`; owner: "1, 2, 3 + BUILD-36-22 panu")
+- What happened: the work finished (Excel made, 26 min, 86 steps, 330K of the 600K budget), but the model wrote the
+  whole answer in its thinking, loaded `discernment-nudge` in the same step, and the visible reply held only the three
+  follow-up questions. Checked against the PDF page by page: KVB 48 rows all right; Federal 263 of 277 right, 3 amounts
+  wrong (21-11 44,500 read as 43,500; 29-11 7,00,000 as 70,000; 12-12 8,000 written as 6,39,000 so the totals still
+  matched), 11 balances and 5 dates wrong, bank name invented. All of it on PDF pages 9 and 10.
+- Root cause of the wrong figures (harness): the stored auto-rotate result for this file (`rotation {9: 90, 10: 180}`,
+  from 2026-11-10) was wrong. Both pages are upright in the PDF; the harness turned them sideways / upside down before
+  the model saw them, and 17 of the 26 minutes went into re-zooming those two pages.
+- Done: (1) `rotation` cleared in the upload manifest and the six chat copies (`.bak-20261117` beside each).
+  (2) `bcf:prompts.SYSTEM`: `<final_answer>` says the user cannot see thinking and the reply carries the whole answer
+  (claude-api skill model-migration "Communicating with the user", BUILD-36-15, BUILD-36-03); `<grounding>` says each
+  claim of work done is checked against a tool result and inferred or unread figures are marked (BUILD-36-22).
+  (3) Nothing to add: the re-prompt for an empty or thinking-only reply was already there (`orchestrator.rs` C1, up to
+  3 times). Rust tests 124 OK run one at a time (run in parallel, `orchestrator_matches_python` can fail: a sandbox
+  test removes `ARCNAVE_ALLOW_UNSAFE_SANDBOX` while it runs; old race). Exe installed 18:55 in `tools\arc-harness`
+  (previous: `arc-harness.old-20261117c.exe`; prompts before: `src-backup-20261117b`). **App restart needed.**
+- **Re-run by the owner in the app 19:39 (chat `t_3a1359e77d`, new exe, VM Flash-Next FP4):** the answer came in the
+  reply (5.9 min, 11 steps, 4 subagents, 236K budget; before 25.9 min). The workbook was compared row by row with the
+  PDF-checked figures: all 325 rows right (amounts, balances, dates; 44,500 / 7,00,000 / 8,000 included). Still wrong,
+  both made up by the lead model in its own text: the two account numbers (in the reply and the sheet titles; the PDF
+  says KVB 1294127000000074, Federal 21010200001760) and the combined closing balance in the reply (19,53,763.47; it
+  is 20,53,763.47 and is not in the workbook). One run only; which of the changes did what is not separated. The first
+  try at 19:07 (`t_c3a65e0294`) was cut by a Spot preemption 10 min after the VM start.
+- Scratch folder path (found in that re-run, fixed 19:57): the environment line named the scratch folder by its Windows
+  path first and said "python is the user's Windows Python", but with the WSL sandbox a script that opens
+  `C:/Users/...` fails (two subagents lost a step each on `FileNotFoundError`). New text
+  `prompts.NATIVE_WORKSPACE_LINE_WSL` (used when the fixes are on and bash runs in WSL; `orchestrator.rs`
+  `native_env_line`) names the `/c/Users/...` path as the one to use everywhere. Rust tests 125 OK (one at a time).
+  Exe installed 19:57 (previous: `arc-harness.old-20261117d.exe`; prompts before: `src-backup-20261117c`). Live check
+  with the VM model (`arc-harness run`): wrote and read a file in the scratch folder from bash Python by its
+  `/c/Users/...` path, 2 tool calls, no error. Subagents not re-tested. **App restart needed.**
+- `/tmp` in the WSL sandbox (chat `t_befcdb109e`: `cat > /tmp/fed.py` -> "Read-only file system", one step lost;
+  fixed 20:29, owner: "Aama, pannu"): `srt` leaves `/tmp` read-only and has no mount option, so with
+  `sandbox.wsl_private_tmp: true` (new Rust-only key, on in `config.desktop.yaml`; Python ignores it with a warning) a
+  small wrapper runs before `srt` and mounts the chat's own folder (`~/.cache/arcnave-tmp/<session>` in the distro,
+  under `/home`, which the command cannot read) over `/tmp`; `/tmp` is added to srt's write list. Files stay for the
+  whole chat, other chats and the distro's `/tmp` do not see them, folders unused for a week are removed; a command
+  outside a chat (self-test) gets a throwaway in-memory `/tmp`. Same idea as the bwrap backend's `--tmpfs /tmp` and
+  Claude Code's sandbox (CC2-24-163). Rust tests 126 OK (one at a time). Checked live through the real distro: write
+  and read `/tmp` from bash and Python, the file is there in the chat's next command (model run), `/etc` still
+  read-only, `/home` and `/mnt/c` still hidden, network still blocked, about 0.03 s more per command. Exe installed
+  20:29 (previous: `arc-harness.old-20261117e.exe`; source before: `src-backup-20261117d`). **App restart needed.**
+- Why the model turned to OCR in that chat (message "interlinked transactions inbetween kvb and federal"): its own
+  list from the first question kept only page, date and amounts, a scan has no page text to grep, and it wanted to be
+  sure no "KVBL"/"FDRL" mention was missed on 12 pages; the prompt lists tesseract and pytesseract as installed and
+  the `pdf` skill has an OCR recipe for scanned PDFs. It cost about 9 minutes: `pdftoppm -r 200` of the 12 pages
+  through the Windows drive passed the 300 s limit, and the job moved to the background stopped after page 10 (not
+  looked into). Tesseract on these photo scans is poor (it missed the page-12 lines). Nothing changed for this.
+- Review of the nine answers of chat `t_befcdb109e` against the PDF (2026-11-17 night): fully right 1 (account
+  numbers and IFSC); main figure right with made-up extras 3 (Federal 244 + 33 but account number, opening balance,
+  an "inconsistency" and KVB "46 + 8" invented; KVB 41 + 7 but a phantom Rs 16,44,692.80 debit; largest list with
+  that phantom and two wrong names); wrong or incomplete 3 (inter-bank links: 6 of the 67 Federal rows that name a KVB
+  IFSC; the "number behind the seal" was taken as the faint number inside the seal, the hidden figure is the grand
+  total 63,38,310.65, which the model already had; then it declined to answer); its CSV has KVB right and one Federal
+  amount wrong (07-05-2025 75,000 for 76,000) while the reply says it matches the printed total. Times: 13-14 s for
+  questions answered from what it had, 64-163 s when it re-read pages, 700 s for the OCR one; first token 8.7 s on
+  the first message (no cache, 12 page images), 1.1-1.5 s after, cache 96-100 %. No harness check caught any of the
+  made-up statements (the two new prompt lines were in effect).
+- **`/goal` (2026-11-17 21:16; owner: "proven fix panu", after "claude la hi ku check ilaye"):** Claude Code's goal
+  (`docs\reference\anthropic-raw\inv\raw\CC1\goal.txt`; a session-scoped prompt-based Stop hook) in the Rust harness,
+  opt-in: a chat with no goal gets no check and no extra model call. `/goal <condition>` (up to 4,000 characters)
+  sets it and starts a turn with the condition as the directive; `/goal` shows it; `/goal clear` (stop, off, reset,
+  none, cancel) removes it; the last two answer without the model. After each turn a separate model call (the same
+  model: there is no small one; tools refused, the conversation as sent so the prompt cache holds, a second try with
+  no tools after an empty reply) answers `{"ok": ..., "reason": ..., "impossible": ...}`: not yet met -> the reason is
+  the next instruction; met or impossible -> cleared, with a `[Goal met: ...]` line after the answer; background work
+  running -> no check that turn; 8 checks in a row with no tool call -> the turn ends with the goal still set (the
+  Stop hook cap). The goal is saved with the chat and restored with its count reset. Code: `src\goal.rs`,
+  `orchestrator.rs` (`goal_check`, `goal_command`), `api.rs`. Rust tests 134 OK (one at a time; 8 new). Live on a test
+  port with the VM model: status / set / met / clear, non-stream and stream; the check took 1.3 s with 18,894 of
+  19,107 prompt tokens cached; "hi" stayed one model call. **Not seen live:** a "not yet met" continuation (unit test
+  only), the cap, a long chat, the app window itself (the UI sends `/goal ...` as typed; no button or indicator).
+  The check only judges what the conversation shows; it cannot open a file. Exe installed 21:16 (previous:
+  `arc-harness.old-20261117f.exe`; source before: `src-backup-20261117d`). **App restart needed.**
+- three.js skill (owner asked 2026-11-17): no official one. Anthropic's skills repo (19 skills, same set as our
+  2c5958e copy) and `claude-plugins-official` have none; the three.js project publishes no skill but has official LLM
+  guidance at `https://threejs.org/docs/llms.txt` (import maps, not old CDN script tags; `WebGLRenderer` by default,
+  `WebGPURenderer` + TSL for custom shaders). Community only, e.g. `CloudAI-X/threejs-skills` (MIT, 13 skills). Not
+  checked: the claude.com skills pages. Nothing downloaded.
+- `cinematic-visuals` skill added (owner's file `Downloads\cinematic-visuals.skill`, 2026-11-17 22:22): copied byte
+  for byte to `harness\skills\cinematic-visuals` (24 files: SKILL.md, references, kits, templates,
+  `scripts/cinema_check.py`). Author and licence are not stated in the file. Read before copying: no network or shell
+  calls; only CDN links are three@0.170.0 and p5@1.11.1 on jsdelivr. 15 skills now; Rust golden
+  `python_golden_phase2b.json` got the new entry (`.bak-20261117` beside it); Rust 134 and Python skills tests pass.
+  No exe change; the list is read at start, so **app restart needed**. Live on the test port with the VM model: "make
+  a 3D solar system" loaded the skill unprompted, read the adapter, playbook and kits, wrote the BRIEF, ran
+  `cinema_check.py` and `check_page` (0 console errors), 234 s, 19 tool calls. **Seen there:** with Web off the model
+  wrote its own WebGL instead of three.js (the page view allows CDNs only with Web on), and the final file still fails
+  2 of the checker's 10 lines (overlay, auto-hide class) while the reply said "done and verified". **Web on run**
+  (same day, "…with three.js", 223 s, 19 tool calls): the page is real three.js and renders (my own headless Chromium
+  shot: sun, 8 planets, orbits, labels, panel; 0 errors, 0 outside requests; checker 10/10). But not the skill's way:
+  the model fetched `three-0.169.0.tgz` from registry.npmjs.org with curl in the sandbox and put the 687 KB library
+  inside the file (710 KB) instead of the adapter's jsdelivr import map with r170, and it did not use the kit
+  (`createCinema`, `createDirector`: no bloom, grade or directed camera). Saturn's rings look detached in the shot.
+  The chat reused the first run's file (same test workspace). File and shots: `apps\docs\research\shots-20261117`.
+  Not tested: the import-map path in the app's page view with Web on; charts, web UI, Blender, video; the app window. Sandbox venv has numpy, Pillow, matplotlib; no
+  plotly, bpy. Its description is broad ("chart this", "landing page"), so it can be picked where `chart` or
+  `frontend-design` were picked before; left as written.
+- Open: auto-rotate asks the model about a 768 px picture and trusts the answer, so other files can be turned wrongly
+  too. Tesseract 5.3.4 (already in the WSL distro) said 0 degrees for 10 of the 12 pages here, 180 with confidence 0.07
+  for one and nothing for one; not tried on a really sideways scan, so not a fix yet. Its text OCR of these photo
+  scans is unusable. A reply that is not empty but holds only the nudge is caught by no documented check except a
+  completion check at the end of the turn (list B). A per-row balance check for statements has no named source.
+
+## App model back to NVIDIA FP4 vLLM (2026-11-17 17:10; owner: "intha model vendam nvidia quans ah load paniru")
+- VM: `arcnave-gguf` stopped and disabled, docker `qwen38-fnext` started (ready 17:27, ~17 min load); the startup
+  script starts it again on boot. `config.desktop.yaml` model = `Qwen3.8-Flash-Next-FP4`. Tested through the Rust
+  harness: Tanglish answer, first token 1.1 s. The app must be restarted to pick up the model name.
+- Why: on kvbfedral "consolidate" (t_52b0db5d9b) the GGUF model spent ~30K tokens per step thinking (transcribing in
+  its head) before any tool call. The GGUF files (111 GB) and llama.cpp build stay on the VM (disk ~23 GB free).
+- Also from the 16:17 chat (t_0947cf4a85): the stream break was the laptop's network change at 16:21:31 (client IP
+  changed); the stall re-ask missed the prompt cache because A9 sent reasoning_effort low, which the Qwen template
+  writes at the start of the system prompt. Changed (owner had asked only to investigate; not yet approved): the
+  re-ask keeps the step's effort; exe 16:53 in tools\arc-harness, previous kept as arc-harness.old-20261117b.exe.
+
+## (earlier the same day) App model = Unsloth GGUF on llama.cpp (2026-11-17; owner: "app la connect panu unsloth ah")
+- VM v6 serves `unsloth/Qwen3.8-Flash-Next-GGUF` **UD-Q4_K_XL** (111 GB, `~/models/Qwen3.8-Flash-Next-GGUF/`, + mmproj-F16,
+  + MTP Q8 file unused) with llama.cpp a49db73 built on the VM per the Unsloth guide (CUDA, sm_120, `~/llama.cpp`).
+  systemd `arcnave-gguf.service` (enabled): `llama-server` on 127.0.0.1:8000 behind the same Caddy link and key, alias
+  `Qwen3.8-Flash-Next-GGUF`, 262,144 ctx, 4 slots `--kv-unified`, `--fit on` (89 GB GPU, rest in RAM), `--jinja`,
+  `--metrics`, Unsloth sampling 1.0 / 0.95 / top_k 20 / min_p 0. Loads in ~51 s. Startup script skips `qwen38-fnext`
+  while this service is enabled (old script: `seva1stchallenge\scripts\vm-startup-v6-fnext-20261116.sh`).
+- **MTP on (2026-11-17, owner "Yes, try MTP")**: override `/etc/systemd/system/arcnave-gguf.service.d/mtp.conf` adds
+  `-md mtp-Qwen3.8-Flash-Next-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2` (Unsloth MTP README; the
+  recommended shared head does not load on mainline: `token_embd.weight not found`). Measured single stream: English
+  100 -> 155-170 tok/s, Tanglish 102 -> 107; 4 at once 222 -> 300 tok/s total. GPU 95 of 98 GB. Remove mtp.conf to undo
+  (copies in `seva1stchallenge\scripts`).
+- Recent app chats on it (t_c446b2f9ce ECE arrears: 21 students / 77 papers, correct; screenshot + web question): tools,
+  images, web, skills, WSL sandbox, 97% prompt cache all fine; first token median 1.6 s; a first message with no cache
+  took 28 s (17.5K prompt). Receipt shows thinking 0 (llama.cpp does not report reasoning tokens; reasoning is there).
+- Tested over the HTTPS link: Tanglish answer, tool call, ~100 tok/s, first token 1.1 s through the Rust harness. Not
+  tested: images in a chat, long chats. `config.desktop.yaml` model = `Qwen3.8-Flash-Next-GGUF` (back to vLLM: comment
+  there). Idle stop also reads `llamacpp:*` metrics (tested: a request counts as active).
+- Cloud check of the A1-A24 fixes (qwen3.8-flash, same kvbfedral.pdf + "consolidate entries", `D:\Testing
+  arcnaves\bcf-test-20261117`): run 1 was killed by a session restart after 8.5 min (4 subagents, shared spend ~205K,
+  no stop); runs 2 and 3 got DashScope 400 "Download multimodal file timed out", and the old image-refusal recovery
+  then removed every page image, so the model answered without the pages. Open: that recovery should not drop images
+  on a timeout (needs the owner's OK).
+
+## Rust harness: budget / context fixes A1-A24 (2026-11-17; owner: "proven fix elathaume panu, ethaume invent panatha")
+- All 24 "ready" fixes of `docs\reference\anthropic-raw\research_notes\Agent budget and context limits audit\00-merged-gap-list.md`
+  are in `D:\Testing arcnaves\arc-harness\src`, behind one switch `fixes.budget_context_fixes` (Rust default off = Python's
+  behaviour, so the parity tests still compare; `config.desktop.yaml` turns it on; Python ignores the key with a warning).
+  Changed prompt texts sit beside Python's as `bcf:<name>` keys in `py_prompts.json` (`tools/gen_prompts.py` would drop them).
+- Main ones: the budget counts only new tokens (Task budgets worked example; the kvbfedral subagents re-counted this way
+  spend 207K, not 549K); a subagent starts only if spend + running subagents + its expected spend fit the cap (expected =
+  mean of this message's finished subagents, else 115K = largest of 11 measured); after the one write step the stop note
+  says "no tools remain", and an empty forced-final reply is retried with the tools removed (the vLLM `tool_choice: none`
+  bug); an unfinished answer ends with an "[Incomplete: ...]" line; the compaction reserve is at least the step's output
+  cap + margin; an empty or cut summary is retried, else the history is kept (no more "(summary unavailable)"); one "save
+  state" notice before a compaction; dense blobs stubbed in kept user messages; dropped messages and page images named;
+  bash output over the cap = file path + 2,000-character preview; SYSTEM rule 8 no longer says old tool output is cleared.
+- Tested: Rust tests 123 OK (116 old + 7 new: A2 counting, A1 gate + effort budget, forced-final retry + notice, missing /
+  cut summary, blobs / notes / images / thinking at compaction, reserve / warning / forced compaction / drop note). Release
+  exe installed as `tools\arc-harness\arc-harness.exe` (previous: `arc-harness.old-20261117.exe`; source before the change:
+  `src-backup-20261117`); it starts and serves the UI. **Not tested with the model** (VM stopped): A9 stall re-ask, A10/A11
+  length paths, real chats. The app has to be restarted to use it.
+- Not done (owner's decision, list B): pause instead of forced final, budget countdown, p99 sizing (B2 turn cap done 2026-11-22, top),
+  thinking-budget re-ask, progress file, completion judge. List C unchanged.
+
+## Rust harness: attachment fix (2026-11-16 night) — in the app since the 22:45 restart (health OK)
+- **Attachments arrived as empty folders** (chat `t_4fa9343948`): 14 of 20 upload manifests still named
+  `D:\arcnave-local\...` (the folder before the 2026-11-10 move), so a re-uploaded file was copied from nowhere and the
+  error was dropped. Now the upload's current folder under `uploads_dir` is used (`api.rs` manifest, `ingest.rs`
+  link_into_workspace), and a failed copy tells the model "[Attachment failed]". Test
+  `link_uses_current_upload_folder_not_stale_dir`; Rust tests 116 OK. Checked live: the same PDF attached and the ECE
+  arrear list answered (21 students, 77 RA, matched page by page against the PDF).
+- Tried and **reverted the same night (owner)**: a grounding line in `BUDGET_STOP_NOTE`/`<grounding>` and an
+  Anthropic-style task budget (240K countdown). With the countdown the KVB/Federal chat (`t_c4e043f02b`) stopped
+  computing at the budget and reported false matches. Source, prompts, config and fixtures are back to before; the exe
+  in use is the attachment-fix build (`arc-harness.old-20261116c.exe`, same hash). Kept for reference:
+  `arc-harness.reverted-budget-20261116.exe`; `.old-20261116b.exe` = before the attachment fix.
+- Still open: KVB/Federal statements are not transcribed correctly by the model (both runs wrong; see open item 2);
+  the hard budget stop still forces a final answer that can claim unverified results (`t_1c7b1f0d55`).
+- 2026-11-16 23:00 "No answer" chat (`t_9a4bc496bd`, kvbfedral "consolidate entries"): 3 subagents spent ~550K of the
+  shared 600K, budget_stop fired as they returned, then the forced-final step's `tool_choice: "none"` made the VM vLLM
+  swallow the model's tool call and return "\n\n" 4 times (reproduced against the server). Subagent CSVs are in
+  `%TEMP%\arcnave\t_9a4bc496bd-g0\scratchpad`. Fixed 2026-11-17 (section above), not yet re-run. The ECE arrear chat (`t_be7850fa07`) was re-counted
+  independently: correct. Anthropic's guidance on budgets, long tools, thinking and context, mapped to these failures:
+  `docs\reference\anthropic-raw\reports\Agent budget and context limits.md` (notes beside it in `research_notes\`).
+
+## Desktop UI brought in line with today's Claude app (2026-11-16 evening; owner: "web la paaru, Claude mari build panu")
+- Owner's rulings the same day: "the app" = the installed desktop app; `D:\Testing arcnaves` is stale; Arcnave is a
+  general-purpose AI (not a student-only app); UI and UX both felt old. Reference = claude.ai as seen live that day.
+- Changed in `apps\web\harness` (the UI the installed app shows): sidebar = name on top, nav rows with icons (New,
+  Search, Projects, Artifacts, Customize), a Pinned list (projects + pinned chats) and Recents; full pages
+  `#/projects`, `#/artifacts` (thumbnail grid with type tabs), `#/recents` (rows with dates), `#/customize`
+  (Instructions, Memory, the 14 skills with "Try"); search palette (Ctrl+K); "Recent artifacts" under the box on the
+  home page. New file `js\pages.js`; bridge route `GET /api/skills` (reads `harness\skills\*\SKILL.md`).
+- Checked by running the app from source with a test profile (`D:\Testing arcnaves\ui-test-20261116`, `local.ui: "old"`)
+  on the owner's real chats, light and dark, 1280 and 420 wide: every page, the palette, opening a chat from Recents,
+  "Try" on a skill. Harness tests 821 OK, 29 skipped. Screens: `apps\docs\research\shots-20261116`.
+- Not done: no Scheduled page (no backend for it); artifact cards show the picture only for image files, other
+  types get a file-type tile, not a live preview; nothing sent to the model (VM off); **not in the installed app**:
+  it ships its own copy of the UI, so it needs a rebuild + install, and the source `local.cjs` now defaults to the
+  pond UI below unless `config.json` has `"local": {"ui": "old"}` (owner to decide the default).
+
+## Side-bar app on the Rust harness (2026-11-16 evening; owner: "Perplexity app mari venum, UI and UX, menus, ellame")
+- Replaces the pond design in `D:\Testing arcnaves\arc-harness\ui` and its copy `tools\arc-harness\ui` (the pond is
+  kept beside each as `ui-pond-20261116`). Layout and flows follow the Perplexity desktop app as looked at live on
+  this laptop; code and logo are Arcnave's own. Icons: Lucide (ISC, `js/icon-data.js`, taken from a lucide-react
+  already on this laptop; licence in `vendor/lucide.LICENSE`). Text: Segoe UI Variable (the Windows font), answers in
+  Source Serif 4. No Rust change; `main.cjs` title-bar colours updated.
+- What is there: side bar (New, Computer, Automations, Artifacts, Skills; Teammates, Projects, History with pin,
+  rename, unread, archive, project, delete, hover preview; collapse), home with the composer (Search | Computer,
+  + panel with sub-lists, `/` opens it, folder, Web, model + reasoning, attachments, paste, drop), threads
+  (question bubble, Working/Finished line with steps, serif answer, table tools, files, sources rail, Links and
+  Images tabs, file viewer, lightbox, edit/rewrite through `/rewind`, queue + Send now, export Markdown/Word/PDF),
+  pages (sessions with bulk select, automations on `/tasks`, artifacts grid/list, skills), search palette, settings
+  (10 pages, memory list with add/delete), shortcuts, light/dark.
+- Polish after the owner's review (same evening): streamed text is shown at an even pace (a few characters a frame),
+  pages cross-fade (View Transitions), the side bar slides, Copy turns into a tick, focus rings only after Tab, toasts
+  as a small pill at the bottom, citation chips no longer push lines apart, the harness's `docs/<hash>/` reading copies
+  are left out of file lists. Checked with simulated stream events (heading, formula, table, list, code), not a live model.
+- Colours redone 2026-11-16 night after reading published write-ups of the Perplexity and Claude palettes (third-party
+  token extractions, not official): warm paper and warm ink instead of cool grey-green, hairlines tinted the same way,
+  teal only for links, citation marks and the active mode; dark theme is a warm near-black with lighter raised
+  surfaces. All text colours measured at 4.5:1 or better on every surface. Home sits on the same sheet as other pages,
+  the composer is a plain card (no teal ring), code blocks have a head with the language and Copy, the account row
+  shows a green/red dot for the model, Skills shows a loading ring until `/health` answers. Each change was looked at
+  on :47921 in light and dark; `apps/desktop/main.cjs` title-bar colours match (needs a rebuild to show).
+- Owner's redesign 2026-11-16 late night (supersedes the warm colours above): Computer mode/page and Teammates
+  removed (one chat mode; a folder is chosen from the + menu); the + menu is four rows (files, folder, skills,
+  project); white pages on a very light green side bar, green accent and buttons; Inter for all text (OFL, copied
+  from a local node_modules, `fonts/Inter-OFL.txt`); thicker Lucide icons; motion in the One UI manner (pages rise
+  in, menus grow from their button, press shrinks, springy switches); the model is shown as "Arc 1" everywhere
+  (Settings > Model also says what it runs on). `harness/config.desktop.yaml` now points at Qwen Cloud
+  qwen3.8-flash (Token Plan Singapore, key file `~/.arcnave/qwencloud_api_key`); the installed app also needs
+  `%APPDATA%\Arcnave\config.json` = `~\.arcnave\config.json.qwen4max` (same URL and key file) and a restart.
+  Checked on :47921 with a real Tanglish question: text, bold, list, table and Tamil streamed from the cloud
+  model; the picture job was still running when the check ended. Not checked: file upload, folder pick, dark theme
+  thread, the installed app.
+- Kept on this computer only (localStorage): titles, pins, unread, archive, projects, teammates, preferences.
+- Checked 2026-11-16 on :47921 (model VM off): every page and menu opens with no console error; create project and
+  teammate; open old chats; send, "Thinking Ns", Stop; `/memory` add + forget, `/tasks` create + cancel, `/docs`.
+- NOT checked: a real answer end to end, sources from web steps, approval/question cards, edit/rewrite, Send now,
+  folder work, attachments, notifications, the desktop window itself. No dictation or voice (no offline speech
+  model), no cloud files, connectors, accounts, credits, Discover/Finance, model list (one configured model).
+- The installed app still shows the old UI until the 2026-11-16 installer is run (owner's step).
+
+## Pond app on the Rust harness (2026-11-16 morning, superseded above; owner: "from scratch, your own invention")
+- Lives in `D:\Testing arcnaves\arc-harness\ui` (vanilla JS, no build; details and what is not done: its `README.md`).
+  The Rust harness serves it itself (`GET /`, `/static/*`): one exe, one port, no bridge. Test instance:
+  `bash "/d/Testing arcnaves/arc-app-test/start.sh"` → http://127.0.0.1:47921/ (own data folder).
+- Design: a pond (home: Tamil greeting, one ask bar, ripples, recent chats as pebbles), a page (chat read top to
+  bottom, question as a heading, steps in one line, files, pictures, `[book p.N]` as bookmarks), a shelf (history).
+- Rust API additions (115 tests pass): safety screen before any model call (`ARCNAVE_SCREEN_CMD`, the Python
+  `safety` module run as a command, fails closed), `/files`, `DELETE /sessions/<id>`, `ARCNAVE_UI_DIR`.
+- Checked live with Qwen 4 Max preview: ask, stream, follow-up, file made, upload + cited answer, picture, reopen,
+  stop, remove, injection blocked with no model call, day/night, phone width. Not checked: approval / question cards.
+- **In the desktop app (owner: "desktop-la podu")**: `tools\arc-harness\` now holds the rebuilt exe, `ui\` and
+  `screen_cli.py` (copies; re-copy after changes; old exe kept in `D:\Testing arcnaves\arc-app-test\backup`).
+  `apps\desktop\local.cjs` starts the Rust harness with the app and the safety screen and no bridge; `main.cjs` loads
+  `http://127.0.0.1:47900/` and adds the harness token + `X-User: owner` to the window's requests. `config.json`
+  `"local": {"ui": "old"}` brings back the bridge + old UI (`apps\web`, unchanged; an early restyle was reverted).
+  Checked from source (`electron .`, saved Qwen 4 Max config): home, shelf with the older chats, an answer in 9 s,
+  injection blocked, 401 without the token. Installer rebuilt 2026-11-16 00:58 (`apps\desktop\dist`), NOT installed:
+  the installed app is still the 2026-11-15 23:53 build and shows the old UI until the owner runs the installer.
+- 2026-11-16 prompt-cache fix: the per-chat `<environment>` block is now a user-role note, outside the system
+  message (SDK-19-37). New chats on the VM went from 0 to 15,924 of ~16,900 prompt tokens cached (docs/25).
+  Rust binary rebuilt and copied to `tools\arc-harness` (old one kept as `arc-harness.old-20261116.exe`); the app
+  loads it on restart. Python harness has the same change.
+- `config.desktop.yaml` names the VM's `Qwen3.8-Flash-Next-FP4` (2026-11-16). This session's private
+  `%APPDATA%\Arcnave\config.json` points at the v6 link; the Start-menu app reads the real file, which the owner copies
+  from `~\.arcnave\config.json.fnext` (see the 2026-11-12 MSIX note below).
 
 ## GAIA benchmark (2026-11-12 to 11-14) — details `apps\docs\28-gaia-runs.md`
 - qwen3.8-flash (Token Plan SG) on the harness, 16 at once: validation **126/165 → 134/165 (81.2%)** after fixes;
@@ -105,6 +853,8 @@ One page, rewritten (not appended) when things change. History: `apps\docs`.
    (2026-11-14). Owner to choose the next harness step: answer-form check or advisor A/B (both need a 165 rerun).
 4. Study pictures: drawing quality, Tamil spelling in answers, more Lab simulations.
 5. `backend-platform` push (folders removed) — owner to choose reset / revert / leave.
-6. `arcnave-bench-1` stopped 2026-11-14 (disk billed while stopped). VMs stopped 2026-11-12 22:40 (owner): arcnave-model-v6 (was serving Qwen3.8-Flash-Next, qwen38-tp1) and v5. The app
-   does not need them (Qwen 4 Max API). Start v6 again for: the switch-back after 2026-11-25, 27B post-training, or
-   benchmark/eval reruns on a fixed open model (model load + autotune ~15 min).
+6. `arcnave-bench-1` stopped 2026-11-14 (disk billed while stopped). 2026-11-14: v6 preempted
+   3 times, then stocked out in us-central1-b/c/f → **v7 in Mumbai** (owner). 27B reasoning test on v7 (30 questions,
+   369 shards): 25/30 right, 2 wrong (Thirukkural hallucination, hours→minutes), 3 partial; main faults Tamil-script
+   misreading and broken Tanglish. Files: `D:\Testing arcnaves\reasoning-shards-20261114\REPORT.md`, `labels.jsonl`.
+   Owner to decide: stop v7, and keep or delete v6's disk (~₹4/h).

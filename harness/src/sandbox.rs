@@ -1,0 +1,1320 @@
+//! OS-level sandbox for tool execution (port of harness/sandbox.py). Fail-closed: if the sandbox self-test fails,
+//! commands are refused.
+//!
+//! Backends: bwrap (bubblewrap namespaces, read-only system, private /work, never the host network), unshare,
+//! unsafe (dev only, needs ARCNAVE_ALLOW_UNSAFE_SANDBOX=1) and native (the Windows desktop app: Git Bash in the
+//! user's folder with approvals, or bash inside WSL2 under Anthropic's sandbox runtime `srt` when
+//! sandbox.native_isolation is "wsl" and its probe passed).
+//!
+//! Not ported yet: the bwrap backend's allowlist network proxy (netproxy.py). A bwrap command that would need it
+//! (Web on, or sandbox.proxy_domains set) is refused with a clear error instead of running without it.
+//!
+//! Changes from Python:
+//!  - S1 a failed self-test is a state, not a string test: Python refused commands only when the failure text did not
+//!    end in "ok" (a failure message that happened to end in "ok" would have let commands through).
+//!  - S2 path containment is checked per path component, case-insensitively on Windows (pathlib's Windows rule);
+//!    Rust's Path::starts_with is case-sensitive, which would have refused D:\Folder vs d:\folder.
+
+use crate::config::Settings;
+use crate::shell;
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub duration_s: f64,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SandboxUnavailable(pub String);
+
+/// The last passing native self-test in this process: (when, WSL isolated, isolation reason). See native_self_test.
+static NATIVE_SELF_TEST: Mutex<Option<(Instant, bool, String)>> = Mutex::new(None);
+
+impl std::fmt::Display for SandboxUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SandboxUnavailable {}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathDenied(pub String);
+
+impl std::fmt::Display for PathDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Head + tail of an over-long output (Python `_truncate`: the tail is the longer half for an odd limit).
+pub fn truncate(s: &str, limit: usize) -> (String, bool) {
+    let n = s.chars().count();
+    if n <= limit {
+        return (s.to_string(), false);
+    }
+    let head: String = s.chars().take(limit / 2).collect();
+    let tail_len = limit - limit / 2;
+    let tail: String = s.chars().skip(n - tail_len).collect();
+    (format!("{head}\n...[truncated {} chars]...\n{tail}", n - limit), true)
+}
+
+/// Path.resolve(): symlinks resolved when the path exists, else made absolute with `..` folded; no `\\?\` prefix.
+pub fn resolve(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return strip_verbatim(c);
+    }
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    // an existing prefix may hide a symlink: resolve the longest existing ancestor
+    let mut base = out.clone();
+    let mut rest = vec![];
+    while !base.exists() {
+        match (base.file_name().map(|f| f.to_os_string()), base.parent().map(|p| p.to_path_buf())) {
+            (Some(f), Some(parent)) => {
+                rest.push(f);
+                base = parent;
+            }
+            _ => return out,
+        }
+    }
+    let mut r = std::fs::canonicalize(&base).map(strip_verbatim).unwrap_or(base);
+    for f in rest.into_iter().rev() {
+        r.push(f);
+    }
+    r
+}
+
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    p
+}
+
+fn norm_component(c: Component) -> String {
+    let s = c.as_os_str().to_string_lossy().into_owned();
+    if cfg!(windows) { s.to_lowercase().replace('/', "\\") } else { s }
+}
+
+/// pathlib's is_relative_to, per component (case-insensitive on Windows).
+pub fn is_within(child: &Path, root: &Path) -> bool {
+    let c: Vec<String> = child.components().map(norm_component).collect();
+    let r: Vec<String> = root.components().map(norm_component).collect();
+    c.len() >= r.len() && c[..r.len()] == r[..]
+}
+
+/// D:\a b -> /d/a b (Git Bash form).
+pub fn to_bash(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let ch: Vec<char> = s.chars().collect();
+    if ch.len() >= 2 && ch[1] == ':' {
+        return format!("/{}{}", ch[0].to_lowercase(), ch[2..].iter().collect::<String>());
+    }
+    s
+}
+
+/// /d/x -> D:/x and /mnt/d/x -> D:/x on Windows; other paths unchanged.
+pub fn from_bash(p: &str) -> String {
+    from_bash_os(p, cfg!(windows))
+}
+
+pub fn from_bash_os(p: &str, windows: bool) -> String {
+    let mut s = p.to_string();
+    if !windows {
+        return s;
+    }
+    let c: Vec<char> = s.chars().collect();
+    if c.len() >= 6 && s.starts_with("/mnt/") && c[5].is_ascii_alphabetic() && (c.len() == 6 || c[6] == '/') {
+        s = s[4..].to_string();
+    }
+    let c: Vec<char> = s.chars().collect();
+    if c.len() >= 2 && c[0] == '/' && c[1].is_alphabetic() && (c.len() == 2 || c[2] == '/') {
+        let rest: String = c.iter().skip(3).collect();
+        return format!("{}:/{rest}", c[1].to_uppercase());
+    }
+    s
+}
+
+/// D:\a b -> /mnt/d/a b (the WSL2 automount); None for a path with no drive letter.
+pub fn wsl_path(p: &str) -> Option<String> {
+    let s = resolve(Path::new(p)).to_string_lossy().replace('\\', "/");
+    let c: Vec<char> = s.chars().collect();
+    if c.len() >= 2 && c[1] == ':' && c[0].is_alphabetic() {
+        return Some(format!("/mnt/{}{}", c[0].to_lowercase(), c[2..].iter().collect::<String>()));
+    }
+    None
+}
+
+/// POSIX sh single-quoting (Python shlex.quote).
+pub fn sh_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".into();
+    }
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c)) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Git for Windows' bash.exe (ARCNAVE_GIT_BASH, else next to git.exe); never System32's bash.exe (WSL).
+pub fn git_bash() -> String {
+    if let Ok(e) = std::env::var("ARCNAVE_GIT_BASH") {
+        if !e.is_empty() && Path::new(&e).is_file() {
+            return e;
+        }
+    }
+    let mut cands = vec![];
+    if let Some(git) = which("git") {
+        let g = resolve(&git);
+        if let Some(p2) = g.parent().and_then(|p| p.parent()) {
+            cands.push(p2.join("bin").join("bash.exe"));
+            if let Some(p3) = p2.parent() {
+                cands.push(p3.join("bin").join("bash.exe"));
+            }
+        }
+    }
+    cands.push(PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()))
+        .join("Git").join("bin").join("bash.exe"));
+    cands.push(PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("Git")
+        .join("bin").join("bash.exe"));
+    cands.into_iter().find(|c| c.is_file()).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// shutil.which: the first match on PATH (with PATHEXT on Windows).
+pub fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()).split(';').map(|e| e.to_string()).collect()
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&path) {
+        for e in &exts {
+            let p = dir.join(format!("{name}{e}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if cfg!(windows) {
+            let p = dir.join(name);
+            if p.is_file() && Path::new(name).extension().is_some() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Remove command folders (and old files) older than max_age (the WSL command files).
+pub fn prune(folder: &Path, max_age: Duration) {
+    let Ok(rd) = std::fs::read_dir(folder) else { return };
+    let cut = SystemTime::now() - max_age;
+    for e in rd.flatten() {
+        let p = e.path();
+        if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
+            if m < cut {
+                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            }
+        }
+    }
+}
+
+const WIN_PROGRAMS: [&str; 10] = ["powershell", "pwsh", "cmd", "start", "explorer", "winget", "choco", "clip", "where", "wsl"];
+const WIN_EXT: [&str; 5] = [".exe", ".bat", ".cmd", ".ps1", ".com"];
+/// The WSL sandbox's swc native-addon cache (SWC_NATIVE_BINDING_CACHE): on the distro's own disk, parents root-owned
+/// 755, the folder owned by the distro user (created once with `install -d -o arcnave -m 700`). swc verifies what it
+/// loads from it, so it is shared by all chats like Claude Code's ~/.cache.
+pub const WSL_SWC_CACHE: &str = "/opt/arcnave/cache/swc";
+/// sandbox.wsl_private_tmp: run before `srt`, outside its sandbox. $1 = the chat's name, the rest = the srt command.
+/// The chat's folder under the distro user's home (hidden from the command: srt denies reading /home) is mounted over
+/// /tmp for this command only, so /tmp is writable, keeps its files for the whole chat and is not shared with other
+/// chats or with the distro's own /tmp. Folders not used for a week are removed. "-" (a command outside a chat, such
+/// as the self-test) gets an empty /tmp in memory that goes away with the command.
+pub const WSL_TMP_WRAP: &str = "#!/bin/sh\n\
+k=\"$1\"; shift\n\
+if [ \"$k\" = \"-\" ]; then exec /usr/bin/bwrap --dev-bind / / --tmpfs /tmp -- \"$@\"; fi\n\
+r=\"${HOME:-/var/tmp}/.cache/arcnave-tmp\"\n\
+d=\"$r/$k\"\n\
+mkdir -p -m 700 \"$d\" || exit 1\n\
+find \"$r\" -mindepth 1 -maxdepth 1 -type d -mtime +7 ! -name \"$k\" -exec rm -rf {} + 2>/dev/null\n\
+exec /usr/bin/bwrap --dev-bind / / --bind \"$d\" /tmp -- \"$@\"\n";
+
+const LO_PROGRAMS: [&str; 6] = ["soffice", "libreoffice", "soffice.bin", "lowriter", "localc", "loimpress"];
+const LO_SCRIPTS: [&str; 4] = ["scripts/office/soffice.py", "scripts/recalc.py", "scripts/thumbnail.py",
+                               "scripts/accept_changes.py"];
+
+fn parsed_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
+    let raw = shell::strip_heredocs(cmd);
+    shell::segments(raw.as_deref().unwrap_or(cmd))
+}
+
+fn drive_path_start(w: &str) -> bool {
+    let c: Vec<char> = w.chars().collect();
+    c.len() >= 3 && c[0].is_ascii_alphabetic() && c[1] == ':' && c[2] == '/'
+}
+
+/// A Windows path argument (C:\x, C:/x, C:x), not a one-letter URL scheme (C://).
+fn drive_arg(w: &str) -> bool {
+    let c: Vec<char> = w.chars().collect();
+    c.len() >= 2 && c[0].is_ascii_alphabetic() && c[1] == ':' && !(c.len() >= 4 && c[2] == '/' && c[3] == '/')
+}
+
+pub struct Sandbox {
+    settings: Arc<Settings>,
+    pub workdir: String,
+    pub backend: String,
+    pub network: bool,
+    pub timeout_s: u64,
+    pub memory_mb: i64,
+    pub cpu_seconds: i64,
+    pub max_file_mb: i64,
+    pub max_output: usize,
+    pub ro_binds: Vec<String>,
+    pub ok: bool,
+    pub tested: bool,
+    pub reason: String,
+    pub scratch: Option<PathBuf>,
+    pub isolation: String,
+    pub isolated: bool,
+    pub isolation_reason: String,
+    /// hosts web_fetch may read in this chat (shared with the orchestrator)
+    pub web_hosts: Arc<Mutex<BTreeSet<String>>>,
+}
+
+/// argv, cwd, env (None = inherit), and a cleanup folder.
+#[derive(Debug)]
+pub struct Prepared {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: Option<Vec<(String, String)>>,
+    pub cleanup: Option<PathBuf>,
+}
+
+impl Sandbox {
+    pub fn new(settings: Arc<Settings>, workdir: &str, backend: Option<&str>, network: Option<bool>) -> Self {
+        let cfg = &settings.sandbox;
+        let _ = std::fs::create_dir_all(workdir);
+        let wd = resolve(Path::new(workdir)).to_string_lossy().into_owned();
+        let backend = backend.map(String::from).unwrap_or_else(|| cfg.backend.clone());
+        let isolation = if backend == "native" { cfg.native_isolation.clone() } else { String::new() };
+        Self {
+            workdir: wd,
+            network: network.unwrap_or(cfg.network),
+            timeout_s: cfg.timeout_s.max(1) as u64,
+            memory_mb: cfg.memory_mb,
+            cpu_seconds: cfg.cpu_seconds,
+            max_file_mb: cfg.max_file_mb,
+            max_output: cfg.max_output_chars.max(0) as usize,
+            ro_binds: cfg.ro_binds.iter().filter(|p| Path::new(p).exists()).cloned().collect(),
+            ok: false,
+            tested: false,
+            reason: String::new(),
+            scratch: None,
+            isolation,
+            isolated: false,
+            isolation_reason: String::new(),
+            web_hosts: Arc::new(Mutex::new(BTreeSet::new())),
+            backend,
+            settings,
+        }
+    }
+
+    fn fail(&mut self, reason: impl Into<String>) -> bool {
+        self.ok = false;
+        self.tested = true;
+        self.reason = reason.into();
+        false
+    }
+
+    fn pass(&mut self, reason: impl Into<String>) -> bool {
+        self.ok = true;
+        self.tested = true;
+        self.reason = reason.into();
+        true
+    }
+
+    // ------------------------------------------------------------ self test
+    pub async fn self_test(&mut self) -> bool {
+        if self.backend == "unsafe" {
+            if std::env::var("ARCNAVE_ALLOW_UNSAFE_SANDBOX").as_deref() != Ok("1") {
+                return self.fail("unsafe backend requires ARCNAVE_ALLOW_UNSAFE_SANDBOX=1");
+            }
+            return self.pass("UNSAFE backend (dev only)");
+        }
+        if self.backend == "native" {
+            return self.native_self_test().await;
+        }
+        if self.backend == "bwrap" && which("bwrap").is_none() {
+            if !self.settings.sandbox.fail_closed && which("unshare").is_some() {
+                self.backend = "unshare".into();
+                return self.pass("fallback to unshare");
+            }
+            return self.fail("bwrap not installed (apt install bubblewrap)");
+        }
+        if self.backend == "unshare" && which("unshare").is_none() {
+            return self.fail("unshare not available");
+        }
+        let r = match self.run("echo CANARY_OK; python3 -c 'print(1+1)'", Some(20), &[]).await {
+            Ok(r) => r,
+            Err(e) => return self.fail(format!("self-test exec failed: {e}")),
+        };
+        if !r.stdout.contains("CANARY_OK") || !r.stdout.contains('2') {
+            return self.fail(format!("self-test output unexpected: {} {}", first(&r.stdout, 200), first(&r.stderr, 200)));
+        }
+        let probe = self.run("python3 -c \"import socket;s=socket.socket();s.settimeout(2);\ntry:\n  s.connect(('1.1.1.1',53));print('NET_OPEN')\nexcept Exception as e:\n  print('NET_CLOSED')\"", Some(15), &[]).await;
+        if !probe.map(|p| p.stdout.contains("NET_CLOSED")).unwrap_or(false) {
+            return self.fail("network reachable inside sandbox");
+        }
+        if self.backend == "bwrap" {
+            let p = self.run("touch /usr/arcnave_probe 2>&1 && echo WRITE_OK || echo WRITE_DENIED", Some(10), &[]).await;
+            if !p.map(|p| p.stdout.contains("WRITE_DENIED")).unwrap_or(false) {
+                return self.fail("system dirs writable inside sandbox");
+            }
+        }
+        let b = self.backend.clone();
+        self.pass(format!("{b} ok"))
+    }
+
+    async fn native_self_test(&mut self) -> bool {
+        if !cfg!(windows) {
+            return self.fail("native backend is for the Windows desktop app only");
+        }
+        if git_bash().is_empty() {
+            return self.fail("Git Bash not found (install Git for Windows, or set ARCNAVE_GIT_BASH)");
+        }
+        // 2026-11-18 (measured on the desktop app: a new chat waited ~5 s before its first model call; the Git Bash
+        // canary and the WSL probe ran for every chat). Claude Code's sandbox runtime checks its sandbox once per
+        // process (SandboxManager.initialize at start-up), not per session: a passing result is reused for 10 min;
+        // the per-folder check (drive letter) still runs every time, and a failure is always tested again.
+        let iso_wanted = self.isolation == "wsl";
+        let cached = NATIVE_SELF_TEST.lock().ok().and_then(|g| g.clone());
+        if let Some((when, iso, why)) = cached {
+            if when.elapsed() < Duration::from_secs(600) && (!iso_wanted || iso) {
+                self.pass("native ok (checked earlier in this process)");
+                if iso_wanted {
+                    if wsl_path(&self.workdir).is_none() {
+                        self.isolated = false;
+                        self.isolation_reason = format!("folder is not on a drive letter: {}", self.workdir);
+                        eprintln!("[sandbox] WSL sandbox unavailable for {}: {}", self.workdir, self.isolation_reason);
+                        if self.settings.sandbox.wsl_fail_if_unavailable {
+                            let why = self.isolation_reason.clone();
+                            return self.fail(format!("WSL sandbox unavailable: {why}"));
+                        }
+                    } else {
+                        self.isolated = iso;
+                        self.isolation_reason = why;
+                    }
+                }
+                return true;
+            }
+        }
+        // during the test itself commands may run
+        self.ok = true;
+        self.tested = false;
+        let isolation = std::mem::take(&mut self.isolation); // the canary runs in Git Bash, not in WSL
+        let r = self.run("echo CANARY_OK; python -c 'print(1+1)'", Some(30), &[]).await;
+        self.isolation = isolation;
+        match r {
+            Ok(r) if r.stdout.contains("CANARY_OK") && r.stdout.contains('2') => {}
+            Ok(r) => {
+                return self.fail(format!("self-test output unexpected: {} {}", first(&r.stdout, 200), first(&r.stderr, 200)))
+            }
+            Err(e) => return self.fail(format!("self-test exec failed: {e}")),
+        }
+        self.pass("native ok");
+        if self.isolation == "wsl" {
+            self.wsl_self_test().await;
+            if !self.isolated {
+                // wsl.exe writes its own errors in UTF-16LE: drop the NULs so the reason reads as text
+                self.isolation_reason = self.isolation_reason.replace('\0', "");
+                // 2026-11-18 (chat t_7300d9352b: the probe failed, bash silently ran on Windows and the model
+                // pip-installed bpy there; the reason was never written anywhere). Log it (harness.log), and with
+                // sandbox.wsl_fail_if_unavailable stop instead of falling back, as Claude Code's
+                // sandbox.failIfUnavailable does (CC2 sandboxing: "exit at startup instead" of running unsandboxed).
+                eprintln!("[sandbox] WSL sandbox unavailable for {}: {}", self.workdir, self.isolation_reason);
+                if self.settings.sandbox.wsl_fail_if_unavailable {
+                    let why = self.isolation_reason.clone();
+                    return self.fail(format!("WSL sandbox unavailable: {why}"));
+                }
+            }
+        }
+        if !iso_wanted || self.isolated {
+            if let Ok(mut g) = NATIVE_SELF_TEST.lock() {
+                *g = Some((Instant::now(), self.isolated, self.isolation_reason.clone()));
+            }
+        }
+        true
+    }
+
+    /// Probe the WSL2 sandbox once: canary, Linux system read-only, no network with Web off, no Windows drives, not
+    /// root, no Windows interop, Unix sockets blocked, no new user namespace. Any failure leaves isolated false.
+    pub async fn wsl_self_test(&mut self) -> bool {
+        self.isolated = false;
+        self.isolation_reason.clear();
+        if !cfg!(windows) || which("wsl.exe").is_none() {
+            self.isolation_reason = "wsl.exe not found".into();
+            return false;
+        }
+        if wsl_path(&self.workdir).is_none() {
+            self.isolation_reason = format!("folder is not on a drive letter: {}", self.workdir);
+            return false;
+        }
+        let probe = "echo CANARY_OK; python3 -c 'print(1+1)'\n\
+            touch /usr/arcnave_probe 2>/dev/null && echo USR_WRITABLE || echo USR_DENIED\n\
+            [ -e /mnt/c/Windows ] && echo MNT_VISIBLE || echo MNT_HIDDEN\n\
+            [ \"$(id -u)\" = 0 ] && echo IS_ROOT || echo NOT_ROOT\n\
+            [ -e /proc/sys/fs/binfmt_misc/WSLInterop ] && echo INTEROP_ON || echo INTEROP_OFF\n\
+            python3 -c \"import socket;s=socket.socket();s.settimeout(2)\ntry:\n  s.connect(('1.1.1.1',53));print('NET_OPEN')\nexcept Exception: print('NET_CLOSED')\"\n\
+            python3 -c \"import socket\ntry:\n  socket.socket(socket.AF_UNIX); print('UNIX_OPEN')\nexcept Exception: print('UNIX_BLOCKED')\"\n\
+            unshare -U true 2>/dev/null && echo USERNS_OPEN || echo USERNS_BLOCKED\n";
+        self.isolated = true;
+        let prep = match self.wsl_prepare(probe, &[], Some(false)) {
+            Ok(p) => p,
+            Err(e) => {
+                self.isolated = false;
+                self.isolation_reason = format!("WSL sandbox probe failed: {e}");
+                return false;
+            }
+        };
+        let res = run_argv(&prep, Duration::from_secs(60), self.max_output).await;
+        if let Some(d) = &prep.cleanup {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        let (out, err) = match res {
+            Ok(r) => (r.stdout, r.stderr),
+            Err(e) => {
+                self.isolated = false;
+                self.isolation_reason = format!("WSL sandbox probe failed: {e}");
+                return false;
+            }
+        };
+        let want = ["CANARY_OK", "USR_DENIED", "MNT_HIDDEN", "NOT_ROOT", "INTEROP_OFF", "NET_CLOSED", "UNIX_BLOCKED",
+                    "USERNS_BLOCKED"];
+        let missing: Vec<&str> = want.iter().copied().filter(|w| !out.contains(w)).collect();
+        if !missing.is_empty() || !format!("\n{}", out.replace('\r', "")).contains("\n2") {
+            self.isolated = false;
+            let m = if missing.is_empty() { vec!["python3"] } else { missing };
+            self.isolation_reason = format!("WSL sandbox probe: missing {m:?}: {} {}", last(&out, 300), last(&err, 300));
+            return false;
+        }
+        self.isolation_reason = "wsl ok".into();
+        true
+    }
+
+    /// True when this bash command will run inside the WSL2 sandbox (no approval needed, CC2-17-57). A Windows
+    /// program in any subcommand, or a Windows path argument, keeps it outside.
+    pub fn runs_isolated(&self, cmd: &str) -> bool {
+        if !(self.backend == "native" && self.isolated && self.isolation == "wsl") {
+            return false;
+        }
+        runs_isolated_words(cmd)
+    }
+
+    pub fn runs_libreoffice(cmd: &str) -> bool {
+        for words in parsed_segments(cmd).unwrap_or_default() {
+            let w: Vec<&String> = words.iter().filter(|w| !shell::is_assignment(w)).collect();
+            let Some(first) = w.first() else { continue };
+            if LO_PROGRAMS.contains(&first.rsplit('/').next().unwrap_or("")) {
+                return true;
+            }
+            if w[1..].iter().any(|x| { let x = x.replace('\\', "/"); LO_SCRIPTS.iter().any(|s| x.ends_with(s)) }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn skills_root(&self) -> PathBuf {
+        if self.backend == "native" {
+            let key = sha1_smol::Sha1::from(self.workdir.to_lowercase().as_bytes()).digest().to_string();
+            return Path::new(&self.settings.paths.data_dir).join("skillcopies").join(&key[..12]);
+        }
+        Path::new(&self.workdir).join(".skills")
+    }
+
+    pub fn bash_path(&self, p: Option<&str>) -> String {
+        to_bash(p.unwrap_or(&self.workdir))
+    }
+
+    /// The name of this chat's private /tmp folder in the distro: the chat's scratch folder is
+    /// <temp>/arcnave/<session id>/scratchpad, so its parent's name; "-" (a throwaway /tmp) when there is no scratch
+    /// folder or its name is not plain letters, digits, _ and -.
+    fn tmp_key(&self) -> String {
+        let ok = |s: &str| !s.is_empty() && s != "-" && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        self.scratch.as_ref().and_then(|s| s.parent()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string())
+            .filter(|n| ok(n)).unwrap_or_else(|| "-".to_string())
+    }
+
+    /// (argv, env) running cmd inside the WSL2 distro under `srt` (bubblewrap, seccomp Unix-socket filter, allow-only
+    /// proxy). Reads deny-then-allow, writes only to the folder, the scratch folder and /var/tmp; .git/hooks and
+    /// .git/config denied; domains: none with Web off, sandbox.wsl_web_domains + this chat's web_fetch hosts with Web on.
+    /// sandbox.wsl_private_tmp: /tmp is writable too and is the chat's own folder (WSL_TMP_WRAP), as /tmp is private
+    /// and writable in the bwrap backend and in Claude Code's sandbox (CC2-24-163); srt alone leaves /tmp read-only
+    /// (chat t_befcdb109e, 2026-11-17: `cat > /tmp/fed.py` failed with "Read-only file system").
+    pub fn wsl_prepare(&self, cmd: &str, env: &[(String, String)], network: Option<bool>) -> Result<Prepared, String> {
+        let cfg = &self.settings.sandbox;
+        let root = Path::new(&self.settings.paths.data_dir).join("wslcmd");
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        prune(&root, Duration::from_secs(86400));
+        let d = root.join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir(&d).map_err(|e| e.to_string())?;
+        let tmp_host = match &self.scratch { Some(s) => s.join(".tmp"), None => d.join("tmp") };
+        std::fs::create_dir_all(&tmp_host).map_err(|e| e.to_string())?;
+        let tmp = if self.scratch.is_some() { self.bash_path(Some(&tmp_host.to_string_lossy())) }
+                  else { wsl_path(&tmp_host.to_string_lossy()).unwrap_or_default() };
+        let lin: Vec<(&str, String)> = vec![
+            ("PATH", "/opt/arcnave/bin:/opt/arcnave/venv/bin:/usr/local/bin:/usr/bin:/bin".into()), ("HOME", tmp.clone()),
+            ("LANG", "C.UTF-8".into()), ("TMPDIR", tmp.clone()), ("MPLCONFIGDIR", format!("{tmp}/mpl")),
+            ("PYTHONUTF8", "1".into()), ("PYTHONIOENCODING", "utf-8".into()), ("PYTHONDONTWRITEBYTECODE", "1".into()),
+            ("SAL_USE_VCLPLUGIN", "svp".into()), ("NODE_PATH", "/usr/local/lib/node_modules".into()),
+            ("MATPLOTLIBRC", "/opt/arcnave/matplotlibrc".into()),
+            // 2026-11-18 owner "proven fix panu claude mari" (web-artifacts-builder bundle failed twice):
+            // pnpm 12 strictDepBuilds defaults to true, so skipped dependency build scripts abort the install
+            // (ERR_PNPM_IGNORED_BUILDS). pnpm docs settings/build.md "strictDepBuilds"; false = scripts still not run,
+            // only no error (pnpm <= 10 behaviour the skill was written for).
+            ("pnpm_config_strict_dep_builds", "false".into()),
+            // @swc/core 1.16 refuses a cache root whose ancestors another user can replace; every writable folder here
+            // is on /mnt (DrvFS) -> ERR_SWC_NATIVE_CACHE. swc docs/native-addon-carriers.md: SWC_NATIVE_BINDING_CACHE =
+            // "Absolute directory: use this cache root". Root-owned parents, arcnave-owned dir; write-allowed below.
+            ("SWC_NATIVE_BINDING_CACHE", WSL_SWC_CACHE.into()),
+            // 2026-11-22 owner "webapp-testing skill add panu" + "Yes, install pannu": Playwright looks for its browsers
+            // under ~/.cache/ms-playwright and HOME here is the per-chat tmp folder. Playwright docs "Browsers >
+            // Managing browser binaries": PLAYWRIGHT_BROWSERS_PATH names a shared folder (installed there as root,
+            // read-only for the command).
+            ("PLAYWRIGHT_BROWSERS_PATH", "/opt/arcnave/ms-playwright".into())];
+        let var_ok = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
+        // {**env, **lin}: lin wins, env order first
+        let mut merged: Vec<(String, String)> = vec![];
+        for (k, v) in env.iter().map(|(k, v)| (k.clone(), v.clone())).chain(lin.iter().map(|(k, v)| (k.to_string(), v.clone()))) {
+            if let Some(slot) = merged.iter_mut().find(|(a, _)| *a == k) {
+                slot.1 = v;
+            } else {
+                merged.push((k, v));
+            }
+        }
+        let mut script = String::new();
+        for (k, v) in &merged {
+            if var_ok.is_match(k) && !v.contains('\0') {
+                script.push_str(&format!("export {k}={}\n", sh_quote(v)));
+            }
+        }
+        script.push_str(&format!("cd {} || exit 1\n{cmd}\n", sh_quote(&self.bash_path(None))));
+        std::fs::write(d.join("cmd.sh"), script.as_bytes()).map_err(|e| e.to_string())?;
+        let folder = wsl_path(&self.workdir).ok_or("folder is not on a drive letter")?;
+        let dw = wsl_path(&d.to_string_lossy()).unwrap_or_default();
+        let mut reads = vec![folder.clone(), dw.clone()];
+        // WSL_SWC_CACHE: one tool cache outside the folder, as Claude Code's sandbox.filesystem.allowWrite grants
+        // ("If subprocess commands like kubectl, terraform, or npm need to write outside those directories", CC2 sandboxing)
+        let mut writes = vec![folder.clone(), "/var/tmp".to_string(), WSL_SWC_CACHE.to_string()];
+        if cfg.wsl_private_tmp {
+            writes.push("/tmp".to_string());
+            std::fs::write(d.join("tmpwrap.sh"), WSL_TMP_WRAP.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        if self.scratch.is_none() {
+            writes.push(wsl_path(&tmp_host.to_string_lossy()).unwrap_or_default());
+        }
+        if let Some(sc) = self.scratch.as_ref().and_then(|s| wsl_path(&s.to_string_lossy())) {
+            reads.push(sc.clone());
+            writes.push(sc);
+        }
+        let sk = self.skills_root();
+        if sk.exists() {
+            if let Some(w) = wsl_path(&sk.to_string_lossy()) {
+                reads.push(w);
+            }
+        }
+        let mut deny_w: Vec<String> = [".git/hooks", ".git/config"].iter()
+            .filter(|rel| Path::new(&self.workdir).join(rel).exists()).map(|rel| format!("{folder}/{rel}")).collect();
+        // Claude Code sandboxing, "Filesystem isolation > Git worktrees": "when the working directory is a linked git
+        // worktree, the sandbox also allows writes to the main repository's shared .git directory so commands such as
+        // git commit can update refs and the index. Writes to hooks/ and config inside that directory remain denied."
+        // Found 2026-11-22 (EnterWorktree test): git in the worktree said "not a git repository" because the main
+        // .git was outside the folder the command could see.
+        if let Ok(t) = std::fs::read_to_string(Path::new(&self.workdir).join(".git")) {
+            if let Some(gd) = t.trim().strip_prefix("gitdir:") {
+                let gd = gd.trim().replace('\\', "/");
+                if let Some(i) = gd.find("/.git/worktrees/") {
+                    // the path is a Windows one when the Windows git made the worktree, a /mnt/... one when the sandbox's git did
+                    let main = &gd[..i + 5];
+                    if let Some(w) = if main.starts_with('/') { Some(main.to_string()) } else { wsl_path(main) } {
+                        reads.push(w.clone());
+                        writes.push(w.clone());
+                        deny_w.push(format!("{w}/hooks"));
+                        deny_w.push(format!("{w}/config"));
+                    }
+                }
+            }
+        }
+        let net = network.unwrap_or(self.network);
+        let mut domains: Vec<String> = vec![];
+        if net {
+            for h in cfg.wsl_web_domains.iter().cloned().chain(self.web_hosts.lock().unwrap().iter().cloned()) {
+                if !domains.contains(&h) {
+                    domains.push(h);
+                }
+            }
+        }
+        let mut conf = serde_json::json!({
+            "network": {"allowedDomains": domains, "deniedDomains": []},
+            "filesystem": {"denyRead": ["/mnt", "/home", "/root"], "allowRead": reads, "allowWrite": writes,
+                           "denyWrite": deny_w}});
+        if Self::runs_libreoffice(cmd) {
+            // LibreOffice binds and connects to its own pipe: only that filter is lifted for this command
+            conf["network"]["allowAllUnixSockets"] = serde_json::json!(true);
+        }
+        std::fs::write(d.join("settings.json"), conf.to_string()).map_err(|e| e.to_string())?;
+        let mut argv: Vec<String> = vec!["wsl.exe".into(), "-d".into(), cfg.wsl_distro.clone(), "--cd".into(), folder, "--exec".into()];
+        if cfg.wsl_private_tmp {
+            argv.extend(["/bin/sh".to_string(), format!("{dw}/tmpwrap.sh"), self.tmp_key()]);
+        }
+        // 2026-11-18 owner "remove --as": no RLIMIT_AS here. It caps virtual address space, not RAM, so threaded tools
+        // (pnpm: "spawn the cold link thread: Resource temporarily unavailable", glibc "failed to register TLS
+        // destructor: out of memory") abort far below real use. Claude Code sets no per-command memory rlimit; its
+        // cap is an opt-in session-wide memory cgroup (CLAUDE_CODE_TOOL_MEMORY_LIMIT, tools-reference "Memory limit
+        // on Linux and WSL", CC1-15-54). Not ported yet (no systemd in the distro); the WSL VM's memory is the bound.
+        // 2026-11-18 owner "Yes, fix and restart": no RLIMIT_CPU either. It sums every thread's CPU time, so a
+        // 16-thread Cycles render reached 300 CPU-s in ~60 s wall and was SIGKILLed with no reason given (chat
+        // t_37e498d50b, exit 137; reproduced: `prlimit --cpu=8` + threaded ffmpeg killed in ~1 s). Claude Code bounds a
+        // command by wall-clock timeout only, chosen per call, with a named stop notice (tools-reference "Timeout and
+        // output limits", "Time limit for background commands"); this harness's timeout_s / background jobs do that.
+        argv.extend([
+            "/usr/local/bin/srt".into(), "--settings".into(), wsl_path(&d.join("settings.json").to_string_lossy()).unwrap_or_default(),
+            "--".into(), "/usr/bin/prlimit".into(),
+            format!("--fsize={}", self.max_file_mb * 1024 * 1024),
+            "/bin/bash".into(), format!("{dw}/cmd.sh")]);
+        let penv: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| { let u = k.to_uppercase(); !(u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") || u.starts_with("WSLENV")) })
+            .collect();
+        Ok(Prepared { argv, cwd: None, env: Some(penv), cleanup: Some(d) })
+    }
+
+    /// The user's own environment minus the harness's variables (Claude Code's commands inherit it).
+    pub fn native_env(&self, extra: &[(String, String)]) -> Vec<(String, String)> {
+        let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| {
+            let u = k.to_uppercase();
+            !(u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") || u.starts_with("MSYS") || u.starts_with("ORIGINAL_PATH"))
+        }).collect();
+        let mut set = |k: &str, v: String| {
+            if let Some(s) = env.iter_mut().find(|(a, _)| a.eq_ignore_ascii_case(k)) {
+                s.1 = v;
+            } else {
+                env.push((k.to_string(), v));
+            }
+        };
+        for (k, v) in extra {
+            set(k, v.clone());
+        }
+        for (k, v) in [("PYTHONUTF8", "1"), ("PYTHONIOENCODING", "utf-8"), ("PYTHONDONTWRITEBYTECODE", "1"),
+                       ("MPLBACKEND", "Agg"), ("CHERE_INVOKING", "1")] {
+            set(k, v.to_string());
+        }
+        let shim = self.shim_dir();
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        set("PATH", format!("{}{sep}{}", shim.to_string_lossy(), std::env::var("PATH").unwrap_or_default()));
+        if let Some(lo) = lo_program(&self.settings) {
+            set("LIBREOFFICE_PROGRAM", lo.to_string_lossy().into_owned());
+        }
+        env
+    }
+
+    fn shim_dir(&self) -> PathBuf {
+        let d = Path::new(&self.settings.paths.data_dir).join("shim");
+        let f = d.join("python3");
+        if !f.exists() {
+            let _ = std::fs::create_dir_all(&d);
+            let _ = std::fs::write(&f, "#!/bin/sh\nexec python \"$@\"\n");
+        }
+        let lo = lo_program(&self.settings);
+        for name in ["soffice", "libreoffice"] {
+            let s = d.join(name);
+            match &lo {
+                Some(lo) if !s.exists() => {
+                    let exe = to_bash(&lo.join("soffice.exe").to_string_lossy());
+                    let _ = std::fs::write(&s, format!("#!/bin/sh\nexec \"{exe}\" \"$@\"\n"));
+                }
+                None if s.exists() => {
+                    let _ = std::fs::remove_file(&s);
+                }
+                _ => {}
+            }
+        }
+        d
+    }
+
+    fn shell(&self) -> String {
+        if self.settings.fixes.bash_shell && !cfg!(windows) && Path::new("/bin/bash").exists() {
+            "/bin/bash".into()
+        } else {
+            "/bin/sh".into()
+        }
+    }
+
+    fn proxy_needed(&self) -> bool {
+        let c = &self.settings.sandbox;
+        self.backend == "bwrap" && !(if self.network { &c.web_domains } else { &c.proxy_domains }).is_empty()
+    }
+
+    /// Start the allowlist proxy this command needs (bwrap with Web on or proxy_domains); call before prepare / popen.
+    pub async fn ensure_network(&self) {
+        if self.proxy_needed() {
+            let _ = crate::netproxy::ensure(&self.settings, self.network).await;
+        }
+    }
+
+    pub fn bwrap_argv(&self, cmd: &str, env: &[(String, String)]) -> Vec<String> {
+        self.bwrap_argv_px(cmd, env, None)
+    }
+
+    fn bwrap_argv_px(&self, cmd: &str, env: &[(String, String)], px: Option<&Path>) -> Vec<String> {
+        let mut a: Vec<String> = ["bwrap", "--clearenv", "--die-with-parent", "--new-session", "--unshare-user",
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--bind"].iter().map(|s| s.to_string()).collect();
+        a.push(self.workdir.clone());
+        a.push("/work".into());
+        for rel in [".git/hooks", ".git/config"] {
+            let p = Path::new(&self.workdir).join(rel);
+            if p.exists() {
+                a.extend(["--ro-bind".into(), p.to_string_lossy().into_owned(), format!("/work/{rel}")]);
+            }
+        }
+        a.extend(["--chdir".into(), "/work".into(), "--unshare-net".into()]);
+        if let Some(f) = px {
+            // the allowlist proxy's socket folder (netproxy)
+            a.extend(["--ro-bind".into(), f.to_string_lossy().into_owned(), crate::netproxy::SANDBOX_DIR.into()]);
+        }
+        for p in &self.ro_binds {
+            a.extend(["--ro-bind".into(), p.clone(), p.clone()]);
+        }
+        for p in ["/usr/local", "/opt", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/fonts",
+                  "/etc/resolv.conf", "/etc/hosts", "/etc/passwd", "/etc/group"] {
+            if Path::new(p).exists() && !self.ro_binds.iter().any(|b| b == p) {
+                a.extend(["--ro-bind".into(), p.into(), p.into()]);
+            }
+        }
+        for (k, v) in env {
+            a.extend(["--setenv".into(), k.clone(), v.clone()]);
+        }
+        a.extend(["--".into(), self.shell(), "-lc".into(), cmd.into()]);
+        a
+    }
+
+    /// (argv, cwd, env) for one command on this backend; run() and popen() share it.
+    pub fn prepare(&self, cmd: &str, extra_env: &[(String, String)]) -> Result<Prepared, SandboxUnavailable> {
+        if self.backend != "unsafe" && !self.ok && self.tested {
+            return Err(SandboxUnavailable(self.reason.clone()));
+        }
+        if self.backend != "unsafe" && !self.ok && !self.tested && !self.reason.is_empty() {
+            return Err(SandboxUnavailable(self.reason.clone()));
+        }
+        let path = if self.settings.fixes.env_probe { "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
+                   else { "/usr/local/bin:/usr/bin:/bin" };
+        let mut base: Vec<(String, String)> = [("PATH", path), ("HOME", "/work"), ("LANG", "C.UTF-8"),
+            ("PYTHONDONTWRITEBYTECODE", "1"), ("MPLBACKEND", "Agg"), ("TMPDIR", "/tmp"), ("MPLCONFIGDIR", "/tmp"),
+            ("OPENBLAS_NUM_THREADS", "1"), ("OMP_NUM_THREADS", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        for (k, v) in extra_env {
+            if let Some(s) = base.iter_mut().find(|(a, _)| a == k) {
+                s.1 = v.clone();
+            } else {
+                base.push((k.clone(), v.clone()));
+            }
+        }
+        let skip = |keys: &[&str]| -> Vec<(String, String)> {
+            base.iter().filter(|(k, _)| !keys.contains(&k.as_str())).cloned().collect()
+        };
+        match self.backend.as_str() {
+            "bwrap" => {
+                if !self.proxy_needed() {
+                    return Ok(Prepared { argv: self.bwrap_argv(cmd, &base), cwd: None, env: None, cleanup: None });
+                }
+                let Some(folder) = crate::netproxy::running(self.network) else {
+                    return Err(SandboxUnavailable("the sandbox network proxy is not running (it needs Unix sockets: \
+                                                   Linux with the bwrap backend)".into()));
+                };
+                let url = format!("http://127.0.0.1:{}", crate::netproxy::PORT);
+                let mut env = base.clone();
+                fn set(env: &mut Vec<(String, String)>, k: &str, v: &str, only_missing: bool) {
+                    match env.iter_mut().find(|(a, _)| a == k) {
+                        Some(s) if !only_missing => s.1 = v.to_string(),
+                        Some(_) => {}
+                        None => env.push((k.to_string(), v.to_string())),
+                    }
+                }
+                for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                    set(&mut env, k, &url, false);
+                }
+                set(&mut env, "NO_PROXY", "localhost,127.0.0.1", false);
+                set(&mut env, "no_proxy", "localhost,127.0.0.1", false);
+                // PEP 668: /usr is read-only here, pip installs into the user site under HOME=/work (pip env options)
+                set(&mut env, "PIP_BREAK_SYSTEM_PACKAGES", "1", true);
+                set(&mut env, "PIP_USER", "1", true);
+                let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap_or_default();
+                set(&mut env, "PATH", &format!("/work/.local/bin:{path}"), false);
+                let full = format!("python3 {d}/fwd.py >/dev/null 2>&1 &\nfor i in $(seq 40); do [ -e {r} ] && break; sleep 0.05; done\n{cmd}",
+                                   d = crate::netproxy::SANDBOX_DIR, r = crate::netproxy::READY);
+                Ok(Prepared { argv: self.bwrap_argv_px(&full, &env, Some(&folder)), cwd: None, env: None, cleanup: None })
+            }
+            "native" if self.runs_isolated(cmd) => {
+                let mut p = self.wsl_prepare(cmd, &skip(&["PATH", "HOME", "TMPDIR", "MPLCONFIGDIR"]), None)
+                    .map_err(SandboxUnavailable)?;
+                p.cleanup = None; // the command file stays until prune (a background job reads it later)
+                Ok(p)
+            }
+            "native" => Ok(Prepared {
+                argv: vec![git_bash(), "-lc".into(), cmd.into()],
+                cwd: Some(self.workdir.clone()),
+                env: Some(self.native_env(&skip(&["PATH", "HOME", "LANG", "TMPDIR", "MPLCONFIGDIR"]))),
+                cleanup: None,
+            }),
+            "unshare" => Ok(Prepared {
+                argv: vec!["unshare".into(), "-rn".into(), "--".into(), self.shell(), "-lc".into(),
+                           format!("cd {} && {cmd}", sh_quote(&self.workdir))],
+                cwd: None,
+                env: Some(base),
+                cleanup: None,
+            }),
+            _ => {
+                let sh = if cfg!(windows) { which("sh").map(|p| p.to_string_lossy().into_owned()).unwrap_or("/bin/sh".into()) }
+                         else { self.shell() };
+                let mut env = base.clone();
+                if let Some(h) = env.iter_mut().find(|(k, _)| k == "HOME") {
+                    h.1 = self.workdir.clone();
+                }
+                Ok(Prepared { argv: vec![sh, "-lc".into(), cmd.into()], cwd: Some(self.workdir.clone()), env: Some(env),
+                              cleanup: None })
+            }
+        }
+    }
+
+    pub async fn run(&self, cmd: &str, timeout_s: Option<u64>, env: &[(String, String)]) -> Result<ExecResult, SandboxUnavailable> {
+        self.ensure_network().await;
+        let p = self.prepare(cmd, env)?;
+        let t = timeout_s.unwrap_or(self.timeout_s);
+        let limits = Limits { memory_mb: self.memory_mb, cpu_seconds: self.cpu_seconds, max_file_mb: self.max_file_mb };
+        let mut r = run_argv_limited(&p, Duration::from_secs(t), Some(limits)).await
+            .map_err(|e| SandboxUnavailable(format!("could not start the command: {e}")))?;
+        if r.timed_out {
+            r.stderr.push_str(&format!("\n[timeout after {t}s]"));
+        }
+        let (o, t1) = truncate(&r.stdout, self.max_output);
+        let (e, t2) = truncate(&r.stderr, self.max_output / 4);
+        r.stdout = o;
+        r.stderr = e;
+        r.truncated = t1 || t2;
+        Ok(r)
+    }
+
+    pub fn supports_background(&self) -> bool {
+        self.ok && ["bwrap", "unshare", "unsafe", "native"].contains(&self.backend.as_str())
+    }
+
+    /// Start cmd as a job with stdout in out_path and stderr in err_path (or merged), both outside /work.
+    pub fn popen(&self, cmd: &str, out_path: &Path, err_path: Option<&Path>) -> Result<JobChild, SandboxUnavailable> {
+        if !self.supports_background() {
+            let why = if self.reason.is_empty() { "self-test not run" } else { &self.reason };
+            return Err(SandboxUnavailable(format!("background commands are not available on the {} backend \
+                                                   (sandbox not ready: {why})", self.backend)));
+        }
+        let p = self.prepare(cmd, &[])?;
+        if let Some(d) = out_path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let io = |e: std::io::Error| SandboxUnavailable(format!("could not start the command: {e}"));
+        let f = std::fs::File::create(out_path).map_err(io)?;
+        let g = match err_path { Some(e) => Stdio::from(std::fs::File::create(e).map_err(io)?),
+                                 None => Stdio::from(f.try_clone().map_err(io)?) };
+        let limits = Limits { memory_mb: self.memory_mb, cpu_seconds: self.cpu_seconds, max_file_mb: self.max_file_mb };
+        let mut c = command(&p, Some(limits));
+        c.stdout(Stdio::from(f)).stderr(g).stdin(Stdio::null());
+        let child = c.spawn().map_err(io)?;
+        let job = Job::new().filter(|j| j.assign(&child));
+        Ok(JobChild { child, job, argv: p.argv })
+    }
+
+    /// Map a path the model sees (/work/..., /spill/...) to the host path; escapes are refused.
+    pub fn host_path(&self, sandbox_path: &str) -> Result<PathBuf, PathDenied> {
+        let p = sandbox_path;
+        if p == "/spill" || p.starts_with("/spill/") {
+            let root = resolve(&Path::new(&self.settings.paths.data_dir).join("spill"));
+            let hp = resolve(&root.join(p["/spill".len()..].trim_start_matches('/')));
+            if !is_within(&hp, &root) {
+                return Err(PathDenied(format!("path escapes spill dir: {sandbox_path}")));
+            }
+            return Ok(hp);
+        }
+        if self.backend == "native" {
+            return self.native_host_path(p);
+        }
+        let rel = if p == "/work" || p.starts_with("/work/") {
+            p["/work".len()..].trim_start_matches('/').to_string()
+        } else if p.starts_with('/') {
+            if self.backend == "unsafe" && self.settings.fixes.container_paths {
+                return Ok(resolve(Path::new(p)));
+            }
+            return Err(PathDenied(format!("path outside workspace: {sandbox_path}")));
+        } else {
+            p.to_string()
+        };
+        let root = PathBuf::from(&self.workdir);
+        let hp = resolve(&root.join(rel));
+        if !is_within(&hp, &root) {
+            return Err(PathDenied(format!("path escapes workspace: {sandbox_path}")));
+        }
+        Ok(hp)
+    }
+
+    fn native_host_path(&self, p: &str) -> Result<PathBuf, PathDenied> {
+        let root = PathBuf::from(&self.workdir);
+        let sk = resolve(&self.skills_root());
+        let under = |base: &Path, prefix: &str, what: &str| -> Result<PathBuf, PathDenied> {
+            let hp = resolve(&base.join(p[prefix.len()..].trim_start_matches('/')));
+            if !is_within(&hp, base) {
+                return Err(PathDenied(format!("path escapes the {what} folder: {p}")));
+            }
+            Ok(hp)
+        };
+        if p == "/work/.skills" || p.starts_with("/work/.skills/") {
+            return under(&sk, "/work/.skills", "skills");
+        }
+        if let Some(sc) = &self.scratch {
+            let sc = resolve(sc);
+            if p == "/work/rows" || p.starts_with("/work/rows/") {
+                let hp = resolve(&sc.join(&p["/work/".len()..]));
+                if !is_within(&hp, &sc) {
+                    return Err(PathDenied(format!("path escapes the scratch folder: {p}")));
+                }
+                return Ok(hp);
+            }
+            if p == "/work/scratchpad" || p.starts_with("/work/scratchpad/") {
+                return under(&sc, "/work/scratchpad", "scratch");
+            }
+        }
+        let hp = if p == "/work" || p.starts_with("/work/") {
+            resolve(&root.join(p["/work".len()..].trim_start_matches('/')))
+        } else {
+            let h = PathBuf::from(from_bash(p));
+            resolve(&if h.is_absolute() { h } else { root.join(h) })
+        };
+        if is_within(&hp, &sk) {
+            return Ok(hp);
+        }
+        if let Some(sc) = &self.scratch {
+            if is_within(&hp, &resolve(sc)) {
+                return Ok(hp);
+            }
+        }
+        if !is_within(&hp, &root) {
+            return Err(PathDenied(format!("path outside the chat's folder ({}): {p}", self.workdir)));
+        }
+        Ok(hp)
+    }
+}
+
+/// The WSL decision without a Sandbox (pure on the command text).
+pub fn runs_isolated_words(cmd: &str) -> bool {
+    let Some(segs) = parsed_segments(cmd).filter(|s| !s.is_empty()) else { return true };
+    for words in segs {
+        let w: Vec<&String> = words.iter().filter(|w| !shell::is_assignment(w)).collect();
+        let Some(first) = w.first() else { continue };
+        let prog = first.replace('\\', "/");
+        let base = prog.rsplit('/').next().unwrap_or("").to_lowercase();
+        if WIN_PROGRAMS.contains(&base.as_str()) || WIN_EXT.iter().any(|e| base.ends_with(e)) || drive_path_start(&prog) {
+            return false;
+        }
+        if w[1..].iter().any(|x| drive_arg(x)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn first(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn last(s: &str, n: usize) -> String {
+    let c: Vec<char> = s.chars().collect();
+    c[c.len().saturating_sub(n)..].iter().collect()
+}
+
+/// <repo>\tools\libreoffice\program when LibreOffice was extracted there (Windows only).
+pub fn lo_program(settings: &Settings) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let _ = settings;
+    let harness = crate::config::install_root();
+    let p = harness.parent()?.join("tools").join("libreoffice").join("program");
+    if p.join("soffice.exe").is_file() { Some(p) } else { None }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(windows, allow(dead_code))] // rlimits apply on Linux only
+struct Limits {
+    memory_mb: i64,
+    cpu_seconds: i64,
+    max_file_mb: i64,
+}
+
+fn command(p: &Prepared, limits: Option<Limits>) -> Command {
+    let mut c = Command::new(&p.argv[0]);
+    c.args(&p.argv[1..]);
+    if let Some(d) = &p.cwd {
+        c.current_dir(d);
+    }
+    if let Some(env) = &p.env {
+        c.env_clear();
+        c.envs(env.iter().map(|(k, v)| (k, v)));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = limits;
+        c.creation_flags(0x0000_0200 | 0x0800_0000); // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if let Some(l) = limits {
+            unsafe {
+                c.pre_exec(move || {
+                    let set = |r, v: u64| {
+                        let lim = libc::rlimit { rlim_cur: v as libc::rlim_t, rlim_max: v as libc::rlim_t };
+                        libc::setrlimit(r, &lim);
+                    };
+                    set(libc::RLIMIT_AS, (l.memory_mb * 1024 * 1024) as u64);
+                    set(libc::RLIMIT_CPU, l.cpu_seconds as u64);
+                    set(libc::RLIMIT_FSIZE, (l.max_file_mb * 1024 * 1024) as u64);
+                    let n = std::env::var("ARCNAVE_SANDBOX_NPROC").ok().and_then(|v| v.parse().ok()).unwrap_or(4096u64);
+                    set(libc::RLIMIT_NPROC, n);
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+    }
+    c
+}
+
+/// A Windows Job Object holding a command and every process it starts (Microsoft: "TerminateJobObject terminates all
+/// processes currently associated with the job"; Cargo puts its children in a job for the same reason). Fix S3: the
+/// Python harness killed a timed-out command with `taskkill /T`, which does not reach the programs Git Bash starts:
+/// `sleep 30` with a 2 s timeout came back after 30.5 s (reproduced 2026-11-15). Elsewhere this is a no-op (the
+/// command is a process-group leader and the group is killed).
+pub struct Job {
+    #[cfg(windows)]
+    h: windows_sys::Win32::Foundation::HANDLE,
+}
+
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
+impl Job {
+    pub fn new() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let h = unsafe { windows_sys::Win32::System::JobObjects::CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if h.is_null() { None } else { Some(Self { h }) }
+        }
+        #[cfg(not(windows))]
+        {
+            Some(Self {})
+        }
+    }
+
+    /// Put a just-started child in the job (its later children follow it in).
+    pub fn assign(&self, child: &std::process::Child) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.h, child.as_raw_handle() as _) != 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            true
+        }
+    }
+
+    pub fn terminate(&self) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.h, 1);
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // closing the handle leaves the processes running (no KILL_ON_JOB_CLOSE): a job ends only when killed
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.h);
+        }
+    }
+}
+
+/// A background command and the job that holds its process tree.
+pub struct JobChild {
+    pub child: std::process::Child,
+    pub job: Option<Job>,
+    pub argv: Vec<String>,
+}
+
+impl JobChild {
+    pub fn kill(&mut self) {
+        kill_tree(&mut self.child, &self.argv, self.job.as_ref());
+    }
+}
+
+/// Stop a command and every process it started. A command in the WSL2 sandbox first gets SIGTERM inside the distro so
+/// srt can clean up its placeholder files; then the job (Windows) or the process group (POSIX) is killed;
+/// `taskkill /T /F` stays as the fallback when no job could be made.
+pub fn kill_tree(child: &mut std::process::Child, argv: &[String], job: Option<&Job>) {
+    #[cfg(windows)]
+    {
+        if argv.len() > 4 && argv[0] == "wsl.exe" && argv.iter().any(|a| a == "/usr/local/bin/srt") {
+            let tag = argv.iter().find(|a| a.ends_with("/settings.json"))
+                .and_then(|a| a.rsplit('/').nth(1)).unwrap_or("").to_string();
+            if tag.len() == 32 && tag.chars().all(|c| c.is_ascii_hexdigit()) {
+                let _ = Command::new("wsl.exe").args(["-d", &argv[2], "--exec", "pkill", "-TERM", "-f", &tag])
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_secs(5) {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        match job {
+            Some(j) => j.terminate(),
+            None => {
+                let _ = Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        }
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(5) {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+    }
+    #[cfg(unix)]
+    {
+        let _ = (argv, job);
+        unsafe {
+            libc::killpg(child.id() as i32, libc::SIGKILL);
+        }
+        let _ = child.kill();
+    }
+}
+
+async fn run_argv(p: &Prepared, timeout: Duration, _max_output: usize) -> Result<ExecResult, String> {
+    run_argv_limited(p, timeout, None).await
+}
+
+/// Run to the end or the timeout; at the timeout the whole process tree is killed and the output read so far kept
+/// (Python _run_nt / _run_posix: killing only the child left grandchildren holding the pipes). Output is UTF-8.
+async fn run_argv_limited(p: &Prepared, timeout: Duration, limits: Option<Limits>) -> Result<ExecResult, String> {
+    let mut c = command(p, limits);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let argv = p.argv.clone();
+    tokio::task::spawn_blocking(move || run_blocking(c, &argv, timeout)).await.map_err(|e| e.to_string())?
+}
+
+/// Spawn `c`, read both pipes, and kill the whole tree at the timeout (exit code 124).
+fn run_blocking(mut c: Command, argv: &[String], timeout: Duration) -> Result<ExecResult, String> {
+    {
+        let t0 = Instant::now();
+        let mut child = c.spawn().map_err(|e| e.to_string())?;
+        let job = Job::new().filter(|j| j.assign(&child));
+        let read_all = |mut r: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut b = vec![];
+                let _ = r.read_to_end(&mut b);
+                b
+            })
+        };
+        let out_t = read_all(Box::new(child.stdout.take().unwrap()));
+        let err_t = read_all(Box::new(child.stderr.take().unwrap()));
+        let mut timed_out = false;
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.code().unwrap_or(-1),
+                Ok(None) if t0.elapsed() >= timeout => {
+                    timed_out = true;
+                    kill_tree(&mut child, argv, job.as_ref());
+                    let _ = child.wait();
+                    break 124;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        // a process that left the tree may still hold a pipe: wait for the readers at most 10 s
+        let join = |t: std::thread::JoinHandle<Vec<u8>>| {
+            let t1 = Instant::now();
+            while !t.is_finished() && t1.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if t.is_finished() { t.join().unwrap_or_default() } else { vec![] }
+        };
+        let out = String::from_utf8_lossy(&join(out_t)).into_owned();
+        let err = String::from_utf8_lossy(&join(err_t)).into_owned();
+        Ok(ExecResult { stdout: out, stderr: err, exit_code: code, duration_s: t0.elapsed().as_secs_f64(), timed_out,
+                        truncated: false })
+    }
+}
+
+/// run_program for callers that are not async (host-side git in the workspace).
+pub fn run_program_sync(argv: Vec<String>, cwd: Option<String>, timeout: Duration) -> Result<ExecResult, String> {
+    let p = Prepared { argv, cwd, env: None, cleanup: None };
+    let mut c = command(&p, None);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    run_blocking(c, &p.argv, timeout)
+}
+
+/// Run any program outside the sandbox (the browser and manim helpers) with the same tree-kill at the timeout.
+pub async fn run_program(argv: Vec<String>, cwd: Option<String>, timeout: Duration) -> Result<ExecResult, String> {
+    let p = Prepared { argv, cwd, env: None, cleanup: None };
+    run_argv_limited(&p, timeout, None).await
+}
+
+pub async fn make_sandbox(settings: Arc<Settings>, workdir: &str) -> Result<Sandbox, SandboxUnavailable> {
+    let mut sb = Sandbox::new(settings.clone(), workdir, None, None);
+    sb.self_test().await;
+    if !sb.ok && settings.sandbox.fail_closed {
+        return Err(SandboxUnavailable(format!("sandbox self-test failed (fail-closed): {}", sb.reason)));
+    }
+    Ok(sb)
+}
+
+#[cfg(test)]
+mod tests;

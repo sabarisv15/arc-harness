@@ -1,0 +1,53 @@
+[package]
+name = "arc-harness"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of the Arcnave agent harness (D:\\arcnave\\harness), phase by phase"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "arc_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "arc-harness"
+path = "src/main.rs"
+
+# Pure-Rust crates only: this laptop has no C compiler (GNU toolchain, no gcc/cmake), so nothing that builds C code
+# (ring, aws-lc). TLS = the OS's own stack (schannel on Windows) through native-tls, like Python's truststore.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+unicode-general-category = "1"
+regex = "1"
+fancy-regex = "0.14"
+uuid = { version = "1", features = ["v4"] }
+sha1_smol = "1"
+encoding_rs = "0.8"
+html-escape = "0.2"
+# Pillow's job in the Python harness (rotate, crop, resize, re-encode page images); pure Rust codecs only
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+base64 = "0.22"
+# already in the build through image (png); used for the ZIP reader of Office uploads
+flate2 = "1"
+# the API server (phase 4): hyper is already in the build through reqwest; only its server side is switched on
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# already in the build through tokio; used directly for Job Objects (kill a command's whole process tree)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

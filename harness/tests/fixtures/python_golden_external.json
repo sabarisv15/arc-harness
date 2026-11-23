@@ -1,0 +1,38 @@
+{
+ "extract": [
+  [
+   "<svg/>\n<script>1</script>",
+   "Try: drag it"
+  ],
+  [
+   "<svg a> mid </script>",
+   "after"
+  ],
+  [
+   "",
+   ""
+  ],
+  [
+   "A",
+   ""
+  ]
+ ],
+ "edits": [
+  "abc abc e",
+  null,
+  null,
+  null,
+  "AB"
+ ],
+ "rows_dir": [
+  "/work/rows/bank_statement__1",
+  "/work/rows/x_012345",
+  "/work/rows/document",
+  "/work/rows/தம_ழ"
+ ],
+ "table_lines": [
+  "| a | b |",
+  "| 1 | 2 |",
+  "  | 3 | 4 |"
+ ]
+}

@@ -1,0 +1,1223 @@
+/* Arcnave desktop — 2026-11-18 refresh after Perplexity in Comet (owner: "comet la iruka perplexity mari nama UI maathu,
+   collapse ellam, animations, transitions, fonts, icon old school ah iruku"). Loaded after harness.css; it only overrides.
+   Reference seen live on the owner's laptop 2026-11-18: a 56 px icon rail on the left with tooltips to the right, warm
+   off-white surfaces, a sans heading, a rounded composer with chips inside it and a round dark send button, soft motion.
+   Own CSS; the font is Inter (SIL OFL 1.1, ../brand/fonts/Inter-OFL.txt). */
+
+@font-face {
+  font-family: 'Inter Variable'; font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url('../brand/fonts/inter-latin-wght-normal.woff2') format('woff2-variations');
+}
+
+/* ------------------------------------------------------------------ tokens */
+:root {
+  --font-ui: "Inter Variable", "Noto Sans Tamil Variable", system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --cm-ease: cubic-bezier(.2, .8, .2, 1);          /* fast out, soft landing */
+  --cm-ease-io: cubic-bezier(.4, 0, .2, 1);
+  --cm-fast: 120ms;
+  --cm-med: 200ms;
+  --cm-slow: 280ms;
+  --cm-rail: 56px;
+  --cm-sb: 272px;
+  --color-bg: #fcfcfa;
+  --color-sidebar: #f4f4f0;
+  --color-raised: #ffffff;
+  --color-hover: rgba(20, 30, 28, 0.055);
+  --color-press: rgba(20, 30, 28, 0.09);
+  --color-selected: rgba(20, 30, 28, 0.075);
+  --color-line: rgba(20, 30, 28, 0.08);
+  --color-line-strong: rgba(20, 30, 28, 0.12);
+  --c-composer-shadow: 0 0 0 1px rgba(20, 30, 28, .09), 0 1px 2px rgba(20, 30, 28, .04), 0 6px 20px -8px rgba(20, 30, 28, .10);
+  --c-composer-shadow-focus: 0 0 0 1px rgba(20, 30, 28, .18), 0 1px 2px rgba(20, 30, 28, .05), 0 10px 28px -10px rgba(20, 30, 28, .16);
+  --cm-tip-bg: #1b1f1e;
+  --cm-tip-fg: #f5f6f5;
+  --cm-send: #16201d;
+}
+:root[data-theme="dark"] {
+  --color-bg: #191a1a;
+  --color-sidebar: #1f2120;
+  --color-raised: #222423;
+  --color-hover: rgba(255, 255, 255, 0.06);
+  --color-press: rgba(255, 255, 255, 0.1);
+  --color-selected: rgba(255, 255, 255, 0.08);
+  --color-line: rgba(255, 255, 255, 0.08);
+  --color-line-strong: rgba(255, 255, 255, 0.12);
+  --c-composer-shadow: 0 0 0 1px rgba(255, 255, 255, .09), 0 8px 24px -10px rgba(0, 0, 0, .5);
+  --c-composer-shadow-focus: 0 0 0 1px rgba(255, 255, 255, .18), 0 10px 28px -10px rgba(0, 0, 0, .6);
+  --cm-tip-bg: #f1f2f1;
+  --cm-tip-fg: #171918;
+  --cm-send: #eef1ef;
+}
+body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webkit-font-smoothing: antialiased; letter-spacing: -0.003em; }
+
+/* ------------------------------------------------------------------ sidebar ⇄ icon rail */
+.sidebar {
+  width: var(--cm-sb); padding: 0 8px; overflow: hidden; border-right: 1px solid var(--color-line);
+  transition: width var(--cm-slow) var(--cm-ease), padding var(--cm-slow) var(--cm-ease), background-color var(--cm-med);
+}
+.sidebar :is(.sb-navbtn, .sb-row, .sb-user) { white-space: nowrap; }
+.sidebar :is(.sb-navbtn, .sb-new) > span:not(.kbd), .sb-word, .sb-who, .sb-top-space ~ .ib, .sb-list {
+  transition: opacity var(--cm-med) var(--cm-ease) 60ms;
+}
+.sb-rail-only { display: none !important; }
+.sb-top { gap: 2px; }
+.sb-word { font-family: var(--font-ui); font-size: 16px; font-weight: 650; letter-spacing: -0.02em; color: var(--color-text); text-decoration: none; padding: 0 6px; }
+.sb-toggle { position: relative; width: 32px; height: 32px; flex: none; border-radius: 9px; display: grid; place-items: center; }
+.sb-toggle > span { grid-area: 1 / 1; display: grid; place-items: center; transition: opacity var(--cm-fast) var(--cm-ease), transform var(--cm-med) var(--cm-ease); }
+.sb-toggle-logo { opacity: 0; transform: scale(.8); }
+.sb-toggle-icon { opacity: 1; }
+
+@media (min-width: 900px) {
+  .shell[data-sb="closed"] .sidebar { display: flex; width: var(--cm-rail); padding: 0 8px; }
+  .shell[data-sb="closed"] .tb-sb, .shell[data-sb="closed"] .tb-new { display: none; }
+  .sidebar.is-rail { align-items: stretch; }
+  .sidebar.is-rail .sb-rail-only { display: flex !important; }
+  .sidebar.is-rail :is(.sb-navbtn, .sb-new) > span:not(.kbd), .sidebar.is-rail .sb-word, .sidebar.is-rail .sb-who,
+  .sidebar.is-rail .sb-top-space ~ .ib, .sidebar.is-rail .sb-list { opacity: 0; pointer-events: none; transition-delay: 0ms; transition-duration: 80ms; }
+  .sidebar.is-rail .kbd { display: none; }
+  /* labels leave the flow on the rail so the icon sits in the middle of its 40 px button */
+  .sidebar.is-rail :is(.sb-navbtn, .sb-new) > span:not(.kbd), .sidebar.is-rail .sb-who { position: absolute; width: 0; overflow: hidden; }
+  /* the toggle shares the icons' centre line (the flexible spacer pushed it 3 px left of them) */
+  .sidebar.is-rail .sb-top { justify-content: center; padding: 0; }
+  .sidebar.is-rail .sb-top-space { display: none; }
+  .sidebar.is-rail .sb-word, .sidebar.is-rail .sb-top-space ~ .ib { position: absolute; }
+  .sidebar.is-rail .sb-navbtn, .sidebar.is-rail .sb-new { width: 40px; height: 40px; padding: 0; justify-content: center; gap: 0; border-radius: 10px; }
+  .sidebar.is-rail .sb-navbtn > svg, .sidebar.is-rail .sb-new > svg { width: 20px; height: 20px; }
+  .sidebar.is-rail .sb-nav { align-items: center; gap: 4px; padding-top: 6px; }
+  .sidebar.is-rail .sb-new { margin-bottom: 6px; background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-line-strong), 0 1px 2px rgba(0, 0, 0, .04); border-radius: 50%; }
+  .sidebar.is-rail .sb-new:hover { box-shadow: 0 0 0 1px var(--color-field), 0 2px 6px rgba(0, 0, 0, .08); background: var(--color-raised); }
+  .sidebar.is-rail .sb-toggle-logo { opacity: 1; transform: none; }
+  .sidebar.is-rail .sb-toggle-icon { opacity: 0; transform: scale(.8); }
+  .sidebar.is-rail .sb-toggle:hover .sb-toggle-logo, .sidebar.is-rail .sb-toggle:focus-visible .sb-toggle-logo { opacity: 0; transform: scale(.8); }
+  .sidebar.is-rail .sb-toggle:hover .sb-toggle-icon, .sidebar.is-rail .sb-toggle:focus-visible .sb-toggle-icon { opacity: 1; transform: none; }
+  .sidebar.is-rail .sb-foot { display: flex; justify-content: center; }
+  .sidebar.is-rail .sb-user { width: 40px; height: 40px; padding: 0; justify-content: center; gap: 0; border-radius: 50%; }
+  .sidebar.is-rail .sb-list { visibility: hidden; }
+}
+.sb-navbtn, .sb-row, .sb-folder-row, .sb-new { height: 34px; font-size: 14px; font-weight: 450; border-radius: 9px; }
+.sb-navbtn > svg, .sb-row > svg, .sb-new > svg { opacity: .82; }
+.sb-section-title, .sb-section-title.sb-static { font-size: 12px; font-weight: 500; color: var(--color-muted); letter-spacing: .01em; }
+.sb-item.active, .sb-folder.active > .sb-folder-head, .sb-navbtn.active { background: var(--color-selected); }
+.sb-navbtn.active { font-weight: 550; }
+.sb-row { color: var(--color-text-2); }
+.sb-item.active .sb-row, .sb-item:hover .sb-row { color: var(--color-text); }
+.sb-avatar { background: linear-gradient(135deg, #2e8b63, #1f6e86); color: #fff; }
+.sb-avatar svg { color: #fff; }
+
+/* ------------------------------------------------------------------ tooltips: dark pill, a short slide in */
+.tip { background: var(--cm-tip-bg); color: var(--cm-tip-fg); font-size: 12.5px; font-weight: 500; line-height: 16px; padding: 6px 9px; border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .18); transition: opacity var(--cm-fast) var(--cm-ease); }
+.tip.in { animation: cm-tip-in var(--cm-med) var(--cm-ease); }
+.tip[data-side="right"].in { animation-name: cm-tip-in-r; }
+
+/* ------------------------------------------------------------------ home: logo over a sans heading, Perplexity's rhythm */
+.hero { flex-direction: column; gap: 14px; margin-bottom: 26px; }
+.hero-logo { width: 40px; height: 40px; }
+.hero-title, .main.is-landing .hero-title {
+  font-family: var(--font-ui); font-weight: 560; font-size: 30px; line-height: 36px; letter-spacing: -0.025em; text-align: center; color: var(--color-text);
+}
+.main.is-landing .hero { animation: cm-rise 420ms var(--cm-ease) both; }
+.main.is-landing .hero-composer { animation: cm-rise 480ms var(--cm-ease) 60ms both; }
+.hero-composer { width: min(100%, 700px); }
+
+/* ------------------------------------------------------------------ composer: rounded card, chips inside, round send */
+.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card {
+  border-radius: 22px; transition: box-shadow var(--cm-med) var(--cm-ease), background-color var(--cm-med);
+}
+@supports (corner-shape: squircle) {
+  .composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card { corner-shape: round; border-radius: 22px; }
+}
+.composer-card, .hero-composer .composer-card, .composer.is-agent .composer-card { padding: 10px 10px 10px 12px; }
+.hero-composer .c-input { min-height: 52px; font-size: 16px; line-height: 23px; padding: 6px 6px 4px; }
+.c-input { font-size: 15.5px; }
+.c-bar { margin-top: 6px; }
+.c-tool, .c-bar .ib, .c-below .ib { width: 34px; height: 34px; border-radius: 50%; transition: background-color var(--cm-fast), transform var(--cm-fast) var(--cm-ease); }
+.c-tool:active, .c-bar .ib:active { transform: scale(.94); }
+.c-right { gap: 6px; }
+.c-bar .c-agent, .c-bar .c-effort { height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13.5px; font-weight: 500; color: var(--color-text-2);
+  background: transparent; transition: background-color var(--cm-fast), color var(--cm-fast); }
+.c-bar .c-agent:hover { background: var(--color-hover); color: var(--color-text); }
+.c-send, .c-stop { width: 36px; height: 36px; margin-left: 2px; border-radius: 50%; transition: background-color var(--cm-fast), transform var(--cm-med) var(--cm-ease), opacity var(--cm-fast); }
+.c-send { background: var(--cm-send); color: var(--color-bg); }
+.c-send:hover:not(:disabled) { background: var(--cm-send); transform: scale(1.05); }
+.c-send:active:not(:disabled) { transform: scale(.95); }
+.c-send:disabled, :root[data-theme="dark"] .c-send:disabled { background: var(--color-press); color: var(--color-muted); }
+.c-send svg { width: 17px; height: 17px; }
+.composer.is-followup .composer-card { border-radius: 26px; padding: 7px 7px 7px 10px; min-height: 50px; }
+.c-below { margin-top: 10px; }
+.c-tray .c-folder, .c-folder-pill { height: 30px; border-radius: 999px; padding: 0 12px; font-size: 13.5px; color: var(--color-text-2); }
+.c-tray .c-folder:hover:not(:disabled) { color: var(--color-text); }
+
+/* ------------------------------------------------------------------ page and sign-in headings: the same sans as the home */
+.pg-title { font-family: var(--font-ui); font-size: 26px; line-height: 32px; font-weight: 600; letter-spacing: -0.022em; }
+.pg-empty-title { font-family: var(--font-ui); font-size: 18px; font-weight: 600; letter-spacing: -0.015em; }
+.login-title { font-family: var(--font-ui); font-weight: 600; font-size: 26px; letter-spacing: -0.022em; }
+
+/* ------------------------------------------------------------------ topbar: no hairline (Perplexity in Comet). The line
+   stopped under the VM pill and left a step before the window buttons; the composer's fade already separates the
+   scrolled text */
+.topbar, html.is-desktop .topbar { border-bottom-color: transparent; }
+.topbar .ib, .tb-title { transition: background-color var(--cm-fast), color var(--cm-fast); }
+.tb-panel.on { background: var(--color-selected); }
+/* a long chat title gives way (…) so the buttons on the right stay whole when the panel takes half the window */
+.tb-title { min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; line-height: 28px; }
+.topbar > .ib { flex: none; }
+/* the open side panel's header holds the window's top-right corner: it keeps room for the window buttons and the VM
+   pill (.winbar), as the topbar does, so the pill no longer sits on the panel's close button */
+html.is-desktop:not(.os-darwin) .shell .panel .pn-head { padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)) + 8px); }
+.tb-title { font-weight: 500; }
+
+/* ------------------------------------------------------------------ menus, dialogs, pages: soft scale + fade */
+.menu { border-radius: 14px; transform: translateY(-4px) scale(.98); transform-origin: top left;
+  transition: opacity var(--cm-fast) var(--cm-ease), transform var(--cm-med) var(--cm-ease); }
+.menu.in { transform: none; }
+.menu-item { border-radius: 8px; transition: background-color var(--cm-fast); }
+dialog.dlg[open] { animation: cm-pop var(--cm-med) var(--cm-ease) both; }
+dialog.dlg::backdrop { animation: cm-fade var(--cm-med) ease both; }
+.pg > * { animation: cm-rise var(--cm-slow) var(--cm-ease) both; }
+.toast { border-radius: 12px; }
+
+/* ------------------------------------------------------------------ run steps (owner 2026-11-18, against Claude's app: "chats
+   read, commands mari en matha words um faint aairuku"): what the model says between steps is ordinary text, in the
+   answer's colour and size; only the step rows (Read 2 files, Ran a command, Thought for …) stay quiet */
+.tl-say-md, html.serif-answers .tl-say-md { color: var(--color-text); font-size: 15px; line-height: 23px; }
+.tl-say { padding: 8px 0; }
+
+/* ------------------------------------------------------------------ chat: new turns rise in; hovers ease */
+.turn-user { animation: cm-rise var(--cm-slow) var(--cm-ease) both; }
+.bubble { border-radius: 18px; }
+:is(.ib, .sb-navbtn, .sb-new, .sb-item, .sb-user, .menu-item, .c-folder, .tb-title, button) { transition-property: background-color, color, box-shadow, opacity, transform; transition-duration: var(--cm-fast); transition-timing-function: var(--cm-ease); }
+.boot img { animation: cm-breathe 1.6s var(--cm-ease-io) infinite; }
+
+@keyframes cm-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes cm-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes cm-pop { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes cm-tip-in { from { opacity: 0; translate: 0 3px; } to { opacity: 1; translate: 0 0; } }
+@keyframes cm-tip-in-r { from { opacity: 0; translate: -4px 0; } to { opacity: 1; translate: 0 0; } }
+@keyframes cm-breathe { 0%, 100% { opacity: .55; transform: scale(.94); } 50% { opacity: 1; transform: scale(1); } }
+
+/* ================================================================== 2026-11-18 second pass (owner, with Claude's app beside it:
+   "colors bright ah ila, 8K experience ila 144p mari iruku, colors white ah dominant ah vei", composer and file cards
+   like Claude's, margins, plan like Claude Code's task list) */
+:root {
+  --color-bg: #ffffff;
+  --color-raised: #ffffff;
+  --color-sidebar: #f8f8f7;
+  --color-text: #141615;
+  --color-text-2: #3b403e;
+  --color-muted: #6a706d;
+  --color-placeholder: #8a8f8c;
+  --color-hover: rgba(0, 0, 0, 0.045);
+  --color-press: rgba(0, 0, 0, 0.08);
+  --color-selected: rgba(0, 0, 0, 0.065);
+  --color-line: rgba(0, 0, 0, 0.075);
+  --color-line-strong: rgba(0, 0, 0, 0.12);
+  --col: 740px;                                       /* Claude's text column (~750 px), was 760 + padding */
+  --c-composer-shadow: 0 0 0 1px rgba(0, 0, 0, .11), 0 2px 6px -2px rgba(0, 0, 0, .06);
+  --c-composer-shadow-focus: 0 0 0 1px rgba(0, 0, 0, .2), 0 4px 14px -6px rgba(0, 0, 0, .12);
+  --c-bubble: #f2f2f1;
+}
+:root[data-theme="dark"] {
+  --color-bg: #1b1b1b; --color-raised: #242424; --color-sidebar: #161616;
+  --color-text: #f2f2f1; --color-text-2: #d4d6d5; --color-muted: #9da3a0; --color-placeholder: #8a8f8c;
+  --c-composer-shadow: 0 0 0 1px rgba(255, 255, 255, .12); --c-composer-shadow-focus: 0 0 0 1px rgba(255, 255, 255, .24);
+  --c-bubble: #2b2b2b;
+}
+html.wide-chat { --col: 960px; }
+/* crisp text on Windows: no negative tracking on body text, a touch more weight, solid colours (no fade masks) */
+body { letter-spacing: 0; -webkit-font-smoothing: auto; }
+.sb-title { -webkit-mask-image: none; mask-image: none; text-overflow: ellipsis; }
+.sb-row { color: var(--color-text); }
+html:not(.serif-answers) .answer .md { font-size: 16px; line-height: 1.65; font-weight: 400; color: var(--color-text); }
+.answer .md strong { font-weight: 620; }
+.bubble { font-size: 15.5px; line-height: 23px; padding: 11px 16px; }
+.main.is-landing { background: var(--color-bg); }
+
+/* tables in answers: Claude's look, hairlines, a bold header row, roomy cells */
+.answer .md table, .table-scroll table { border-collapse: collapse; font-size: 14.5px; line-height: 21px; }
+.answer .md th, .table-scroll th { font-weight: 600; text-align: left; border-bottom: 1px solid var(--color-line-strong); padding: 9px 14px; background: transparent; }
+.answer .md td, .table-scroll td { border-bottom: 1px solid var(--color-line); padding: 9px 14px; vertical-align: top; }
+.table-scroll { border: 1px solid var(--color-line); border-radius: 12px; }
+.table-scroll tbody tr:last-child td { border-bottom: 0; }
+
+/* composer, Claude's way: a white box with a hairline, text and Send only in a chat; chips under it */
+.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card { border-radius: 18px; }
+.composer.is-followup .composer-card { border-radius: 18px; padding: 10px 10px 10px 14px; min-height: 56px; }
+.composer.is-followup .c-input { font-size: 15.5px; }
+.c-send:disabled, :root[data-theme="dark"] .c-send:disabled { background: transparent; color: var(--color-placeholder); }
+.c-below { margin-top: 8px; padding: 0 4px; }
+.c-below-r .c-agent { height: 30px; padding: 0 10px; border-radius: 8px; font-size: 13.5px; color: var(--color-text-2); }
+.c-below-r .c-agent:hover { background: var(--color-hover); }
+.c-note { font-size: 12.5px; color: var(--color-muted); }
+
+/* file cards, Claude's way: a roomy card, a big tinted type tile, the name on top, a download button and an Open button */
+.file-list, .file-list:has(.has-video) { display: flex !important; flex-direction: column; gap: 10px; max-width: 560px !important; }
+.file-card, .file-card:hover { display: block; width: 100%; max-width: 560px; box-sizing: border-box; padding: 0; border: 1px solid var(--color-line-strong); border-radius: 16px; background: var(--color-raised); overflow: hidden; }
+.file-card:hover { border-color: rgba(0, 0, 0, .2); box-shadow: 0 4px 16px -8px rgba(0, 0, 0, .15); }
+.file-row { gap: 8px; padding: 10px 12px 10px 10px; }
+.file-open, .file-open:hover { gap: 14px; padding: 0; background: none; }
+.file-open .tile { width: 56px !important; height: 56px !important; border-radius: 12px; }
+.file-open .tile svg { width: 24px; height: 24px; }
+.file-name { font-size: 15px; font-weight: 550; line-height: 20px; }
+.file-sub { font-size: 13px; color: var(--color-muted); }
+.file-more { display: none; }
+.file-dl { width: 36px; height: 36px; justify-content: center; padding: 0; border: 1px solid var(--color-line-strong); border-radius: 10px; color: var(--color-text); }
+.file-dl:hover { background: var(--color-hover); }
+.file-dl-label { display: none; }
+.file-pv { height: 36px; padding: 0 14px; border: 1px solid var(--color-line-strong); border-radius: 10px; background: var(--color-raised); color: var(--color-text); font: 500 14px var(--font-ui); cursor: pointer; }
+.file-pv:hover { background: var(--color-hover); }
+
+/* the plan (todo_write), in the chat as Claude Code's task list */
+.plan-card { margin: 4px 0 14px; max-width: 560px; border: 1px solid var(--color-line-strong); border-radius: 14px; background: var(--color-raised); overflow: hidden; animation: cm-rise var(--cm-med) var(--cm-ease) both; }
+.plan-head { display: flex; align-items: center; gap: 8px; width: 100%; height: 40px; padding: 0 14px; border: 0; background: transparent; color: var(--color-text-2); font: 500 13.5px var(--font-ui); cursor: pointer; text-align: left; }
+.plan-head:hover { background: var(--color-hover); }
+.plan-title { color: var(--color-text); font-weight: 600; }
+.plan-count { margin-right: auto; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.plan-list { list-style: none; margin: 0; padding: 2px 14px 10px; display: flex; flex-direction: column; gap: 2px; }
+.plan-item { display: flex; align-items: flex-start; gap: 10px; padding: 5px 0; font-size: 14.5px; line-height: 21px; color: var(--color-text); }
+.plan-mark { flex: none; width: 18px; height: 18px; margin-top: 1.5px; border-radius: 50%; display: grid; place-items: center; border: 1.5px dashed var(--color-muted); }
+.plan-item.now .plan-mark { border: 0; }
+.plan-item.done .plan-mark { border: 0; background: var(--color-brand); color: #fff; }
+.plan-item.done .plan-text { color: var(--color-muted); }
+.plan-item.now .plan-text { font-weight: 550; }
+
+/* the side panel opens wide for a file (Claude's artifact panel), narrow for sources */
+@media (min-width: 900px) {
+  .panel { transition: width var(--cm-slow) var(--cm-ease); }
+  .panel.is-wide { width: min(52vw, 820px); }
+}
+.ox-doc { padding: 4px 4px 24px; font-size: 14.5px; line-height: 1.6; }
+.ox-doc h2, .ox-doc h3, .ox-doc h4 { margin: 1em 0 .3em; }
+.ox-tabs { margin: 0 0 10px; flex-wrap: wrap; }
+.ox-grid { max-height: 70vh; overflow: auto; }
+.ox-grid table { font-size: 13px; line-height: 18px; }
+.ox-grid th, .ox-grid td { padding: 5px 10px; white-space: nowrap; border-right: 1px solid var(--color-line); }
+.ox-grid .ox-rn, .ox-grid .ox-cn { position: sticky; background: var(--color-sidebar); color: var(--color-muted); font-weight: 500; text-align: center; }
+.ox-grid .ox-cn { top: 0; z-index: 1; }
+.ox-grid .ox-rn { left: 0; }
+.ox-grid td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.ox-deck { display: flex; flex-direction: column; gap: 12px; padding-bottom: 20px; }
+.ox-slide { border: 1px solid var(--color-line-strong); border-radius: 12px; padding: 14px 16px; aspect-ratio: 16 / 9; overflow: auto; background: var(--color-raised); }
+.ox-slide-n { font-size: 11.5px; color: var(--color-muted); margin-bottom: 6px; }
+.ox-slide h3 { margin: 0 0 8px; font-size: 17px; font-weight: 650; }
+.ox-slide p { margin: 0 0 6px; font-size: 14px; }
+
+/* sidebar rows: a chat that made files carries a files mark (Claude's sidebar marks its artifact chats) */
+.sb-files { flex: none; display: inline-flex; align-items: center; gap: 3px; color: var(--color-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.sb-files svg { width: 14px; height: 14px; }
+.sb-item:hover .sb-files, .sb-item:focus-within .sb-files { visibility: hidden; }
+.sb-proj-tag { flex: none; max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--color-muted); }
+
+/* ================================================================== third pass (owner 2026-11-18, Claude's right bar beside it):
+   "organised, meaningful information", "right side bar space romba perusa", composer "romba perusa unhighlighted" */
+/* the right bar: Claude's width (~340 px); a file preview still opens wider */
+:root { --panel-w: 340px; }
+@media (min-width: 900px) { .panel.is-wide { width: min(46vw, 720px); } }
+.pn-head { gap: 4px; padding-left: 10px; border-bottom: 0; }
+.pn-title { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; color: var(--color-text); padding-left: 4px; }
+.pn-back[hidden] { display: none; }
+.pn-back:not([hidden]) + .pn-title { padding-left: 0; }
+.panel .pn-body { padding-top: 4px; }
+.shell.panel-open .t-aside { display: none !important; }
+/* with the panel open the model server shows in its Environment row, so the floating pill leaves the window's corner */
+/* (the pill stays in the header: hiding it moved the header buttons when the bar opened) */
+
+.ov-group { padding: 6px 6px 10px; border-bottom: 1px solid var(--color-line); }
+.ov-group:last-child { border-bottom: 0; }
+.ov-title { padding: 8px 8px 6px; font-size: 13px; font-weight: 600; color: var(--color-text); }
+.ov-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 0 8px; border: 0; border-radius: 9px; background: transparent;
+  color: var(--color-text); font: 400 14px var(--font-ui); text-align: left; }
+.ov-row > svg:first-child { flex: none; color: var(--color-text-2); }
+.ov-row > svg:last-child:not(:first-child) { flex: none; color: var(--color-muted); }
+.ov-row.is-link { cursor: pointer; }
+.ov-row.is-link:hover { background: var(--color-hover); }
+.ov-row.open > svg:last-child { transform: rotate(90deg); }
+.ov-label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-value { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.ov-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--color-disabled); }
+.ov-dot.ov-on { background: var(--color-ok); box-shadow: 0 0 0 3px var(--color-ok-bg); }
+.ov-dot.ov-starting, .ov-dot.ov-stopping, .ov-dot.ov-reconnecting { background: var(--color-brand); }
+.ov-dot.ov-error { background: var(--color-err); }
+.ov-plan { padding: 2px 8px 8px 36px; }
+
+/* the top bar's right side: one tidy cluster of equal buttons; the files count as a small number beside the icon */
+.topbar .tb-more, .topbar .tb-panel { width: 32px; height: 32px; border-radius: 9px; }
+.tb-panel { position: relative; width: auto !important; min-width: 32px; padding: 0 6px; gap: 4px; display: inline-flex; align-items: center; }
+.tb-badge { position: static; min-width: 0; height: auto; padding: 0; background: none; color: var(--color-text-2); font-size: 12.5px; font-weight: 500; box-shadow: none; }
+.tb-badge:empty { display: none; }
+
+/* composer, crisp like Claude's: a visible hairline, a modest height, a darker ring on focus */
+.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card {
+  box-shadow: none; border: 1px solid rgba(0, 0, 0, .16); background: #fff; }
+.composer-card:focus-within, .composer.is-agent .composer-card:focus-within { box-shadow: 0 0 0 3px rgba(0, 0, 0, .04); border-color: rgba(0, 0, 0, .32); }
+/* :is() takes its most specific selector, so dark beats the 4-class light rules above and below (the landing box was white in dark, 2026-11-18) */
+:root[data-theme="dark"] :is(.composer-card, .hero-composer .composer.is-agent .composer-card) { border-color: rgba(255, 255, 255, .16); background: var(--color-raised); }
+.composer.is-followup .composer-card { min-height: 0; padding: 6px 6px 6px 14px; border-radius: 16px; }
+.composer.is-followup .c-input { padding-top: 6px; padding-bottom: 6px; line-height: 22px; }
+.composer.is-followup .c-send { width: 32px; height: 32px; }
+.hero-composer .composer-card { padding: 8px 8px 8px 12px; border-radius: 18px; }
+.hero-composer .c-input { min-height: 44px; }
+.c-input::placeholder { color: #80868a; }
+
+/* ================================================================== header, Claude's way (owner 2026-11-18, "header paaru, claude vs
+   arcnave"): one header across the chat and the right bar with a hairline under it; the right bar starts below it, so
+   its own row (back, title) no longer sits beside the window buttons; the title has a chevron and opens the chat menu;
+   the header's toggle (highlighted while open) closes the bar, so the bar has no second X */
+.shell { --pw: var(--panel-w); }
+.shell:has(.panel.is-wide) { --pw: min(46vw, 720px); }
+.main:not(.is-landing) .topbar { border-bottom: 1px solid var(--color-line); }
+.tb-title { display: inline-flex; align-items: center; gap: 4px; max-width: min(520px, 60%); }
+.tb-title::after { content: ""; flex: none; width: 7px; height: 7px; margin: -3px 2px 0 4px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); opacity: .6; }
+.main:not(.is-landing) .topbar .tb-more { display: none; }
+@media (min-width: 1200px) {
+  .shell.panel-open .main { overflow: visible; z-index: 3; }
+  .shell.panel-open .topbar { margin-right: calc(-1 * var(--pw)); background: var(--color-bg); z-index: 3; }
+  html.is-desktop:not(.os-darwin) .shell.panel-open .topbar { padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)) + 10px); }
+  .shell.panel-open .panel { margin-top: 48px !important; }
+  html.is-desktop:not(.os-darwin) .shell .panel .pn-head { padding-right: 8px; height: 46px; }
+  .panel .pn-head > .ib:last-child { display: none; }
+}
+
+/* header panel buttons, Claude's cluster: equal 34 px squares, the open view's button lit, a count beside Sources/Files */
+.tb-group { display: inline-flex; align-items: center; gap: 2px; padding-left: 8px; margin-left: 4px; border-left: 1px solid var(--color-line); }
+.topbar .tb-group .tb-panel { min-width: 34px; height: 34px; padding: 0 8px; border-radius: 9px; color: var(--color-text-2); }
+.topbar .tb-group .tb-panel:hover { background: var(--color-hover); color: var(--color-text); }
+.topbar .tb-group .tb-panel.on { background: var(--color-selected); color: var(--color-text); }
+.tb-ptab .tb-badge { margin-left: 3px; }
+.main.is-landing .tb-group { display: none; }
+
+/* ================================================================== streaming motion (owner 2026-11-18, Claude's working line
+   "•‧• Editing 51s"): three dots twinkle before the live status; each new answer block eases in; the status word
+   cross-fades when it changes */
+/* Arcnave's own mark, not Claude's dots (owner: "ditto claude mari vendam, konjam different style"): an arc that runs
+   round a faint ring, with a seed in the middle that breathes, the logo's leaf-and-seed idea in motion */
+.act-dots { display: none; position: relative; flex: none; width: 16px; height: 16px; margin-right: 8px; border-radius: 50%;
+  box-shadow: inset 0 0 0 1.6px color-mix(in srgb, var(--color-brand) 18%, transparent); }
+.activity.live .act-dots, .turn-ai.live .act-dots { display: inline-block; }
+.act-dots::before { content: ""; position: absolute; inset: 0; border-radius: 50%; border: 1.6px solid transparent;
+  border-top-color: var(--color-brand); border-right-color: color-mix(in srgb, var(--color-brand) 55%, transparent); animation: cm-arc 1s cubic-bezier(.55, .15, .45, .85) infinite; }
+.act-dots i { display: none; }
+.act-dots i:first-child { display: block; position: absolute; left: 50%; top: 50%; width: 5px; height: 5px; margin: -2.5px 0 0 -2.5px; border-radius: 50%;
+  background: #7cc8ee; animation: cm-seed 1.6s var(--cm-ease-io) infinite; }
+@keyframes cm-arc { to { transform: rotate(360deg); } }
+@keyframes cm-seed { 0%, 100% { transform: scale(.7); opacity: .6; } 50% { transform: scale(1.15); opacity: 1; } }
+/* a new answer block is revealed left to right with a soft edge (a wipe, not Claude's fade) */
+.answer .md .blk-in { animation: cm-wipe 520ms var(--cm-ease) both; }
+@keyframes cm-wipe { from { opacity: .2; clip-path: inset(0 100% 0 0); transform: translateX(-3px); } to { opacity: 1; clip-path: inset(0 -2% 0 0); transform: none; } }
+.act-head { display: inline-flex; align-items: center; }
+.tl-group, .tl-say { animation: cm-rise 260ms var(--cm-ease) both; }
+
+/* Motion is on by default (owner 2026-11-18: "by default On la vei"); Windows' "Animation effects" switch no longer
+   turns it off, only Settings > Reduce motion in the app does. The OS media queries in harness.css were changed to
+   never match for the same reason. */
+:root[data-motion="reduced"] *, :root[data-motion="reduced"] *::before, :root[data-motion="reduced"] *::after { animation: none !important; transition: none !important; }
+
+/* ================================================================== 2026-11-18 fourth pass (owner: "AI composer shadow highlight venum, romba
+   light ah iruku"; "animation romba palasu, konjam modern trend ku panu") */
+/* composer: a clear edge and a real shadow, a green ring on focus */
+.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card {
+  border: 1px solid rgba(0, 0, 0, .2); box-shadow: 0 1px 2px rgba(0, 0, 0, .06), 0 8px 24px -10px rgba(0, 0, 0, .18); }
+.composer-card:focus-within, .composer.is-agent .composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--color-brand) 70%, #000); box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-brand) 14%, transparent), 0 10px 28px -10px rgba(0, 0, 0, .22); }
+:root[data-theme="dark"] .composer-card { border-color: rgba(255, 255, 255, .22); box-shadow: 0 10px 28px -10px rgba(0, 0, 0, .7); }
+/* while Arcnave works, a light runs round the composer's edge (the "AI is working" edge glow of current assistants) */
+@property --cm-spin { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+.composer.is-busy .composer-card { position: relative; }
+.composer.is-busy .composer-card::before { content: ""; position: absolute; inset: -1.5px; border-radius: inherit; padding: 1.5px; pointer-events: none;
+  background: conic-gradient(from var(--cm-spin), transparent 0 55%, #2e8b63 70%, #7cc8ee 82%, transparent 95%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
+  animation: cm-edge 2.4s linear infinite; }
+@keyframes cm-edge { to { --cm-spin: 360deg; } }
+
+/* live mark: a small gradient orb that turns and glows (replaces the ring) */
+.act-dots { width: 14px; height: 14px; box-shadow: none; border-radius: 50%;
+  background: conic-gradient(from var(--cm-spin), #2e8b63, #7cc8ee, #b7f0d2, #2e8b63);
+  filter: drop-shadow(0 0 4px color-mix(in srgb, #7cc8ee 70%, transparent)); animation: cm-edge 1.6s linear infinite, cm-orb 2.2s var(--cm-ease-io) infinite; }
+.act-dots::before { content: ""; position: absolute; inset: 3.5px; border: 0; border-radius: 50%; background: var(--color-bg); animation: none; }
+.act-dots i:first-child { display: none; }
+@keyframes cm-orb { 0%, 100% { transform: scale(.9); } 50% { transform: scale(1.08); } }
+
+/* streamed text: each new block comes into focus (blur to sharp), the current look of AI chat streams */
+.answer .md .blk-in { animation: cm-focus 480ms var(--cm-ease) both; }
+@keyframes cm-focus { from { opacity: 0; filter: blur(6px); transform: translateY(3px); } to { opacity: 1; filter: blur(0); transform: none; } }
+
+/* spring pops for menus, dialogs, the plan card and tooltips */
+.menu { transform: translateY(-6px) scale(.96); transition: opacity 140ms var(--cm-ease), transform 320ms cubic-bezier(.34, 1.56, .64, 1); }
+.menu.in { transform: none; }
+dialog.dlg[open] { animation: cm-spring 380ms cubic-bezier(.34, 1.56, .64, 1) both; }
+.plan-card { animation: cm-spring 420ms cubic-bezier(.34, 1.56, .64, 1) both; }
+@keyframes cm-spring { from { opacity: 0; transform: translateY(10px) scale(.96); } to { opacity: 1; transform: none; } }
+/* cards lift a touch under the pointer */
+.file-card, .plan-card, .art-card { transition: transform 220ms var(--cm-ease), box-shadow 220ms var(--cm-ease), border-color 160ms; }
+.file-card:hover { transform: translateY(-1px); }
+/* the send button breathes in when there is something to send */
+.c-send:not(:disabled) { animation: cm-pop 260ms cubic-bezier(.34, 1.56, .64, 1); }
+@keyframes cm-pop { from { transform: scale(.7); } to { transform: none; } }
+
+/* ================================================================== fifth pass (owner 2026-11-18: "still two thinking, animation inum mosam") */
+/* one line for an answer without tool steps: the live status while it works, then only "Thought for Ns" */
+.turn-ai.no-steps.live .act-body { display: none; }
+.turn-ai.no-steps:not(.live) .act-head { display: none; }
+.turn-ai.no-steps:not(.live) .activity { margin-bottom: 2px; }
+
+/* live mark, kept quiet and current: a small solid dot in the brand gradient with a soft ring that spreads and fades
+   (the "live" pulse of current apps), and the status word lit by a light that sweeps across it */
+.act-dots { width: 8px; height: 8px; margin: 0 9px 0 3px; border-radius: 50%; filter: none;
+  background: linear-gradient(135deg, #2e8b63, #4fb3a0 60%, #7cc8ee); animation: cm-live 1.8s cubic-bezier(.2, .8, .2, 1) infinite; }
+.act-dots::before, .act-dots::after { content: none; }
+@keyframes cm-live {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, #2e8b63 45%, transparent); transform: scale(.92); }
+  45% { transform: scale(1.06); }
+  100% { box-shadow: 0 0 0 9px color-mix(in srgb, #2e8b63 0%, transparent); transform: scale(.92); }
+}
+.activity.live .act-label.shimmer, .turn-ai.live .act-label.shimmer {
+  background-image: linear-gradient(90deg, var(--color-muted) 0%, var(--color-muted) 35%, var(--color-text) 50%, var(--color-muted) 65%, var(--color-muted) 100%);
+  background-size: 250% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important; animation: cm-sweep 1.8s linear infinite; }
+@keyframes cm-sweep { from { background-position: 100% 0; } to { background-position: -150% 0; } }
+/* the working edge on the composer: slower and fainter, a hint rather than a show */
+.composer.is-busy .composer-card::before { opacity: .55; animation-duration: 3.6s; }
+
+/* ================================================================== sixth pass (owner 2026-11-18: "border thick panra vendam, AI composer lift
+   panra mari"; "copy like dislike cursor vantha pothum, like claude"; activity marks that show the work, not a spin) */
+/* composer: the border stays a hairline; focus lifts the box (a deeper shadow and 1 px up), no ring round it */
+.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card {
+  border: 1px solid rgba(0, 0, 0, .14); box-shadow: 0 1px 2px rgba(0, 0, 0, .05), 0 4px 14px -6px rgba(0, 0, 0, .12);
+  transition: box-shadow 260ms var(--cm-ease), transform 260ms var(--cm-ease), border-color 200ms; }
+.composer-card:focus-within, .composer.is-agent .composer-card:focus-within {
+  border-color: rgba(0, 0, 0, .2); transform: translateY(-1px);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, .05), 0 18px 40px -14px rgba(0, 0, 0, .26); }
+:root[data-theme="dark"] .composer-card:focus-within { border-color: rgba(255, 255, 255, .26); box-shadow: 0 18px 40px -14px rgba(0, 0, 0, .8); }
+
+/* answer actions (copy, retry, like, dislike, more) appear under the pointer, as in Claude; always on touch screens */
+.turn-ai .ai-actions, .turn-ai .turn-actions { opacity: 0; transition: opacity 180ms var(--cm-ease); }
+.turn-ai:hover .ai-actions, .turn-ai:focus-within .ai-actions, .turn-ai:hover .turn-actions, .turn-ai:focus-within .turn-actions { opacity: 1; }
+@media (hover: none) { .turn-ai .ai-actions, .turn-ai .turn-actions { opacity: 1; } }
+
+/* the live mark draws the work; each picture moves the way that work moves */
+.act-dots { width: 18px; height: 18px; margin: 0 8px 0 0; border-radius: 0; background: none; box-shadow: none; animation: none; color: var(--color-brand); }
+.act-dots svg { display: block; overflow: visible; }
+/* thinking: ideas link up, one link lights after another */
+.ag-x, .act-dots[data-kind="thinking"] .lk { stroke-dasharray: 6 20; animation: g-link 1.6s linear infinite; }
+.act-dots[data-kind="thinking"] .n { fill: currentColor; stroke: none; opacity: .35; animation: g-node 1.6s ease-in-out infinite; }
+.act-dots[data-kind="thinking"] .n2 { animation-delay: .53s; } .act-dots[data-kind="thinking"] .n3 { animation-delay: 1.06s; }
+@keyframes g-link { to { stroke-dashoffset: -26; } }
+@keyframes g-node { 0%, 100% { opacity: .3; } 30% { opacity: 1; } }
+/* a command: the prompt holds still, the line after it is typed out, then a new line starts */
+.act-dots[data-kind="running"] .cr { stroke-dasharray: 4.4; animation: g-type 1.4s steps(4, end) infinite; }
+@keyframes g-type { 0% { stroke-dashoffset: 4.4; } 70%, 100% { stroke-dashoffset: 0; } }
+/* creating a file: its lines are written one after another */
+.act-dots[data-kind="creating"] .wl { stroke-dasharray: 6; stroke-dashoffset: 6; animation: g-write 2.1s ease-in-out infinite; }
+.act-dots[data-kind="creating"] .w2 { animation-delay: .35s; } .act-dots[data-kind="creating"] .w3 { animation-delay: .7s; }
+@keyframes g-write { 0% { stroke-dashoffset: 6; } 35%, 80% { stroke-dashoffset: 0; } 100% { stroke-dashoffset: 6; opacity: 0; } }
+/* reading: a highlight runs down the page */
+.act-dots[data-kind="reading"] .sc { opacity: .22; animation: g-scan 1.8s ease-in-out infinite; }
+@keyframes g-scan { 0% { transform: translateY(0); } 50% { transform: translateY(7.5px); } 100% { transform: translateY(0); } }
+/* searching: the lens looks around */
+.act-dots[data-kind="searching"] .lens { animation: g-look 2s ease-in-out infinite; transform-origin: 9px 9px; }
+@keyframes g-look { 0%, 100% { transform: translate(0, 0); } 25% { transform: translate(2px, -1.5px); } 50% { transform: translate(-1.5px, 1.5px); } 75% { transform: translate(1.5px, 1px); } }
+/* the web: the globe turns (its meridian sweeps across) */
+.act-dots[data-kind="web"] .mer { animation: g-turn 1.8s ease-in-out infinite; }
+@keyframes g-turn { 0%, 100% { rx: 0.4px; } 50% { rx: 6.4px; } }
+/* writing the answer: its lines grow in turn */
+.act-dots[data-kind="writing"] .tl { stroke-dasharray: 12; stroke-dashoffset: 12; animation: g-lines 1.8s ease-out infinite; }
+.act-dots[data-kind="writing"] .t2 { animation-delay: .3s; } .act-dots[data-kind="writing"] .t3 { animation-delay: .6s; }
+@keyframes g-lines { 0% { stroke-dashoffset: 12; } 40%, 85% { stroke-dashoffset: 0; } 100% { stroke-dashoffset: 0; opacity: .2; } }
+/* helpers (subagents): they leave the centre and come back */
+.act-dots[data-kind="agents"] .sat { animation: g-fan 1.8s ease-in-out infinite; }
+.act-dots[data-kind="agents"] .s1 { --dx: 6px; --dy: -3.5px; } .act-dots[data-kind="agents"] .s2 { --dx: -6px; --dy: -3.5px; animation-delay: .2s; }
+.act-dots[data-kind="agents"] .s3 { --dx: 0px; --dy: 6.5px; animation-delay: .4s; }
+@keyframes g-fan { 0%, 100% { transform: translate(0, 0); opacity: .2; } 45%, 60% { transform: translate(var(--dx), var(--dy)); opacity: 1; } }
+/* waiting for you: the bubble nudges */
+.act-dots[data-kind="needs-input"] svg { animation: g-nudge 1.6s ease-in-out infinite; transform-origin: 6px 15px; color: var(--color-warn); }
+@keyframes g-nudge { 0%, 70%, 100% { transform: rotate(0); } 80% { transform: rotate(-8deg); } 90% { transform: rotate(6deg); } }
+
+/* ================================================================== seventh pass (owner 2026-11-18: "ellame antha time nadakra line la
+   irukanum, animation elam thinking line la tha nadukuthu"; "still working ku keela thoughts and thinking") */
+/* while it works, the status line (with its moving picture) sits at the bottom of the steps, where the work is
+   happening now, as Claude Code's live line; finished, the summary goes back on top */
+.activity.live { display: flex; flex-direction: column; align-items: flex-start; }
+.activity.live > .act-body { order: 1; align-self: stretch; margin-bottom: 4px; }
+.activity.live > .act-head { order: 2; }
+/* once the answer itself streams, its text is the live sign: the status line steps aside */
+.turn-ai.live.is-writing .activity > .act-head { display: none; }
+/* a new question rises to the top: the scroll is smooth */
+.scroller, .main .scroller { scroll-behavior: auto; }
+.turn-ai.live .tl-group.is-live { display: none; }
+
+/* ================================================================== eighth pass (owner 2026-11-18, Claude's chat as the model: the task
+   list stays at the end of the work, the live line is always the last line) */
+.activity.live > .plan-card { order: 2; align-self: stretch; max-width: 560px; margin: 6px 0 10px; }
+.activity.live > .act-head { order: 3; }
+.activity > .plan-card { margin: 8px 0 12px; }
+/* the live line reads like Claude's: the moving picture, the work in hand, its time, a chevron to open the steps */
+.activity.live > .act-head { margin-top: 2px; padding: 4px 0; }
+.activity.live .act-label { font-size: 15px; }
+
+/* ===================================================================== pass 2026-11-18 (late): Claude's turn look
+   Owner: "original reply kum commands kum fonts difference aprm color difference kaami", "tool expansion ... old
+   school", "download cards inum palaya". Claude's app (owner's screenshot): the model's prose in a serif at full ink;
+   step rows in the sans UI font, smaller and grey; an opened step group is one rounded box of rows; a command sits in
+   a code block with coloured words and a copy button, its output under it, quieter. */
+html.serif-answers .tl-say-md { font-family: var(--font-answer); font-size: 16.5px; line-height: 1.65; color: var(--color-text); }
+html.serif-answers .answer .md { font-size: 16.5px; line-height: 1.7; }
+html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-size: .8em; }
+.tl-ghead { font-family: var(--font-ui); font-size: 13.5px; color: var(--color-muted); }
+.tl-ghead:hover { color: var(--color-text); }
+
+/* the opened group: one box of rows */
+.tl-group.open > .timeline { margin: 4px 0 12px; padding: 4px 0; border: 1px solid var(--color-line); border-radius: 14px; background: var(--color-raised, #fff); max-width: 100%; box-sizing: border-box; }
+.tl-group.open > .timeline > .tl-item + .tl-item { border-top: 1px solid var(--color-line); }
+.tl-group .tl-item { padding: 0 14px; }
+.tl-group .tl-row { min-height: 40px; padding: 8px 0; font-family: var(--font-ui); font-size: 13.5px; color: var(--color-text-2); border-radius: 0; background: none; }
+.tl-group button.tl-row:hover { background: none; color: var(--color-text); }
+.tl-group .tl-item[data-state="done"] .tl-dot, .tl-group .tl-item[data-state="note"] .tl-dot { display: none; }  /* Claude's rows carry no icons */
+.tl-group .tl-meta { font-size: 12px; color: var(--color-muted); }
+.tl-group .tl-chev { color: var(--color-muted); }
+.tl-group .tl-row[aria-expanded="true"] .tl-chev { transform: rotate(90deg); }
+.tl-group .tl-body { margin: 0; padding: 0 0 12px; }
+
+/* the step's command and output */
+.tl-group .tl-io { border: 1px solid var(--color-line); border-radius: 10px; background: var(--color-code-bg, #f7f7f5); overflow: hidden; }
+.tl-group .tl-args { position: relative; display: flex; gap: 10px; align-items: flex-start; padding: 10px 44px 10px 14px; border-bottom: 1px solid var(--color-line); white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: visible; font: 12.5px/20px var(--font-mono); color: var(--color-text); }
+.tl-group .tl-args:last-child { border-bottom: 0; }
+.tl-group .tl-prompt { color: var(--color-muted); user-select: none; }
+.tl-group .tl-copy { position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; border-radius: 8px; color: var(--color-muted); background: transparent; opacity: 0; transition: opacity 140ms; }
+.tl-group .tl-io:hover .tl-copy, .tl-group .tl-copy:focus-visible, .tl-group .tl-copy.ok { opacity: 1; }
+.tl-group .tl-copy:hover { background: var(--color-hover); color: var(--color-text); }
+.tl-group .tl-out { max-height: 220px; padding: 10px 14px; font: 12px/19px var(--font-mono); color: var(--color-text-2); background: transparent; }
+.sh-cmd { color: #2f5fc4; }
+.sh-flag { color: #8250df; }
+.sh-str { color: #1a7f37; }
+.sh-op { color: #b35900; }
+.sh-var { color: #b35900; }
+:root[data-theme="dark"] .sh-cmd { color: #7aa7ff; }
+:root[data-theme="dark"] .sh-flag { color: #c8a6ff; }
+:root[data-theme="dark"] .sh-str { color: #7ee2a0; }
+:root[data-theme="dark"] .sh-op, :root[data-theme="dark"] .sh-var { color: #ffb86b; }
+
+/* file card: the file as a small page */
+.file-card, .file-card:hover { max-width: 440px; border-radius: 14px; border-color: var(--color-line); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+.file-card:hover { border-color: var(--color-line-strong); box-shadow: 0 6px 20px -10px rgba(0,0,0,.22); transform: translateY(-1px) !important; }
+.file-row { display: flex; align-items: center; gap: 8px; padding: 10px 12px 10px 10px; }
+.file-open, .file-open:hover { display: flex; align-items: center; gap: 14px; flex: 1; min-width: 0; padding: 0; background: none; }
+.file-open:hover .file-name { text-decoration: none; }
+.file-thumb { flex: none; display: grid; place-items: center; width: 56px; height: 64px; border-radius: 8px; background: var(--color-code-bg, #f7f7f5); border: 1px solid var(--color-line); overflow: hidden; }
+.file-thumb .tile, .file-thumb .tile.tile { width: 30px !important; height: 30px !important; border-radius: 7px; }
+.file-thumb.has-page { place-items: start; background: #fff; }
+:root[data-theme="dark"] .file-thumb.has-page { background: #232323; }
+.file-page { display: flex; flex-direction: column; gap: 1.5px; width: 100%; padding: 6px 5px; box-sizing: border-box; font: 500 4.6px/5.6px var(--font-mono); color: var(--color-text-2); -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent); mask-image: linear-gradient(to bottom, #000 70%, transparent); }
+.fp-line { white-space: pre; overflow: hidden; }
+.file-page.is-table { gap: 0; font-family: var(--font-ui); font-size: 5px; }
+.fp-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); grid-auto-flow: column; border-bottom: .5px solid var(--color-line); padding: 1.2px 0; }
+.fp-head { font-weight: 700; color: var(--color-text); border-bottom-color: var(--color-line-strong); }
+.fp-cell { overflow: hidden; white-space: nowrap; padding-right: 2px; }
+.file-name { font-family: var(--font-ui); font-size: 14.5px; font-weight: 560; letter-spacing: -0.01em; }
+.file-sub { font-size: 12.5px; color: var(--color-muted); margin-top: 2px; }
+.file-dl { flex: none; width: 34px; height: 34px; border: 0; border-radius: 10px; color: var(--color-text-2); background: transparent; }
+.file-dl:hover { background: var(--color-hover); color: var(--color-text); }
+
+/* ===================================================================== pass 2026-11-18 (later): stable task list,
+   even spacing, small file cards. Owner (Claude screenshots): "task scroll aaga kudathu ... answers tha task ku mela
+   poganum", "spacing uneven", "ivalo periya download card vendam". */
+
+/* Claude's task list: rows only, filled ticks, one soft box */
+.plan-card, .activity > .plan-card, .activity.live > .plan-card { max-width: 100%; margin: 4px 0 0; border: 1px solid var(--color-line); border-radius: 16px; background: var(--color-bg); box-shadow: 0 1px 2px rgba(0,0,0,.03); animation: cm-rise 220ms var(--cm-ease) both; }
+.plan-list { padding: 14px 18px; gap: 6px; }
+.plan-item { gap: 12px; padding: 2px 0; font: 400 14.5px/22px var(--font-ui); color: var(--color-text-2); }
+.plan-mark { width: 18px; height: 18px; margin-top: 2px; border: 1.5px solid var(--color-line-strong); }
+.plan-item.done .plan-mark { border: 0; background: var(--color-text-2); color: var(--color-bg); }
+.plan-item.done .plan-mark svg { width: 11px; height: 11px; stroke-width: 3; }
+.plan-item.done .plan-text { color: var(--color-text-2); }
+.plan-item.now .plan-text { color: var(--color-text); font-weight: 500; }
+.plan-item.now .plan-mark { border: 0; color: var(--color-text); }
+
+/* the task list and the live line stay put at the bottom of the chat while it works; notes, steps and the answer
+   come in above them (Claude Code keeps its task list and spinner line pinned under the transcript) */
+.activity.live > .plan-card { position: sticky; bottom: 38px; z-index: 3; }
+.activity.live > .act-head { position: sticky; bottom: 0; z-index: 3; align-self: stretch; min-height: 38px; margin: 0; padding: 6px 0; background: var(--color-bg); box-shadow: 0 -10px 12px -6px var(--color-bg); }
+.turn-ai.live.is-writing .activity.live > .plan-card { bottom: 8px; }
+
+/* one rhythm: 14 px between every block of a turn */
+.activity .transcript { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 0; }
+.activity .tl-say, .activity .tl-group { margin: 0; padding: 0; }
+.activity .tl-ghead { min-height: 22px; padding: 0; line-height: 22px; }
+.activity .tl-group.open > .timeline { margin: 10px 0 0; }
+.tl-say-md p, .answer .md p { margin: 0 0 14px; }
+.tl-say-md > :last-child, .answer .md > :last-child { margin-bottom: 0; }
+.answer .md ul, .answer .md ol { margin: 0 0 14px; }
+.answer .md li + li { margin-top: 6px; }
+.activity:not([hidden]) + .approval-slot + .sources + .answer, .activity + .approval-slot:empty + .sources:empty + .answer { margin-top: 14px; }
+.answer { margin-top: 14px; }
+.made-files:not([hidden]) { margin-top: 16px; }
+
+/* file cards: one small size for every format; a picture is just the picture */
+.file-list { display: flex; flex-direction: column; gap: 10px; }
+.file-card, .file-card:hover { max-width: 460px; border: 0; border-radius: 14px; background: var(--color-hover, #f4f4f2); box-shadow: none; transform: none !important; }
+.file-card:hover { background: var(--color-line, #ececea); }
+.file-row { padding: 12px 12px 12px 14px; gap: 10px; }
+.file-open, .file-open:hover { gap: 12px; }
+.file-thumb, .file-thumb.has-page { width: 40px; height: 40px; border: 0; border-radius: 10px; background: var(--color-bg); place-items: center; }
+.file-thumb .tile, .file-thumb .tile.tile { width: 22px !important; height: 22px !important; background: none !important; border-radius: 0; }
+.file-name { font-size: 14.5px; font-weight: 500; }
+.file-sub { font-size: 12.5px; margin-top: 1px; }
+.file-dl { width: 32px; height: 32px; opacity: 0; transition: opacity 140ms; }
+.file-card:hover .file-dl, .file-dl:focus-visible { opacity: 1; }
+.file-card.is-image, .file-card.is-image:hover { width: fit-content; max-width: 340px; background: none; border-radius: 12px; overflow: hidden; }
+.file-card.is-image .file-row { display: none; }
+.file-card.is-image .file-pic { width: auto; height: auto; max-height: none; aspect-ratio: auto; display: block; padding: 0; border: 0; background: none; border-radius: 12px; overflow: hidden; }
+.file-card.is-image .file-pic img { display: block; max-width: 340px; max-height: 260px; width: auto; height: auto; object-fit: initial; border-radius: 12px; }
+/* while it works, the turn is one column: steps and notes, then the text being written, then the task list, then the
+   live line, so new text always lands above the task list ("answers tha task ku mela poganum") */
+.turn-ai.live { display: flex; flex-direction: column; }
+.turn-ai.live > .activity { display: contents; }
+.turn-ai.live > .activity > .act-body { order: 1; }
+.turn-ai.live > .approval-slot { order: 2; }
+.turn-ai.live > .sources { order: 3; }
+.turn-ai.live > .answer { order: 4; }
+.turn-ai.live > .activity > .plan-card { order: 5; margin-top: 14px; }
+.turn-ai.live > .activity > .act-head { order: 6; }
+.turn-ai.live > .made-files, .turn-ai.live > .turn-note, .turn-ai.live > .ai-actions { order: 7; }
+.turn-ai.live > .activity > .plan-card { position: sticky; bottom: 38px; z-index: 3; }
+.turn-ai.live.is-writing > .activity > .plan-card { bottom: 8px; }
+
+/* 2026-11-18 owner ("claude small neat, namalodathu gigantic ah iruku images"): Claude's picture in a reply is a small
+   thumbnail (about 200 px wide) that opens full size on click; the file card is short and narrow */
+.file-card.is-image, .file-card.is-image:hover { max-width: 210px; border-radius: 10px; }
+.file-card.is-image .file-pic, .file-card.is-image .file-pic img { max-width: 210px; max-height: 150px; border-radius: 10px; }
+.file-card.is-image .file-pic img { object-fit: cover; }
+.file-card, .file-card:hover { max-width: 360px; border-radius: 12px; }
+.file-row { padding: 9px 10px 9px 10px; gap: 8px; }
+.file-open, .file-open:hover { gap: 10px; }
+.file-thumb, .file-thumb.has-page { width: 34px; height: 34px; border-radius: 8px; }
+.file-thumb .tile, .file-thumb .tile.tile { width: 18px !important; height: 18px !important; }
+.file-name { font-size: 13.5px; line-height: 18px; }
+.file-sub { font-size: 12px; line-height: 16px; }
+.file-list { gap: 8px; }
+.file-dl { width: 28px; height: 28px; }
+/* media first, pictures in one row; every other file on its own line under them */
+.file-list { flex-direction: row; flex-wrap: wrap; align-items: flex-start; }
+.file-card:not(.is-image):not(.has-video) { flex: none; width: 360px; max-width: 100%; margin-right: 100%; }
+.file-card.has-video { flex: 0 0 auto; max-width: 420px; }
+
+/* 2026-11-18 owner ("antha n%4 break aairuku"): a short piece of inline code never splits over two lines; the whole
+   chip moves to the next line instead (very long code, over the column, still wraps: overflow-wrap below) */
+.md :not(pre) > code { white-space: nowrap; }
+.md :not(pre) > code.is-long { white-space: normal; overflow-wrap: anywhere; }
+/* the panel's back arrow sits in the header row, centred with the title (it had the in-page button's margins) */
+.pn-head .pn-back { width: 32px; height: 32px; margin: 0 4px 0 0; padding: 0; justify-content: center; align-self: center; }
+.pn-head { gap: 4px; }
+/* the steps in hand, opened from the live line, show even though their row is otherwise left to the live line */
+.turn-ai.live .tl-group.is-live.open { display: flex; }
+/* 2026-11-18 owner ("download la icon alignment paaru"): the old 24 px icon rule (.file-open .tile svg) put a 24 px
+   icon in the 18 px tile, so it hung off-centre; the icon now fits its tile, centred in the 34 px square */
+.file-thumb, .file-thumb.has-page { display: grid; place-items: center; }
+.file-thumb .tile, .file-thumb .tile.tile { display: grid; place-items: center; margin: 0; }
+.file-thumb .tile svg { width: 18px !important; height: 18px !important; display: block; }
+/* the preview in full screen: the page or picture fills the screen on black */
+.pn-preview:fullscreen { background: #000; display: grid; place-items: center; border-radius: 0; padding: 0; }
+.pn-preview:fullscreen .pn-htmlpage, .pn-preview:fullscreen .pn-pdf { width: 100vw; height: 100vh; border: 0; border-radius: 0; }
+.pn-preview:fullscreen .pn-img { max-width: 100vw; max-height: 100vh; object-fit: contain; }
+
+/* ===================================================================== 2026-11-18 home like Claude's (owner's
+   screenshot: "composer font thickness, and clean look, namalum apdi maathu"; "greeting font nala ila"):
+   the mark beside a large regular-weight serif greeting on one line; a plain white box with a thin border and a soft
+   shadow, the placeholder in a regular grey; replies in the same serif at regular weight. */
+.hero, .main.is-landing .hero { flex-direction: row; align-items: center; justify-content: center; gap: 14px; margin-bottom: 30px; }
+.hero-logo { width: 44px; height: 44px; }
+.hero-title, .main.is-landing .hero-title {
+  font-family: var(--font-answer); font-weight: 400; font-size: 44px; line-height: 52px; letter-spacing: -0.015em;
+  color: #1f1e1d; text-align: left;
+}
+:root[data-theme="dark"] .hero-title, :root[data-theme="dark"] .main.is-landing .hero-title { color: var(--color-text); }
+.hero-composer .composer-card, .hero-composer .composer.is-agent .composer-card {
+  border: 1px solid #dcdcd8; border-radius: 22px; background: var(--color-bg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .03), 0 8px 28px -14px rgba(0, 0, 0, .14); padding: 14px 14px 12px 18px;
+}
+.hero-composer .composer-card:focus-within { border-color: #c9c9c4; box-shadow: 0 1px 2px rgba(0, 0, 0, .04), 0 10px 32px -14px rgba(0, 0, 0, .18); transform: none; }
+.hero-composer .c-input { min-height: 64px; font-size: 17px; line-height: 25px; font-weight: 400; padding: 4px 2px; }
+.c-input { font-weight: 400; color: #1f1e1d; }
+.c-input::placeholder { color: #8d8d89; font-weight: 400; opacity: 1; }
+.hero-composer .c-bar .ib svg, .hero-composer .c-tool svg { stroke-width: 1.6; }
+/* replies: the serif at regular weight, a little larger, near-black (Claude's reading text) */
+:root { --weight-answer: 400; }
+html.serif-answers .answer .md, html.serif-answers .tl-say-md { font-weight: 400; color: #1f1e1d; }
+html.serif-answers .answer .md { font-size: 17px; line-height: 1.68; letter-spacing: -0.003em; }
+html.serif-answers .tl-say-md { font-size: 17px; line-height: 1.65; }
+html.serif-answers .answer .md strong { font-weight: 600; }
+html[data-theme="dark"] .answer .md, html[data-theme="dark"] .tl-say-md, html[data-theme="dark"] .c-input { color: var(--color-text); }
+
+/* ===================================================================== 2026-11-18 evening (owner, Arcnave beside
+   Claude's app: "replies font maarala", "grey dot inume varuthu", "stop button romba perusa", "AI composer ku keela
+   neraya space", "old terminal search lens maari tha use paniruka, be in trend", "transitions scrolling smooth",
+   "AI composer ah highlight panu, blend aana mari iruku", live tokens and context in the right bar) */
+
+/* replies in Inter (owner picked it over the serif): the sans of Claude's desktop app, near-black, regular weight;
+   harness.css set every answer in --font-answer whatever the setting, so Modern never showed */
+html:not(.serif-answers) .answer, html:not(.serif-answers) .answer .md, html:not(.serif-answers) .tl-say-md {
+  font-family: var(--font-ui); font-weight: 400; color: #1f1e1d; letter-spacing: -0.006em; }
+html:not(.serif-answers) .answer .md { font-size: 15.5px; line-height: 1.7; }
+html:not(.serif-answers) .tl-say-md { font-size: 15.5px; line-height: 1.68; }
+html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md strong { font-weight: 600; }
+:root[data-theme="dark"] .answer .md, :root[data-theme="dark"] .tl-say-md { color: var(--color-text); }
+
+/* no streaming dot (answer.js no longer adds one; this hides any left in a saved page) */
+.stream-dot { display: none !important; }
+
+/* Send and Stop: Claude-sized round buttons (30 px), the stop square 9 px */
+.composer.is-followup .c-send, .c-stop, .composer.is-followup .c-stop { width: 30px; height: 30px; }
+.c-stop-sq { width: 9px; height: 9px; border-radius: 2px; }
+.c-stop:hover:not(:disabled) { transform: scale(1.06); }
+
+/* the composer stands out on the white page: a hairline edge, a layered shadow, and a soft green-blue glow under it
+   (the halo current AI apps put under their prompt box); on focus it lifts a little more */
+.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card,
+.hero-composer .composer.is-agent .composer-card {
+  background: #fff; border: 1px solid rgba(0, 0, 0, .12);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .05), 0 6px 16px -8px rgba(0, 0, 0, .12), 0 22px 44px -22px rgba(16, 60, 44, .22); }
+.composer-card:focus-within, .hero-composer .composer-card:focus-within, .composer.is-agent .composer-card:focus-within {
+  border-color: rgba(0, 0, 0, .18); transform: translateY(-1px);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .05), 0 10px 22px -10px rgba(0, 0, 0, .16), 0 30px 60px -24px rgba(16, 60, 44, .30); }
+.hero-composer, .dock .composer { position: relative; isolation: isolate; }
+.hero-composer::before, .dock .composer::before { content: ""; position: absolute; z-index: -1; pointer-events: none; border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(46, 139, 99, .16), rgba(124, 200, 238, .10) 55%, transparent);
+  filter: blur(18px); opacity: .9; transition: opacity 300ms var(--cm-ease); }
+.hero-composer::before { left: 6%; right: 6%; top: 18%; bottom: -14%; }
+.dock .composer::before { content: none; }   /* in a chat the shadow alone; a glow there read as a band over the box */
+.hero-composer:focus-within::before, .dock .composer:focus-within::before { opacity: 1; }
+:root[data-theme="dark"] :is(.composer-card, .hero-composer .composer.is-agent .composer-card) { background: var(--color-raised); border-color: rgba(255, 255, 255, .16); }
+:root[data-theme="dark"] .hero-composer::before, :root[data-theme="dark"] .dock .composer::before { opacity: .35; }
+
+/* less room under the chat box: the + / note / Agent row sits close under it and the dock ends right after */
+.dock { padding-bottom: 6px; }
+.composer.is-followup .c-below { margin-top: 3px; min-height: 26px; padding: 0 2px; }
+.composer.is-followup .c-below .c-tool:not(.c-agent) { width: 28px; height: 28px; }
+.composer.is-followup .c-below-r .c-agent { height: 26px; padding: 0 8px; font-size: 13px; }
+.composer.is-followup .c-note { font-size: 11.5px; }
+
+/* the live mark: four dots that re-form for the work in hand and glide between formations (runview.js setGlyph).
+   Thinking: they orbit and breathe. A command: a wave runs along a row. A file: a 2x2 block builds up. Reading: a
+   light runs down a column. Searching / web: a turning ring that pings. Writing: a slow ripple. Helpers: three
+   circle a centre. Waiting for you: three amber dots nudge. */
+.act-dots, .activity.live .act-dots, .turn-ai.live .act-dots { position: relative; flex: none; width: 18px; height: 18px; margin: 0 9px 0 0;
+  border-radius: 0; background: none; box-shadow: none; filter: none; animation: none; color: inherit; }
+.activity.live .act-dots, .turn-ai.live .act-dots { display: inline-block; }
+.act-dots::before, .act-dots::after { content: none; }
+.act-dots > i, .act-dots > i:first-child { display: block; position: absolute; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px 0 0 -2px;
+  border-radius: 50%; background: none; opacity: 1; animation: none;
+  transform: translate(var(--x, 0px), var(--y, 0px)); transition: transform 460ms cubic-bezier(.22, 1, .36, 1), opacity 300ms; }
+.act-dots > i::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--c);
+  box-shadow: 0 0 5px color-mix(in srgb, var(--c) 50%, transparent); }
+.act-dots > i:nth-child(1) { --c: #2e8b63; } .act-dots > i:nth-child(2) { --c: #36a07a; }
+.act-dots > i:nth-child(3) { --c: #4db6a6; } .act-dots > i:nth-child(4) { --c: #6cc3e6; }
+.act-dots > i:nth-child(2)::after { animation-delay: .15s !important; } .act-dots > i:nth-child(3)::after { animation-delay: .3s !important; }
+.act-dots > i:nth-child(4)::after { animation-delay: .45s !important; }
+/* formations */
+.act-dots[data-kind="thinking"] > i:nth-child(1), .act-dots[data-kind="searching"] > i:nth-child(1) { --x: 0px; --y: -5px; }
+.act-dots[data-kind="thinking"] > i:nth-child(2), .act-dots[data-kind="searching"] > i:nth-child(2) { --x: 5px; --y: 0px; }
+.act-dots[data-kind="thinking"] > i:nth-child(3), .act-dots[data-kind="searching"] > i:nth-child(3) { --x: 0px; --y: 5px; }
+.act-dots[data-kind="thinking"] > i:nth-child(4), .act-dots[data-kind="searching"] > i:nth-child(4) { --x: -5px; --y: 0px; }
+.act-dots[data-kind="web"] > i:nth-child(1) { --x: -4px; --y: -4px; } .act-dots[data-kind="web"] > i:nth-child(2) { --x: 4px; --y: -4px; }
+.act-dots[data-kind="web"] > i:nth-child(3) { --x: 4px; --y: 4px; } .act-dots[data-kind="web"] > i:nth-child(4) { --x: -4px; --y: 4px; }
+.act-dots[data-kind="running"] > i:nth-child(1), .act-dots[data-kind="writing"] > i:nth-child(1) { --x: -6.6px; --y: 0px; }
+.act-dots[data-kind="running"] > i:nth-child(2), .act-dots[data-kind="writing"] > i:nth-child(2) { --x: -2.2px; --y: 0px; }
+.act-dots[data-kind="running"] > i:nth-child(3), .act-dots[data-kind="writing"] > i:nth-child(3) { --x: 2.2px; --y: 0px; }
+.act-dots[data-kind="running"] > i:nth-child(4), .act-dots[data-kind="writing"] > i:nth-child(4) { --x: 6.6px; --y: 0px; }
+.act-dots[data-kind="creating"] > i:nth-child(1) { --x: -3px; --y: -3px; } .act-dots[data-kind="creating"] > i:nth-child(2) { --x: 3px; --y: -3px; }
+.act-dots[data-kind="creating"] > i:nth-child(3) { --x: 3px; --y: 3px; } .act-dots[data-kind="creating"] > i:nth-child(4) { --x: -3px; --y: 3px; }
+.act-dots[data-kind="reading"] > i:nth-child(1) { --x: 0px; --y: -6.6px; } .act-dots[data-kind="reading"] > i:nth-child(2) { --x: 0px; --y: -2.2px; }
+.act-dots[data-kind="reading"] > i:nth-child(3) { --x: 0px; --y: 2.2px; } .act-dots[data-kind="reading"] > i:nth-child(4) { --x: 0px; --y: 6.6px; }
+.act-dots[data-kind="agents"] > i:nth-child(1) { --x: 0px; --y: 0px; } .act-dots[data-kind="agents"] > i:nth-child(2) { --x: 0px; --y: -6px; }
+.act-dots[data-kind="agents"] > i:nth-child(3) { --x: 5.2px; --y: 3px; } .act-dots[data-kind="agents"] > i:nth-child(4) { --x: -5.2px; --y: 3px; }
+.act-dots[data-kind="needs-input"] > i:nth-child(1) { --x: -5px; --y: 0px; } .act-dots[data-kind="needs-input"] > i:nth-child(2) { --x: 0px; --y: 0px; }
+.act-dots[data-kind="needs-input"] > i:nth-child(3) { --x: 5px; --y: 0px; } .act-dots[data-kind="needs-input"] > i:nth-child(4) { --x: 0px; --y: 0px; opacity: 0; }
+.act-dots[data-kind="needs-input"] > i { --c: #d08a1e !important; }
+/* motion */
+.act-dots[data-kind="thinking"] { animation: ad-spin 2.8s linear infinite; }
+.act-dots[data-kind="thinking"] > i::after { animation: ad-breathe 1.4s ease-in-out infinite; }
+.act-dots[data-kind="searching"] { animation: ad-spin 1.9s cubic-bezier(.45, .05, .55, .95) infinite; }
+.act-dots[data-kind="searching"] > i::after, .act-dots[data-kind="web"] > i::after { animation: ad-ping 1.2s ease-out infinite; }
+.act-dots[data-kind="web"] { animation: ad-spin 3.4s linear infinite; }
+.act-dots[data-kind="running"] > i::after { animation: ad-hop .9s ease-in-out infinite; }
+.act-dots[data-kind="writing"] > i::after { animation: ad-ripple 1.5s ease-in-out infinite; }
+.act-dots[data-kind="creating"] > i::after { animation: ad-build 1.8s ease-in-out infinite; }
+.act-dots[data-kind="reading"] > i::after { animation: ad-scan 1.3s ease-in-out infinite; }
+.act-dots[data-kind="agents"] { animation: ad-spin 2.4s linear infinite; }
+.act-dots[data-kind="agents"] > i:not(:first-child)::after { animation: ad-breathe 1.2s ease-in-out infinite; }
+.act-dots[data-kind="needs-input"] > i::after { animation: ad-hop 1.4s ease-in-out infinite; }
+@keyframes ad-spin { to { transform: rotate(360deg); } }
+@keyframes ad-breathe { 0%, 100% { transform: scale(.55); opacity: .55; } 50% { transform: scale(1.1); opacity: 1; } }
+@keyframes ad-ping { 0% { transform: scale(.6); opacity: .45; } 40% { transform: scale(1.2); opacity: 1; } 100% { transform: scale(.6); opacity: .45; } }
+@keyframes ad-hop { 0%, 60%, 100% { transform: translateY(0); opacity: .6; } 30% { transform: translateY(-3.5px); opacity: 1; } }
+@keyframes ad-ripple { 0%, 100% { transform: translateY(1px) scale(.8); opacity: .55; } 50% { transform: translateY(-1.5px) scale(1); opacity: 1; } }
+@keyframes ad-build { 0%, 15% { transform: scale(.2); opacity: .2; } 45%, 80% { transform: scale(1); opacity: 1; } 100% { transform: scale(.2); opacity: .2; } }
+@keyframes ad-scan { 0%, 100% { transform: scale(.7); opacity: .25; } 35% { transform: scale(1.05); opacity: 1; } }
+/* the live line's time and tokens keep their width as they count */
+.act-meta { font-variant-numeric: tabular-nums; }
+
+/* Details: the context meter ring and the Tokens used split (Claude Code /context and /cost) */
+.ov-ring { flex: none; width: 15px; height: 15px; border-radius: 50%;
+  background: conic-gradient(var(--color-brand) calc(var(--p, 0) * 1%), color-mix(in srgb, var(--color-text) 12%, transparent) 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px)); }
+.ov-ring.is-high { background: conic-gradient(var(--color-warn) calc(var(--p, 0) * 1%), color-mix(in srgb, var(--color-text) 12%, transparent) 0); }
+.ov-split { list-style: none; margin: 0 0 4px; padding: 0 8px 0 35px; display: grid; gap: 0; }
+.ov-split li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 13px; color: var(--color-text-2); }
+.ov-split-v { color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.ov-row.is-live .ov-value { color: var(--color-brand); }
+.ov-row > svg:last-child { transition: transform 220ms var(--cm-ease); }
+.ov-split:not([hidden]) { animation: cm-rise 220ms var(--cm-ease) both; }
+
+/* smooth: the right bar slides in, the chat's scroll does not chain to the window, rows ease on hover */
+@media (min-width: 761px) { .panel:not([hidden]) { animation: ov-in 320ms cubic-bezier(.22, 1, .36, 1) both; } }
+@keyframes ov-in { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
+.scroller, .main .scroller, .pn-body { overscroll-behavior: contain; }
+.ov-row, .sb-item, .sb-row, .tl-ghead, .pn-file, .pn-src { transition: background-color 160ms var(--cm-ease), color 160ms var(--cm-ease); }
+.turn-user.enter, .turn-ai.enter { animation: cm-rise 380ms cubic-bezier(.22, 1, .36, 1) both; }
+
+/* 2026-11-18 evening (owner: "full view la app broke aaguthu"): full screen was black with centred content for every
+   file, so a sheet or document showed dark text on black in a narrow strip. Sheets, documents, slides and code now fill
+   a white screen and scroll; only pictures, pages and PDFs keep the black stage. Sheet cells stop at 260 px (the full
+   text in the tooltip); a title that runs over empty cells or a merged range keeps its width (ooxml.js ox-span). */
+.pn-preview:fullscreen { display: block; overflow: auto; background: var(--color-bg); color: var(--color-text); padding: 24px 32px; }
+.pn-preview:fullscreen:has(> .pn-img), .pn-preview:fullscreen:has(> .pn-htmlpage), .pn-preview:fullscreen:has(> .pn-pdf) {
+  display: grid; place-items: center; background: #000; padding: 0; overflow: hidden; }
+.pn-preview:fullscreen .ox-grid { max-height: calc(100vh - 110px); }
+.ox-grid td { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.ox-grid td.ox-span { max-width: none; overflow: visible; }
+
+/* ===================================================================== 2026-11-18 evening, second pass (owner: "ne out
+   of the box think panu, animations still ore routine, surprise panu"): motion that shows the real work and answers
+   the user's own action, not one more spinner. */
+
+/* thought ghost: the model's latest thinking words drift past after the live status, the older end fading out */
+.act-ghost { display: none; flex: 0 1 340px; min-width: 0; max-width: 340px; margin-left: 12px; overflow: hidden; justify-content: flex-end;
+  font-size: 13px; font-style: italic; color: var(--color-muted);
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 38%); mask-image: linear-gradient(90deg, transparent, #000 38%); }
+.act-ghost-t { flex: none; white-space: nowrap; }
+.activity.live .act-ghost.has, .turn-ai.live .act-ghost.has { display: inline-flex; animation: gh-in 400ms var(--cm-ease) both; }
+@keyframes gh-in { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: none; } }
+
+/* light sweep: each new block of the answer lands with a soft green-blue light passing across it once */
+.answer .md .blk-in { position: relative; animation: sw-in 420ms var(--cm-ease) var(--age, 0ms) both; }
+/* 2026-11-20 (owner: "nethu iruntha mari neraya animations miss aaguthu" -> bring the sweep back without the 11-19 drag):
+   the light used to move by background-position, which repaints the block on every frame. Now the band is a fixed
+   gradient and the pseudo-element itself moves with transform + opacity only, which the compositor runs without
+   repainting (web.dev "Stick to compositor-only properties and manage layer count"). */
+.answer .md .blk-in::after { content: ""; position: absolute; inset: -2px -6px; pointer-events: none; border-radius: 6px;
+  background: linear-gradient(100deg, transparent 30%, rgba(124, 200, 238, .28) 46%, rgba(46, 139, 99, .20) 54%, transparent 70%);
+  transform: translateX(-55%); opacity: 0; will-change: transform, opacity;
+  animation: sw-light 1100ms cubic-bezier(.3, .6, .3, 1) calc(60ms + var(--age, 0ms)) both; }
+.answer .md li.blk-in::after, .answer .md ol.blk-in::after, .answer .md ul.blk-in::after { inset: -2px -6px -2px -22px; }
+@keyframes sw-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes sw-light { from { transform: translateX(-55%); opacity: 0; } 12% { opacity: 1; } 80% { opacity: 1; } to { transform: translateX(55%); opacity: 0; } }
+:root[data-theme="dark"] .answer .md .blk-in::after { mix-blend-mode: screen; }
+
+/* spotlight edge: a green-blue light on the box's border follows the pointer (composer.js sets --mx / --my) */
+.composer-card::after { content: ""; position: absolute; inset: -1px; border-radius: inherit; padding: 1.2px; pointer-events: none;
+  background: radial-gradient(180px circle at var(--mx, 50%) var(--my, 50%), rgba(46, 139, 99, .85), rgba(124, 200, 238, .55) 45%, transparent 75%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
+  opacity: 0; transition: opacity 280ms var(--cm-ease); }
+.composer-card.is-lit::after { opacity: 1; }
+.composer.is-busy .composer-card::after { opacity: 0; }
+
+/* Details redraws live without replaying the entrance fade (panel.js is-refresh; owner 2026-11-18 "app flicker aaite iruku") */
+.pn-body.is-refresh > *, .pn-body.is-refresh .ov-split:not([hidden]) { animation: none; }
+
+/* ===================================================================== 2026-11-18 later (owner: "running a python
+   pakathula iruka animation um maathu, out of box ah think panu"; "stop button simple ah maathu, romba bold ah iruku") */
+
+/* live mark = a liquid: four drops orbit, touch, merge and split through an SVG gooey filter (runview.js GOO_SVG;
+   "The Gooey Effect", Lucas Bebber, CSS-Tricks). Each kind of work sets reach (--r) and pace (--t); streamed tokens
+   make the core beat (.beat). */
+.act-dots.goo { --r1: 6px; --r2: 5.4px; --r3: 7px; --t: 1; }
+.activity.live .act-dots.goo, .turn-ai.live .act-dots.goo { width: 24px; height: 24px; margin: 0 8px 0 0; overflow: visible; animation: none; }
+.act-dots.goo svg { display: block; overflow: visible; }
+.act-dots.goo circle { transform-box: view-box; transform-origin: 12px 12px; }
+.act-dots.goo .gc { animation: goo-breathe calc(2.2s * var(--t)) ease-in-out infinite; }
+.act-dots.goo .g1 { animation: goo-orbit1 calc(1.9s * var(--t)) cubic-bezier(.45, .05, .55, .95) infinite; }
+.act-dots.goo .g2 { animation: goo-orbit2 calc(2.7s * var(--t)) cubic-bezier(.45, .05, .55, .95) infinite reverse; }
+.act-dots.goo .g3 { animation: goo-orbit3 calc(3.4s * var(--t)) linear infinite; }
+@keyframes goo-orbit1 { from { transform: rotate(0deg) translateX(var(--r1)); } 50% { transform: rotate(180deg) translateX(calc(var(--r1) * .35)); } to { transform: rotate(360deg) translateX(var(--r1)); } }
+@keyframes goo-orbit2 { from { transform: rotate(120deg) translateX(var(--r2)); } 50% { transform: rotate(300deg) translateX(calc(var(--r2) * 1.15)); } to { transform: rotate(480deg) translateX(var(--r2)); } }
+@keyframes goo-orbit3 { from { transform: rotate(240deg) translateX(var(--r3)); } 40% { transform: rotate(380deg) translateX(calc(var(--r3) * .2)); } to { transform: rotate(600deg) translateX(var(--r3)); } }
+@keyframes goo-breathe { 0%, 100% { transform: scale(.9); } 50% { transform: scale(1.12); } }
+/* a streamed burst of words: the core swells and settles */
+.act-dots.goo.beat .gc { animation: goo-beat 420ms cubic-bezier(.2, .9, .3, 1.4); }
+@keyframes goo-beat { 0% { transform: scale(1); } 35% { transform: scale(1.45); } 100% { transform: scale(.95); } }
+/* temperament per kind of work */
+.act-dots.goo[data-kind="thinking"] { --t: 1.25; }
+.act-dots.goo[data-kind="running"] { --t: .55; --r1: 4.6px; --r2: 4.2px; --r3: 5px; }
+.act-dots.goo[data-kind="creating"] { --t: .8; --r1: 5px; --r2: 6.4px; --r3: 4px; }
+.act-dots.goo[data-kind="reading"] { --t: 1; --r1: 7.2px; --r2: 3px; --r3: 7.2px; }
+.act-dots.goo[data-kind="searching"], .act-dots.goo[data-kind="web"] { --t: .7; --r1: 7.5px; --r2: 7px; --r3: 8px; }
+.act-dots.goo[data-kind="writing"] { --t: 1.6; --r1: 4px; --r2: 3.6px; --r3: 4.4px; }
+.act-dots.goo[data-kind="agents"] { --t: .9; --r1: 8px; --r2: 8px; --r3: 8px; }
+.act-dots.goo[data-kind="needs-input"] { --t: 2.2; --r1: 3px; --r2: 3px; --r3: 3px; }
+.act-dots.goo[data-kind="needs-input"] svg { filter: hue-rotate(-120deg) saturate(1.3); }
+
+/* Stop: a quiet outlined circle with a small soft square, no dark fill (Claude's and ChatGPT's stop are the only heavy
+   thing in the box; the owner found ours too bold) */
+.c-stop, .composer.is-followup .c-stop, .c-send.c-stop { width: 30px; height: 30px; background: transparent; color: var(--color-text-2);
+  box-shadow: inset 0 0 0 1.5px rgba(0, 0, 0, .2); }
+.c-stop:hover:not(:disabled) { background: var(--color-hover); box-shadow: inset 0 0 0 1.5px rgba(0, 0, 0, .3); transform: none; }
+.c-stop .c-stop-sq, .c-stop-sq { width: 8px; height: 8px; border-radius: 2px; background: #4a4a46; }
+:root[data-theme="dark"] .c-stop { box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, .25); }
+:root[data-theme="dark"] .c-stop .c-stop-sq { background: #d6d6d0; }
+
+/* ===================================================================== 2026-11-18 night (owner: "liquid ok than but
+   elathukum ore pattern ah iruku, vera ethachu out of box"): one motion per kind of work (runview.js MARKS); the
+   liquid stays for thinking. Every mark is 24 px, in the brand's green-to-sky gradient. */
+.activity.live .act-dots, .turn-ai.live .act-dots { width: 24px; height: 24px; margin: 0 8px 0 0; animation: none; overflow: visible; }
+.act-dots svg.mk { display: block; overflow: visible; }
+.act-dots svg.mk * { transform-box: view-box; transform-origin: 12px 12px; }
+/* a new mark pops in when the work changes */
+.act-dots.swap svg { animation: mk-pop 320ms cubic-bezier(.2, .9, .3, 1.35) both; }
+@keyframes mk-pop { from { opacity: 0; transform: scale(.5) rotate(-20deg); } to { opacity: 1; transform: none; } }
+/* streamed words give the mark a small kick (the liquid's core beats instead) */
+.act-dots:not(.goo).beat svg.mk { animation: mk-kick 360ms cubic-bezier(.2, .9, .3, 1.4); }
+@keyframes mk-kick { 0% { transform: scale(1); } 35% { transform: scale(1.18); } 100% { transform: scale(1); } }
+
+/* a command: capsules of data run along a track */
+.mk-stream rect { transform-box: fill-box; transform-origin: center; animation: mk-flow 1.15s cubic-bezier(.45, .05, .55, .95) infinite; opacity: 0; }
+.mk-stream .s2 { animation-delay: -.38s; } .mk-stream .s3 { animation-delay: -.76s; }
+@keyframes mk-flow { 0% { transform: translateX(-9px) scaleX(.4); opacity: 0; } 18% { opacity: 1; } 50% { transform: translateX(0) scaleX(1.15); }
+  82% { opacity: 1; } 100% { transform: translateX(9px) scaleX(.4); opacity: 0; } }
+
+/* reading: a page turns on its spine */
+.mk-page .leaf { animation: mk-flip 1.5s cubic-bezier(.6, 0, .3, 1) infinite; }
+@keyframes mk-flip { 0%, 12% { transform: scaleX(1); fill-opacity: .95; } 50% { transform: scaleX(.04); fill-opacity: .7; }
+  88%, 100% { transform: scaleX(-1); fill-opacity: .45; } }
+
+/* search and web: a radar beam sweeps; a find blips as it passes */
+.mk-radar .beam { animation: mk-spin 1.8s linear infinite; }
+.mk-radar .blip { transform-box: fill-box; transform-origin: center; animation: mk-blip 1.8s linear infinite; }
+@keyframes mk-spin { to { transform: rotate(360deg); } }
+@keyframes mk-blip { 0%, 34% { opacity: 0; transform: scale(.4); } 39% { opacity: 1; transform: scale(1.6); } 70% { opacity: .55; transform: scale(1); } 100% { opacity: 0; transform: scale(.8); } }
+
+/* a new file: its outline draws itself, then its lines are written */
+.mk-draw .out, .mk-draw .ln { stroke-dasharray: 100; stroke-dashoffset: 100; }
+.mk-draw .out { animation: mk-out 2.2s ease-in-out infinite; }
+.mk-draw .l1 { animation: mk-l1 2.2s ease-in-out infinite; } .mk-draw .l2 { animation: mk-l2 2.2s ease-in-out infinite; }
+@keyframes mk-out { 0% { stroke-dashoffset: 100; opacity: 1; } 45%, 90% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 0; } }
+@keyframes mk-l1 { 0%, 45% { stroke-dashoffset: 100; opacity: 1; } 62%, 90% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 0; } }
+@keyframes mk-l2 { 0%, 60% { stroke-dashoffset: 100; opacity: 1; } 77%, 90% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 0; } }
+
+/* the answer: a pen line signs itself */
+.mk-pen .sig { stroke-dasharray: 100; stroke-dashoffset: 100; animation: mk-sign 1.9s cubic-bezier(.5, .1, .4, 1) infinite; }
+@keyframes mk-sign { 0% { stroke-dashoffset: 100; opacity: 1; } 60%, 86% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 0; } }
+
+/* helpers: three moons circle a core at their own pace */
+.mk-orbit .o1 { animation: mk-spin 2.6s linear infinite; }
+.mk-orbit .o2 { animation: mk-spin 1.6s linear infinite reverse; }
+.mk-orbit .o3 { animation: mk-spin 3.4s linear infinite; }
+
+/* waiting for you: an amber ellipsis bounces */
+.mk-wait circle { transform-box: fill-box; transform-origin: center; animation: mk-hop 1.2s ease-in-out infinite; }
+.mk-wait .w2 { animation-delay: .15s; } .mk-wait .w3 { animation-delay: .3s; }
+@keyframes mk-hop { 0%, 60%, 100% { transform: translateY(0); opacity: .55; } 30% { transform: translateY(-3.5px); opacity: 1; } }
+
+/* ===================================================================== 2026-11-18 night (owner: "6 dots use pani pala
+   animations panalam, concept 6 dots"): the live mark is six dots (runview.js setGlyph) that take a shape and a motion
+   per kind of work and glide between shapes. Six dots are also a Braille cell: while a command runs or it reads, the
+   cell spells RUN / READ letter by letter (data-b = the raised dots). */
+.activity.live .act-dots.six, .turn-ai.live .act-dots.six { display: inline-block; position: relative; width: 24px; height: 24px;
+  margin: 0 8px 0 0; animation: none; overflow: visible; background: none; box-shadow: none; filter: none; }
+.act-dots.six > i, .act-dots.six > i:first-child { display: block; position: absolute; left: 50%; top: 50%; width: 3.6px; height: 3.6px;
+  margin: -1.8px 0 0 -1.8px; border-radius: 50%; background: none; opacity: 1; animation: none;
+  transform: translate(var(--x, 0px), var(--y, 0px)); transition: transform 520ms cubic-bezier(.22, 1, .36, 1), opacity 180ms; }
+.act-dots.six > i::after { animation: none; transition: transform 160ms; }
+.act-dots.six > i:nth-child(1) { --c: #1f9a68; } .act-dots.six > i:nth-child(2) { --c: #23a477; } .act-dots.six > i:nth-child(3) { --c: #2bb08c; }
+.act-dots.six > i:nth-child(4) { --c: #36b5a4; } .act-dots.six > i:nth-child(5) { --c: #4fbac6; } .act-dots.six > i:nth-child(6) { --c: #6cc3e6; }
+.act-dots.six > i:nth-child(1)::after { animation-delay: 0s !important; } .act-dots.six > i:nth-child(2)::after { animation-delay: .16s !important; }
+.act-dots.six > i:nth-child(3)::after { animation-delay: .32s !important; } .act-dots.six > i:nth-child(4)::after { animation-delay: .48s !important; }
+.act-dots.six > i:nth-child(5)::after { animation-delay: .64s !important; } .act-dots.six > i:nth-child(6)::after { animation-delay: .8s !important; }
+
+/* thinking: a hexagon that turns slowly while a wave of light runs round it */
+.act-dots.six[data-kind="thinking"] > i:nth-child(1) { --x: 0px; --y: -7px; } .act-dots.six[data-kind="thinking"] > i:nth-child(2) { --x: 6.06px; --y: -3.5px; }
+.act-dots.six[data-kind="thinking"] > i:nth-child(3) { --x: 6.06px; --y: 3.5px; } .act-dots.six[data-kind="thinking"] > i:nth-child(4) { --x: 0px; --y: 7px; }
+.act-dots.six[data-kind="thinking"] > i:nth-child(5) { --x: -6.06px; --y: 3.5px; } .act-dots.six[data-kind="thinking"] > i:nth-child(6) { --x: -6.06px; --y: -3.5px; }
+.activity.live .act-dots.six[data-kind="thinking"], .turn-ai.live .act-dots.six[data-kind="thinking"] { animation: six-turn 7s linear infinite; }
+.act-dots.six[data-kind="thinking"] > i::after { animation: six-wave 1s ease-in-out infinite; }
+@keyframes six-turn { to { transform: rotate(360deg); } }
+@keyframes six-wave { 0%, 100% { transform: scale(.6); opacity: .45; } 30% { transform: scale(1.3); opacity: 1; } }
+
+/* a command, and reading: a Braille cell that spells the work (dots 1-3 left column, 4-6 right) */
+.act-dots.six[data-kind="running"] > i:nth-child(1), .act-dots.six[data-kind="reading"] > i:nth-child(1) { --x: -3px; --y: -5.5px; }
+.act-dots.six[data-kind="running"] > i:nth-child(2), .act-dots.six[data-kind="reading"] > i:nth-child(2) { --x: -3px; --y: 0px; }
+.act-dots.six[data-kind="running"] > i:nth-child(3), .act-dots.six[data-kind="reading"] > i:nth-child(3) { --x: -3px; --y: 5.5px; }
+.act-dots.six[data-kind="running"] > i:nth-child(4), .act-dots.six[data-kind="reading"] > i:nth-child(4) { --x: 3px; --y: -5.5px; }
+.act-dots.six[data-kind="running"] > i:nth-child(5), .act-dots.six[data-kind="reading"] > i:nth-child(5) { --x: 3px; --y: 0px; }
+.act-dots.six[data-kind="running"] > i:nth-child(6), .act-dots.six[data-kind="reading"] > i:nth-child(6) { --x: 3px; --y: 5.5px; }
+.act-dots.six[data-kind="running"] > i, .act-dots.six[data-kind="reading"] > i { opacity: .16; }
+.act-dots.six[data-b*="1"] > i:nth-child(1), .act-dots.six[data-b*="2"] > i:nth-child(2), .act-dots.six[data-b*="3"] > i:nth-child(3),
+.act-dots.six[data-b*="4"] > i:nth-child(4), .act-dots.six[data-b*="5"] > i:nth-child(5), .act-dots.six[data-b*="6"] > i:nth-child(6) { opacity: 1; }
+.act-dots.six[data-b*="1"] > i:nth-child(1)::after, .act-dots.six[data-b*="2"] > i:nth-child(2)::after, .act-dots.six[data-b*="3"] > i:nth-child(3)::after,
+.act-dots.six[data-b*="4"] > i:nth-child(4)::after, .act-dots.six[data-b*="5"] > i:nth-child(5)::after, .act-dots.six[data-b*="6"] > i:nth-child(6)::after { transform: scale(1.18); }
+
+/* searching and the web: the ring breathes out and back, each dot a beat after the last (a ripple) */
+.act-dots.six[data-kind="searching"] > i:nth-child(1), .act-dots.six[data-kind="web"] > i:nth-child(1) { --x: 0px; --y: -4.6px; }
+.act-dots.six[data-kind="searching"] > i:nth-child(2), .act-dots.six[data-kind="web"] > i:nth-child(2) { --x: 4px; --y: -2.3px; }
+.act-dots.six[data-kind="searching"] > i:nth-child(3), .act-dots.six[data-kind="web"] > i:nth-child(3) { --x: 4px; --y: 2.3px; }
+.act-dots.six[data-kind="searching"] > i:nth-child(4), .act-dots.six[data-kind="web"] > i:nth-child(4) { --x: 0px; --y: 4.6px; }
+.act-dots.six[data-kind="searching"] > i:nth-child(5), .act-dots.six[data-kind="web"] > i:nth-child(5) { --x: -4px; --y: 2.3px; }
+.act-dots.six[data-kind="searching"] > i:nth-child(6), .act-dots.six[data-kind="web"] > i:nth-child(6) { --x: -4px; --y: -2.3px; }
+.act-dots.six[data-kind="searching"] > i, .act-dots.six[data-kind="web"] > i { animation: six-out 1.4s cubic-bezier(.4, 0, .2, 1) infinite; }
+.act-dots.six[data-kind="searching"] > i:nth-child(2), .act-dots.six[data-kind="web"] > i:nth-child(2) { animation-delay: .1s; }
+.act-dots.six[data-kind="searching"] > i:nth-child(3), .act-dots.six[data-kind="web"] > i:nth-child(3) { animation-delay: .2s; }
+.act-dots.six[data-kind="searching"] > i:nth-child(4), .act-dots.six[data-kind="web"] > i:nth-child(4) { animation-delay: .3s; }
+.act-dots.six[data-kind="searching"] > i:nth-child(5), .act-dots.six[data-kind="web"] > i:nth-child(5) { animation-delay: .4s; }
+.act-dots.six[data-kind="searching"] > i:nth-child(6), .act-dots.six[data-kind="web"] > i:nth-child(6) { animation-delay: .5s; }
+@keyframes six-out { 0%, 100% { transform: translate(var(--x), var(--y)); opacity: 1; }
+  50% { transform: translate(calc(var(--x) * 1.75), calc(var(--y) * 1.75)); opacity: .35; } }
+
+/* a new file: the digit 6, drawn dot by dot, then let go */
+.act-dots.six[data-kind="creating"] > i:nth-child(1) { --x: 3.4px; --y: -7.4px; } .act-dots.six[data-kind="creating"] > i:nth-child(2) { --x: -1.8px; --y: -5.2px; }
+.act-dots.six[data-kind="creating"] > i:nth-child(3) { --x: -4.2px; --y: 0.2px; } .act-dots.six[data-kind="creating"] > i:nth-child(4) { --x: -2.6px; --y: 5.8px; }
+.act-dots.six[data-kind="creating"] > i:nth-child(5) { --x: 2.8px; --y: 5.8px; } .act-dots.six[data-kind="creating"] > i:nth-child(6) { --x: 3.8px; --y: 0.8px; }
+.act-dots.six[data-kind="creating"] > i::after { animation: six-draw 2.4s ease-in-out infinite; }
+.act-dots.six[data-kind="creating"] > i:nth-child(2)::after { animation-delay: .18s !important; } .act-dots.six[data-kind="creating"] > i:nth-child(3)::after { animation-delay: .36s !important; }
+.act-dots.six[data-kind="creating"] > i:nth-child(4)::after { animation-delay: .54s !important; } .act-dots.six[data-kind="creating"] > i:nth-child(5)::after { animation-delay: .72s !important; }
+.act-dots.six[data-kind="creating"] > i:nth-child(6)::after { animation-delay: .9s !important; }
+@keyframes six-draw { 0% { transform: scale(.2); opacity: .1; } 14% { transform: scale(1.35); opacity: 1; } 22%, 70% { transform: scale(1); opacity: 1; } 100% { transform: scale(.2); opacity: .1; } }
+
+/* writing the answer: a row that carries a wave */
+.act-dots.six[data-kind="writing"] > i:nth-child(1) { --x: -7.5px; --y: 0px; } .act-dots.six[data-kind="writing"] > i:nth-child(2) { --x: -4.5px; --y: 0px; }
+.act-dots.six[data-kind="writing"] > i:nth-child(3) { --x: -1.5px; --y: 0px; } .act-dots.six[data-kind="writing"] > i:nth-child(4) { --x: 1.5px; --y: 0px; }
+.act-dots.six[data-kind="writing"] > i:nth-child(5) { --x: 4.5px; --y: 0px; } .act-dots.six[data-kind="writing"] > i:nth-child(6) { --x: 7.5px; --y: 0px; }
+.act-dots.six[data-kind="writing"] > i::after { animation: six-sine 1s ease-in-out infinite; }
+@keyframes six-sine { 0%, 100% { transform: translateY(2.4px); opacity: .55; } 50% { transform: translateY(-2.6px); opacity: 1; } }
+
+/* helpers: five moons round a core */
+.act-dots.six[data-kind="agents"] > i:nth-child(1) { --x: 0px; --y: 0px; } .act-dots.six[data-kind="agents"] > i:nth-child(2) { --x: 0px; --y: -7px; }
+.act-dots.six[data-kind="agents"] > i:nth-child(3) { --x: 6.66px; --y: -2.16px; } .act-dots.six[data-kind="agents"] > i:nth-child(4) { --x: 4.11px; --y: 5.66px; }
+.act-dots.six[data-kind="agents"] > i:nth-child(5) { --x: -4.11px; --y: 5.66px; } .act-dots.six[data-kind="agents"] > i:nth-child(6) { --x: -6.66px; --y: -2.16px; }
+.activity.live .act-dots.six[data-kind="agents"], .turn-ai.live .act-dots.six[data-kind="agents"] { animation: six-turn 3.2s linear infinite; }
+.act-dots.six[data-kind="agents"] > i:nth-child(1)::after { animation: six-wave 1.2s ease-in-out infinite; transform: scale(1.5); }
+
+/* waiting for you: three dots step forward in amber, three step back */
+.act-dots.six[data-kind="needs-input"] > i:nth-child(1) { --x: -5px; --y: 0px; } .act-dots.six[data-kind="needs-input"] > i:nth-child(2) { --x: 0px; --y: 0px; }
+.act-dots.six[data-kind="needs-input"] > i:nth-child(3) { --x: 5px; --y: 0px; }
+.act-dots.six[data-kind="needs-input"] > i:nth-child(n+4) { --x: 0px; --y: 0px; opacity: 0; }
+.act-dots.six[data-kind="needs-input"] > i { --c: #d08a1e; }
+.act-dots.six[data-kind="needs-input"] > i::after { animation: six-sine 1.2s ease-in-out infinite; }
+
+/* the six in 3D (runview.js sixFrame sets each dot's transform, opacity and stacking every frame): CSS shapes, turns and
+   transitions step aside so they do not fight the projection */
+.activity.live .act-dots.six.d3, .turn-ai.live .act-dots.six.d3 { animation: none !important; }
+.act-dots.six.d3 > i { transition: none !important; animation: none !important; will-change: transform, opacity; }
+.act-dots.six.d3 > i::after { animation: none !important; transform: none !important; }
+
+/* ===================================================================== 2026-11-18 late (owner, Claude app screenshot:
+   "image na attach pana intha mari varanum, palaya mari vendam ... matha attachments um modern and trendy aah maathu").
+   A sent picture is the picture itself above the question (Claude's and ChatGPT's apps): rounded, up to 440 x 340 px
+   for one, 150 px square tiles for several; it fades in from a blur once loaded, lifts on hover, and opens full size
+   (util.js lightbox). Files are row cards (ChatGPT): a coloured format square, the name, type and size. In the message
+   box a picture is a 64 px square thumbnail. */
+.turn-user .u-media { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin: 0 0 8px; }
+.u-img { position: relative; display: block; padding: 0; border: 0; border-radius: 18px; overflow: hidden; cursor: zoom-in;
+  background: var(--color-hover); box-shadow: 0 0 0 1px rgb(0 0 0 / .06), 0 8px 24px -12px rgb(0 0 0 / .28);
+  transition: transform .25s cubic-bezier(.2, .9, .25, 1), box-shadow .25s; }
+.u-img:hover { transform: translateY(-2px); box-shadow: 0 0 0 1px rgb(0 0 0 / .08), 0 14px 32px -14px rgb(0 0 0 / .36); }
+.u-img:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+.u-img img { display: block; opacity: 0; filter: blur(10px); transform: scale(1.03);
+  transition: opacity .45s ease, filter .55s ease, transform .55s cubic-bezier(.2, .9, .25, 1); }
+.u-img.is-loaded img { opacity: 1; filter: none; transform: none; }
+.u-media.n-1 .u-img { max-width: min(100%, 440px); }
+.u-media.n-1 .u-img img { max-width: min(100%, 440px); max-height: 340px; width: auto; height: auto; min-width: 120px; min-height: 80px; object-fit: cover; }
+.u-media.n-many .u-img { width: 150px; height: 150px; }
+.u-media.n-many .u-img img { width: 100%; height: 100%; object-fit: cover; }
+@media (max-width: 560px) { .u-media.n-many .u-img { width: 112px; height: 112px; } }
+
+/* file row cards, in the sent question and the message box */
+.u-atts .att-tile, .c-atts .att-tile:not(.has-thumb) { width: auto; height: auto; min-width: 180px; max-width: 280px;
+  flex-direction: row; align-items: center; justify-content: flex-start; gap: 10px; padding: 8px 14px 8px 8px; border-radius: 16px;
+  background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-line), 0 4px 14px -10px rgb(0 0 0 / .25);
+  transition: box-shadow .2s, transform .2s cubic-bezier(.2, .9, .25, 1); }
+.u-atts .att-tile:hover, .c-atts .att-tile:not(.has-thumb):hover { transform: translateY(-1px);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-text) 18%, var(--color-line)), 0 8px 20px -12px rgb(0 0 0 / .3); }
+.att-ico { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px; }
+.att-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; text-align: left; }
+.att-body .att-tname { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; line-height: 17px; font-weight: 550; -webkit-line-clamp: unset; }
+.att-body .att-tsub { font-size: 11.5px; line-height: 15px; }
+.c-atts .att-tile:not(.has-thumb) .c-att-x { top: -6px; right: -6px; }
+.c-atts .att-tile:not(.has-thumb) .c-att-retry { right: 20px; }
+.c-atts .att-tile:not(.has-thumb) .c-att-bar { left: 56px; right: 14px; bottom: 5px; }
+.c-atts .att-tile.has-thumb { width: 64px; height: 64px; border-radius: 14px; box-shadow: 0 0 0 1px var(--color-line); }
+.c-atts .att-tile.has-thumb .att-foot { padding: 14px 5px 4px; }
+.c-atts .att-tile.has-thumb .att-tsub { font-size: 10px; }
+.c-atts .att-tile.has-thumb .c-att-x { top: 4px; right: 4px; width: 20px; height: 20px; }
+
+/* full view */
+.lightbox { position: fixed; inset: 0; z-index: 9000; display: grid; place-items: center; padding: 48px 24px 56px;
+  background: rgb(10 12 11 / 0); backdrop-filter: blur(0); transition: background .25s, backdrop-filter .25s; cursor: zoom-out; }
+.lightbox.in { background: rgb(10 12 11 / .78); backdrop-filter: blur(6px); }
+.lb-img { max-width: min(92vw, 1600px); max-height: calc(100vh - 120px); border-radius: 12px; box-shadow: 0 24px 80px -20px rgb(0 0 0 / .6); cursor: default; }
+.lb-close { position: absolute; top: 14px; right: 14px; width: 36px; height: 36px; border-radius: 50%; color: #fff;
+  background: rgb(255 255 255 / .14); opacity: 0; transition: opacity .2s, background .2s; }
+.lb-close:hover { background: rgb(255 255 255 / .24); }
+.lb-cap { position: absolute; left: 0; right: 0; bottom: 18px; text-align: center; font-size: 13px; color: rgb(255 255 255 / .8); opacity: 0; transition: opacity .2s; }
+.lightbox.in .lb-close, .lightbox.in .lb-cap { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .u-img img, .u-img, .lightbox { transition: none; } }
+
+/* 2026-11-18 night (owner: "dots brighter ah ila"): saturated brand greens to sky; depth dims a far dot to 72 % at
+   most (runview.js sixFrame). Then ("dots innum konjam sirusu pannu, highlight pana vendam, asusual dots ah
+   irukatum"): small plain dots, 3 px, no glow. Then ("highlights kudu and inum light ah perusu panu"): 3.6 px with a
+   soft glow of each dot's own colour back. */
+.act-dots.six.d3 > i, .act-dots.six.d3 > i:first-child { width: 3.6px; height: 3.6px; margin: -1.8px 0 0 -1.8px; }
+.act-dots.six.d3 > i:nth-child(1) { --c: #00c27a; } .act-dots.six.d3 > i:nth-child(2) { --c: #00b9a6; }
+.act-dots.six.d3 > i:nth-child(3) { --c: #12a8e8; } .act-dots.six.d3 > i:nth-child(4) { --c: #19d0b0; }
+.act-dots.six.d3 > i::after { box-shadow: 0 0 4px 0.5px color-mix(in srgb, var(--c) 65%, transparent); filter: none; }
+
+/* 2026-11-19 Details > Agents: each helper agent live (Agent SDK task_progress), Stop on a running one (stop_task).
+   Compact two-line rows (owner: "chinnatha crisp ah vei"). The live redraw keeps these nodes (panel.js keyed
+   reconciliation), so looping animations run on without restarting. */
+/* 2026-11-19 jank fix: the ring is a pseudo-element scaled with transform (box-shadow repainted every frame) */
+.ov-pulse { position: relative; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--color-brand); }
+.ov-pulse::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--color-brand);
+  animation: ag-pulse 1.6s var(--cm-ease-io) infinite; }
+@keyframes ag-pulse { 0% { transform: scale(1); opacity: .55; } 70%, 100% { transform: scale(3); opacity: 0; } }
+.ov-agents { display: grid; gap: 1px; padding: 0 4px 6px 30px; }
+.ov-agents:not([hidden]) { animation: cm-rise 200ms var(--cm-ease) both; }
+.ag-card { position: relative; display: grid; gap: 0; padding: 5px 6px; border-radius: 7px; cursor: pointer; transition: background-color 140ms var(--cm-ease); }
+.ag-card:hover { background: var(--color-hover); }
+.ag-card:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 0; }
+.ag-card.is-new { animation: ag-in 320ms var(--cm-ease) both; }
+/* 2026-11-20: the soft blur-in is back. It plays once per new card (320 ms), not in a loop, so it does not add to the
+   frame cost while answers stream. */
+@keyframes ag-in { from { opacity: 0; transform: translateY(4px); filter: blur(1.5px); } to { opacity: 1; transform: none; filter: none; } }
+.ag-card.just-ended .ag-mark { animation: ag-pop 380ms var(--cm-ease) both; }
+@keyframes ag-pop { 0% { transform: scale(.4); } 60% { transform: scale(1.15); } 100% { transform: none; } }
+.ag-head { display: flex; align-items: center; gap: 7px; min-width: 0; height: 20px; }
+.ag-mark { flex: none; width: 13px; height: 13px; display: grid; place-items: center; border-radius: 50%; }
+.ag-done .ag-mark { background: var(--color-text-2); color: var(--color-bg); }
+.ag-done .ag-mark svg { width: 8px; height: 8px; stroke-width: 3.5; }
+.ag-mark-sq { width: 6px; height: 6px; border-radius: 1.5px; background: var(--color-muted); }
+.ag-error .ag-mark-sq { background: #d9534f; }
+.ag-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--color-text); }
+.ag-time { flex: none; font-size: 11px; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.ag-stop { flex: none; width: 18px; height: 18px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; color: var(--color-text-2); cursor: pointer; transition: background-color 120ms var(--cm-ease), color 120ms, transform 120ms var(--cm-ease); }
+.ag-stop:hover { background: var(--color-press, var(--color-hover)); color: var(--color-text); transform: scale(1.1); }
+.ag-stop:active { transform: scale(.92); }
+.ag-stop:disabled { opacity: .4; cursor: default; transform: none; }
+.ag-stop-sq { width: 7px; height: 7px; border-radius: 1.5px; background: currentColor; }
+.ag-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding-left: 20px; font-size: 11.5px; line-height: 16px; }
+.ag-act { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-2); }
+/* 2026-11-20: the shimmer is back as a light band that slides across the live line. The old one moved
+   background-position on clipped text, which repainted every frame for every running agent. Now a pseudo-element moves
+   by transform only, clipped by the line's own overflow:hidden (web.dev compositor-only properties). */
+.ag-act.is-live { position: relative; color: var(--color-text-2); }
+.ag-act.is-live::after { content: ""; position: absolute; inset: 0; pointer-events: none; will-change: transform;
+  background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--color-brand) 30%, transparent) 50%, transparent 70%);
+  transform: translateX(-100%); animation: ag-shine 2.2s linear infinite; }
+@keyframes ag-shine { to { transform: translateX(100%); } }
+:root[data-theme="dark"] .ag-act.is-live::after { mix-blend-mode: screen; }
+@keyframes ag-breathe { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
+.ag-card.is-stopping .ag-act { animation: none; color: var(--color-muted); background: none; }
+.ag-card.is-stopping .ag-act::after { display: none; }
+.ag-meta { flex: none; color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.ag-meta::before { content: '· '; }
+.ag-task { margin: 4px 0 2px 20px; padding: 6px 8px; border-radius: 6px; background: var(--color-hover); font-size: 11.5px; line-height: 16px;
+  color: var(--color-text-2); white-space: pre-wrap; max-height: 180px; overflow: auto; animation: cm-rise 180ms var(--cm-ease) both; }
+:root[data-motion="reduced"] .ov-pulse, :root[data-motion="reduced"] .ag-card, :root[data-motion="reduced"] .ag-act.is-live,
+:root[data-motion="reduced"] .ag-mark { animation: none !important; }

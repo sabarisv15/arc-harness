@@ -58,10 +58,13 @@ export function logo(size = 32, variant = "rich", label) {
   const rich = variant === "rich";
   const defs = `<path id="${u}t" d="${TILE}"/><path id="${u}d" d="${DROP}"/>
     <mask id="${u}m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><rect width="100" height="100" fill="#FFFFFF"/><use href="#${u}d" transform="${SEED_AT}" fill="#000000"/></mask>` +
-    (rich ? `<radialGradient id="${u}g" cx="0.67" cy="0.33" r="0.24"><stop offset="0" stop-color="#9BDAF6" stop-opacity="0.95"/><stop offset="1" stop-color="#9BDAF6" stop-opacity="0"/></radialGradient>
-    <filter id="${u}f" x="0" y="0" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency="1.6" numOctaves="2" seed="7" result="n"/><feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.16 0"/><feComposite in2="SourceGraphic" operator="in"/></filter>` : "");
+    // 2026-11-18 owner ("app icon konjam bolder ah stronger ah maathanum"): a deeper green with a light-to-dark fall,
+    // less paper grain and a smaller glow, so the mark reads solid at small sizes
+    (rich ? `<linearGradient id="${u}l" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2FA06D"/><stop offset="1" stop-color="#17704A"/></linearGradient>
+    <radialGradient id="${u}g" cx="0.67" cy="0.33" r="0.2"><stop offset="0" stop-color="#B9E8FA" stop-opacity="0.75"/><stop offset="1" stop-color="#9BDAF6" stop-opacity="0"/></radialGradient>
+    <filter id="${u}f" x="0" y="0" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency="1.6" numOctaves="2" seed="7" result="n"/><feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.06 0"/><feComposite in2="SourceGraphic" operator="in"/></filter>` : "");
   const body = rich
-    ? `<g mask="url(#${u}m)"><use href="#${u}t" fill="#2E8B63"/><use href="#${u}t" fill="#FFFFFF" filter="url(#${u}f)"/><use href="#${u}t" fill="url(#${u}g)"/></g>`
+    ? `<g mask="url(#${u}m)"><use href="#${u}t" fill="url(#${u}l)"/><use href="#${u}t" fill="#FFFFFF" filter="url(#${u}f)"/><use href="#${u}t" fill="url(#${u}g)"/></g>`
     : `<g mask="url(#${u}m)"><use href="#${u}t" fill="currentColor"/></g>`;
   return svgEl("svg", { width: size, height: size, viewBox: "0 0 100 100", class: "brand-logo", focusable: "false",
     style: "flex:none" + (rich ? "" : ";color:var(--color-logo-flat)"), ...a11y }, `<defs>${defs}</defs>${body}`);

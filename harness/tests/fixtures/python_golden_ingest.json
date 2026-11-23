@@ -1,0 +1,582 @@
+{
+ "cases": {
+  "notes.docx": {
+   "manifest": {
+    "file": "notes.docx",
+    "hash": "702e14ce0a6827b4",
+    "pages": 1,
+    "route": [
+     "text"
+    ],
+    "chars": 154,
+    "page_labels": [
+     "12"
+    ],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "notes.docx",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "# ஒளிச்சேர்க்கை & Photosynthesis\n\nPlants make food.\n\n  - light\n  - water\n\n| Part | Role\\|use |\n| --- | --- |\n| Leaf |  |\n| Root |  |\n\nInside a control\n\n12"
+   ],
+   "summary": "Document notes.docx: 1 pages, 154 chars, figures not checked. Parsed text at /work/docs/702e14ce0a6827b4/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). The text layer has no pictures: diagrams, circuits, graphs and seating figures are missing from NNN.md, and labels drawn inside a figure come out in reading order, not in their drawn positions. When a question refers to a figure or diagram, look at its page with view_pages before solving. Original file (for view_pages): /work/docs/702e14ce0a6827b4/notes.docx",
+   "full": "## Page 1\n# ஒளிச்சேர்க்கை & Photosynthesis\n\nPlants make food.\n\n  - light\n  - water\n\n| Part | Role\\|use |\n| --- | --- |\n| Leaf |  |\n| Root |  |\n\nInside a control\n\n12",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "notes.docx",
+    "pages/001.md"
+   ]
+  },
+  "slides.pptx": {
+   "manifest": {
+    "file": "slides.pptx",
+    "hash": "91f4fdf7e2f4814c",
+    "pages": 3,
+    "route": [
+     "text",
+     "text",
+     "text"
+    ],
+    "chars": 30,
+    "page_labels": [
+     "1",
+     "2",
+     "3"
+    ],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "slides.pptx",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "One first",
+    "Two: சூரியன்",
+    "Ten slide"
+   ],
+   "summary": "Document slides.pptx: 3 pages, 30 chars, figures not checked. Parsed text at /work/docs/91f4fdf7e2f4814c/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). The text layer has no pictures: diagrams, circuits, graphs and seating figures are missing from NNN.md, and labels drawn inside a figure come out in reading order, not in their drawn positions. When a question refers to a figure or diagram, look at its page with view_pages before solving. Original file (for view_pages): /work/docs/91f4fdf7e2f4814c/slides.pptx",
+   "full": "## Page 1\nOne first\n\n## Page 2\nTwo: சூரியன்\n\n## Page 3\nTen slide",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "pages/001.md",
+    "pages/002.md",
+    "pages/003.md",
+    "slides.pptx"
+   ]
+  },
+  "marks.xlsx": {
+   "manifest": {
+    "file": "marks.xlsx",
+    "hash": "d9d16f3136f4bc14",
+    "pages": 2,
+    "route": [
+     "text",
+     "text"
+    ],
+    "chars": 96,
+    "page_labels": [
+     "95",
+     "2"
+    ],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "marks.xlsx",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "## Sheet: Marks\nName | Mark | \nRavi K |  | 95\nMeena/S | TRUE | \n | multi line | ",
+    "## Sheet: Empty\n"
+   ],
+   "summary": "Document marks.xlsx: 2 pages, 96 chars, figures not checked. Parsed text at /work/docs/d9d16f3136f4bc14/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). The text layer has no pictures: diagrams, circuits, graphs and seating figures are missing from NNN.md, and labels drawn inside a figure come out in reading order, not in their drawn positions. When a question refers to a figure or diagram, look at its page with view_pages before solving. Original file (for view_pages): /work/docs/d9d16f3136f4bc14/marks.xlsx",
+   "full": "## Page 1\n## Sheet: Marks\nName | Mark | \nRavi K |  | 95\nMeena/S | TRUE | \n | multi line | \n\n## Page 2\n## Sheet: Empty\n",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "marks.xlsx",
+    "pages/001.md",
+    "pages/002.md"
+   ]
+  },
+  "plain.txt": {
+   "manifest": {
+    "file": "plain.txt",
+    "hash": "f312bb540787dff3",
+    "pages": 1,
+    "route": [
+     "text"
+    ],
+    "chars": 23,
+    "page_labels": [
+     "7"
+    ],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "plain.txt",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "Line one\n\nஇரண்டு\n\n\n\n7\n\n"
+   ],
+   "summary": "Document plain.txt: 1 pages, 23 chars, figures not checked. Parsed text at /work/docs/f312bb540787dff3/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). The text layer has no pictures: diagrams, circuits, graphs and seating figures are missing from NNN.md, and labels drawn inside a figure come out in reading order, not in their drawn positions. When a question refers to a figure or diagram, look at its page with view_pages before solving. Original file (for view_pages): /work/docs/f312bb540787dff3/plain.txt",
+   "full": "## Page 1\nLine one\n\nஇரண்டு\n\n\n\n7\n\n",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "pages/001.md",
+    "plain.txt"
+   ]
+  },
+  "bom.csv": {
+   "manifest": {
+    "file": "bom.csv",
+    "hash": "4baf8d035fbc5833",
+    "pages": 1,
+    "route": [
+     "text"
+    ],
+    "chars": 8,
+    "page_labels": [
+     "1"
+    ],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "bom.csv",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "a,b\n1,2\n"
+   ],
+   "summary": "Document bom.csv: 1 pages, 8 chars, figures not checked. Parsed text at /work/docs/4baf8d035fbc5833/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). The text layer has no pictures: diagrams, circuits, graphs and seating figures are missing from NNN.md, and labels drawn inside a figure come out in reading order, not in their drawn positions. When a question refers to a figure or diagram, look at its page with view_pages before solving. Original file (for view_pages): /work/docs/4baf8d035fbc5833/bom.csv",
+   "full": "## Page 1\na,b\n1,2\n",
+   "files": [
+    "bom.csv",
+    "full.md",
+    "manifest.json",
+    "pages/001.md"
+   ]
+  },
+  "wide.txt": {
+   "manifest": {
+    "file": "wide.txt",
+    "hash": "2915c209422a90e9",
+    "pages": 1,
+    "route": [
+     "text"
+    ],
+    "chars": 19,
+    "page_labels": [
+     "1"
+    ],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "wide.txt",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "UTF-16 text, தமிழ்\n"
+   ],
+   "summary": "Document wide.txt: 1 pages, 19 chars, figures not checked. Parsed text at /work/docs/2915c209422a90e9/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). The text layer has no pictures: diagrams, circuits, graphs and seating figures are missing from NNN.md, and labels drawn inside a figure come out in reading order, not in their drawn positions. When a question refers to a figure or diagram, look at its page with view_pages before solving. Original file (for view_pages): /work/docs/2915c209422a90e9/wide.txt",
+   "full": "## Page 1\nUTF-16 text, தமிழ்\n",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "pages/001.md",
+    "wide.txt"
+   ]
+  },
+  "blob.bin": {
+   "manifest": {
+    "file": "blob.bin",
+    "hash": "785b0751fc2c53dc",
+    "pages": 0,
+    "route": [],
+    "chars": 0,
+    "page_labels": [],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "blob.bin",
+    "binary": true,
+    "size": 1024,
+    "reason": "blob.bin: unsupported file type '.bin'; ingest reads PDF, DOCX, PPTX, XLSX, PNG/JPG/GIF/WEBP images and plain text files, not this binary format."
+   },
+   "pages": [],
+   "summary": "File blob.bin (1024 bytes) is a binary file that was not parsed into text. The original is at /work/docs/785b0751fc2c53dc/blob.bin; open it with the bash tool (for example file, 7z, unzip, tar or python), installing a tool if needed and the internet is on.",
+   "full": null,
+   "files": [
+    "blob.bin",
+    "manifest.json"
+   ]
+  },
+  "two.pdf": {
+   "manifest": {
+    "file": "two.pdf",
+    "hash": "69e8b3d41cbf7534",
+    "pages": 2,
+    "route": [
+     "vlm",
+     "vlm"
+    ],
+    "chars": 120,
+    "page_labels": [
+     "1",
+     "2"
+    ],
+    "figures": 2,
+    "ingest_version": 3,
+    "source": "two.pdf",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "Transcribed text of page 1 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 2 with a [Figure: bar chart] in it."
+   ],
+   "summary": "Document two.pdf: 2 pages, 120 chars, 2 figures. Parsed text at /work/docs/69e8b3d41cbf7534/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). Original file (for view_pages): /work/docs/69e8b3d41cbf7534/two.pdf Pages 1-2 were transcribed from images and can contain misread digits: when numbers disagree (a total or running balance does not add up), look at that page with view_pages before calling it an error in the document.",
+   "full": "## Page 1\nTranscribed text of page 1 with a [Figure: bar chart] in it.\n\n## Page 2\nTranscribed text of page 2 with a [Figure: bar chart] in it.",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "pages/001.md",
+    "pages/002.md",
+    "two.pdf"
+   ]
+  },
+  "eleven.pdf": {
+   "manifest": {
+    "file": "eleven.pdf",
+    "hash": "afb21f8b83ec9378",
+    "pages": 11,
+    "route": [
+     "vlm",
+     "vlm",
+     "vlm",
+     "vlm",
+     "vlm",
+     "vlm",
+     "vlm",
+     "vlm",
+     "vlm",
+     "vlm",
+     "vlm"
+    ],
+    "chars": 662,
+    "page_labels": [
+     "1",
+     "2",
+     "3",
+     "4",
+     "5",
+     "6",
+     "7",
+     "8",
+     "9",
+     "10",
+     "11"
+    ],
+    "figures": 11,
+    "ingest_version": 3,
+    "source": "eleven.pdf",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "Transcribed text of page 1 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 2 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 3 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 4 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 5 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 6 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 7 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 8 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 9 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 10 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 11 with a [Figure: bar chart] in it."
+   ],
+   "summary": "Document eleven.pdf: 11 pages, 662 chars, 11 figures. Parsed text at /work/docs/afb21f8b83ec9378/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). Original file (for view_pages): /work/docs/afb21f8b83ec9378/eleven.pdf Pages 1-11 were transcribed from images and can contain misread digits: when numbers disagree (a total or running balance does not add up), look at that page with view_pages before calling it an error in the document.",
+   "full": "## Page 1\nTranscribed text of page 1 with a [Figure: bar chart] in it.\n\n## Page 2\nTranscribed text of page 2 with a [Figure: bar chart] in it.\n\n## Page 3\nTranscribed text of page 3 with a [Figure: bar chart] in it.\n\n## Page 4\nTranscribed text of page 4 with a [Figure: bar chart] in it.\n\n## Page 5\nTranscribed text of page 5 with a [Figure: bar chart] in it.\n\n## Page 6\nTranscribed text of page 6 with a [Figure: bar chart] in it.\n\n## Page 7\nTranscribed text of page 7 with a [Figure: bar chart] in it.\n\n## Page 8\nTranscribed text of page 8 with a [Figure: bar chart] in it.\n\n## Page 9\nTranscribed text of page 9 with a [Figure: bar chart] in it.\n\n## Page 10\nTranscribed text of page 10 with a [Figure: bar chart] in it.\n\n## Page 11\nTranscribed text of page 11 with a [Figure: bar chart] in it.",
+   "files": [
+    "eleven.pdf",
+    "full.md",
+    "manifest.json",
+    "pages/001.md",
+    "pages/002.md",
+    "pages/003.md",
+    "pages/004.md",
+    "pages/005.md",
+    "pages/006.md",
+    "pages/007.md",
+    "pages/008.md",
+    "pages/009.md",
+    "pages/010.md",
+    "pages/011.md"
+   ]
+  },
+  "red.png": {
+   "manifest": {
+    "file": "red.png",
+    "hash": "7c21d5ed61fc6ae9",
+    "pages": 1,
+    "route": [
+     "vlm"
+    ],
+    "chars": 29,
+    "page_labels": [
+     "1"
+    ],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "red.png",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "A red square on a white page."
+   ],
+   "summary": "Document red.png: 1 pages, 29 chars, 0 figures. Parsed text at /work/docs/7c21d5ed61fc6ae9/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). Original file (for view_pages): /work/docs/7c21d5ed61fc6ae9/red.png Pages 1 were transcribed from images and can contain misread digits: when numbers disagree (a total or running balance does not add up), look at that page with view_pages before calling it an error in the document.",
+   "full": "## Page 1\nA red square on a white page.",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "pages/001.md",
+    "red.png"
+   ]
+  },
+  "two.pdf force": {
+   "manifest": {
+    "file": "two.pdf",
+    "hash": "69e8b3d41cbf7534",
+    "pages": 2,
+    "route": [
+     "vlm",
+     "vlm"
+    ],
+    "chars": 120,
+    "page_labels": [
+     "1",
+     "2"
+    ],
+    "figures": 2,
+    "ingest_version": 3,
+    "source": "two.pdf",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "Transcribed text of page 1 with a [Figure: bar chart] in it.",
+    "Transcribed text of page 2 with a [Figure: bar chart] in it."
+   ],
+   "summary": "Document two.pdf: 2 pages, 120 chars, 2 figures. Parsed text at /work/docs/69e8b3d41cbf7534/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). Original file (for view_pages): /work/docs/69e8b3d41cbf7534/two.pdf Pages 1-2 were transcribed from images and can contain misread digits: when numbers disagree (a total or running balance does not add up), look at that page with view_pages before calling it an error in the document.",
+   "full": "## Page 1\nTranscribed text of page 1 with a [Figure: bar chart] in it.\n\n## Page 2\nTranscribed text of page 2 with a [Figure: bar chart] in it.",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "pages/001.md",
+    "pages/002.md",
+    "two.pdf"
+   ]
+  },
+  "old.doc": {
+   "error": "UnsupportedFormat: old.doc: unsupported file type '.doc'; ingest reads PDF, DOCX, PPTX, XLSX, PNG/JPG/GIF/WEBP images and plain text files, not this binary format. Save it as .docx (or PDF) and upload that."
+  },
+  "bad.docx": {
+   "error": "BadZipFile: File is not a zip file"
+  },
+  "notes.docx again": {
+   "manifest": {
+    "file": "notes.docx",
+    "hash": "702e14ce0a6827b4",
+    "pages": 1,
+    "route": [
+     "text"
+    ],
+    "chars": 154,
+    "page_labels": [
+     "12"
+    ],
+    "figures": 0,
+    "ingest_version": 3,
+    "source": "notes.docx",
+    "scan_route": "transcribe"
+   },
+   "pages": [
+    "# ஒளிச்சேர்க்கை & Photosynthesis\n\nPlants make food.\n\n  - light\n  - water\n\n| Part | Role\\|use |\n| --- | --- |\n| Leaf |  |\n| Root |  |\n\nInside a control\n\n12"
+   ],
+   "summary": "Document notes.docx: 1 pages, 154 chars, figures not checked. Parsed text at /work/docs/702e14ce0a6827b4/pages/NNN.md (one file per PDF page; grep it; view_pages for figures). The text layer has no pictures: diagrams, circuits, graphs and seating figures are missing from NNN.md, and labels drawn inside a figure come out in reading order, not in their drawn positions. When a question refers to a figure or diagram, look at its page with view_pages before solving. Original file (for view_pages): /work/docs/702e14ce0a6827b4/notes.docx",
+   "full": "## Page 1\n# ஒளிச்சேர்க்கை & Photosynthesis\n\nPlants make food.\n\n  - light\n  - water\n\n| Part | Role\\|use |\n| --- | --- |\n| Leaf |  |\n| Root |  |\n\nInside a control\n\n12",
+   "files": [
+    "full.md",
+    "manifest.json",
+    "notes.docx",
+    "pages/001.md"
+   ]
+  }
+ },
+ "vlm_calls": [
+  {
+   "lead": "This is page 1 of two.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 2 of two.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 5 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 3 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 1 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 6 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 4 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 2 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 9 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 11 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 8 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 10 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 7 of eleven.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is the image red.png",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 1 of two.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  },
+  {
+   "lead": "This is page 2 of two.pdf",
+   "temperature": 0.1,
+   "max_tokens": 8000
+  }
+ ],
+ "search": [
+  [
+   {
+    "id": 1,
+    "doc": "notes.docx",
+    "page": 1,
+    "chunk": 0,
+    "text": "# ஒளிச்சேர்க்கை & Photosynthesis Plants make food. - light - water | Part | Role\\|use | | --- | --- | | Leaf | | | Root | | Inside a control 12",
+    "src": "702e14ce0a6827b4",
+    "label": "12",
+    "bm25": -1.8186433985478976
+   }
+  ],
+  [
+   {
+    "id": 5,
+    "doc": "marks.xlsx",
+    "page": 1,
+    "chunk": 0,
+    "text": "## Sheet: Marks Name | Mark | Ravi K | | 95 Meena/S | TRUE | | multi line |",
+    "src": "d9d16f3136f4bc14",
+    "label": "95",
+    "bm25": -2.4526502569862836
+   }
+  ],
+  [
+   {
+    "id": 12,
+    "doc": "eleven.pdf",
+    "page": 1,
+    "chunk": 0,
+    "text": "Transcribed text of page 1 with a [Figure: bar chart] in it.",
+    "src": "afb21f8b83ec9378",
+    "label": "1",
+    "bm25": -1.8113772455089824e-06
+   },
+   {
+    "id": 13,
+    "doc": "eleven.pdf",
+    "page": 2,
+    "chunk": 0,
+    "text": "Transcribed text of page 2 with a [Figure: bar chart] in it.",
+    "src": "afb21f8b83ec9378",
+    "label": "2",
+    "bm25": -1.8113772455089824e-06
+   },
+   {
+    "id": 14,
+    "doc": "eleven.pdf",
+    "page": 3,
+    "chunk": 0,
+    "text": "Transcribed text of page 3 with a [Figure: bar chart] in it.",
+    "src": "afb21f8b83ec9378",
+    "label": "3",
+    "bm25": -1.8113772455089824e-06
+   }
+  ],
+  [
+   {
+    "id": 9,
+    "doc": "wide.txt",
+    "page": 1,
+    "chunk": 0,
+    "text": "UTF-16 text, தமிழ்",
+    "src": "2915c209422a90e9",
+    "label": "1",
+    "bm25": -3.3650739341039015
+   }
+  ]
+ ],
+ "labels": {
+  "Chapter 1\ntext\n12": "1",
+  "page 7": "7",
+  "45 Introduction\nbody": "45",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 99": "4",
+  "no number": "4"
+ },
+ "defect": [
+  0.3333333333333333,
+  0.3333333333333333,
+  0.0
+ ],
+ "cache_ok": [
+  true,
+  false,
+  false,
+  true
+ ]
+}

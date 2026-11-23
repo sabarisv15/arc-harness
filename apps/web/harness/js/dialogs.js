@@ -111,8 +111,8 @@ export async function openMemory() {
    Laid out like the Perplexity desktop app's Settings: a list of sections on the left; on the right, section headings
    over rows of icon tile + title + one-line description, with the control at the right. Only what Arcnave has. */
 const SECTIONS = [
-  ['general', 'settings', 'General'], ['keys', 'keyboard', 'Keyboard shortcuts'], ['memory', 'bookMarked', 'Memory'],
-  ['permissions', 'shieldCheck', 'Permissions'], ['about', 'info', 'About'],
+  ['general', 'settings', 'General'], ['instructions', 'pencil', 'Instructions'], ['keys', 'keyboard', 'Keyboard shortcuts'],
+  ['memory', 'bookMarked', 'Memory'], ['permissions', 'shieldCheck', 'Permissions'], ['about', 'info', 'About'],
 ];
 
 export function openSettings({ onChange, section = 'general' } = {}) {
@@ -124,7 +124,7 @@ export function openSettings({ onChange, section = 'general' } = {}) {
   const go = (key) => {
     nav.querySelectorAll('.set-navbtn').forEach((b) => b.classList.toggle('on', b.dataset.key === key));
     pane.textContent = '';
-    ({ general, keys, memory, permissions, about })[key]();
+    ({ general, instructions, keys, memory, permissions, about })[key]();
     pane.scrollTop = 0;
   };
   for (const [key, ic, label] of SECTIONS) {
@@ -160,7 +160,7 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     head('Appearance');
     row('sun', 'Theme', 'Choose how Arcnave looks on this device.', select([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], getTheme(), (v) => setTheme(v)));
     row('bookOpen', 'Answer font', 'Classic is the book-style serif; Modern is a clean sans.',
-      select([['classic', 'Classic'], ['modern', 'Modern']], store.get('answerFont', 'classic'), (v) => { store.set('answerFont', v); applyMotion(); }));
+      select([['classic', 'Classic'], ['modern', 'Modern']], store.get('answerFont2', 'modern'), (v) => { store.set('answerFont2', v); applyMotion(); }));
     row('scanText', 'Text size', 'Size of answers and messages. Small fits the most on screen.',
       select([['sm', 'Small'], ['md', 'Default'], ['lg', 'Large']], store.get('textSize', 'md'), (v) => { store.set('textSize', v); applyMotion(); }));
     row('panelRight', 'Wide chat column', 'Use more of a large screen for answers and tables.',
@@ -202,6 +202,30 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     }
   }
 
+  // 2026-11-15: Claude app "Instructions for Claude" (Settings): standing instructions for every chat, apart from
+  // memory (the harness adds them to each new chat; a project's own instructions still apply on top)
+  function instructions() {
+    head('Instructions for Arcnave');
+    pane.appendChild(el('p', 'set-help', 'Added to every new chat: how Arcnave should answer you, for example the language, the level or the style. A message in a chat can still ask for something else.'));
+    const box = el('textarea', 'an-input pj-ins'); box.rows = 7; box.maxLength = 2000;
+    box.placeholder = 'e.g. "Reply in Tanglish. I am a Class 10 student; explain with an everyday example first."';
+    box.disabled = true;
+    const count = el('span', 'set-help');
+    const paint = () => { count.textContent = `${box.value.length} / 2000`; };
+    box.addEventListener('input', paint);
+    const save = el('button', 'an-btn an-btn--primary an-btn--sm', 'Save'); save.type = 'button'; save.disabled = true;
+    save.addEventListener('click', async () => {
+      save.disabled = true;
+      try { const r = await api('/api/instructions', { method: 'PUT', body: { text: box.value } }); box.value = r.text; paint(); toast('Saved. New chats will follow these instructions.'); }
+      catch (er) { toast(er.message); }
+      save.disabled = false;
+    });
+    const bar = el('div', 'dlg-bar'); bar.append(count, save);
+    pane.append(box, bar);
+    api('/api/instructions').then((r) => { box.value = r.text || ''; box.disabled = false; save.disabled = false; paint(); })
+      .catch((er) => { pane.appendChild(el('p', 'set-help', 'Could not load the instructions: ' + er.message)); });
+  }
+
   function memory() {
     head('Memory');
     const t = toggle(true, async (v, el2) => {
@@ -241,7 +265,12 @@ export function applyMotion() {
   if (store.get('reduceMotion', false)) document.documentElement.dataset.motion = 'reduced';
   else delete document.documentElement.dataset.motion;
   document.documentElement.classList.toggle('wide-chat', store.get('wide', false));
-  document.documentElement.classList.toggle('serif-answers', store.get('answerFont', 'classic') === 'classic');
+  // 2026-11-18 owner, later the same day ("original reply kum commands kum fonts difference aprm color difference
+  // kaami", Claude's screenshot): the model's prose in a serif (Source Serif 4, bundled), steps in the sans UI font,
+  // commands in mono, as Claude's app sets them apart. Modern (sans) stays one click away in Settings.
+  // 2026-11-18 evening, owner picked Inter sans for replies ("app replies oda font matha sonen maarala"): Modern is the
+  // default now, under a new key so an earlier saved "classic" does not keep the serif
+  document.documentElement.classList.toggle('serif-answers', store.get('answerFont2', 'modern') === 'classic');
   const size = store.get('textSize', 'md');
   document.documentElement.classList.toggle('text-sm', size === 'sm');
   document.documentElement.classList.toggle('text-lg', size === 'lg');

@@ -34,3 +34,7 @@ models/
 bench/phase2/results/*/
 bench/phase2/results/*.runs.jsonl
 bench/phase2/tb/bundle/
+
+# Rust build output and the build.sh tool shim (2026-11-22: the Rust harness source lives here)
+target/
+.tools/

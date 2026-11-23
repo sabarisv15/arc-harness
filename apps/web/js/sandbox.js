@@ -124,8 +124,12 @@ export function drawSandbox(slot, src, opts = {}) {
 // npm, unpkg, the Tailwind CDN, jQuery's CDN, Google Fonts); fetch / XHR / WebSocket stay blocked either way.
 export const PAGE_CDN = ['https://cdnjs.cloudflare.com', 'https://cdn.jsdelivr.net/npm/', 'https://unpkg.com',
   'https://cdn.tailwindcss.com', 'https://code.jquery.com'];
+// three.js is kept on this machine; the desktop app answers this address from the local copy (apps/desktop main.cjs
+// vendorThree), so it is allowed with Web off too, and any three@ version a page names is pointed at it (2026-11-18)
+export const THREE_LOCAL = 'https://cdn.jsdelivr.net/npm/three@0.170.0/';
+const THREE_ANY = /https:\/\/(?:cdn\.jsdelivr\.net\/npm|unpkg\.com)\/three@[^/"'\s]*/g;
 export function pageCsp(web) {
-  const cdn = web ? ' ' + PAGE_CDN.join(' ') : '';
+  const cdn = web ? ' ' + PAGE_CDN.join(' ') : ' ' + THREE_LOCAL;
   return "default-src 'none'; " +
     `script-src 'unsafe-inline' 'unsafe-eval' blob:${cdn}; ` +
     `style-src 'unsafe-inline'${cdn}${web ? ' https://fonts.googleapis.com' : ''}; ` +
@@ -134,6 +138,7 @@ export function pageCsp(web) {
 }
 /** The page's HTML with the CSP meta first (kept after a leading <!doctype> so the page keeps standards mode). */
 export function pageSrcdoc(html, web) {
+  html = (html || '').replace(THREE_ANY, THREE_LOCAL.slice(0, -1));
   const meta = `<meta http-equiv="Content-Security-Policy" content="${pageCsp(web)}">`;
   const m = /^\uFEFF?\s*<!doctype[^>]*>/i.exec(html || '');
   return m ? m[0] + meta + html.slice(m[0].length) : meta + (html || '');

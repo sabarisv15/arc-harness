@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- The locked frame for a picture the model wrote (a ```widget:html block). The harness sends this one file with
+     "Content-Security-Policy: sandbox allow-scripts; default-src 'none'; …" (src/api.rs WIDGET_CSP): the document has
+     no origin, so it cannot read the app, its storage or the harness API, and it can load or send nothing at all.
+     The app then hands it the picture (js/picture.js). Serve it only through the harness: without that header the
+     lock below (the meta tag) still stops the network, but not access to the app. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; webrtc 'block'">
+<meta charset="utf-8">
+<title>Picture</title>
+<script>
+addEventListener('message', function once(e) {
+  var d = e.data;
+  if (e.source !== parent || !d || typeof d.arcnaveDoc !== 'string') return;
+  removeEventListener('message', once);
+  document.open(); document.write(d.arcnaveDoc); document.close();
+});
+parent.postMessage({ arcnaveReady: true }, '*');
+</script>

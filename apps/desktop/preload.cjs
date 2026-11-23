@@ -8,7 +8,7 @@ contextBridge.exposeInMainWorld('arcnaveDesktop', {
   pickFolder: () => ipcRenderer.invoke('folder:pick'),            // -> {path, name} | null
   revealFolder: (p) => ipcRenderer.invoke('folder:reveal', p),    // only folders picked above
   folderExists: (p) => ipcRenderer.invoke('folder:exists', p),
-  setTheme: (t) => ipcRenderer.send('theme:set', t),              // title bar buttons follow the app theme
+  setTheme: (t, pref) => ipcRenderer.send('theme:set', t, pref),  // title bar buttons follow the app theme; pref = light|dark|system
   setKeepAwake: (on) => ipcRenderer.send('power:keep-awake', !!on), // Settings > General > Keep computer awake
   localLogin: () => ipcRenderer.invoke('auth:local'),              // {login, password} of the local bridge, else null
   // VM switch: state = 'none' (no VM backend) | 'off' | 'starting' | 'on' | 'stopping' | 'error', step = what is happening
