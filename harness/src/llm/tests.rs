@@ -104,6 +104,26 @@ fn hy4_template_sends_only_values_its_chat_template_accepts() {
 }
 
 #[test]
+fn inkling_template_sends_only_effort_map_keys() {
+    let mut s = Settings::default();
+    load_yaml_into(&mut s, "llm:\n  model: inkling-2-mini\n  template: inkling\n  temperature: 1.0\n  top_p: 1.0\n  top_k: 0\n  use_thinking_budget: true\n",
+                   &mut vec![]).unwrap();
+    s.fixes.keep_loop_thinking = true;
+    let msgs = user("hi");
+    for (eff, want) in [("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh"), ("max", "max"), ("odd", "medium")] {
+        let o = RequestOpts { reasoning_effort: Some(eff.into()), thinking_budget: Some(4000), ..Default::default() };
+        let b = build_request(&s, "inkling-2-mini", &msgs, &o);
+        assert_eq!(b["chat_template_kwargs"], json!({"reasoning_effort": want}), "{eff}");
+        assert!(b.get("thinking_token_budget").is_none() && b.get("vllm_xargs").is_none(), "{b}");
+        assert_eq!((b["temperature"].as_f64(), b["top_p"].as_f64()), (Some(1.0), Some(1.0)));
+    }
+    let o = RequestOpts { enable_thinking: Some(false), reasoning_effort: Some("high".into()), ..Default::default() };
+    let b = build_request(&s, "inkling-2-mini", &msgs, &o);
+    assert_eq!(b["chat_template_kwargs"], json!({"reasoning_effort": "none"}));
+    assert_eq!(b["temperature"].as_f64(), Some(1.0)); // no qwen no-think sampling swap
+}
+
+#[test]
 fn gemma4_template_uses_enable_thinking_and_card_sampling() {
     let mut s = Settings::default();
     load_yaml_into(&mut s, "llm:\n  model: gemma-4-31B-it\n  template: gemma4\n  temperature: 1.0\n  top_p: 0.95\n  top_k: 64\n  use_thinking_budget: true\n",

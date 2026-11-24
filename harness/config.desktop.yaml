@@ -86,8 +86,12 @@ llm:
   # 2026-11-22 owner: "deepsek 1017 flash connect panu app la" -> deepseek-v4.1-flash-1017 on Token Plan Singapore
   # (listed in /models there; direct call "ok" in 0.6 s). Haiku back: base_url http://127.0.0.1:18100/v1,
   # api_key_file ~/.arcnave/model_api_key, model claude-haiku-5-5, template qwen, top_p 0.95, max_model_len 1000000.
-  base_url: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
-  api_key_file: ~/.arcnave/qwencloud_api_key
+  # 2026-11-23 owner: Inkling 2 Mini ("recent ah release aana model", "official NVFP4 ye podu") on VM v8:
+  # thinkingmachines/Inkling-2-Mini @7a67ae23 on vLLM nightly (~/runinkling.sh, recipe flags), served inkling-2-mini.
+  # DeepSeek 1017 back: base_url https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1,
+  # api_key_file ~/.arcnave/qwencloud_api_key, model deepseek-v4.1-flash-1017, template dashscope, max_model_len 131072.
+  base_url: https://34-180-59-240.sslip.io/v1
+  api_key_file: ~/.arcnave/model_api_key
   # 2026-11-17 owner: "app la connect panu unsloth ah" -> unsloth/Qwen3.8-Flash-Next-GGUF UD-Q4_K_XL on llama.cpp
   # (VM service arcnave-gguf, same link and key; Unsloth card sampling = the values below). Back to the vLLM FP4:
   # on the VM `sudo systemctl disable --now arcnave-gguf && sudo docker start qwen38-fnext`, model Qwen3.8-Flash-Next-FP4.
@@ -134,11 +138,11 @@ llm:
   # Window not published: 1,048,576 assumed (Gemini Flash's). Sonnet back: model claude-sonnet-5-5, max_model_len 1000000.
   # 2026-11-22 owner: "claude haiku 5.5 ah nama desktop app kuda connect panu" -> claude-haiku-5-5 through the same
   # T7 adapter (desktop key, ANTHROPIC_KEY_FILE). Argon back: model gemini-4-argon, max_model_len 1048576.
-  model: deepseek-v4.1-flash-1017
-  template: dashscope
-  temperature: 1.0
+  model: inkling-2-mini
+  template: inkling
+  temperature: 1.0               # generation_config.json
   top_p: 1.0
-  max_model_len: 131072          # API reports no window; same guess as deepseek-v4.1-flash on 2026-11-12/18
+  max_model_len: 1048576         # vLLM --max-model-len on v8 (fp8 KV cache, max-num-seqs 16)
   # ---- switch back to the VM's 27B: base_url https://34-45-250-171.sslip.io/v1, api_key_file ~/.arcnave/model_api_key,
   # model Qwen3.8-27B, template qwen, top_p 0.95 (+ config.json local.modelUrl / modelKeyFile to match); drop max_model_len.
   # The 27B: VM arcnave-model-v6, Qwen/Qwen3.8-27B bf16 + z-lab/Qwen3.8-27B-DFlash2 draft (72 / 51-57 / 145 tok/s

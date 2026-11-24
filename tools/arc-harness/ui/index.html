@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<!-- Only this app's own files run or load here; an answer can never bring in a script (js/md.js also strips them). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Arcnave</title>
+<link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+<script src="/static/js/boot.js"></script>
+<link rel="preload" as="font" type="font/woff2" crossorigin href="/static/fonts/inter-latin-wght-normal.woff2">
+<link rel="stylesheet" href="/static/fonts.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/vendor/katex/katex.min.css" media="print" id="katex-css">
+</head>
+<body>
+
+<div id="app"><img class="boot-mark" src="/static/img/logo.svg" width="48" height="48" alt="Arcnave is opening"></div>
+<noscript>Arcnave needs JavaScript.</noscript>
+<script defer src="/static/vendor/marked.umd.js"></script>
+<script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

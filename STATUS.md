@@ -1,6 +1,30 @@
-# Arcnave — current status (2026-11-22)
+# Arcnave — current status (2026-11-23)
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
+
+**2026-11-23 app model = Inkling 2 Mini on VM v8** (owner: "recent ah release aana model ah app la connect panu",
+"official NVFP4 ye podu", "1M"). `thinkingmachines/Inkling-2-Mini` @7a67ae23 (Thinking Machines, 2026-11-20, Apache
+2.0, 26.4B / 3.4B active, looped MoE, text + image, NVFP4 + MXFP8 ~20 GB). No official BF16 exists (ggml-org BF16
+GGUF = upcast; downloaded to `~/models/Inkling-2-Mini` on v8 with a llama.cpp master build `~/llama.cpp/build-ink`,
+not served).
+- VM v8 (Mumbai Spot) ran 15:22 UTC to ~17:00 UTC, then **stopped (owner: "vm off panu")**; the app cannot answer until
+  v8 is started (boot script brings up `inkling2mini`) or the app is switched to another model. Container `inkling2mini` from `~/runinkling.sh` = vLLM recipe flags
+  (reasoning + tool parser `inkling`, DSpark 7) on `vllm/vllm-openai:nightly` sha256:7474ce29, served
+  `inkling-2-mini`, 127.0.0.1:8000 behind the same Caddy link. 1M window: bf16 KV needs 52.6 GiB (48 free) and 512K
+  OOMed in warmup, so `--kv-cache-dtype fp8 --max-num-seqs 16` (vLLM docs: quantized KV cache, conserving memory):
+  KV 2.14M tokens, 2 concurrent 1M requests, GPU 92 GB. Boot script starts `inkling2mini` when it exists (old script
+  `~\.arcnave\v8-startup-before-inkling.sh`); Flash-Next back = `docker rm -f inkling2mini` + `bash ~/runfnext.sh`.
+- Flash-Next GGUF (119 GB) moved to bucket `gs://arcnave-model-1112-park` (asia-south1, Standard, ~₹220/month;
+  sizes matched before removal): hyperdisk quota in asia-south1 is 500 GB, all used by the v8 boot disk.
+- Harness: template `inkling` (`llm.rs`): only `reasoning_effort` (the template's effort_map keys; no-think = "none"),
+  no thinking budget, temperature 1.0 / top_p 1.0 (generation_config). Test `inkling_template_sends_only_effort_map_keys`.
+  Exe installed (sha1 e6e5a1f7; old `tools\arc-harness\arc-harness.old-20261123-inkling.exe`). `config.desktop.yaml`
+  = v8 link, inkling-2-mini, max_model_len 1048576 (backup `.bak-20261123-inkling`; DeepSeek values in its comment).
+- Tested over the link: Tamil ஒளிச்சேர்க்கை right (4.9 s), tool call round-trip right, no-think title 1 s (still
+  ~240 reasoning tokens, as the card says). Full harness on :47911: python tool ran, 17*23 and 2**40 right, 28.7 s,
+  one announce_retry. **Weak:** Tanglish has made-up words and once a Bengali word (card: lower quality outside
+  English). Images not tested. Start-menu app: real `%APPDATA%\Arcnave\config.json` must be
+  `~\.arcnave\config.json.inkling` (= v8 link) + app restart; not yet checked in the app window.
 
 **2026-11-22 night, budget ran out in the NEET "solve all" chat `t_ebaf9f5602` (owner: "budget issue varuthu",
 "proven fix"):** 28 scanned pages, 180 questions, six page-range subagents sharing the 600K budget. Part A (Q1-25)

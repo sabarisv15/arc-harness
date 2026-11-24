@@ -382,6 +382,21 @@ fn hy4_effort(eff: &str) -> &'static str {
     }
 }
 
+/// Harness effort names to Inkling 2 Mini's chat_template.jinja `effort_map` keys (none | minimal | low | medium |
+/// high | xhigh | max; any other string raises). No-think = "none" (effort 0.0): the template has no enable_thinking,
+/// and the card says the minimum does not switch reasoning off completely.
+fn inkling_effort(eff: &str) -> &'static str {
+    match eff {
+        "no_think" | "none" => "none",
+        "minimal" => "minimal",
+        "low" => "low",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "medium",
+    }
+}
+
 fn nonempty(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
@@ -405,7 +420,15 @@ pub fn build_request(settings: &Settings, client_model: &str, messages: &[Value]
     let nemotron = s.template == "nemotron";
     let hy4 = s.template == "hy4";
     let gemma4 = s.template == "gemma4";
-    if gemma4 {
+    let inkling = s.template == "inkling";
+    if inkling {
+        // Thinking Machines Inkling 2 Mini (2026-11-23 owner: "official NVFP4 ye podu"). Its chat_template.jinja reads
+        // only `reasoning_effort` (default 0.9 = high) and renders every past reasoning_content itself, so no
+        // enable_thinking / preserve kwargs. Sampling = generation_config.json (temperature 1.0) in both modes: the
+        // card gives no no-think values. vLLM recipe: --reasoning-parser inkling, --tool-call-parser inkling.
+        let re = if o.enable_thinking == Some(false) { "none" } else { inkling_effort(&eff) };
+        ctk.insert("reasoning_effort".into(), json!(re));
+    } else if gemma4 {
         // Google Gemma 4 (2026-11-20 owner: "gemma connect panu best model ah"). Card "Best Practices": thinking is
         // switched only by enable_thinking (the chat template adds <|think|>); there is no effort level, and one
         // sampling set (temperature 1.0, top_p 0.95, top_k 64) for all use cases, so no no-think swap. The template
@@ -476,7 +499,7 @@ pub fn build_request(settings: &Settings, client_model: &str, messages: &[Value]
         all.extend(bw.iter().map(|w| format!(" {w}")));
         req.insert("bad_words".into(), json!(all));
     }
-    if !hy4 && !gemma4 && o.enable_thinking != Some(false) && s.use_thinking_budget && tb != 0 {
+    if !hy4 && !gemma4 && !inkling && o.enable_thinking != Some(false) && s.use_thinking_budget && tb != 0 {
         req.insert("thinking_token_budget".into(), json!(tb));
         req.insert("vllm_xargs".into(), json!({"thinking_token_budget": tb}));
     }

@@ -6,8 +6,8 @@ data-dev/
 __pycache__/
 *.pyc
 tools/dl/
-tools/poppler/
 tools/libreoffice/
+# tools/poppler/ is tracked since 2026-11-24 (the app's PDF page tools need it; no download on a new PC)
 
 # local backups
 data-backup-*/
@@ -24,5 +24,6 @@ apps/android/app/local.properties
 apps/android/app/**/build/
 apps/android/**/*.apk
 
-# the Rust harness binary the app runs (built from harness/, copied here; see harness/README.md)
-tools/arc-harness/
+# the Rust harness binary the app runs (built from harness/, copied here; see harness/README.md).
+# Since 2026-11-24 the current exe + ui are tracked so a new PC runs without building; old copies stay local.
+tools/arc-harness/*.old-*.exe
