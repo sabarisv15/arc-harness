@@ -122,6 +122,18 @@ pub struct ToolState {
     pub budget: Option<BudgetShare>,
     /// run_subagent / wide_research slots: (subagents_allowed, semaphore)
     pub subagent_slots: Option<(i64, Arc<tokio::sync::Semaphore>)>,
+    /// the chat's file checkpoints (checkpoints.rs); None in subagents (checkpointing.md:80-85) and git workspaces
+    pub checkpoints: Option<Arc<crate::checkpoints::Store>>,
+}
+
+impl ToolContext {
+    /// Before a file tool changes `p`: the chat's checkpoint keeps what it was (checkpointing.md:17).
+    pub fn checkpoint_before_write(&self, p: &std::path::Path) {
+        let s = self.state.lock().unwrap().checkpoints.clone();
+        if let Some(s) = s {
+            s.track(p);
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]

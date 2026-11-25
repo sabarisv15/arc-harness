@@ -2,6 +2,7 @@
 //! D:\arcnave\harness stays the working one until every phase here passes its tests and the app is switched over.
 
 pub mod api;
+pub mod checkpoints;
 pub mod approvals;
 pub mod config;
 pub mod context;

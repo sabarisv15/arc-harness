@@ -499,3 +499,30 @@ async fn monitor_and_powershell_run() {
     let f = reg.call("PowerShell", &e.ctx, json!({"command": "Write-Output oops; exit 5"})).await;
     assert!(f.contains("oops") && f.contains("[exit 5 in "), "{f}");
 }
+
+/// P4: write / edit save a path before its first change in a turn; a folder chat restores through them
+/// (checkpointing.md:17, 74-76).
+#[tokio::test]
+async fn p4_file_tools_feed_checkpoints() {
+    let e = make_env("p4ck", false);
+    let reg = default_registry();
+    let ws = crate::workspace::AnyWorkspace::Folder(crate::workspace::FolderWorkspace::new(&e.wd).with_checkpoints(Path::new(&e.data)));
+    e.ctx.state.lock().unwrap().checkpoints = ws.tool_store("sess1");
+    let f = Path::new(&e.wd).join("p4new.txt");
+    assert_eq!(ws.checkpoint_prompt("sess1", "make a file"), 1);
+    let w = reg.call("write", &e.ctx, json!({"path": "/work/p4new.txt", "content": "hello"})).await;
+    assert!(f.is_file(), "{w}");
+    ws.end_turn("sess1");
+    assert_eq!(ws.checkpoint_prompt("sess1", "change it"), 2);
+    let r = reg.call("edit", &e.ctx, json!({"path": "/work/p4new.txt", "old": "hello", "new": "bye"})).await;
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "bye", "{r}");
+    std::fs::write(&f, "bye and bash").unwrap(); // a later shell change to the tracked file
+    ws.end_turn("sess1");
+    let rows = ws.checkpoints("sess1");
+    assert_eq!((rows[0]["prompt"].as_str(), rows[1]["has_code_changes"].as_bool()), (Some("make a file"), Some(true)), "{rows:?}");
+    assert_eq!(ws.rewind_files("sess1", 2)["ok"], true);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello");
+    let r = ws.rewind_files("sess1", 1);
+    assert!(!f.exists() && r["deleted"].as_array().unwrap().len() == 1, "{r}");
+    assert_eq!(ws.prompt_of("sess1", 2).as_deref(), Some("change it"));
+}

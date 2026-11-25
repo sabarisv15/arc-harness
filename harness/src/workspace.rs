@@ -8,6 +8,7 @@
 //! and the files that make the folder a bare repository) and its skipped repo-local filter drivers (CC2-07-55) are the
 //! source; `safe.bareRepository=explicit` is git's own option for the bare-repository case.
 
+use crate::checkpoints::Store;
 use crate::pystr::{repr, strip};
 use crate::sandbox::run_program_sync;
 use regex::Regex;
@@ -224,6 +225,24 @@ impl Workspace {
         json!({"ok": ok, "ref": rf, "git": out})
     }
 
+    /// Turn numbers that have a checkpoint commit in this session.
+    pub fn turns(&self, session_id: &str) -> Vec<i64> {
+        let rx = Regex::new(&format!(r"^checkpoint {} turn (\d+):", regex::escape(session_id))).unwrap();
+        let mut v: Vec<i64> = self.subjects(session_id).iter().filter_map(|(_, s)| rx.captures(s).and_then(|m| m[1].parse().ok())).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Whether the files differ from checkpoint `turn` (committed since, or changed in the working tree).
+    pub fn changed_since(&self, session_id: &str, turn: i64) -> bool {
+        let Some(rf) = self.checkpoint_ref(session_id, turn) else { return false };
+        let _g = self.guard();
+        let diff = git_ok(&self.path, &["diff", "--name-only", &rf, "HEAD"]).unwrap_or_default();
+        let dirty = git_ok(&self.path, &["status", "--porcelain"]).unwrap_or_default();
+        !diff.trim().is_empty() || !dirty.trim().is_empty()
+    }
+
     /// Record the rewind, so the next message of this session is number `turn` again.
     pub fn mark_rewind(&self, session_id: &str, turn: i64) {
         let _g = self.guard();
@@ -234,29 +253,51 @@ impl Workspace {
 }
 
 /// ARCNAVE-DESKTOP: the user's own folder. No git repository is made in it (a per-message checkpoint would copy the
-/// whole folder), so rewind is not offered for folder chats.
+/// whole folder); P4 (2026-11-25): its checkpoints are the file snapshots of checkpoints.rs, which keep only the files
+/// the file tools change (Claude Code checkpointing.md:13-22, 74-99), under `<data>/checkpoints/<session>/`.
 pub struct FolderWorkspace {
     pub path: PathBuf,
+    /// `<data>/checkpoints`; None = no checkpoints (the old behaviour)
+    ckpt_base: Option<PathBuf>,
 }
 
 impl FolderWorkspace {
     pub fn new(folder: &str) -> Self {
         let p = PathBuf::from(folder);
-        Self { path: crate::sandbox::resolve(&p) }
+        Self { path: crate::sandbox::resolve(&p), ckpt_base: None }
+    }
+    pub fn with_checkpoints(mut self, data_dir: &Path) -> Self {
+        self.ckpt_base = Some(data_dir.join("checkpoints"));
+        self
+    }
+    pub fn store(&self, s: &str) -> Option<Arc<Store>> {
+        self.ckpt_base.as_ref().map(|b| Store::open(b, s))
     }
     pub fn commit(&self, _m: &str) -> String {
         String::new()
     }
-    pub fn checkpoint(&self, _s: &str) -> i64 {
-        0
+    pub fn checkpoint(&self, s: &str, prompt: &str) -> i64 {
+        self.store(s).map(|st| st.begin_turn(prompt)).unwrap_or(0)
     }
-    pub fn rewind_files(&self, _s: &str, _t: i64) -> Value {
-        json!({"ok": false, "error": "files in the user's own folder have no checkpoints"})
+    pub fn rewind_files(&self, s: &str, t: i64) -> Value {
+        match self.store(s) {
+            Some(st) => st.restore(t, &self.path),
+            None => json!({"ok": false, "error": "files in the user's own folder have no checkpoints"}),
+        }
     }
-    pub fn mark_rewind(&self, _s: &str, _t: i64) {}
+    pub fn mark_rewind(&self, s: &str, t: i64) {
+        if let Some(st) = self.store(s) {
+            st.mark_rewind(t);
+        }
+    }
 }
 
 /// Either kind, as the API hands it to a run.
+///
+/// P4 choice (2026-11-25): a git workspace keeps its git checkpoints for the files (a commit per message restores the
+/// whole tree, bash-only changes too, which is what checkpointing.md:76 and 103-105 send people to version control
+/// for); the snapshot store then only keeps each message's prompt (for the rewind menu and refilling the input,
+/// checkpointing.md:43). A folder chat has no version control, so the snapshot store tracks its files.
 pub enum AnyWorkspace {
     Git(Workspace),
     Folder(FolderWorkspace),
@@ -269,10 +310,41 @@ impl AnyWorkspace {
             Self::Folder(f) => &f.path,
         }
     }
-    pub fn checkpoint(&self, s: &str) -> i64 {
+    /// The snapshot store of this chat (prompts for both kinds; files for folder chats).
+    pub fn store(&self, s: &str) -> Option<Arc<Store>> {
         match self {
-            Self::Git(w) => w.checkpoint(s),
-            Self::Folder(f) => f.checkpoint(s),
+            Self::Git(w) => Some(Store::open(&w.path.join(".git").join("arcnave-checkpoints"), s)),
+            Self::Folder(f) => f.store(s),
+        }
+    }
+    /// The store a file tool reports writes to: only folder chats (git workspaces restore through git).
+    pub fn tool_store(&self, s: &str) -> Option<Arc<Store>> {
+        match self {
+            Self::Git(_) => None,
+            Self::Folder(f) => f.store(s),
+        }
+    }
+    pub fn checkpoint(&self, s: &str) -> i64 {
+        self.checkpoint_prompt(s, "")
+    }
+    /// Checkpoint before user message N (returned), remembering the message as typed.
+    pub fn checkpoint_prompt(&self, s: &str, prompt: &str) -> i64 {
+        match self {
+            Self::Git(w) => {
+                let n = w.checkpoint(s);
+                if let Some(st) = self.store(s) {
+                    st.mark_rewind(n);
+                    st.begin_turn(prompt);
+                }
+                n
+            }
+            Self::Folder(f) => f.checkpoint(s, prompt),
+        }
+    }
+    /// The turn ended (finished, failed or stopped): note what it changed (checkpointing.md:78).
+    pub fn end_turn(&self, s: &str) {
+        if let Some(st) = self.tool_store(s) {
+            st.end_turn();
         }
     }
     pub fn rewind_files(&self, s: &str, t: i64) -> Value {
@@ -285,6 +357,46 @@ impl AnyWorkspace {
         match self {
             Self::Git(w) => w.mark_rewind(s, t),
             Self::Folder(f) => f.mark_rewind(s, t),
+        }
+        if let (Self::Git(_), Some(st)) = (self, self.store(s)) {
+            st.mark_rewind(t);
+        }
+    }
+    /// The message as typed before user message `t`, when it was recorded.
+    pub fn prompt_of(&self, s: &str, t: i64) -> Option<String> {
+        self.store(s).and_then(|st| st.prompt_of(t)).filter(|p| !p.is_empty())
+    }
+    /// Whether restoring the code to checkpoint `t` would change a file (checkpointing.md:41).
+    pub fn has_code_changes(&self, s: &str, t: i64) -> bool {
+        match self {
+            Self::Git(w) => w.changed_since(s, t),
+            Self::Folder(f) => f.store(s).is_some_and(|st| !st.pending_changes(t).is_empty()),
+        }
+    }
+    /// The rewind menu: one row per checkpoint, oldest first (checkpointing.md:32-41).
+    pub fn checkpoints(&self, s: &str) -> Vec<Value> {
+        match self {
+            Self::Folder(f) => f.store(s).map(|st| st.list()).unwrap_or_default(),
+            Self::Git(w) => {
+                let rows = self.store(s).map(|st| st.list()).unwrap_or_default();
+                let mut turns: Vec<i64> = w.turns(s);
+                for r in &rows {
+                    if let Some(t) = r["turn"].as_i64() {
+                        if !turns.contains(&t) {
+                            turns.push(t);
+                        }
+                    }
+                }
+                turns.sort();
+                // checkpoints from before a conversation rewind, at or after the next message's number, are stale
+                let next = w.next_turn(s);
+                turns.into_iter().filter(|t| *t < next && w.checkpoint_ref(s, *t).is_some()).map(|t| {
+                    let row = rows.iter().find(|r| r["turn"].as_i64() == Some(t));
+                    json!({"turn": t, "prompt": row.map(|r| r["prompt"].clone()).unwrap_or(json!("")),
+                           "created": row.map(|r| r["created"].clone()).unwrap_or(Value::Null),
+                           "has_code_changes": w.changed_since(s, t)})
+                }).collect()
+            }
         }
     }
 }

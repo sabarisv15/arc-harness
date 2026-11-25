@@ -7,6 +7,7 @@
 //! dropped future, after which the caller calls [`Orchestrator::on_cancelled`].
 
 pub mod text;
+mod compact;
 
 use crate::approvals::{ApprovalGate, Mode};
 use crate::permrules::{self, Hit, Kind, PathCtx};
@@ -1425,12 +1426,17 @@ impl Orchestrator {
 
     /// PostCompact then SessionStart(compact) after a summary replaced the history (hooks.md:3521-3547, 1300).
     async fn after_compaction(&mut self, pending: &mut Vec<Note>) {
+        self.after_compaction_as(pending, "auto").await
+    }
+
+    /// Source: hooks.md:3525-3530 - PostCompact's trigger is "manual" after /compact, "auto" after auto-compact.
+    async fn after_compaction_as(&mut self, pending: &mut Vec<Note>, trigger: &str) {
         if self.cmd_hooks.active("PostCompact") {
             let mut f = Map::new();
-            f.insert("trigger".into(), json!("auto"));
+            f.insert("trigger".into(), json!(trigger));
             f.insert("compact_summary".into(), json!(self.ctx.last_summary));
             let hooks = self.cmd_hooks.clone();
-            let r = hooks.run("PostCompact", Some("auto"), f).await;
+            let r = hooks.run("PostCompact", Some(trigger), f).await;
             self.record_hook_runs(&r.runs);
         }
         let model = self.settings.llm.model.clone();

@@ -263,3 +263,99 @@ async fn p2_user_prompt_submit_blocks_or_adds_context() {
     assert!(o.ctx.messages.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c|
         c.contains("[Harness note] UserPromptSubmit hook: Course: physics"))), "the hook's stdout went with the prompt");
 }
+
+/// P4: rewind modes, the prompt for the input field, checkpoints with has_code_changes, /compact and its API form,
+/// the context usage split (checkpointing.md:32-57; commands.md:72-74).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p4_rewind_modes_compact_and_context() {
+    let s = server().await;
+    use reqwest::Method as M;
+    let say = |t: &str| json!({"messages": [{"role": "user", "content": t}], "session_id": "p4", "web": false});
+    for t in ["one: photosynthesis enna?", "two: inno detail ah", "three: Tamil la sollu"] {
+        let (st, v) = s.req(M::POST, "/v1/chat/completions", "owner", Some(say(t))).await;
+        assert_eq!(st, 200, "{v}");
+    }
+    let (st, v) = s.req(M::GET, "/sessions/p4/checkpoints", "owner", None).await;
+    assert_eq!(st, 200, "{v}");
+    let rows = v["checkpoints"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|r| r["prompt"].as_str().unwrap()).collect::<Vec<_>>(), vec!["one: photosynthesis enna?", "two: inno detail ah", "three: Tamil la sollu"]);
+    assert!(rows.iter().all(|r| r["has_code_changes"] == false), "{v}");
+    let (st, _) = s.req(M::GET, "/sessions/p4/checkpoints", "ravi", None).await;
+    assert_eq!(st, 403);
+    // a file appears in the workspace: every checkpoint now has code to restore
+    let wsdir = s.app.chat("p4").unwrap().workdir.clone();
+    std::fs::write(Path::new(&wsdir).join("made.txt"), "x").unwrap();
+    let (_, v) = s.req(M::GET, "/sessions/p4/checkpoints", "owner", None).await;
+    assert_eq!(v["checkpoints"][2]["has_code_changes"], true, "{v}");
+    // unknown mode
+    let (st, _) = s.req(M::POST, "/sessions/p4/rewind", "owner", Some(json!({"user_turn": 1, "mode": "everything"}))).await;
+    assert_eq!(st, 400);
+    // context usage
+    let (st, v) = s.req(M::GET, "/sessions/p4/context", "owner", None).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["tokens"]["system"].as_i64().unwrap() > 0 && v["tokens"]["tools"].as_i64().unwrap() > 0 && v["tokens"]["messages"].as_i64().unwrap() > 0, "{v}");
+    // summarize up to message 3: later messages stay, input stays empty, files untouched (checkpointing.md:38, 45, 57)
+    let (st, v) = s.req(M::POST, "/sessions/p4/rewind", "owner", Some(json!({"user_turn": 3, "mode": "summarize_upto", "instructions": "keep the Tamil words"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["summary"]["summarized"].as_bool(), v["prompt"].as_str()), (Some(true), Some("")), "{v}");
+    assert_eq!(v["summary"]["instructions"], "keep the Tamil words");
+    assert!(Path::new(&wsdir).join("made.txt").is_file());
+    {
+        let o = s.app.chat("p4").unwrap().orch.clone();
+        let o = o.lock().await;
+        let users: Vec<&str> = o.ctx.messages.iter().filter(|m| m["role"] == "user").filter_map(|m| m["content"].as_str()).collect();
+        assert_eq!(users.len(), 3, "the user's messages stay verbatim");
+        assert!(o.ctx.messages.iter().any(|m| m["content"].as_str().is_some_and(|c| c.starts_with("[Conversation summary"))));
+    }
+    // summarize from message 3: its prompt comes back for the input (checkpointing.md:43)
+    let (st, v) = s.req(M::POST, "/sessions/p4/rewind", "owner", Some(json!({"user_turn": 3, "mode": "summarize_from"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["prompt"], "three: Tamil la sollu", "{v}");
+    // code only: the file made after checkpoint 2 is gone, the conversation keeps its messages
+    let before = s.app.chat("p4").unwrap().orch.lock().await.ctx.messages.len();
+    let (st, v) = s.req(M::POST, "/sessions/p4/rewind", "owner", Some(json!({"user_turn": 2, "mode": "code"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(!Path::new(&wsdir).join("made.txt").exists(), "{v}");
+    assert!(v.get("conversation").is_none() && v["prompt"] == "");
+    assert_eq!(s.app.chat("p4").unwrap().orch.lock().await.ctx.messages.len(), before);
+    // conversation only: cut before message 2, its prompt back
+    let (st, v) = s.req(M::POST, "/sessions/p4/rewind", "owner", Some(json!({"user_turn": 2, "mode": "conversation"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v.get("files").is_none() && v["prompt"] == "two: inno detail ah", "{v}");
+    // the next message is number 2 again
+    let (st, _) = s.req(M::POST, "/v1/chat/completions", "owner", Some(say("two again"))).await;
+    assert_eq!(st, 200);
+    let (_, v) = s.req(M::GET, "/sessions/p4/checkpoints", "owner", None).await;
+    let prompts: Vec<&str> = v["checkpoints"].as_array().unwrap().iter().map(|r| r["prompt"].as_str().unwrap()).collect();
+    assert_eq!(prompts, vec!["one: photosynthesis enna?", "two again"], "{v}");
+    // the older flags still work
+    let (st, v) = s.req(M::POST, "/sessions/p4/rewind", "owner", Some(json!({"user_turn": 2, "files": false}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["mode"].as_str(), v["prompt"].as_str()), (Some("legacy"), Some("two again")));
+    let (st, v) = s.req(M::POST, "/sessions/p4/rewind", "owner", Some(json!({"user_turn": 1, "mode": "both"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["files"]["ok"].as_bool(), v["conversation"]["ok"].as_bool()), (Some(true), Some(true)));
+    // /compact as a message and as an endpoint (commands.md:72)
+    for t in ["four: chlorophyll", "five: leaves"] {
+        let (st, _) = s.req(M::POST, "/v1/chat/completions", "owner", Some(say(t))).await;
+        assert_eq!(st, 200);
+    }
+    let (st, v) = s.req(M::POST, "/v1/chat/completions", "owner", Some(say("/compact focus on chlorophyll"))).await;
+    assert_eq!(st, 200, "{v}");
+    let reply = v["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(reply.starts_with("Conversation compacted"), "{reply}");
+    assert_eq!(v["arcnave"]["compact"]["instructions"], "focus on chlorophyll");
+    assert_eq!(v["arcnave"]["compact"]["trigger"], "manual");
+    let (_, v) = s.req(M::GET, "/sessions/p4/checkpoints", "owner", None).await;
+    assert_eq!(v["checkpoints"].as_array().unwrap().len(), 2, "/compact starts no turn: {v}");
+    let (st, _) = s.req(M::POST, "/v1/chat/completions", "owner", Some(say("six: roots"))).await;
+    assert_eq!(st, 200);
+    let (st, v) = s.req(M::POST, "/sessions/p4/compact", "owner", Some(json!({"instructions": "roots only"}))).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["summarized"].as_bool(), v["trigger"].as_str()), (Some(true), Some("manual")), "{v}");
+    let (st, _) = s.req(M::POST, "/sessions/p4/compact", "ravi", Some(json!({}))).await;
+    assert_eq!(st, 403);
+    assert_eq!(parse_compact("/compaction"), None);
+    assert_eq!(parse_compact(" /compact "), Some(None));
+    assert_eq!(strip_harness_parts("[Attached] a.pdf\n\nhi there\n\n[Today's date: Monday 1 January 2026.]"), "hi there");
+}
