@@ -1,0 +1,197 @@
+/* Arcnave premium pass, 2026-11-25 (owner: "complete all phases"). Loaded last. Every block names the audit item in
+   apps/docs/ui-ux-audit-20261125.md and its source. Uses the existing tokens only (tokens.css / harness.css), so light
+   and dark both follow. */
+
+/* ================================================================ Phase 1 */
+
+/* B1 "page break scroll": the task list and the live line were position: sticky inside the scrolling thread and covered
+   it when the reader scrolled up. They now scroll with the turn; the jump button tells what is happening instead
+   (Claude Cowork keeps progress in its Progress panel, support.claude.com/en/articles/13345190). */
+.activity.live > .plan-card, .turn-ai.live > .activity > .plan-card,
+.turn-ai.live.is-writing > .activity > .plan-card { position: static; bottom: auto; }
+.activity.live > .act-head, .turn-ai.live > .activity > .act-head { position: static; bottom: auto; box-shadow: none; background: transparent; }
+
+.jump.has-text, .jump.has-text:hover { width: auto; max-width: min(460px, calc(100% - 32px)); height: 36px; padding: 0 14px 0 10px;
+  gap: 8px; display: inline-flex; align-items: center; border-radius: 999px; font: 500 13px/1 var(--font-ui); color: var(--color-text); }
+.jump .jump-text { display: none; }
+.jump.has-text .jump-text { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.jump.has-text svg { flex: none; }
+
+/* B2: Settings choices are a segmented radio group (dialogs.js; WAI-ARIA APG radio group), not the OS's <select> */
+.set-seg { display: inline-grid; grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: 10px; background: var(--color-hover); flex: none; }
+.set-seg-btn { height: 30px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent; color: var(--color-text-2);
+  font: 500 13.5px/1 var(--font-ui); cursor: pointer; transition: background-color 140ms, color 140ms; }
+.set-seg-btn:hover { color: var(--color-text); }
+.set-seg-btn[aria-checked="true"] { background: var(--color-raised); color: var(--color-text); font-weight: 600;
+  box-shadow: 0 0 0 1px var(--color-line-strong), 0 1px 3px rgba(0, 0, 0, .08); }
+.set-seg-btn:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 1px; }
+/* any native select left anywhere still gets readable options in both themes (MDN: <option> colours) */
+select option { background: var(--color-raised); color: var(--color-text); }
+
+/* B7: no colour fade while the theme changes (next-themes disableTransitionOnChange) */
+.theme-switching, .theme-switching *, .theme-switching *::before, .theme-switching *::after { transition: none !important; }
+
+/* small pieces of the 2026-11-25 JS edits kept from the unshipped nature pass */
+.ov-row.is-empty .ov-label, .ov-row.is-empty > svg:first-child { opacity: .6; }
+.run-error-acts { display: flex; gap: 6px; flex: none; }
+@media (max-width: 640px) { .run-error.an-banner--err { flex-wrap: wrap; } .run-error-acts { width: 100%; justify-content: flex-end; } }
+
+/* ================================================================ Phase 4: find, questions, export */
+/* Ctrl+F find bar (ChatGPT find in chat); matches painted with the CSS Custom Highlight API (MDN ::highlight) */
+.findbar { position: absolute; top: 58px; right: 20px; z-index: 30; display: flex; align-items: center; gap: 6px; height: 40px;
+  padding: 0 6px 0 12px; border-radius: 12px; background: var(--color-raised); color: var(--color-text-2); box-shadow: var(--c-popover, var(--shadow-3));
+  animation: cm-rise 160ms ease-out both; }
+.findbar-input { width: 200px; height: 30px; border: 0; outline: 0; background: transparent; color: var(--color-text); font: 400 14px var(--font-ui); }
+.findbar-count { min-width: 64px; font: 400 12.5px var(--font-ui); color: var(--color-muted); text-align: right; font-variant-numeric: tabular-nums; }
+.findbar .ib { width: 28px; height: 28px; }
+::highlight(arc-find) { background-color: rgba(250, 204, 21, .35); color: inherit; }
+::highlight(arc-find-now) { background-color: rgba(249, 115, 22, .55); color: inherit; }
+:root[data-theme="dark"] ::highlight(arc-find) { background-color: rgba(250, 204, 21, .3); }
+.toc-menu { max-width: 420px; max-height: min(60vh, 520px); overflow-y: auto; }
+.print-frame { position: fixed; right: 0; bottom: 0; width: 0; height: 0; border: 0; visibility: hidden; }
+
+/* ================================================================ Phase 6: accessibility */
+.sr-only { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+/* a visible keyboard focus ring on every control (WCAG 2.2 SC 2.4.7 / 2.4.13) */
+:is(button, [role="button"], [role="radio"], [role="option"], a):focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+
+/* ================================================================ Phase 3: answer actions */
+/* select text in an answer -> "Ask about this" (Claude quote reply, Perplexity highlight-to-ask) */
+.quote-ask { position: fixed; z-index: 60; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 0;
+  border-radius: 10px; background: var(--color-inverse-bg, #111); color: var(--color-inverse-text, #fff); font: 500 13px/1 var(--font-ui);
+  box-shadow: var(--shadow-3); cursor: pointer; animation: cm-rise 140ms ease-out both; }
+.quote-ask:hover { filter: brightness(1.1); }
+
+/* ================================================================ Phase 2: web sources (audit B4) */
+.src-kind-web { background: color-mix(in srgb, #3b82f6 16%, transparent); color: #2563eb; }
+:root[data-theme="dark"] .src-kind-web { color: #93c5fd; }
+.src-card--web .src-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.pn-src--web > svg:last-child { flex: none; margin-left: auto; color: var(--color-muted); align-self: center; }
+
+/* Phase 2 (audit B3): a thinking block is shown whole once opened, as Claude's thinking expands in place, instead of a
+   220 px box scrolling inside the scrolling chat (a scroll inside a scroll was the other "page break") */
+.tl-thinking, html.serif-answers .tl-thinking { max-height: none; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+/* < k/N > answer versions (Claude "Try again" versions) */
+.ver-nav { display: inline-flex; align-items: center; gap: 0; margin-right: 4px; color: var(--color-text-2); }
+.ver-nav .ib { width: 26px; height: 26px; }
+.ver-nav .ib:disabled { opacity: .35; cursor: default; }
+.ver-label { min-width: 34px; text-align: center; font: 500 12.5px var(--font-ui); font-variant-numeric: tabular-nums; }
+/* audit B9: loading placeholders instead of wrong words */
+.tb-title-text.is-loading { display: inline-block; width: 160px; height: 14px; border-radius: 6px; background: var(--color-hover); }
+.cm-name:empty { display: inline-block; width: 64px; height: 12px; border-radius: 5px; background: var(--color-hover); vertical-align: middle; }
+
+
+/* ================================================================ Model picker v5 (2026-11-25, owner: "perp")
+   Measured from Perplexity's live Effort Mode card (perplexity.ai/computer): 270 px card, 4 px inset, 12 px radius, layered
+   hairline shadow; 26 px slider, fill starting as a 24 px circle, 18 px thumb, stop dots on hover; 12 px text; 36 px rows.
+   Open/close: scale .95 + fade, 150 ms cubic-bezier(.16,1,.3,1) / (.7,0,.84,0). Fill and thumb glide 300 ms
+   cubic-bezier(.2,.8,.2,1). Our brand green, our sea-wave dot field (canvas, composer.js), our maker logos. */
+.model-menu.mm5 { --mm5-strong: color-mix(in srgb, var(--color-brand) 82%, #000); --mm5-ink: rgba(20, 30, 28, .92);
+  width: 270px; max-width: calc(100vw - 16px); padding: 0; border: 0; border-radius: 12px; overflow: hidden auto;
+  background: var(--color-raised);
+  box-shadow: 0 0 0 .5px rgba(11, 40, 32, .1), 0 1px 0 rgba(11, 40, 32, .02), 0 1px 2px rgba(11, 40, 32, .02),
+              0 2px 6px -2px rgba(11, 40, 32, .08), 0 6px 20px -5px rgba(11, 40, 32, .12);
+  opacity: 0; transform: scale(.95); transition: none; }
+.model-menu.mm5.in { opacity: 1; transform: none; animation: mm5-in 150ms cubic-bezier(.16, 1, .3, 1); }
+.model-menu.mm5.out { animation: mm5-out 150ms cubic-bezier(.7, 0, .84, 0) forwards; }
+@keyframes mm5-in { from { opacity: 0; transform: scale(.95); } to { opacity: 1; transform: scale(1); } }
+@keyframes mm5-out { from { opacity: 1; transform: scale(1); } to { opacity: 0; transform: scale(.95); } }
+.mm5-in { padding: 4px; }
+
+/* folding parts: presets <-> custom, height animated from JS */
+.mm5-fold { overflow: hidden; height: 0; transition: height 260ms cubic-bezier(.2, .8, .2, 1); }
+.mm5-fold.open { height: auto; }
+.mm5-fold > * { transition: opacity 180ms ease-out; opacity: 0; }
+.mm5-fold.open > * { opacity: 1; transition-delay: 60ms; }
+
+.mm5-body { display: flex; flex-direction: column; gap: 12px; padding: 2px 4px 8px; }
+.mm5-head { display: flex; align-items: center; gap: 6px; padding: 4px; margin-bottom: -4px; min-width: 0; }
+.mm5-glyph { flex: none; color: var(--color-text); }
+.mm5-glyph circle { fill: currentColor; opacity: .2; transition: opacity 160ms linear calc(var(--i, 0) * 18ms); }
+.mm5-glyph[data-level="1"] circle:nth-child(5),
+.mm5-glyph[data-level="2"] circle:is(:nth-child(4), :nth-child(5), :nth-child(6)),
+.mm5-glyph[data-level="3"] circle:is(:nth-child(2), :nth-child(4), :nth-child(5), :nth-child(6), :nth-child(8)),
+.mm5-glyph[data-level="4"] circle { opacity: 1; }
+.mm5-name { flex: none; font: 500 14px/20px var(--font-ui); color: var(--color-text); }
+.mm5-model { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; min-width: 0;
+  font: 400 12px/16px var(--font-ui); color: var(--color-text-2); opacity: .85; }
+.mm5-model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mm5-logo { flex: none; display: block; }
+
+/* slider */
+.mm5-bar { --pos: 0; position: relative; height: 26px; border-radius: 999px; cursor: pointer; touch-action: none; outline: 0;
+  background: color-mix(in srgb, var(--color-brand) 11%, transparent);
+  box-shadow: inset 0 1px 2px rgba(11, 40, 32, .08), inset 0 0 0 1px color-mix(in srgb, var(--color-brand) 14%, transparent); }
+.mm5-bar:focus-visible { box-shadow: inset 0 1px 2px rgba(11, 40, 32, .08), 0 0 0 2px var(--color-raised), 0 0 0 4px color-mix(in srgb, var(--color-brand) 55%, transparent); }
+.mm5-fill { position: absolute; top: 1px; bottom: 1px; left: 1px; border-radius: 999px; overflow: hidden;
+  width: calc(24px + (100% - 26px) * var(--pos)); background: var(--mm5-strong);
+  box-shadow: inset 0 0 6px rgba(255, 255, 255, .4); transition: width 300ms cubic-bezier(.2, .8, .2, 1); }
+/* the sea: fades in from the left, stops short of the thumb */
+.mm5-sea { position: absolute; left: 0; top: 0; bottom: 0; right: 23px; overflow: hidden; pointer-events: none;
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 calc(100% - 1px), transparent 100%);
+          mask-image: linear-gradient(to right, transparent 0%, #000 calc(100% - 1px), transparent 100%); }
+.mm5-canvas { position: absolute; left: -1px; top: 0; display: block; }
+.mm5-thumb { position: absolute; top: 4px; width: 18px; height: 18px; border-radius: 50%; background: #fff; z-index: 2; pointer-events: none;
+  left: calc(4px + (100% - 26px) * var(--pos)); box-shadow: 0 1px 2px rgba(0, 0, 0, .18);
+  transition: left 300ms cubic-bezier(.2, .8, .2, 1), transform 160ms cubic-bezier(.2, .8, .2, 1); }
+.mm5-bar.drag .mm5-fill, .mm5-bar.drag .mm5-thumb { transition: transform 160ms cubic-bezier(.2, .8, .2, 1); }
+.mm5-bar.drag .mm5-thumb { transform: scale(1.1); }
+.mm5-tick { position: absolute; top: 50%; z-index: 1; width: 4px; height: 4px; margin: -2px 0 0 -2px; border-radius: 50%; pointer-events: none;
+  left: calc(13px + (100% - 26px) * var(--t, 0)); background: var(--color-text); opacity: 0;
+  transition: opacity 200ms cubic-bezier(.4, 0, .2, 1), transform 200ms cubic-bezier(.4, 0, .2, 1); transform: scale(.5); }
+.mm5-bar:is(:hover, .drag, :focus-visible) .mm5-tick { opacity: .25; transform: none; }
+.mm5-bar:is(:hover, .drag, :focus-visible) .mm5-tick.under { background: #fff; opacity: .45; }
+.mm5-bar .mm5-tick.here { opacity: 0 !important; }
+.mm5.is-custom .mm5-fill { opacity: .35; }
+.mm5.is-custom .mm5-thumb { opacity: .7; }
+
+/* text */
+.mm5-text { display: flex; flex-direction: column; align-items: center; padding: 0 8px; margin-top: -4px; text-align: center; }
+.mm5-desc { font: 400 12px/16px var(--font-ui); color: var(--color-text-2); text-wrap: balance; }
+.mm5-usewrap { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 200ms cubic-bezier(.4, 0, .2, 1), opacity 200ms cubic-bezier(.4, 0, .2, 1); }
+.mm5-usewrap.open { grid-template-rows: 1fr; opacity: 1; }
+.mm5-use { min-height: 0; overflow: hidden; padding-top: 2px; font: 400 12px/16px var(--font-ui); color: var(--color-muted); opacity: .85; }
+
+/* rows */
+.mm5-sep { height: 1px; margin: 4px 8px; background: var(--color-line); }
+.mm5.on-custom .mm5-in > .mm5-sep { display: none; }
+.mm5-item { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 0 8px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--color-text-2); font: 400 14px/20px var(--font-ui); text-align: left; cursor: pointer;
+  transition: background-color 120ms; }
+.mm5-item:hover, .mm5-item:focus-visible, .mm5-subrow[aria-expanded="true"] { background: var(--color-hover); color: var(--color-text); outline: 0; }
+.mm5-item-label { flex: none; }
+.mm5-item-val { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; min-width: 0; color: var(--color-muted);
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mm5-arrow { flex: none; color: var(--color-muted); margin-left: 0; }
+.mm5-custom .mm5-item-val:empty + .mm5-arrow { margin-left: auto; }
+.mm5-back { display: none; flex: none; color: var(--color-muted); margin-left: -2px; }
+.mm5.on-custom .mm5-custom .mm5-back { display: block; }
+.mm5.on-custom .mm5-custom .mm5-arrow { display: none; }
+.mm5.on-custom .mm5-custom { color: var(--color-text-2); }
+.mm5-subrow { color: var(--color-text); }
+.mm5-cbody { padding-bottom: 0; }
+.mm5-cbody > .mm5-sep:first-child { margin-top: 4px; }
+.mm5-empty { padding: 8px 10px; font-size: 13px; color: var(--color-muted); }
+
+/* side menu */
+.model-menu.mm5.mm5-side { width: 264px; max-height: min(420px, calc(100vh - 16px)); transform: none; }
+.model-menu.mm5.mm5-side.in { animation: mm5-side-r 150ms cubic-bezier(.16, 1, .3, 1); }
+.model-menu.mm5.mm5-side.from-right.in { animation-name: mm5-side-l; }
+.model-menu.mm5.mm5-side:not(.in) { opacity: 0; transition: opacity 120ms ease-in; }
+@keyframes mm5-side-r { from { opacity: 0; transform: translateX(-5px); } to { opacity: 1; transform: none; } }
+@keyframes mm5-side-l { from { opacity: 0; transform: translateX(5px); } to { opacity: 1; transform: none; } }
+.mm5-opt { min-height: 44px; padding: 6px 8px; gap: 10px; color: var(--color-text); }
+.mm5-opt-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.mm5-opt-label { font: 450 13.5px/18px var(--font-ui); }
+.mm5-opt-note { font: 400 12px/16px var(--font-ui); color: var(--color-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mm5-check { flex: none; color: var(--color-brand); opacity: 0; transition: opacity 120ms; }
+.mm5-opt.on .mm5-check { opacity: 1; }
+
+/* dark */
+:root[data-theme="dark"] .model-menu.mm5 { --mm5-strong: color-mix(in srgb, var(--color-brand) 62%, #0b1a14);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .08), 0 8px 24px -6px rgba(0, 0, 0, .55); }
+:root[data-theme="dark"] .mm5-bar { background: color-mix(in srgb, var(--color-brand) 16%, transparent);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .3), inset 0 0 0 1px color-mix(in srgb, var(--color-brand) 20%, transparent); }
+:root[data-theme="dark"] .mm5-thumb { background: #f4f7f5; }
+
+:root[data-motion="reduced"] .model-menu.mm5, :root[data-motion="reduced"] .mm5 * { animation: none !important; transition: none !important; }

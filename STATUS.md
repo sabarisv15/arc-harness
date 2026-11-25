@@ -2,6 +2,63 @@
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
 
+**2026-11-25 night: UI/UX audit + premium pass, all 6 phases** (owner: "page break scroll pana, ella drop down um system
+default theme ah iruku, dark theme la words not visible ... plan for implementation", then "comple all phases").
+Audit, plan, what was built and how each item was checked: `apps\docs\ui-ux-audit-20261125.md`; sourced competitor
+catalogue: `apps\docs\ui-ux-research-20261125.md`. Fixed: sticky task list covering the chat (now a "Step 2 of 4 · …"
+jump pill), native Settings dropdowns (segmented), theme-switch fade, end-of-answer follow, narrow-window panel,
+thinking split per model call and shown full height, web_search hits as sources (bridge), regenerate keeps ‹ k/N ›
+versions + thumbs saved (bridge), read aloud, answer/chat export (Markdown, PDF via print), select-to-ask quote, queue
+Edit/Remove, Ctrl+K actions, Ctrl+N/B/F/G/+/−/0, Ctrl+Shift+C, questions list, notifications Off/Background/Always,
+taskbar flash + Ctrl+Alt+Space quick ask (Electron, untested until installed), screen-reader announcements. New CSS in
+`apps\web\harness\premium.css`; `nature.css` unlinked (palette not approved; its JS edits kept). Changed:
+`apps\web\harness\{index.html,premium.css,js\*.js}`, `apps\web\brand\js\theme.js`, `apps\desktop\{main.cjs,preload.cjs}`,
+`bridge\harness_bridge.py` (backups `*.bak-20261125-premium`). **Installed 2026-11-25 ~21:33** (owner: "Install pannu"):
+`npm run dist` (old installer `apps\desktop\dist\Arcnave-Setup-0.1.0.before-premium-20261125.exe`), app closed cleanly,
+`/S /allusers` exit 0, started from the Start menu: harness /health ok (Sonnet 5.5), bridge 200, UI serves premium.css;
+the real window shows the segmented Settings and the Quick ask row (left off). No harness exe change. A chat was not
+sent in the app; quick ask, taskbar flash and PDF printing not tried yet. Not committed.
+**Later (owner: "model card romba old school", then a Perplexity screenshot "ipadi irukum"):** the model picker is
+Perplexity's Effort Mode card (changelog "effort-mode-gpt-6-astra-and-skills-marketplace") in the app's green: level bars
++ preset name and the model on top, one wide slider (drag, click or arrows; fill + knob glide) for Light = Haiku 5.5 Low,
+Standard = Sonnet 5.5 Medium, High = Sonnet 5.5 High, Ultra = Opus 5.5 Max (`PRESETS` in `composer.js`), a line on what
+the level does and its cost, and "Custom ›" sliding to its own page (6 models + Low/Medium/High/Max). Chip: "Standard ·
+Sonnet 5.5" or "Qwen 3.8 Flash · High". Tested on the private stack (light + dark, drag, keys, Esc, placement);
+Then "animation different ah panu": Material Design 3 motion + the app's spring curve: the card grows out of the chip with
+a blur clearing, the knob springs and pops, the fill's dots flow (faster at higher effort), level bars rise in turn, the
+text fades through, Custom uses a shared-axis shift, its rows arrive one by one and the tick draws itself; Reduce motion
+turns all of it off (checked: 0 running animations). **Installed 2026-11-25 ~22:14** (owner: "Install pannu"): `npm run
+dist` (old installer `apps\desktop\dist\Arcnave-Setup-0.1.0.before-picker-20261125.exe`), app closed cleanly, `/S
+/allusers` exit 0, started from the Start menu: harness ok, bridge 200, installed composer.js = repo copy, the real window
+shows the new card. Backups `composer.js.bak-20261125-picker`, `-picker2`, `-picker3`. Not committed.
+Then owner: "romba large, animation nalave ila" → v4: card 296×170 (was 360×219), slider 26 px, smaller type; the
+bounce, blur, looping dots and level-bar rise are gone; calm ease-out glide (easeOutQuint), the knob follows the pointer
+while dragging and settles on the nearest level on release, one sheen across the fill on a level change, shared-axis
+Custom page with a light row stagger. Checked on the private stack (drag positions 77→200 px follow the pointer, release
+settles at the High stop; dark Custom page). Never installed (backup `composer.js.bak-20261125-picker4`).
+Then owner: "unaku modern na enanu theriuma?" → "perp" (match Perplexity exactly) + "animation sea waves or air mari, model
+oda icon ... not letter icon" → **v5**, measured from Perplexity's live Effort card on perplexity.ai/computer (signed out):
+270 px card, 4 px inset, 12 px radius, layered hairline shadow, open scale .95 + fade 150 ms cubic-bezier(.16,1,.3,1);
+26 px slider, fill from a 24 px circle, 18 px thumb, stop dots on hover, 300 ms glide; 12 px description + usage line
+that folds (0fr/1fr); 36 px Custom row; Custom folds the presets away in the same card and shows Model / Reasoning rows
+that open side menus. Ours: a canvas dot field in the fill whose water line rolls toward the thumb like sea waves (calm at
+Light, higher at Ultra; stops when the card closes), a 3×3 level glyph (1/3/5/9 dots), and drawn maker logos (Claude
+spark, Qwen hexagon, DeepSeek whale) instead of letters. Checked on the private stack: light + dark, Custom + both side
+menus, choosing Low makes a custom choice (chip "Opus 5.5 · Low"), Home returns to Light, Esc closes, the sea canvas
+changes frame to frame. **Installed 2026-11-25 ~23:55** (owner: "Install pannu"): `npm run dist` (old installer
+`apps\desktop\dist\Arcnave-Setup-0.1.0.before-picker5-20261125.exe`), bundled composer.js + premium.css = repo copies,
+app closed cleanly, `/S /allusers` exit 0, started from the Start menu: harness 200, bridge 200, :47861 serves v5; the
+real window shows the v5 card (Ultra, Claude spark, sea dots). Backups `composer.js.bak-20261125-picker5`,
+`premium.css.bak-20261125-picker5`. Not committed.
+2026-11-26 owner: "official logo download pannu" → the drawn marks were replaced by the makers' official logos from
+lobe-icons (`@lobehub/icons-static-svg@1.106.0`, MIT, jsDelivr): claude-color, qwen-color, deepseek-color (1.7 / 1.0 /
+2.2 KB, checked: no script, no links), path data inline in `composer.js` (LOGOS); licence in
+`apps/web/vendor/lobe-icons-LICENSE.txt`. Checked on the private stack, light + dark (Qwen's dark blue still readable on
+dark). **Installed 2026-11-26 ~00:10** (owner: "Install pannu"; old installer
+`apps\desktop\dist\Arcnave-Setup-0.1.0.before-logos-20261126.exe`): bundled composer.js = repo copy, licence file
+bundled, `/S /allusers` exit 0, harness 200, bridge 200, :47861 serves the new composer.js; the real window's model list
+shows the official logos. Backup `composer.js.bak-20261126-logos`. Not committed.
+
 **2026-11-25 Claude Code parity P1-P5** (owner: "ella gaps um claude docs oda compare panu latest ah ... proven fix panu
 elathaum"). Latest Claude Code docs fetched 2026-11-25 into `docs\reference\anthropic-raw\inv\raw\CC-20261125` (local,
 gitignored); gap ledger with doc line for every fix and the reason for every skip:
@@ -23,6 +80,19 @@ Tests 216/216. Live check on :47911 with Sonnet 5.5: folder CLAUDE.md answered, 
 copied with the app closed (old `tools\arc-harness\arc-harness.old-20261125-ccgap.exe` sha1 a76c61be, new 6bf6820f; no
 UI change, so no `npm run dist`), app started from the Start menu: /health ok (claude-sonnet-5-5, sandbox native ok),
 bridge :47866 up. A chat was not sent in the app.
+**Later the same evening**: (1) owner "context shows 131K": Token Plan SG refused a 1.1M-token prompt with "Range of
+input length should be [1, 1048576]", so the DeepSeek 1017 row is `max_model_len: 1048576` (app now shows 1M).
+(2) owner "en intha file romba nerama uploading la iruku?": uploads still used the base `llm` (VM, stopped by its idle
+timer) for the page-rotation check, 391 s of connect retries for one 250 KB image; `api.rs` `ingest_llm` now uses the
+picker's default row (Sonnet 5.5): same image 2 s, tests 216/216. Installed ~20:55 (old exe kept as
+`arc-harness.old-20261125-ingestllm.exe`, renamed while the UI session's :47911 test stack still ran it; new sha1
+72f29f13), /health ok. An upload in the app itself was not tried. Both changes not committed.
+(3) owner "na oru attachment tha panen both nu soluthu": the same image uploaded twice while its first (391 s) ingest
+ran was kept twice in `uploads\<hash>` (`8f6e51_…jpg`, `0f1874_…jpg`), so chat t_d14eb660ae saw two files. `ingest.rs`
+now keeps the original under its own name and drops older `<6 hex>_` copies (also on a cached upload, so old folders
+clean themselves); new test `same_upload_twice_keeps_one_original`, tests 217/217. Installed 20:53 (old exe
+`arc-harness.old-20261125-dupfix.exe`, renamed because the orphan :47911 test `serve` pid 20640 still ran it; new sha1
+1dcbcdf2), app restarted, /health 200. A re-upload in the app was not tried. Not committed.
 
 **2026-11-25 security audit + fixes** (owner: "proven fixes panu invent panatha"). Cloudflare `security-audit` skill
 (installed in `~\.claude\skills`) ran a quick, source-only pass on harness/ + bridge/ (report in

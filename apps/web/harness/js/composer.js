@@ -20,8 +20,52 @@ export const EFFORTS = [
   ['deep', 'High', 'Thinks longer and checks its work'],
   ['max', 'Max', 'Deepest thinking, for the hardest tasks'],
 ];
-const MAKER = { Anthropic: 'anthropic', DeepSeek: 'deepseek', Qwen: 'qwen' };
-const shortName = (m) => (m ? m.label.replace(/^Claude\s+/, '') : 'Model');
+// 2026-11-26 owner: "official logo download pannu" -> the makers' own marks from lobe-icons
+// (@lobehub/icons-static-svg 1.106.0, MIT, (c) 2023 LobeHub; licence in apps/web/vendor/lobe-icons-LICENSE.txt):
+// claude-color, qwen-color, deepseek-color, path data copied as published. Logos are their makers' trademarks, shown only
+// to name the model in use.
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const LOGOS = {
+  Anthropic: [['path', { fill: '#D97757', d: 'M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z' }]],
+  Qwen: [['path', { fill: '#082dff', d: 'M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z' }]],
+  DeepSeek: [['path', { fill: '#4D6BFE', d: 'M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z' }]],
+};
+export function makerLogo(maker, size = 16) {
+  const s = document.createElementNS(SVG_NS, 'svg');
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('width', String(size)); s.setAttribute('height', String(size));
+  s.setAttribute('aria-hidden', 'true'); s.classList.add('mm5-logo');
+  const parts = LOGOS[maker];
+  if (!parts) {   // a maker we have no mark for: a neutral chip
+    const c = document.createElementNS(SVG_NS, 'circle'); c.setAttribute('cx', '12'); c.setAttribute('cy', '12'); c.setAttribute('r', '8');
+    c.setAttribute('fill', 'none'); c.setAttribute('stroke', 'currentColor'); c.setAttribute('stroke-width', '2'); s.appendChild(c);
+    return s;
+  }
+  for (const [tag, attrs] of parts) { const n = document.createElementNS(SVG_NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); s.appendChild(n); }
+  return s;
+}
+// the level glyph in the card's header: a 3x3 dot grid, more dots lit at higher effort (1, 3, 5, 9)
+function levelGlyph() {
+  const s = document.createElementNS(SVG_NS, 'svg');
+  s.setAttribute('viewBox', '0 0 18 18'); s.setAttribute('width', '18'); s.setAttribute('height', '18'); s.setAttribute('aria-hidden', 'true');
+  s.classList.add('mm5-glyph');
+  for (let k = 0; k < 9; k++) {
+    const c = document.createElementNS(SVG_NS, 'circle');
+    c.setAttribute('cx', String(4 + (k % 3) * 5)); c.setAttribute('cy', String(4 + Math.floor(k / 3) * 5)); c.setAttribute('r', '1.6');
+    c.style.setProperty('--i', String([4, 1, 5, 3, 0, 2, 7, 8, 6][k]));
+    s.appendChild(c);
+  }
+  return s;
+}
+// Mode presets (Perplexity Effort Mode: Light / Standard / High / Ultra + Custom): [key, label, hint, model id, effort]
+// [key, label, hint, model id, effort, what it does, cost/speed line]
+export const PRESETS = [
+  ['light', 'Light', 'Fast, short answers', 'claude-haiku-5-5', 'quick', 'Quick answers to simple questions.', 'Fastest, least usage'],
+  ['standard', 'Standard', 'Balanced for everyday work', 'claude-sonnet-5-5', 'think', 'Good answers for everyday work.', 'Balanced speed and usage'],
+  ['high', 'High', 'Thinks longer and checks its work', 'claude-sonnet-5-5', 'deep', 'Deeper thinking for hard problems.', 'Slower, more usage'],
+  ['ultra', 'Ultra', 'Most capable, deepest thinking', 'claude-opus-5-5', 'max', 'Strongest model, longest thinking.', 'Slowest, most usage'],
+];
+// audit B9: before the harness lists its models the chip shows a blank placeholder, not the word "Model"
+const shortName = (m) => (m ? m.label.replace(/^Claude\s+/, '') : '');
 // the rows the harness listed, for labels elsewhere (an answer names the model and effort it ran with)
 const MODEL_ROWS = new Map();
 export const modelLabel = (id) => (MODEL_ROWS.get(id) || {}).label || id || '';
@@ -242,12 +286,32 @@ export class Composer {
         t.dataset.tip = `${modelLabel(t.dataset.id)} · ${effortLabel(t.dataset.mode)} effort`;
       }
       this.defaultModel = d.default || (this.models[0] && this.models[0].id) || '';
-    } catch { this.models = []; }
+    } catch {
+      this.models = [];
+      // 2026-11-25: right after a fresh sign-in the first call can fail (seen in testing: the chip stayed "Model" until a
+      // reload); try again a few times instead of leaving the picker empty
+      this.modelTries = (this.modelTries || 0) + 1;
+      if (this.modelTries < 4) setTimeout(() => this.loadModels(), 1500 * this.modelTries);
+    }
     if (!this.modelRow(this.model)) this.model = this.defaultModel;
     this.renderMode();
   }
 
   modelRow(id) { return this.models.find((m) => m.id === id); }
+
+  /** The preset the current model + effort match ('custom' when none). */
+  presetKey() {
+    const p = PRESETS.find(([, , , id, eff]) => (this.modelRow(id) ? id : this.defaultModel) === this.model && eff === this.mode);
+    return p ? p[0] : 'custom';
+  }
+
+  applyPreset(k) {
+    const p = PRESETS.find((x) => x[0] === k);
+    if (!p) return;
+    const id = this.modelRow(p[3]) ? p[3] : this.defaultModel;
+    if (id) { this.model = id; store.set('model', id); }
+    this.setMode(p[4]);
+  }
 
   /** A chat opened from the list shows the model it last ran on (claude.ai keeps a chat's model). */
   setModel(id, { remember = true } = {}) {
@@ -257,60 +321,264 @@ export class Composer {
     this.renderMode();
   }
 
+  // 2026-11-25 owner: "perp" = match Perplexity's Effort Mode card exactly. Measured on perplexity.ai/computer (the live
+  // card, 1400 px viewport): 270 px card, 4 px inset, 12 px radius, layered hairline shadow; header 14/500 level name with
+  // a 3x3 dot glyph, model 12 px on the right; a 26 px slider whose fill starts as a 24 px circle and carries a dot field;
+  // an 18 px white thumb; stop dots shown on hover; 12 px description, usage line that folds away (grid rows 0fr/1fr,
+  // 200 ms); a separator and a 36 px "Custom" row. Custom folds the presets away inside the same card and shows Model and
+  // Reasoning rows, each opening a side menu. Open: scale .95 -> 1 + fade, 150 ms cubic-bezier(.16,1,.3,1).
+  // Owner, same day: the dot field moves like sea waves (not Perplexity's single pulse), and models show their maker's
+  // logo, not a letter. Our own code, words and colours.
   togglePicker() {
     if (this.picker) { this.closePicker(); return; }
     closeMenu();
-    const p = el('div', 'menu model-menu'); p.setAttribute('role', 'dialog'); p.setAttribute('aria-label', 'Model and effort');
+    const p = el('div', 'menu model-menu mm5'); p.setAttribute('role', 'dialog'); p.setAttribute('aria-label', 'Model and effort');
     this.picker = p;
-    const paint = () => {
-      p.textContent = '';
-      p.appendChild(el('div', 'mm-head', 'Model'));
-      if (!this.models.length) p.appendChild(el('div', 'mm-empty', 'No models listed. Check that the harness is running.'));
-      let lastMaker = null;
-      for (const m of this.models) {
-        if (lastMaker !== null && m.maker !== lastMaker) p.appendChild(el('div', 'menu-sep'));
-        lastMaker = m.maker;
-        const on = m.id === this.model;
-        const b = el('button', 'mm-row' + (on ? ' on' : '')); b.type = 'button'; b.setAttribute('role', 'menuitemradio');
-        b.setAttribute('aria-checked', String(on));
-        const mark = el('span', 'mm-mark mm-' + (MAKER[m.maker] || 'other'), (m.maker || m.label || '?').slice(0, 1));
-        const txt = el('span', 'mm-text');
-        txt.append(el('span', 'mm-label', m.label), el('span', 'mm-note', m.note || m.maker || ''));
-        b.append(mark, txt);
-        if (on) { const c = icon('check', { size: 16 }); c.classList.add('mm-check'); b.appendChild(c); }
-        b.addEventListener('click', () => { this.setModel(m.id); this.closePicker(); this.focus(); });
-        p.appendChild(b);
-      }
-      p.appendChild(el('div', 'menu-sep'));
-      const eh = el('div', 'mm-head mm-head-row');
-      eh.append(el('span', '', 'Effort'), el('span', 'mm-effort-note', (EFFORTS.find((e) => e[0] === this.mode) || EFFORTS[1])[2]));
-      p.appendChild(eh);
-      const seg = el('div', 'mm-seg'); seg.setAttribute('role', 'radiogroup'); seg.setAttribute('aria-label', 'Effort');
-      for (const [k, label, hint] of EFFORTS) {
-        const b = el('button', 'mm-seg-btn' + (k === this.mode ? ' on' : ''), label); b.type = 'button';
-        b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', String(k === this.mode)); b.title = hint;
-        b.addEventListener('click', () => { this.setMode(k); paint(); p.querySelector('.mm-seg-btn.on')?.focus(); });
-        seg.appendChild(b);
-      }
-      p.appendChild(seg);
+    const inner = el('div', 'mm5-in');
+    // ---- presets (folds away for Custom)
+    const presets = el('div', 'mm5-fold mm5-presets');
+    const body = el('div', 'mm5-body');
+    const head = el('div', 'mm5-head');
+    const glyph = levelGlyph();
+    const lvlName = el('span', 'mm5-name');
+    const topModel = el('span', 'mm5-model');
+    head.append(glyph, lvlName, topModel);
+    const bar = el('div', 'mm5-bar'); bar.setAttribute('role', 'slider'); bar.tabIndex = 0;
+    bar.setAttribute('aria-label', 'Effort'); bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', String(PRESETS.length - 1));
+    const fill = el('span', 'mm5-fill'), sea = el('span', 'mm5-sea'), canvas = el('canvas', 'mm5-canvas');
+    sea.appendChild(canvas); fill.appendChild(sea);
+    const thumb = el('span', 'mm5-thumb');
+    bar.append(fill);
+    const ticks = PRESETS.map((_, j) => { const t = el('span', 'mm5-tick'); t.style.setProperty('--t', String(j / (PRESETS.length - 1))); bar.appendChild(t); return t; });
+    bar.appendChild(thumb);
+    const text = el('div', 'mm5-text');
+    const desc = el('div', 'mm5-desc');
+    const useWrap = el('div', 'mm5-usewrap'), use = el('div', 'mm5-use');
+    useWrap.appendChild(use);
+    text.append(desc, useWrap);
+    body.append(head, bar, text);
+    presets.appendChild(body);
+    // ---- the Custom row (it becomes "Return to presets" while Custom is open)
+    const sep = el('div', 'mm5-sep');
+    const customRow = el('button', 'mm5-item mm5-custom'); customRow.type = 'button';
+    const crBack = icon('chevronLeft', { size: 16 }); crBack.classList.add('mm5-back');
+    const crLabel = el('span', 'mm5-item-label', 'Custom');
+    const crVal = el('span', 'mm5-item-val');
+    const crArrow = icon('chevronRight', { size: 16 }); crArrow.classList.add('mm5-arrow');
+    customRow.append(crBack, crLabel, crVal, crArrow);
+    // ---- Custom: Model and Reasoning rows, each opens a side menu
+    const customs = el('div', 'mm5-fold mm5-customs');
+    const cbody = el('div', 'mm5-cbody');
+    const subRow = (label, kind) => {
+      const b = el('button', 'mm5-item mm5-subrow'); b.type = 'button'; b.dataset.sub = kind; b.setAttribute('aria-haspopup', 'menu');
+      const v = el('span', 'mm5-item-val');
+      const a = icon('chevronRight', { size: 16 }); a.classList.add('mm5-arrow');
+      b.append(el('span', 'mm5-item-label', label), v, a);
+      b.addEventListener('click', () => openSub(kind, b));
+      b.addEventListener('keydown', (e) => { if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); openSub(kind, b, true); } });
+      return [b, v];
     };
-    paint();
+    const [modelRowBtn, modelVal] = subRow('Model', 'model');
+    const [thinkRowBtn, thinkVal] = subRow('Reasoning', 'think');
+    cbody.append(el('div', 'mm5-sep'), modelRowBtn, thinkRowBtn);
+    customs.appendChild(cbody);
+    inner.append(presets, sep, customRow, customs);
+    p.appendChild(inner);
+
+    // ---- side menu (Model list or Reasoning levels)
+    let sub = null;
+    const closeSub = (focusRow) => {
+      if (!sub) return;
+      const s = sub; sub = null;
+      s.row.setAttribute('aria-expanded', 'false');
+      s.el.classList.remove('in'); setTimeout(() => s.el.remove(), 150);
+      if (focusRow) s.row.focus({ preventScroll: true });
+    };
+    const openSub = (kind, row, viaKey) => {
+      if (sub && sub.kind === kind) { closeSub(); return; }
+      closeSub();
+      const m = el('div', 'menu model-menu mm5 mm5-side'); m.setAttribute('role', 'menu');
+      m.setAttribute('aria-label', kind === 'model' ? 'Model' : 'Reasoning');
+      const list = el('div', 'mm5-in');
+      const items = kind === 'model'
+        ? this.models.map((mo) => {
+          const b = el('button', 'mm5-item mm5-opt'); b.type = 'button'; b.setAttribute('role', 'menuitemradio');
+          const on = mo.id === this.model; b.setAttribute('aria-checked', String(on)); b.classList.toggle('on', on);
+          const t = el('span', 'mm5-opt-text'); t.append(el('span', 'mm5-opt-label', mo.label), el('span', 'mm5-opt-note', mo.note || mo.maker || ''));
+          const c = icon('check', { size: 15 }); c.classList.add('mm5-check');
+          b.append(makerLogo(mo.maker, 18), t, c);
+          b.addEventListener('click', () => { this.setModel(mo.id); sync(); closeSub(true); });
+          return b;
+        })
+        : EFFORTS.map(([k, label, hint]) => {
+          const b = el('button', 'mm5-item mm5-opt'); b.type = 'button'; b.setAttribute('role', 'menuitemradio');
+          const on = k === this.mode; b.setAttribute('aria-checked', String(on)); b.classList.toggle('on', on);
+          const t = el('span', 'mm5-opt-text'); t.append(el('span', 'mm5-opt-label', label), el('span', 'mm5-opt-note', hint));
+          const c = icon('check', { size: 15 }); c.classList.add('mm5-check');
+          b.append(t, c);
+          b.addEventListener('click', () => { this.setMode(k); sync(); closeSub(true); });
+          return b;
+        });
+      if (!items.length) list.appendChild(el('div', 'mm5-empty', 'No models listed. Check that the harness is running.'));
+      list.append(...items);
+      m.appendChild(list);
+      document.body.appendChild(m);
+      // beside the card: right when there is room, else left (the card sits at the right of the message box)
+      const pr = p.getBoundingClientRect(), rr = row.getBoundingClientRect(), w = m.offsetWidth, h = m.offsetHeight;
+      const right = pr.right + 6 + w <= innerWidth - 8;
+      m.classList.add(right ? 'from-left' : 'from-right');
+      m.style.left = Math.round(right ? pr.right + 6 : Math.max(8, pr.left - 6 - w)) + 'px';
+      m.style.top = Math.round(Math.max(8, Math.min(rr.top - 4, innerHeight - h - 8))) + 'px';
+      row.setAttribute('aria-expanded', 'true');
+      sub = { kind, row, el: m, items };
+      requestAnimationFrame(() => m.classList.add('in'));
+      if (viaKey) (items.find((b) => b.classList.contains('on')) || items[0])?.focus({ preventScroll: true });
+    };
+
+    // ---- folding Custom in and out: the leaving part's height goes to 0 while the other grows (one card, no page swap)
+    let onCustom = false;
+    const fold = (node, open, animate) => {
+      const to = open ? node.firstElementChild.offsetHeight : 0;
+      if (!animate) { node.style.height = open ? 'auto' : '0px'; node.classList.toggle('open', open); return; }
+      node.style.height = node.offsetHeight + 'px';
+      void node.offsetHeight;
+      node.classList.toggle('open', open);
+      node.style.height = to + 'px';
+      const done = (e) => { if (e.target !== node || e.propertyName !== 'height') return; node.removeEventListener('transitionend', done); if (open) node.style.height = 'auto'; };
+      node.addEventListener('transitionend', done);
+    };
+    const showCustom = (custom, animate = true) => {
+      onCustom = custom;
+      closeSub();
+      p.classList.toggle('on-custom', custom);
+      crLabel.textContent = custom ? 'Return to presets' : 'Custom';
+      customRow.setAttribute('aria-expanded', String(custom));
+      fold(presets, !custom, animate); fold(customs, custom, animate);
+    };
+    customRow.addEventListener('click', () => { showCustom(!onCustom); (onCustom ? modelRowBtn : bar).focus({ preventScroll: true }); });
+
+    // ---- state -> view
+    const sync = () => {
+      const k = this.presetKey(), i = PRESETS.findIndex((x) => x[0] === k);
+      const m = this.modelRow(this.model), eff = (EFFORTS.find((e) => e[0] === this.mode) || EFFORTS[1]);
+      p.classList.toggle('is-custom', i < 0);
+      const pos = i < 0 ? 0 : i / (PRESETS.length - 1);
+      bar.style.setProperty('--pos', String(pos));
+      ticks.forEach((t, j) => { const tp = j / (PRESETS.length - 1); t.classList.toggle('under', i >= 0 && tp < pos); t.classList.toggle('here', i >= 0 && j === i); });
+      glyph.dataset.level = String(i < 0 ? 0 : i + 1);
+      lvlName.textContent = i < 0 ? 'Custom' : PRESETS[i][1];
+      topModel.textContent = '';
+      if (m) topModel.append(makerLogo(m.maker, 14), el('span', 'mm5-model-name', m.label));
+      desc.textContent = i < 0 ? `${m ? m.label : 'No model'} with ${eff[1].toLowerCase()} reasoning.` : PRESETS[i][5];
+      const usage = i < 0 ? 'Move the slider to go back to a preset.' : (PRESETS[i][6] || '');
+      if (usage) use.textContent = usage;
+      useWrap.classList.toggle('open', !!usage);
+      bar.setAttribute('aria-valuenow', String(Math.max(0, i)));
+      bar.setAttribute('aria-valuetext', i < 0 ? 'Custom' : `${PRESETS[i][1]}: ${PRESETS[i][5]}`);
+      crVal.textContent = !onCustom && i < 0 ? `${shortName(m)} · ${eff[1]}` : '';
+      modelVal.textContent = ''; if (m) modelVal.append(makerLogo(m.maker, 14), el('span', '', shortName(m)));
+      thinkVal.textContent = eff[1];
+      seaLevel = i < 0 ? 0 : i;
+    };
+
+    // ---- the sea in the fill: a dot grid (2 px dots, 5 px pitch, 5 rows) whose water line rolls toward the thumb.
+    // Two travelling sine waves make the surface (the usual way to draw a water surface: a sum of sines); dots under it are
+    // lit, the crest dot is brightest and a little larger. Calm at Light, higher and quicker toward Ultra. One canvas, one
+    // requestAnimationFrame loop that stops when the card closes; reduced motion draws one still frame.
+    let seaLevel = 0, raf = 0, t0 = performance.now();
+    const ctx = canvas.getContext('2d');
+    const SEA = [[0.55, 2600], [0.8, 2200], [1.05, 1850], [1.3, 1550]];   // [amplitude in rows, period ms] per level
+    let amp = SEA[0][0], per = SEA[0][1];
+    const reduced = () => document.documentElement.dataset.motion === 'reduced' || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const draw = (now) => {
+      const W = bar.clientWidth, H = 24, dpr = Math.min(2, devicePixelRatio || 1);
+      if (canvas.width !== Math.round(W * dpr)) { canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr); canvas.style.width = W + 'px'; canvas.style.height = H + 'px'; }
+      // ease the sea toward the level's state instead of jumping
+      amp += (SEA[seaLevel][0] - amp) * 0.06; per += (SEA[seaLevel][1] - per) * 0.06;
+      const t = (now - t0) / per;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = '#fff';
+      for (let x = 3; x < W; x += 5) {
+        const s = 2 + amp * Math.sin(2 * Math.PI * (x / 70 - t)) + amp * 0.35 * Math.sin(2 * Math.PI * (x / 31 - t * 1.7) + 1.3);
+        for (let r = 0; r < 5; r++) {
+          const d = s - r, crest = Math.exp(-(d * d) / 0.22);
+          const a = 0.1 + 0.32 * Math.min(1, Math.max(0, d + 0.5)) + 0.58 * crest;
+          ctx.globalAlpha = Math.min(1, a);
+          ctx.beginPath(); ctx.arc(x, 22 - r * 5, 1 + 0.3 * crest, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+      ctx.globalAlpha = 1;
+      if (this.picker === p && !reduced()) raf = requestAnimationFrame(draw);
+    };
+
+    // ---- slider input: a click jumps to the nearest level (animated); a drag makes the thumb follow the pointer and
+    // picks the level under it; release settles on that level (WAI-ARIA APG slider)
+    const frac = (x) => { const r = bar.getBoundingClientRect(); return Math.max(0, Math.min(1, (x - r.left - 13) / Math.max(1, r.width - 26))); };
+    const pick = (f) => {
+      const n = Math.round(f * (PRESETS.length - 1));
+      if (PRESETS[n][0] !== this.presetKey()) { this.applyPreset(PRESETS[n][0]); sync(); }
+    };
+    let dragging = false, startX = 0;
+    bar.addEventListener('pointerdown', (e) => {
+      e.preventDefault(); bar.setPointerCapture(e.pointerId); bar.focus({ preventScroll: true });
+      dragging = false; startX = e.clientX; pick(frac(e.clientX));
+    });
+    bar.addEventListener('pointermove', (e) => {
+      if (!bar.hasPointerCapture(e.pointerId)) return;
+      if (!dragging && Math.abs(e.clientX - startX) < 3) return;
+      if (!dragging) { dragging = true; bar.classList.add('drag'); }
+      const f = frac(e.clientX);
+      pick(f);
+      bar.style.setProperty('--pos', String(f));
+    });
+    const up = (e) => {
+      if (bar.hasPointerCapture(e.pointerId)) bar.releasePointerCapture(e.pointerId);
+      if (dragging) { dragging = false; bar.classList.remove('drag'); sync(); }
+    };
+    bar.addEventListener('pointerup', up); bar.addEventListener('pointercancel', up);
+    bar.addEventListener('keydown', (e) => {
+      const i = Math.max(0, PRESETS.findIndex((x) => x[0] === this.presetKey()));
+      const n = e.key === 'ArrowRight' || e.key === 'ArrowUp' ? i + 1 : e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? i - 1
+        : e.key === 'Home' ? 0 : e.key === 'End' ? PRESETS.length - 1 : null;
+      if (n == null) return;
+      e.preventDefault(); e.stopPropagation();
+      this.applyPreset(PRESETS[Math.max(0, Math.min(PRESETS.length - 1, n))][0]); sync();
+    });
+
+    // ---- place and open
+    sync();
     document.body.appendChild(p);
+    showCustom(this.presetKey() === 'custom', false);
+    sync();
     const r = this.effortBtn.getBoundingClientRect(), w = p.offsetWidth, h = p.offsetHeight;
-    const x = Math.max(8, Math.min(r.right - w, innerWidth - w - 8));
-    let y = r.top - h - 8; if (y < 8) y = Math.min(r.bottom + 8, innerHeight - h - 8);
-    p.style.left = Math.round(x) + 'px'; p.style.top = Math.round(y) + 'px';
+    p.style.left = Math.round(Math.max(8, Math.min(r.right - w, innerWidth - w - 8))) + 'px';
+    // above the chip the card is held by its bottom edge, so folding Custom in grows it upward, away from the message box
+    if (r.top - 16 >= h || r.top >= innerHeight - r.bottom) { p.style.bottom = Math.round(innerHeight - r.top + 8) + 'px'; p.style.maxHeight = Math.round(r.top - 16) + 'px'; p.style.transformOrigin = 'bottom right'; }
+    else { p.style.top = Math.round(r.bottom + 8) + 'px'; p.style.maxHeight = Math.round(innerHeight - r.bottom - 16) + 'px'; p.style.transformOrigin = 'top right'; }
     this.effortBtn.setAttribute('aria-expanded', 'true');
-    requestAnimationFrame(() => { p.classList.add('in'); (p.querySelector('.mm-row.on') || p.querySelector('.mm-row'))?.focus({ preventScroll: true }); });
+    draw(performance.now());   // size the canvas and paint the first frame now, then the loop runs
+    requestAnimationFrame(() => { p.classList.add('in'); (onCustom ? modelRowBtn : bar).focus({ preventScroll: true }); });
+    this.pickerStop = () => { cancelAnimationFrame(raf); closeSub(); };
     this.pickerOff = (e) => {
+      const inSub = sub && sub.el.contains(e.target);
       if (e.type === 'keydown') {
-        const rows = [...p.querySelectorAll('.mm-row, .mm-seg-btn')], i = rows.indexOf(document.activeElement);
+        if (sub && (inSub || e.key === 'Escape')) {
+          const i = sub.items.indexOf(document.activeElement);
+          if (e.key === 'Escape' || e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); closeSub(true); }
+          else if (e.key === 'ArrowDown') { e.preventDefault(); sub.items[(i + 1) % sub.items.length]?.focus(); }
+          else if (e.key === 'ArrowUp') { e.preventDefault(); sub.items[(i - 1 + sub.items.length) % sub.items.length]?.focus(); }
+          return;
+        }
+        const rows = [...p.querySelectorAll(onCustom ? '.mm5-custom, .mm5-subrow' : '.mm5-bar, .mm5-custom')], i = rows.indexOf(document.activeElement);
         if (e.key === 'Escape') { e.preventDefault(); this.closePicker(); this.effortBtn.focus(); }
-        else if (e.key === 'ArrowDown') { e.preventDefault(); rows[(i + 1) % rows.length]?.focus(); }
-        else if (e.key === 'ArrowUp') { e.preventDefault(); rows[(i - 1 + rows.length) % rows.length]?.focus(); }
+        else if (e.key === 'ArrowDown' && document.activeElement !== bar) { e.preventDefault(); rows[(i + 1) % rows.length]?.focus(); }
+        else if (e.key === 'ArrowUp' && document.activeElement !== bar) { e.preventDefault(); rows[(i - 1 + rows.length) % rows.length]?.focus(); }
         else if (e.key === 'Tab') this.closePicker();
         return;
       }
+      if (inSub) return;
+      if (sub && p.contains(e.target) && !sub.row.contains(e.target)) closeSub();
       if (!p.contains(e.target) && !this.effortBtn.contains(e.target)) this.closePicker();
     };
     setTimeout(() => { document.addEventListener('pointerdown', this.pickerOff, true); document.addEventListener('keydown', this.pickerOff, true); });
@@ -319,9 +587,10 @@ export class Composer {
   closePicker() {
     if (!this.picker) return;
     document.removeEventListener('pointerdown', this.pickerOff, true); document.removeEventListener('keydown', this.pickerOff, true);
+    if (this.pickerStop) this.pickerStop();
     const p = this.picker; this.picker = null;
     this.effortBtn.setAttribute('aria-expanded', 'false');
-    p.classList.remove('in'); setTimeout(() => p.remove(), 140);
+    p.classList.remove('in'); p.classList.add('out'); setTimeout(() => p.remove(), 150);
   }
 
   /** + : a small menu beside the button (Claude: add files, and here the working folder), not a list across the box. */
@@ -380,8 +649,11 @@ export class Composer {
     const eff = (EFFORTS.find((e) => e[0] === this.mode) || EFFORTS[1])[1];
     this.effortBtn.hidden = false;
     this.effortBtn.textContent = '';
-    this.effortBtn.append(el('span', 'cm-name', shortName(m)), el('span', 'cm-effort', eff), icon('chevronDown', { size: 14 }));
-    this.effortBtn.setAttribute('aria-label', `Model ${m ? m.label : 'not chosen'}, effort ${eff}. Change`);
+    // a preset shows its name ("Standard"), a custom choice the model and effort ("Qwen 3.8 Flash · High")
+    const pk = m ? this.presetKey() : 'custom', pre = PRESETS.find((x) => x[0] === pk);
+    if (pre) this.effortBtn.append(el('span', 'cm-name', pre[1]), el('span', 'cm-effort', shortName(m)), icon('chevronDown', { size: 14 }));
+    else this.effortBtn.append(el('span', 'cm-name', shortName(m)), el('span', 'cm-effort', eff), icon('chevronDown', { size: 14 }));
+    this.effortBtn.setAttribute('aria-label', `${pre ? pre[1] + ' mode: ' : ''}model ${m ? m.label : 'not chosen'}, effort ${eff}. Change`);
     this.effortBtn.dataset.tip = 'Model and effort';
     if (this.where) this.setPlaceholder(this.where);
   }

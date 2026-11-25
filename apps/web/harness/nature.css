@@ -1,0 +1,196 @@
+/* Arcnave "Nature" theme — 2026-11-25 (owner: "look and UI UX um neraya premium updates venum, beta feel and romba old
+   school like windows xp mari iruku"; then "oru theme eduthu antha theme based premium build irukanum, lets say nature").
+   Loaded last (after comet.css); it only overrides.
+
+   Method: Anthropic frontend-design skill (harness/skills/frontend-design, Apache, in this repo): ground the look in the
+   subject (Arcnave = a library under a leaf; the logo is a leaf), a named 4–6 colour palette, one or two clearly distinct
+   type families, one clear type scale, spend boldness in one place (the home canopy), errors say what happened and how to
+   fix it. Type ramp + 4 px grid: Fluent 2. Composer footer and error actions: Claude desktop. Side panel density:
+   Perplexity / Claude desktop. Scrollbars on hover: Windows 11. Avoided on purpose (the skill's "generic defaults"):
+   near-black + acid green, cream + terracotta, ALL-CAPS labels.
+
+   Palettes
+   Dark "Forest at dusk":  Canopy #131D18 (page) · Understory #0F1813 (rail/sidebar) · Moss stone #1B2721 (cards)
+                           Lichen #E4ECE6 (text) · Fern #7CC8A0 (accent) · Rosehip #E58C86 (errors)
+   Light "Morning meadow": Mist #F5F7F2 (page) · Meadow #ECF0E6 (sidebar) · Petal #FFFFFF (cards)
+                           Bark #1A2620 (text) · Moss #2F7A55 (accent) · Rosehip #B4443F (errors)
+   Type: Inter for the interface (owner's choice), Source Serif 4 for titles (the library voice; already bundled). */
+
+/* ================================================================ tokens */
+:root, :root[data-theme="light"] {
+  --n-page: #f5f7f2; --n-side: #ecf0e6; --n-card: #ffffff; --n-text: #1a2620; --n-text-2: #3d4c43; --n-muted: #6c7b71;
+  --n-accent: #2f7a55; --n-accent-soft: rgba(47, 122, 85, .12); --n-err: #b4443f; --n-sun: #e8c766;
+}
+/* the names every older layer reads, mapped once for both themes (the dark selector is listed so it beats comet.css) */
+:root, :root[data-theme="light"], :root[data-theme="dark"] {
+  --color-bg: var(--n-page); --color-canvas: var(--n-page); --color-sidebar: var(--n-side);
+  --color-surface: var(--n-card); --color-raised: var(--n-card);
+  --color-text: var(--n-text); --color-text-2: var(--n-text-2); --color-muted: var(--n-muted);
+  --color-brand: var(--n-accent); --color-focus: var(--n-accent); --color-err: var(--n-err);
+  --cm-send: var(--n-accent);
+}
+:root, :root[data-theme="light"] {
+  --color-bg: var(--n-page); --color-canvas: var(--n-page); --color-sidebar: var(--n-side);
+  --color-soft: #eef2ea; --color-surface: var(--n-card); --color-raised: var(--n-card);
+  --color-hover: rgba(36, 66, 48, .06); --color-press: rgba(36, 66, 48, .1); --color-selected: rgba(47, 122, 85, .1);
+  --color-line: rgba(36, 66, 48, .1); --color-line-strong: rgba(36, 66, 48, .16); --color-field: rgba(36, 66, 48, .3);
+  --color-text: var(--n-text); --color-text-2: var(--n-text-2); --color-muted: var(--n-muted); --color-placeholder: #8a978e;
+  --color-brand: var(--n-accent); --color-link: #23694a; --color-focus: var(--n-accent); --color-ring: rgba(47, 122, 85, .24);
+  --color-primary: #1f3a2c; --color-primary-hover: #17301f; --color-on-primary: #f5f7f2;
+  --color-code-bg: #eef2ea; --color-cite-bg: #e6eee3; --color-selection: rgba(47, 122, 85, .2);
+  --color-inverse-bg: #1f3a2c; --color-inverse-text: #f1f5ef;
+  --color-err: var(--n-err); --color-err-bg: #fbeeec;
+  --c-bubble: #e7eee2;
+  --c-composer-shadow: 0 0 0 1px rgba(36, 66, 48, .12), 0 1px 2px rgba(36, 66, 48, .05), 0 10px 30px -14px rgba(36, 66, 48, .25);
+  --c-composer-shadow-focus: 0 0 0 1px rgba(47, 122, 85, .5), 0 0 0 4px rgba(47, 122, 85, .12), 0 12px 32px -14px rgba(36, 66, 48, .3);
+  --c-popover: 0 0 0 1px rgba(36, 66, 48, .1), 0 12px 32px -8px rgba(26, 38, 32, .22), 0 2px 6px rgba(26, 38, 32, .06);
+  --shadow-1: 0 1px 2px rgba(26, 38, 32, .06), 0 2px 8px rgba(26, 38, 32, .06);
+  --shadow-2: 0 2px 4px rgba(26, 38, 32, .06), 0 8px 20px rgba(26, 38, 32, .08);
+  --shadow-3: 0 4px 8px rgba(26, 38, 32, .08), 0 16px 36px -4px rgba(26, 38, 32, .14);
+  --cm-send: var(--n-accent); --cm-tip-bg: #1f3a2c; --cm-tip-fg: #f1f5ef;
+  /* scale (Fluent 2 ramp, 4 px grid) */
+  --n-fs-cap: 12px; --n-fs-label: 13px; --n-fs-ui: 14px; --n-fs-body: 15.5px; --n-fs-h3: 18px; --n-fs-h2: 24px; --n-fs-h1: 32px;
+  --n-r-sm: 8px; --n-r-md: 10px; --n-r-lg: 14px; --n-r-xl: 20px;
+  --n-ease: cubic-bezier(.2, .8, .2, 1);
+  --font-title: "Source Serif 4 Variable", Georgia, "Noto Serif Tamil Variable", serif;
+}
+:root[data-theme="dark"] {
+  --n-page: #131d18; --n-side: #0f1813; --n-card: #1b2721; --n-text: #e4ece6; --n-text-2: #b6c5bb; --n-muted: #879a8d;
+  --n-accent: #7cc8a0; --n-accent-soft: rgba(124, 200, 160, .14); --n-err: #e58c86; --n-sun: #e8c766;
+  --color-soft: #17221c; --color-hover: rgba(200, 235, 212, .06); --color-press: rgba(200, 235, 212, .1);
+  --color-selected: rgba(124, 200, 160, .12); --color-line: rgba(200, 235, 212, .08); --color-line-strong: rgba(200, 235, 212, .14);
+  --color-field: rgba(200, 235, 212, .3); --color-placeholder: #73867a;
+  --color-link: #93d6b2; --color-ring: rgba(124, 200, 160, .3);
+  --color-primary: #e4ece6; --color-primary-hover: #ffffff; --color-on-primary: #10190f;
+  --color-code-bg: #0f1813; --color-cite-bg: #22332a; --color-selection: rgba(124, 200, 160, .28);
+  --color-inverse-bg: #e4ece6; --color-inverse-text: #10190f;
+  --color-err-bg: rgba(229, 140, 134, .1);
+  --c-bubble: #22332a;
+  --c-composer-shadow: 0 0 0 1px rgba(200, 235, 212, .12), 0 12px 32px -14px rgba(0, 0, 0, .6);
+  --c-composer-shadow-focus: 0 0 0 1px rgba(124, 200, 160, .55), 0 0 0 4px rgba(124, 200, 160, .12), 0 12px 32px -14px rgba(0, 0, 0, .7);
+  --c-popover: 0 0 0 1px rgba(200, 235, 212, .1), 0 16px 40px -8px rgba(0, 0, 0, .6), 0 2px 6px rgba(0, 0, 0, .3);
+  --shadow-1: 0 0 0 1px rgba(200, 235, 212, .07);
+  --shadow-2: 0 0 0 1px rgba(200, 235, 212, .09), 0 8px 20px rgba(0, 0, 0, .35);
+  --shadow-3: 0 0 0 1px rgba(200, 235, 212, .1), 0 16px 36px rgba(0, 0, 0, .5);
+  --cm-send: var(--n-accent); --cm-tip-bg: #e4ece6; --cm-tip-fg: #10190f;
+}
+::selection { background: var(--color-selection); }
+
+/* ================================================================ shell */
+body, .shell, .main { background: var(--color-bg); }
+.sidebar { background: var(--color-sidebar); border-right-color: var(--color-line); }
+.topbar { border-bottom-color: var(--color-line); }
+.panel { background: var(--color-bg); border-left: 1px solid var(--color-line); }
+.sb-navbtn, .sb-new, .sb-item, .sb-row { border-radius: var(--n-r-md); }
+.sb-item.active, .sb-row.active, .sb-navbtn[aria-current="page"], .sb-navbtn.on { background: var(--color-selected); color: var(--color-text); }
+
+/* scrollbars: only while the pointer is over the area (Windows 11) */
+* { scrollbar-color: transparent transparent; }
+*:hover { scrollbar-color: var(--color-line-strong) transparent; }
+
+/* ================================================================ type: one ramp, two families */
+.hero-title, .main.is-landing .hero-title {
+  font-family: var(--font-title); font-weight: 480; font-size: var(--n-fs-h1); line-height: 40px; letter-spacing: -0.015em; }
+.pg-title { font-family: var(--font-title); font-weight: 500; font-size: 28px; line-height: 36px; letter-spacing: -0.012em; }
+.pg-empty-title { font-family: var(--font-title); font-weight: 500; font-size: 20px; letter-spacing: -0.01em; }
+.tb-title { font-size: var(--n-fs-ui); font-weight: 500; letter-spacing: -0.005em; }
+.answer .md { font-size: var(--n-fs-body); }
+.answer .md h1, .answer .md h2, .answer .md h3 { font-family: var(--font-title); font-weight: 560; letter-spacing: -0.01em; }
+
+/* ================================================================ home: the one bold moment — light through a canopy */
+.main.is-landing { position: relative; isolation: isolate; }
+.main.is-landing::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(38% 30% at 50% 30%, color-mix(in srgb, var(--n-sun) 16%, transparent), transparent 70%),
+    radial-gradient(30% 26% at 30% 18%, color-mix(in srgb, var(--n-accent) 14%, transparent), transparent 70%),
+    radial-gradient(34% 30% at 72% 22%, color-mix(in srgb, var(--n-accent) 10%, transparent), transparent 70%);
+  animation: n-dapple 18s ease-in-out infinite alternate; }
+:root[data-theme="light"] .main.is-landing::before { opacity: .9; }
+@keyframes n-dapple { from { transform: translate3d(-1.5%, 0, 0) scale(1); } to { transform: translate3d(1.5%, 1%, 0) scale(1.04); } }
+.hero-logo { filter: drop-shadow(0 6px 18px color-mix(in srgb, var(--n-accent) 35%, transparent)); }
+
+/* ================================================================ composer */
+.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card,
+:root[data-theme="dark"] .composer-card {
+  background: var(--color-raised); border: 0; box-shadow: var(--c-composer-shadow); border-radius: var(--n-r-xl); }
+.composer-card:focus-within, .composer.is-agent .composer-card:focus-within, :root[data-theme="dark"] .composer-card:focus-within {
+  border: 0; box-shadow: var(--c-composer-shadow-focus); }
+.composer.is-busy .composer-card::before {
+  background: conic-gradient(from var(--cm-spin), transparent 0 55%, var(--n-accent) 70%, var(--n-sun) 82%, transparent 95%); }
+.c-send { background: var(--n-accent); color: var(--n-page); }
+.c-send:hover:not(:disabled) { background: var(--n-accent); filter: brightness(1.06); }
+:root[data-theme="dark"] .c-send:not(:disabled) { color: #0f1813; }
+/* footer: the model chip never wraps; the disclaimer sits centred under the composer (Claude desktop) */
+.c-below { flex-wrap: wrap; row-gap: 2px; }
+.c-below .c-note { order: 9; flex-basis: 100%; text-align: center; font-size: var(--n-fs-cap); color: var(--color-muted); }
+.c-model, .c-model * { white-space: nowrap; }
+.c-model .cm-name { color: var(--color-text); }
+
+/* ================================================================ chat */
+.bubble, .bubble.is-long, :root[data-theme="dark"] .bubble, :root[data-theme="dark"] .bubble.is-long {
+  background: var(--c-bubble); border-radius: 18px 18px 6px 18px; }
+.answer .md a { color: var(--color-link); text-decoration-color: color-mix(in srgb, var(--color-link) 40%, transparent); text-underline-offset: 3px; }
+.table-scroll { border-radius: var(--n-r-lg); border-color: var(--color-line-strong); }
+.answer .md table th { background: var(--color-soft); font-weight: 600; }
+.math-block, .code-block { border-radius: var(--n-r-lg); background: var(--color-soft); }
+.cite { background: var(--n-accent-soft); color: var(--color-link); }
+/* streamed-text light (owner 2026-11-20 wanted it kept): now sunlight through leaves instead of blue */
+.answer .md .blk-in::after {
+  background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--n-sun) 26%, transparent) 46%, color-mix(in srgb, var(--n-accent) 22%, transparent) 54%, transparent 70%); }
+.act-dots { background: conic-gradient(from var(--cm-spin), var(--n-accent), var(--n-sun), #b7f0d2, var(--n-accent));
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--n-accent) 60%, transparent)); }
+
+/* error: a quiet notice, intent in the icon, two clear actions (Fluent 2 MessageBar; Claude desktop retry) */
+.run-error.an-banner--err {
+  background: color-mix(in srgb, var(--color-raised) 94%, var(--n-err) 6%); color: var(--color-text);
+  border: 1px solid color-mix(in srgb, var(--color-line-strong) 65%, var(--n-err) 35%); border-radius: var(--n-r-lg);
+  padding: 14px 14px 14px 16px; align-items: center; gap: 12px; }
+.run-error > svg { color: var(--n-err); flex: none; }
+.run-error-text { gap: 3px; }
+.run-error-text strong { font-size: var(--n-fs-ui); font-weight: 600; color: var(--color-text); }
+.run-error-text span { font-size: var(--n-fs-label); line-height: 19px; color: var(--color-text-2); }
+.run-error-acts { display: flex; gap: 6px; flex: none; }
+.run-error-acts .an-btn { height: 30px; border-radius: var(--n-r-sm); font-size: var(--n-fs-label); font-weight: 550; }
+.run-error-acts .an-btn--primary { background: var(--color-primary); color: var(--color-on-primary); border-color: transparent; }
+@media (max-width: 640px) { .run-error.an-banner--err { flex-wrap: wrap; } .run-error-acts { width: 100%; justify-content: flex-end; } }
+
+/* ================================================================ Details panel: quiet values, spacing not rules */
+.ov-group { border-bottom: 0; padding: 4px 6px 14px; }
+.ov-title { font-size: var(--n-fs-cap); font-weight: 550; color: var(--color-muted); padding: 0 8px 4px; letter-spacing: 0; text-transform: none; }
+.ov-row { min-height: 32px; border-radius: var(--n-r-sm); }
+.ov-row .ov-label { font-size: 13.5px; color: var(--color-text-2); }
+.ov-row .ov-value { font-size: var(--n-fs-label); color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.ov-row > svg:first-child { color: var(--color-muted); }
+.ov-row.is-empty .ov-label, .ov-row.is-empty > svg:first-child { opacity: .6; }
+
+/* ================================================================ menus, dialogs, tooltips */
+.menu, .model-menu { background: var(--color-raised); box-shadow: var(--c-popover); border-radius: var(--n-r-lg); }
+.mm-head { text-transform: none; letter-spacing: 0; font-size: var(--n-fs-cap); font-weight: 550; }
+.mm-anthropic, .mm-deepseek, .mm-qwen, .mm-other { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .16); }
+.mm-check { color: var(--n-accent); }
+dialog.dlg { background: var(--color-raised); border-radius: var(--n-r-xl); box-shadow: var(--shadow-3); }
+dialog.dlg::backdrop { background: color-mix(in srgb, #0b120e 45%, transparent); backdrop-filter: blur(3px); }
+/* no overshoot: settle, don't bounce */
+.menu { transition: opacity 140ms var(--n-ease), transform 180ms var(--n-ease); }
+dialog.dlg[open] { animation: cm-pop 200ms var(--n-ease) both; }
+.plan-card { animation: cm-rise 220ms var(--n-ease) both; }
+.c-send:not(:disabled) { animation: none; }
+
+/* Settings: theme / font / size are segmented choices now (dialogs.js), not the OS's native drop-down list */
+.set-seg { display: inline-grid; grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: var(--n-r-md); background: var(--color-hover); flex: none; }
+.set-seg-btn { height: 30px; padding: 0 12px; border: 0; border-radius: var(--n-r-sm); background: transparent; color: var(--color-text-2);
+  font: inherit; font-size: var(--n-fs-label); font-weight: 500; cursor: pointer; transition: background-color 140ms var(--n-ease), color 140ms; }
+.set-seg-btn:hover { color: var(--color-text); }
+.set-seg-btn[aria-checked="true"] { background: var(--color-raised); color: var(--color-text); font-weight: 600; box-shadow: 0 0 0 1px var(--color-line-strong), 0 1px 3px rgba(0, 0, 0, .08); }
+.set-seg-btn:focus-visible { outline: 2px solid var(--color-ring); outline-offset: 1px; }
+.set-tile { background: var(--n-accent-soft); color: var(--n-accent); border-radius: var(--n-r-md); }
+.an-toggle:checked { background-color: var(--n-accent); }
+
+/* ================================================================ pages: a centred reading column */
+.pg-in { max-width: 920px; }
+.pg-primary { background: var(--color-primary); color: var(--color-on-primary); border-radius: var(--n-r-md); }
+.pg-tab[aria-selected="true"], .pg-tab.on { background: var(--color-selected); color: var(--color-text); }
+
+/* reduced motion still wins (Settings > Reduce motion) */
+:root[data-motion="reduced"] .main.is-landing::before { animation: none; }

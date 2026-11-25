@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+from urllib.parse import urlparse
 import secrets
 import sys
 import time
@@ -418,6 +419,7 @@ class Run:
         self.t0 = now()
         self.session = f"{thread['id']}-g{thread['gen']}"
         self.step_n = 0
+        self.web_src = {}          # url -> source number, web_search hits shown as sources (premium plan B4)
         self.open_steps: dict[str, list[str]] = {}
         self.step_by_call: dict[str, str] = {}
         self.files_before: dict = {}
@@ -439,6 +441,20 @@ class Run:
         self.saw_receipt = asyncio.Event()
         self.saved_n = 0             # events already appended to runs/<id>.jsonl (persist)
         self.after: list[dict] = []  # messages sent during this run that the harness could not queue: run next
+
+    async def web_sources(self, out: str) -> None:
+        """2026-11-25 (UI audit B4): each web_search hit becomes a numbered source of the answer, as Perplexity lists
+        every search result as a source (perplexity.ai/help-center/en/articles/20260806-understanding-source-labels).
+        The tool prints '1. Title' then '   https://url  (date)' per hit (harness/src/tools/search.rs)."""
+        for m in re.finditer(r"^\s*\d+\.\s+(.+)\n\s+(https?://\S+)(?:\s+\((\d{4}-\d{2}-\d{2})\))?", out, re.M):
+            title, url, day = m.group(1).strip()[:200], m.group(2)[:600], m.group(3) or ""
+            if url in self.web_src or len(self.web_src) >= 40:
+                continue
+            n = 100 + len(self.web_src) + 1          # 101.. so they never take a textbook source's [n]
+            self.web_src[url] = n
+            host = re.sub(r"^www\.", "", urlparse(url).netloc)
+            await self.emit("source", n=n, source_id=f"web{n}", doc=title, doc_id=host, page_label=day or None,
+                            pdf_page=None, snippet=host, kind="web", url=url)
 
     async def emit(self, _event: str, **data) -> dict:
         ev = {"event": _event, "run_id": self.id, "seq": len(self.events) + 1, "ts": now(), **data}
@@ -571,6 +587,8 @@ class Run:
                 self.verify["changed"] += len(changed)
             await self.emit("step.finished", step_id=sid, ok=ok, duration_s=ev.get("duration_s"), output_preview=out[:1500],
                             files_changed=changed)
+            if ok and name == "web_search":
+                await self.web_sources(out)
         elif t == "subagent_start":
             # 2026-11-19 owner: Claude's agent view (each running agent, what it does now, a Stop for each)
             await self.emit("agent.started", agent=ev.get("agent", ""), kind=ev.get("kind", "general"),
@@ -1342,6 +1360,10 @@ async def thread_detail(tid: str):
         r = t["runs"].get(m.get("run_id")) if m["role"] == "assistant" else None
         if r:
             row["run"] = {"id": m["run_id"], "status": r["status"], "mode": r["mode"], "events": coalesce_deltas(r["events"])}
+        if m["role"] == "assistant" and msgs:
+            q = next((x for x in reversed(msgs) if x["role"] == "user"), None)
+            if q and (t.get("versions") or {}).get(q["id"]):
+                row["versions"] = t["versions"][q["id"]]
         msgs.append(row)
     live = None
     run = RUNS.get(t["running_run"]) if t["running_run"] else None
@@ -1466,6 +1488,13 @@ async def start_run(tid: str, req: Request):
             return err(400, "BAD_REQUEST", "Nothing to regenerate.")
         user_msg = next(m for m in reversed(t["messages"][:idx]) if m["role"] == "user")
         uidx = t["messages"].index(user_msg)
+        # 2026-11-25 (UI premium plan phase 3): the replaced answer is kept as an earlier version of this question's
+        # answer, shown with < 1/N > arrows (Claude "Try again" keeps 1/N versions; ChatGPT keeps regenerated answers).
+        # Its run events stay in t["runs"] as before.
+        old = t["messages"][idx]
+        vers = t.setdefault("versions", {}).setdefault(user_msg["id"], [])
+        vers.append({k: old.get(k) for k in ("id", "text", "run_id", "created_at", "model", "mode")})
+        del vers[:-10]
         del t["messages"][idx:]
         text, atts = user_msg["text"], [a["hash"] for a in user_msg.get("attachments", [])]
         t["gen"] += 1
@@ -1811,6 +1840,13 @@ async def feedback(mid: str, req: Request):
     with open(DATA / "feedback.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps({"message_id": mid, "rating": body.get("rating"), "reason": body.get("reason"), "ts": now()},
                            ensure_ascii=False) + "\n")
+    # 2026-11-25: the rating is kept on the message too, so the thumbs still show after the chat is opened again
+    t = get_thread(str(body.get("thread_id") or "")) if body.get("thread_id") else None
+    if t:
+        m = next((x for x in t["messages"] if x["id"] == mid and x["role"] == "assistant"), None)
+        if m is not None and body.get("rating") in ("up", "down", None):
+            m["rating"] = body.get("rating")
+            save(t)
     return {"ok": True}
 
 

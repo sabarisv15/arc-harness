@@ -296,8 +296,10 @@ export class Pages {
         const card = el('div', 'pg-card pg-skill');
         const tile = el('span', 'pg-tile'); tile.appendChild(icon('wrench', { size: 17 }));
         const text = el('span', 'pg-card-text');
-        text.append(el('span', 'pg-card-name', s.name), el('span', 'pg-card-sub pg-clamp', s.description || 'A skill Arcnave can load when a task needs it.'));
-        text.title = s.description || '';
+        // nature theme 2026-11-25: a readable name ('skill-creator' -> 'Skill creator', 'pdf' -> 'PDF'); the id still runs it
+        const nice = /^(pdf|docx|pptx|xlsx)$/.test(s.name) ? s.name.toUpperCase() : s.name.replace(/[-_]+/g, ' ').replace(/^./, (m) => m.toUpperCase());
+        text.append(el('span', 'pg-card-name', nice), el('span', 'pg-card-sub pg-clamp', s.description || 'A skill Arcnave can load when a task needs it.'));
+        if (s.description) text.dataset.tip = s.description;   // the app's own tooltip, not the OS one
         const tryBtn = el('button', 'pg-try'); tryBtn.type = 'button';
         tryBtn.append(icon('messageSquare', { size: 14 }), el('span', '', 'Try'));
         tryBtn.setAttribute('aria-label', `Try the ${s.name} skill in a new chat`);
@@ -337,7 +339,14 @@ export function openPalette(ctx) {
     if (tab === 'all' || tab === 'chats') for (const t of threads.slice(0, q ? 30 : 8)) out.push({ sec: q ? 'Chats' : 'Recents', ic: 'messageSquare', label: t.title || 'New chat', sub: '', right: agoLong(t.updated_at), run: () => go('#/c/' + t.id) });
     if (tab === 'all' || tab === 'artifacts') for (const a of arts.filter((r) => !ql || baseName(r.path).toLowerCase().includes(ql)).slice(0, q || tab === 'artifacts' ? 30 : 4)) out.push({ sec: 'Artifacts', ic: fileKind(a.path, a.mime || '').icon, label: baseName(a.path), sub: a.thread_title || '', right: agoLong(a.at), run: () => go('#/c/' + a.thread_id) });
     if (tab === 'all' || tab === 'projects') for (const p of ctx.projects().filter((r) => !ql || r.name.toLowerCase().includes(ql))) out.push({ sec: 'Projects', ic: 'briefcase', label: p.name, sub: 'Project', right: '', run: () => { d.close(); ctx.onProject(p.id); } });
-    if (tab === 'all' && !q) out.push({ sec: 'Actions', ic: 'plus', label: 'New chat', sub: '', right: '', run: () => { d.close(); ctx.onNew(); } });
+    // 2026-11-25 (premium plan phase 4): Ctrl+K is also the command menu, as ChatGPT desktop's (Ctrl+K / Ctrl+Shift+P,
+    // learn.chatgpt.com/docs/reference/commands): app actions are listed and found by name next to the chats
+    if (tab === 'all') {
+      const cmds = ctx.commands ? ctx.commands() : [{ ic: 'plus', label: 'New chat', keys: '', run: () => ctx.onNew() }];
+      for (const c of cmds.filter((c) => !ql || c.label.toLowerCase().includes(ql)).slice(0, q ? 8 : 6)) {
+        out.push({ sec: 'Actions', ic: c.ic, label: c.label, sub: '', right: c.keys || '', run: () => { d.close(); c.run(); } });
+      }
+    }
     return out;
   };
   let rows = [];

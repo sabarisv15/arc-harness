@@ -12,7 +12,7 @@
 //   default                  the VM bridge through the tunnel, http://127.0.0.1:8766/harness/ (VM switch on)
 // The window only loads the backend's own origin or the bundled start page (CLAUDE.md "Stay offline").
 'use strict';
-const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme, Menu, powerSaveBlocker, powerMonitor, protocol, net } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme, Menu, powerSaveBlocker, powerMonitor, protocol, net, globalShortcut } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -25,12 +25,13 @@ const MOCK = process.argv.includes('--mock') && !app.isPackaged;
 const BAR_H = 48;                                     // = the window-control row above the sheet (web/harness/harness.css)
 const COLORS = {                                      // web/brand/tokens.css: --color-bg / --color-text-2, light + dark
   // 2026-11-18: web/harness/comet.css --color-bg, light + dark (was #ffffff / #151c1a)
-  light: { color: '#ffffff', symbolColor: '#2f3d38' },
-  dark: { color: '#1b1b1b', symbolColor: '#c3cec9' },
+  // 2026-11-25: web/harness/nature.css page colours (Mist / Canopy) and --color-text-2
+  light: { color: '#f5f7f2', symbolColor: '#3d4c43' },
+  dark: { color: '#131d18', symbolColor: '#b6c5bb' },
   // the same colours under a dialog's backdrop (rgba(10, 20, 18, .45), harness.css .dlg::backdrop), so the window
   // buttons dim with the page instead of standing out
-  'light-dim': { color: '#8e9492', symbolColor: '#1e2b27' },
-  'dark-dim': { color: '#101816', symbolColor: '#707a77' },
+  'light-dim': { color: '#8c908b', symbolColor: '#1e2b27' },   // nature.css backdrop: 45% #0b120e over the page
+  'dark-dim': { color: '#0f1813', symbolColor: '#707a77' },
   // the new app (tools\arc-harness\ui\app.css: --bg / --ink2 of the day pond and the night pond)
   // (names kept; since the 2026-11-16 side-bar design these are app.css --bg / --ink2, light and dark)
   'pond-light': { color: '#edf7f1', symbolColor: '#46554c' },
@@ -132,6 +133,28 @@ ipcMain.handle('auth:local', (e) => {
   const u = (e.sender && e.sender.getURL && e.sender.getURL()) || '';
   if (!local || !u.startsWith(local)) return null;
   return { login: 'owner', password: localHarness.password };
+});
+
+// 2026-11-25 premium phase 5. Quick ask: a system-wide shortcut brings the window up with a new chat ready (Claude
+// desktop quick entry, support.claude.com/en/articles/12626668; Electron globalShortcut docs: register after ready,
+// returns false when another app owns the accelerator, unregister on quit). Only the main window may set it
+// (Electron security checklist 17, as auth:local above).
+const QUICK_ASK = 'Control+Alt+Space';
+ipcMain.handle('quickask:set', (e, on) => {
+  if (!win || e.sender !== win.webContents) return false;
+  if (globalShortcut.isRegistered(QUICK_ASK)) globalShortcut.unregister(QUICK_ASK);
+  if (!on) return true;
+  return globalShortcut.register(QUICK_ASK, () => {
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    win.show(); win.focus();
+    win.webContents.send('quickask:open');
+  });
+});
+// an answer finished while the window was in the background: flash the taskbar button until it is used
+// (Electron BrowserWindow.flashFrame; Windows stops the flash when the window gets focus)
+ipcMain.on('win:attention', (e) => {
+  if (win && e.sender === win.webContents && !win.isFocused()) win.flashFrame(true);
 });
 
 // Settings > General > Keep computer awake: the system does not sleep while the app is open (the screen may)
@@ -337,7 +360,7 @@ else {
     createWindow();
   });
   // closing the app closes the tunnel only; the VM keeps running (it is shared)
-  const quit = () => { stopBackend(); if (localHarness) localHarness.stop(); if (vm) vm.dispose(); };
+  const quit = () => { try { globalShortcut.unregisterAll(); } catch (e) {} stopBackend(); if (localHarness) localHarness.stop(); if (vm) vm.dispose(); };
   app.on('window-all-closed', () => { quit(); app.quit(); });
   app.on('before-quit', quit);
 }

@@ -128,16 +128,19 @@ export class Panel {
   }
 
   sourceList() {
-    if (!this.sources.length) { this.body.appendChild(empty('bookOpen', 'No sources for this answer', 'When the agent reads your books or files, the passages it used show up here.')); return; }
+    if (!this.sources.length) { this.body.appendChild(empty('bookOpen', 'No sources for this answer', 'When the agent reads your books or files, or searches the web, what it used shows up here.')); return; }
     const ul = el('ul', 'pn-list');
     for (const s of this.sources) {
       const li = el('li');
       const b = el('button', 'pn-src'); b.type = 'button';
-      const n = el('span', 'pn-n', String(s.n));
+      const web = s.kind === 'web';
+      const n = el('span', 'pn-n', String(web ? s.n - 100 : s.n));
       const t = el('span', 'pn-src-text');
-      t.append(el('span', 'pn-src-doc', `${s.doc} · p. ${s.page}`), el('span', 'pn-src-snip', s.snippet));
+      // web hits (audit B4): title, then the site and date; a click opens the page in the browser
+      t.append(el('span', 'pn-src-doc', web ? s.doc : `${s.doc} · p. ${s.page}`), el('span', 'pn-src-snip', web ? [s.docId, s.page].filter(Boolean).join(' · ') : s.snippet));
       b.append(n, t);
-      b.addEventListener('click', () => { this.detail = { type: 'source', s }; this.render(); });
+      if (web) { b.append(icon('externalLink', { size: 14 })); b.classList.add('pn-src--web'); }
+      b.addEventListener('click', () => { if (web) { if (s.url) window.open(s.url, '_blank', 'noopener'); return; } this.detail = { type: 'source', s }; this.render(); });
       li.appendChild(b);
       ul.appendChild(li);
     }

@@ -12,6 +12,7 @@ import { el, iconBtn, toast, initTooltips, menu, closeMenu, greeting, store, spi
 import { icon, logo, wordmark } from './icons.js';
 import { desktop, initDesktop, pickFolder, forgetFolder, folderName, vmSwitch } from './desktop.js';
 import { gatherBurst } from './fx.js';
+import { setTheme } from '../../brand/js/theme.js';
 
 const $root = document.getElementById('root');
 const S = {
@@ -28,7 +29,7 @@ let ui = null;
 /* ================================================================== boot */
 async function boot() {
   initDesktop();
-  applyMotion();
+  applyMotion(); applyZoom();
   initTooltips();
   onSignedOut(() => { if (S.user) { toast('Your session ended. Please sign in again.'); } signOutLocal(); });
   try {
@@ -245,7 +246,12 @@ function startApp(me) {
     else { store.set('rightBar', 'open'); openPanelWith({ tab: 'overview' }); }
   });
   tbGroup.append(panelBtn, srcBtn, filesBtn);
-  top.append(openSb, newBtn, backBtn, crumb, titleBtn, spacer, moreBtn, tbGroup);
+  // the questions of a long chat (ChatGPT's table of contents, 2026-06-08); shown from three questions on
+  const tocBtn = iconBtn('messageSquare', 'Questions in this chat', { size: 18 }); tocBtn.classList.add('tb-toc'); tocBtn.hidden = true;
+  tocBtn.dataset.tip = 'Questions in this chat';
+  tocBtn.addEventListener('click', () => openToc(tocBtn));
+  setInterval(() => { tocBtn.hidden = !S.tid || S.turns.filter((t) => t.kind === 'user').length < 3; }, 1000);
+  top.append(openSb, newBtn, backBtn, crumb, titleBtn, spacer, tocBtn, moreBtn, tbGroup);
   // the VM switch lives in the window's own bar, next to the window controls, on every page (owner 2026-11-01: it moved
   // into the chat header on chat pages)
   // 2026-11-18 owner: "vm on off button thukiru" (the app's model is a cloud API now): no VM pill in the window bar
@@ -269,8 +275,27 @@ function startApp(me) {
   scroller.appendChild(column);
   const jump = el('button', 'jump'); jump.type = 'button'; jump.setAttribute('aria-label', 'Jump to the latest');
   jump.appendChild(icon('arrowDown', { size: 18 }));
+  // 2026-11-25 (audit B1, "page break scroll"): the task list and live line no longer stick over the thread. While a
+  // run works and the reader has scrolled up, this button says what is happening ("Step 2 of 4 · ...") the way MUI
+  // Chat's scroll-to-bottom button carries an unseen count (mui.com/x/react-chat/behavior/scrolling).
+  const jumpText = el('span', 'jump-text'); jump.appendChild(jumpText);
   jump.hidden = true;
   jump.addEventListener('click', () => { S.stick = true; scrollToEnd(true); });
+  const jumpLabel = () => {
+    const live = !jump.hidden && thread.querySelector('.turn-ai.live');
+    let t = '';
+    if (live) {
+      const items = live.querySelectorAll('.plan-item'), now = live.querySelector('.plan-item.now .plan-text');
+      const done = live.querySelectorAll('.plan-item.done').length;
+      const act = live.querySelector('.act-label');
+      t = items.length && now ? `Step ${Math.min(done + 1, items.length)} of ${items.length} · ${now.textContent.trim()}`
+        : (act && act.textContent.trim()) || 'Working…';
+    }
+    if (jumpText.textContent !== t) jumpText.textContent = t;
+    jump.classList.toggle('has-text', !!t);
+    jump.setAttribute('aria-label', t ? `${t}. Jump to the latest` : 'Jump to the latest');
+  };
+  setInterval(jumpLabel, 600);
   const dock = el('div', 'dock');
   const composer = new Composer({
     onSubmit: (m) => send(m), onStop: () => stop(),
@@ -321,7 +346,12 @@ function startApp(me) {
   scroller.addEventListener('scroll', () => {
     const top = scroller.scrollTop;
     const gap = scroller.scrollHeight - top - scroller.clientHeight;
-    if (top < S.lastTop - 1 && (S.dragging || !S.autoScrolling)) letGo();   // moved up, and not by us
+    // 2026-11-25 (audit B6): when the finished task list is removed the content gets shorter and the browser clamps
+    // scrollTop; that is not the reader scrolling up (use-stick-to-bottom ignores scroll caused by a resize), so the
+    // chat kept following and the action row under a finished answer comes into view by itself.
+    const shrunk = scroller.scrollHeight < (S.lastHeight || 0) - 1;
+    S.lastHeight = scroller.scrollHeight;
+    if (top < S.lastTop - 1 && !shrunk && (S.dragging || !S.autoScrolling)) letGo();   // moved up, and not by us
     // back at the bottom: follow again, but only when the reader came DOWN to it (use-stick-to-bottom). 2026-11-19 owner
     // "end scroll bounce aaguthu": a trackpad scroll up from the bottom starts with moves of 1-3 px, still within 4 px
     // of the end, so this line stuck again right after letGo() and the next token pulled the view back down.
@@ -358,7 +388,32 @@ const pageCtx = {
   onInstructions: () => openSettings({ onChange: () => {}, section: 'instructions' }),
   // Claude's "Try" on a skill starts a chat with it; here the box gets "/name " (the harness loads a skill named that way)
   onTrySkill: (name) => { newChat(null); ui.composer.input.value = '/' + name + ' '; ui.composer.input.dispatchEvent(new Event('input', { bubbles: true })); ui.composer.focus(); },
+  commands: () => commandList(),
 };
+
+/** The command menu's actions (Ctrl+K). Keys shown as in the shortcuts page. */
+function commandList() {
+  const C = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
+  const dark = document.documentElement.dataset.theme === 'dark';
+  const list = [
+    { ic: 'plus', label: 'New chat', keys: `${C} N`, run: () => newChat(S.folder) },
+    { ic: 'settings', label: 'Open settings', keys: `${C} ,`, run: () => openSettings({ onChange: () => {} }) },
+    { ic: 'keyboard', label: 'Keyboard shortcuts', keys: `${C} /`, run: () => openShortcuts() },
+    { ic: 'brain', label: 'Change model or effort', keys: `${C} M`, run: () => ui.composer.togglePicker() },
+    { ic: dark ? 'sun' : 'moon', label: dark ? 'Switch to light theme' : 'Switch to dark theme', keys: '', run: () => setThemePref(dark ? 'light' : 'dark') },
+    { ic: 'panelLeft', label: 'Show or hide the sidebar', keys: `${C} B`, run: () => setSidebar(ui.shell.dataset.sb !== 'open') },
+    { ic: 'scanText', label: 'Larger text', keys: `${C} +`, run: () => stepTextSize(1) },
+    { ic: 'scanText', label: 'Smaller text', keys: `${C} −`, run: () => stepTextSize(-1) },
+  ];
+  if (S.tid) {
+    list.splice(1, 0, { ic: 'search', label: 'Find in this chat', keys: `${C} F`, run: () => openFind() });
+    list.push({ ic: 'list', label: 'Questions in this chat', keys: '', run: () => openToc() },
+      { ic: 'download', label: 'Export this chat as Markdown', keys: '', run: () => exportChat('md') },
+      { ic: 'fileText', label: 'Save this chat as PDF', keys: '', run: () => exportChat('pdf') },
+      { ic: 'panelRight', label: 'Show or hide details', keys: `${C} Shift F`, run: () => togglePanel() });
+  }
+  return list;
+}
 
 async function deleteProject(id) {
   const pr = S.projects.find((x) => x.id === id);
@@ -396,6 +451,15 @@ function openPanelWith(opts) {
 function autoRightBar() {
   if (innerWidth < 1200 || store.get('rightBar', 'open') !== 'open' || ui.panel.isOpen) return;
   openPanelWith({ tab: 'overview', focus: false });
+}
+// 2026-11-25 (audit B8): below 1200 px the right bar becomes an overlay; one that was open beside the chat closed
+// itself when the window got narrower instead of covering the chat (it comes back when the window is wide again)
+if (typeof matchMedia === 'function') {
+  matchMedia('(max-width: 1199px)').addEventListener('change', (e) => {
+    if (!ui || !ui.panel) return;
+    if (e.matches && ui.panel.isOpen) { ui.panel.hide(); ui.shell.classList.remove('panel-open'); litPanelBtns(); }
+    else if (!e.matches && S.tid) autoRightBar();
+  });
 }
 
 /** Lights the header button of the right bar's open view (Claude: the open panel's icon is highlighted). */
@@ -486,7 +550,8 @@ function setTitle(t, pinned = S.pinned) {
   if (!S.tid) { ui.titleBtn.hidden = true; document.title = 'Arcnave'; return; }
   ui.titleBtn.hidden = false;
   if (pinned) ui.titleBtn.appendChild(icon('pin', { size: 14 }));
-  ui.titleBtn.append(el('span', 'tb-title-text', t || 'New chat'));
+  // audit B9: while a chat loads its title is not known yet: a quiet placeholder bar, not the words "New chat"
+  ui.titleBtn.append(el('span', 'tb-title-text' + (S.loadingTitle && !t ? ' is-loading' : ''), t || (S.loadingTitle ? '' : 'New chat')));
   document.title = (t || 'New chat') + ' · Arcnave';
 }
 
@@ -693,7 +758,9 @@ async function openThread(id) {
   ui.composer.setFolder(S.folder, { locked: true });
   restoreDraft(id);
   showThread();
+  S.loadingTitle = !known?.title;
   setTitle(known?.title || '');
+  S.loadingTitle = false;
   ui.thread.appendChild(skeleton());
   let d;
   try { d = await api(`/api/threads/${id}`); }
@@ -717,6 +784,8 @@ async function openThread(id) {
       run.answerMsgId = m.id;
       const v = addAi(run, { live: false, showThinking });
       if (m.rating) v.rating = m.rating;
+      if (m.versions && m.versions.length) v.versions = m.versions;
+      if (m.rating || v.versions) { v.actionsEl.dataset.sig = ''; v.renderActions(); }   // drawn before these were set
     }
   }
   if (d.live_run) {
@@ -760,6 +829,13 @@ const turnCtx = {
   isBusy: () => !!S.live,
   onEdit: (turn, text) => editFrom(turn, text),
   onSendNow: (turn) => sendNow(turn),
+  onUnqueue: (turn, edit) => {
+    const item = S.pending.find((x) => x.uv === turn && x.kind === 'later');
+    if (!item) return;
+    dropPending(item, true);
+    if (edit) { const box = ui.composer.input; box.value = item.payload.text + (box.value.trim() ? '\n\n' + box.value : ''); box.dispatchEvent(new Event('input', { bubbles: true })); ui.composer.focus(); }
+    else toast('Removed from the queue');
+  },
 };
 
 function addUser(msg) {
@@ -802,6 +878,7 @@ function aiCtx(live, showThinking) {
     showSources: (view) => showSources(view),
     onApprove: (view, a, payload) => approve(view, a, payload),
     onRegenerate: (view) => regenerate(view),
+    onExport: (kind, view) => exportChat(kind, view),
     onRetry: (view) => retry(view),
     onFeedback: (view, rating, btn) => feedback(view, rating, btn),
     openMemory: () => openMemory(),
@@ -1000,6 +1077,8 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
   const live = { view, run, abort, tid: S.tid };
   S.live = live;
   ui.composer.setBusy(true);
+  view.el.setAttribute('aria-busy', 'true');
+  announce('Arcnave is answering.');
   refreshLastFlags();
   const tidAtStart = S.tid;
   streamRun({
@@ -1061,6 +1140,10 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
 function finishLive(live, term) {
   S.live = null;
   ui.composer.setBusy(false);
+  live.view.el.removeAttribute('aria-busy');
+  // screen readers hear that the answer is done (a third-party audit of claude.ai found completion was not announced:
+  // dev.to/wiscer/screen-reader-experience-analysis-on-claudeai-433a; WAI-ARIA status role)
+  if (live.tid === S.tid) announce(term && term.event === 'run.completed' ? 'Answer ready.' : term && term.event === 'run.cancelled' ? 'Stopped.' : 'Answer ended.');
   live.view.setConn(null);
   live.view.update();
   if (live.tid) ui.sidebar.upsert({ id: live.tid, running: false, needs_input: false, updated_at: Date.now() / 1000 });
@@ -1068,8 +1151,12 @@ function finishLive(live, term) {
   refreshPanel();
   if (term && term.event === 'run.completed' && document.hidden) {
     document.title = '✓ ' + (S.title || 'Answer ready') + ' · Arcnave';
-    // Settings > Permissions > Notifications (Perplexity: notice when a task finishes in the background)
-    notify('Answer ready', S.title || 'Arcnave finished your answer.');
+    // the taskbar button flashes until the window is used (Electron BrowserWindow.flashFrame)
+    if (desktop && desktop.attention) desktop.attention();
+  }
+  // Settings > Permissions > Notifications: off / in background / always (ChatGPT desktop, learn.chatgpt.com/docs/notifications)
+  if (term && term.event === 'run.completed' && (document.hidden || !document.hasFocus() || store.get('notifyWhen', '') === 'always')) {
+    notify('Answer ready', S.title || 'Arcnave finished your answer.', { always: true });
   }
   if (live.tid === S.tid) ui.composer.focus();
   afterAnswer(live.tid);
@@ -1077,7 +1164,9 @@ function finishLive(live, term) {
 
 /** OS notification, only when the user turned it on in Settings and the browser granted it. */
 function notify(title, body) {
-  if (!(store.get('notify', false) && 'Notification' in window && Notification.permission === 'granted')) return;
+  const when = store.get('notifyWhen', store.get('notify', false) ? 'background' : 'off');
+  if (when === 'off' || !('Notification' in window) || Notification.permission !== 'granted') return;
+  if (when === 'background' && !document.hidden && document.hasFocus()) return;
   try {
     const n = new Notification(title, { body, silent: false });
     n.onclick = () => { window.focus(); n.close(); };
@@ -1154,6 +1243,7 @@ function regenerate(view) {
   removeTurnsFrom(i);
   const run = newRun({ mode: view.run.mode });
   const v = addAi(run, { live: true, showThinking: store.get('showThinking', false) });
+  v.versions = [...(view.versions || []), { id: msgId, text: view.run.answer }];   // the bridge keeps the same list
   S.stick = true; scrollToEnd(true);
   attach(v, run, { path: `/api/threads/${S.tid}/runs`, body: { regenerate_of: msgId, mode: ui.composer.mode, web: ui.composer.web, model: ui.composer.model } });
 }
@@ -1179,7 +1269,7 @@ async function feedback(view, rating, btn) {
   view.rating = rating; view.update();
   if (!id) return;
   try {
-    await api(`/api/messages/${id}/feedback`, { method: 'POST', body: { rating } });
+    await api(`/api/messages/${id}/feedback`, { method: 'POST', body: { rating, thread_id: S.tid } });
     if (rating === 'down') {
       menu(btn, [
         { label: 'Wrong or made up', onClick: () => reason(id, 'wrong') },
@@ -1362,7 +1452,8 @@ function renderOverview(box, go) {
   // data-key: the panel keeps a node across redraws only for the same key, so a kept row keeps the right click handler
   const group = (title) => { const g = el('section', 'ov-group'); g.dataset.key = 'g:' + (title || ''); if (title) g.appendChild(el('div', 'ov-title', title)); box.appendChild(g); return g; };
   const row = (g, ic, label, value, onClick, extra) => {
-    const r = el(onClick ? 'button' : 'div', 'ov-row' + (onClick ? ' is-link' : ''));
+    // is-empty: "None" / "0" / "—" rows are dimmed so the real values stand out (nature theme 2026-11-25)
+    const r = el(onClick ? 'button' : 'div', 'ov-row' + (onClick ? ' is-link' : '') + (/^(None|0|—|Off)$/.test(String(value)) ? ' is-empty' : ''));
     r.dataset.key = 'r:' + label;
     if (onClick) { r.type = 'button'; r.addEventListener('click', onClick); }
     r.append(icon(ic, { size: 17 }), el('span', 'ov-label', label));
@@ -1591,15 +1682,192 @@ function setupDrop(main) {
   });
 }
 
+/** Select words in an answer -> "Ask about this" puts them in the message box as a quote (Claude: selected text shows
+ *  a Reply tooltip and becomes a quote in the composer, support.claude.com/en/articles/12138966 release notes;
+ *  Perplexity: highlight text to open a side chat). */
+let quoteBtn = null;
+function setupQuote() {
+  quoteBtn = el('button', 'quote-ask'); quoteBtn.type = 'button'; quoteBtn.hidden = true;
+  quoteBtn.append(icon('messageSquare', { size: 14 }), el('span', '', 'Ask about this'));
+  document.body.appendChild(quoteBtn);
+  let text = '';
+  quoteBtn.addEventListener('mousedown', (e) => e.preventDefault());   // keep the selection
+  quoteBtn.addEventListener('click', () => {
+    const quote = text.split('\n').map((l) => '> ' + l).join('\n');
+    const box = ui.composer.input, cur = box.value.trim();
+    box.value = quote + '\n\n' + cur;
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    quoteBtn.hidden = true; getSelection().removeAllRanges();
+    ui.composer.focus(); box.setSelectionRange(box.value.length, box.value.length);
+  });
+  const place = () => {
+    const sel = getSelection();
+    const t = sel && !sel.isCollapsed ? sel.toString().trim() : '';
+    const node = t && sel.anchorNode && (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement);
+    if (!t || t.length > 2000 || !node || !node.closest('.turn-ai .answer, .turn-ai .tl-say-md')) { quoteBtn.hidden = true; return; }
+    text = t;
+    const r = sel.getRangeAt(0).getBoundingClientRect();
+    quoteBtn.hidden = false;
+    const w = quoteBtn.offsetWidth;
+    quoteBtn.style.left = Math.round(Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2))) + 'px';
+    quoteBtn.style.top = Math.round(r.top > 60 ? r.top - 42 : r.bottom + 8) + 'px';
+  };
+  document.addEventListener('mouseup', () => setTimeout(place, 0));
+  document.addEventListener('keyup', (e) => { if (e.shiftKey) place(); });
+  document.addEventListener('selectionchange', () => { const s = getSelection(); if (!s || s.isCollapsed) quoteBtn.hidden = true; });
+  addEventListener('scroll', () => { quoteBtn.hidden = true; }, true);
+}
+
+/** One polite live region for short status words (role=status), read once by screen readers. */
+let srLive = null;
+function announce(text) {
+  if (!srLive) { srLive = el('div', 'sr-only'); srLive.setAttribute('role', 'status'); srLive.setAttribute('aria-live', 'polite'); document.body.appendChild(srLive); }
+  srLive.textContent = '';
+  setTimeout(() => { srLive.textContent = text; }, 60);
+}
+
+/* ================================================================== phase 4: theme, text size, find, questions, export */
+function setThemePref(p) { setTheme(p); toast(p === 'dark' ? 'Dark theme' : 'Light theme'); }
+
+/** Ctrl + / − / 0: the whole app's size, as ChatGPT desktop's font-size keys (learn.chatgpt.com/docs/reference/commands). */
+const ZOOMS = [0.8, 0.9, 1, 1.1, 1.2, 1.35];
+function applyZoom() {
+  const z = store.get('uiZoom', 1);
+  document.documentElement.style.zoom = z === 1 ? '' : String(z);
+}
+function stepTextSize(d) {
+  const cur = store.get('uiZoom', 1);
+  let i = ZOOMS.indexOf(cur); if (i < 0) i = 2;
+  const z = d === 0 ? 1 : ZOOMS[Math.max(0, Math.min(ZOOMS.length - 1, i + d))];
+  store.set('uiZoom', z); applyZoom();
+  toast(`Size ${Math.round(z * 100)}%`, { ms: 1200 });
+}
+
+/** Ctrl+F: find in this chat (ChatGPT, 2026-02-13: Ctrl+F finds text in the chat, Ctrl+G the next match). Matches are
+ *  painted with the CSS Custom Highlight API (MDN), so the answer's DOM is not touched. */
+let findUi = null;
+function openFind() {
+  if (!S.tid || !ui) return;
+  if (findUi) { findUi.input.focus(); findUi.input.select(); return; }
+  const bar = el('div', 'findbar'); bar.setAttribute('role', 'search');
+  const input = el('input', 'findbar-input'); input.type = 'text'; input.placeholder = 'Find in chat'; input.setAttribute('aria-label', 'Find in this chat');
+  const count = el('span', 'findbar-count'); count.setAttribute('aria-live', 'polite');
+  const prev = iconBtn('chevronLeft', 'Previous match', { size: 16 }), next = iconBtn('chevronRight', 'Next match', { size: 16 }), x = iconBtn('x', 'Close find', { size: 16 });
+  prev.querySelector('svg').style.transform = 'rotate(90deg)'; next.querySelector('svg').style.transform = 'rotate(90deg)';
+  bar.append(icon('search', { size: 15 }), input, count, prev, next, x);
+  ui.main.appendChild(bar);
+  let ranges = [], at = 0;
+  const hl = typeof CSS !== 'undefined' && CSS.highlights;
+  const paint = () => {
+    if (!hl) return;
+    CSS.highlights.set('arc-find', new Highlight(...ranges));
+    if (ranges[at]) CSS.highlights.set('arc-find-now', new Highlight(ranges[at])); else CSS.highlights.delete('arc-find-now');
+  };
+  const show = () => {
+    count.textContent = input.value ? (ranges.length ? `${at + 1} of ${ranges.length}` : 'No matches') : '';
+    paint();
+    const r = ranges[at]; if (!r) return;
+    const box = r.getBoundingClientRect(), sb = ui.scroller.getBoundingClientRect();
+    if (box.top < sb.top + 60 || box.bottom > sb.bottom - 140) { S.stick = false; ui.scroller.scrollTop += box.top - sb.top - sb.height / 3; }
+  };
+  const run = () => {
+    ranges = []; at = 0;
+    const q = input.value.trim().toLowerCase();
+    if (q.length) {
+      const w = document.createTreeWalker(ui.thread, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement && n.parentElement.closest('.ai-actions, .u-actions, button, .menu') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT });
+      while (w.nextNode()) {
+        const n = w.currentNode, t = n.textContent.toLowerCase();
+        for (let i = t.indexOf(q); i >= 0 && ranges.length < 999; i = t.indexOf(q, i + q.length)) {
+          const r = new Range(); r.setStart(n, i); r.setEnd(n, i + q.length); ranges.push(r);
+        }
+      }
+    }
+    show();
+  };
+  const step = (d) => { if (!ranges.length) return; at = (at + d + ranges.length) % ranges.length; show(); };
+  const close = () => { if (hl) { CSS.highlights.delete('arc-find'); CSS.highlights.delete('arc-find-now'); } bar.remove(); findUi = null; ui.composer.focus(); };
+  input.addEventListener('input', debounceFind(run));
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  prev.addEventListener('click', () => step(-1)); next.addEventListener('click', () => step(1)); x.addEventListener('click', close);
+  findUi = { input, step, close };
+  input.focus();
+}
+function debounceFind(fn) { let t = 0; return () => { clearTimeout(t); t = setTimeout(fn, 120); }; }
+
+/** The questions of a long chat in one list (ChatGPT, 2026-06-08: a table of contents for long conversations). */
+function openToc(anchor) {
+  const qs = S.turns.filter((t) => t.kind === 'user' && t.view && t.view.el);
+  if (!qs.length) return;
+  const items = qs.map((t, i) => {
+    const text = ((t.view.msg && t.view.msg.text) || t.view.el.textContent || '').replace(/\s+/g, ' ').trim();
+    return { label: (text.length > 70 ? text.slice(0, 68) + '…' : text) || 'Question ' + (i + 1), icon: 'messageSquare',
+      onClick: () => { S.stick = false; const s = ui.scroller; s.scrollTo({ top: t.view.el.getBoundingClientRect().top - s.getBoundingClientRect().top + s.scrollTop - 16, behavior: 'smooth' }); } };
+  });
+  menu(anchor || ui.titleBtn, [{ info: { title: `${qs.length} question${qs.length === 1 ? '' : 's'} in this chat`, rows: [] } }, ...items], { cls: 'toc-menu' });
+}
+
+/** The chat as Markdown or PDF (Perplexity: export a thread as PDF / Markdown / DOCX, help-center article 10354769). */
+function chatMarkdown(onlyRun) {
+  const out = [];
+  if (!onlyRun) out.push(`# ${S.title || 'Arcnave chat'}`, '');
+  for (const t of S.turns) {
+    if (!t.view) continue;
+    if (onlyRun && t.view !== onlyRun) continue;
+    if (t.kind === 'user') out.push('**You:** ' + (((t.view.msg && t.view.msg.text) || '').trim()), '');
+    else if (t.view.run) {
+      out.push((onlyRun ? '' : '**Arcnave:**\n\n') + (t.view.run.answer || '').trim(), '');
+      const src = t.view.run.sources || [];
+      if (src.length) { out.push('Sources:'); src.forEach((s, i) => out.push(`${i + 1}. ${s.title || s.url || s.path || ''}${s.url ? ' — ' + s.url : ''}`)); out.push(''); }
+    }
+  }
+  return out.join('\n');
+}
+function safeName(s) { return (s || 'arcnave-chat').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 80) || 'arcnave-chat'; }
+function exportChat(kind, onlyRun) {
+  if (kind === 'md') {
+    const blob = new Blob([chatMarkdown(onlyRun)], { type: 'text/markdown;charset=utf-8' });
+    const a = el('a'); a.href = URL.createObjectURL(blob); a.download = safeName(S.title) + '.md';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    return;
+  }
+  // PDF: the rendered chat (answers, tables, maths) in a print-only frame; the system dialog offers "Save as PDF"
+  const f = el('iframe', 'print-frame'); f.setAttribute('aria-hidden', 'true');
+  document.body.appendChild(f);
+  const links = [...document.querySelectorAll('link[rel="stylesheet"]')].map((l) => `<link rel="stylesheet" href="${l.href}">`).join('');
+  const body = onlyRun ? onlyRun.el.outerHTML : ui.thread.innerHTML;
+  f.srcdoc = `<!doctype html><html data-theme="light"><head><meta charset="utf-8"><title>${safeName(S.title)}</title>${links}
+    <style>body{background:#fff;padding:24px 32px}.ai-actions,.u-actions,.jump,.act-head,.plan-card,button{display:none!important}
+    .turn{max-width:760px;margin:0 auto 18px}</style></head><body><h1 style="font:600 22px/1.3 var(--font-ui)">${(S.title || 'Arcnave chat').replace(/</g, '&lt;')}</h1>${body}</body></html>`;
+  f.addEventListener('load', () => { setTimeout(() => { try { f.contentWindow.focus(); f.contentWindow.print(); } catch (e) { toast('Could not open printing: ' + e.message); } setTimeout(() => f.remove(), 60000); }, 300); }, { once: true });
+}
+
 /* ================================================================== keyboard */
 function setupKeys() {
+  setupQuote();
   document.addEventListener('keydown', (e) => {
     if (!ui) return;
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
+    // Ctrl+F / Ctrl+G work while the find bar has focus too (ChatGPT: Ctrl+F find, Ctrl+G next match)
+    if (mod && !e.shiftKey && k === 'f' && S.tid) { e.preventDefault(); openFind(); return; }
+    if (mod && k === 'g' && findUi) { e.preventDefault(); findUi.step(e.shiftKey ? -1 : 1); return; }
     if (document.querySelector('dialog[open]')) return;
-    if (mod && e.shiftKey && k === 'o') { e.preventDefault(); newChat(S.folder); }
+    // 2026-11-25 phase 4 (learn.chatgpt.com/docs/reference/commands): Ctrl+N new chat, Ctrl+B sidebar, Ctrl +/-/0 size
+    if (mod && !e.shiftKey && !e.altKey && k === 'n') { e.preventDefault(); newChat(S.folder); }
+    else if (mod && !e.shiftKey && k === 'b') { e.preventDefault(); setSidebar(ui.shell.dataset.sb !== 'open'); }
+    else if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); stepTextSize(1); }
+    else if (mod && (e.key === '-' || e.key === '_')) { e.preventDefault(); stepTextSize(-1); }
+    else if (mod && e.key === '0') { e.preventDefault(); stepTextSize(0); }
+    else if (mod && e.shiftKey && k === 'o') { e.preventDefault(); newChat(S.folder); }
+    // listed in Settings > Keyboard shortcuts since 2026-11-16 but had no handler (found 2026-11-25)
+    else if (mod && e.shiftKey && k === 'c' && !(getSelection() && String(getSelection()))) {
+      const ai = S.turns.filter((t) => t.kind === 'ai' && t.view.run && t.view.run.answer);
+      if (ai.length) { e.preventDefault(); navigator.clipboard.writeText(ai[ai.length - 1].view.run.answer).then(() => toast('Copied the last answer'), () => toast('Could not copy')); }
+    }
     else if (mod && !e.shiftKey && k === 'k') { e.preventDefault(); openPalette(pageCtx); }
     else if (mod && !e.shiftKey && e.key === ',') { e.preventDefault(); openSettings({ onChange: () => {} }); }
     // 2026-11-25: Ctrl+M opens the model and effort picker; Ctrl+1..4 pick the effort (Low, Medium, High, Max)
@@ -1624,6 +1892,12 @@ function setupKeys() {
     small = innerWidth < 900;
     ui.shell.dataset.sb = small ? 'closed' : store.get('sidebar', 'open');
     ui.sidebar.setRail(!small && ui.shell.dataset.sb === 'closed');
+  });
+  // quick ask from the system-wide shortcut (desktop.js): a new chat with the box focused, unless one is being typed
+  document.addEventListener('arcnave:quickask', () => {
+    if (!S.user) return;
+    if (!ui.composer.input.value.trim()) newChat(S.folder);
+    setTimeout(() => ui.composer.focus(), 60);
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.tid) document.title = (S.title || 'New chat') + ' · Arcnave'; });
 }

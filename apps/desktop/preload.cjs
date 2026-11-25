@@ -11,6 +11,10 @@ contextBridge.exposeInMainWorld('arcnaveDesktop', {
   setTheme: (t, pref) => ipcRenderer.send('theme:set', t, pref),  // title bar buttons follow the app theme; pref = light|dark|system
   setKeepAwake: (on) => ipcRenderer.send('power:keep-awake', !!on), // Settings > General > Keep computer awake
   localLogin: () => ipcRenderer.invoke('auth:local'),              // {login, password} of the local bridge, else null
+  // 2026-11-25 premium phase 5: quick-ask global shortcut (Ctrl+Alt+Space) and taskbar flash when an answer is ready
+  setQuickAsk: (on) => ipcRenderer.invoke('quickask:set', !!on),   // -> true when the shortcut is registered (or turned off)
+  onQuickAsk: (cb) => { const f = () => cb(); ipcRenderer.on('quickask:open', f); return () => ipcRenderer.removeListener('quickask:open', f); },
+  attention: () => ipcRenderer.send('win:attention'),
   // VM switch: state = 'none' (no VM backend) | 'off' | 'starting' | 'on' | 'stopping' | 'error', step = what is happening
   vm: {
     status: () => ipcRenderer.invoke('vm:status'),

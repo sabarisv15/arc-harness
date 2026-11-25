@@ -32,6 +32,9 @@ export function initDesktop() {
   document.addEventListener('arcnave:themepref', sync);
   sync();
   if (desktop.setKeepAwake && store.get('keepAwake', false)) desktop.setKeepAwake(true);
+  // quick ask (Settings > General > System): the shortcut is registered again at every start; main.js opens a new chat
+  if (desktop.setQuickAsk && store.get('quickAsk', false)) desktop.setQuickAsk(true).then((ok) => { if (!ok) store.set('quickAsk', false); });
+  if (desktop.onQuickAsk) desktop.onQuickAsk(() => document.dispatchEvent(new CustomEvent('arcnave:quickask')));
 }
 
 /** Folders the user opened, newest first: [{path, name}]. */

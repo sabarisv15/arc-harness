@@ -8,6 +8,7 @@ export function newRun(init = {}) {
     title: null,
     items: [],                 // activity timeline, arrival order: {type:'thinking'|'plan'|'step'|'notice'|'ingest'|'approval'|'memory', key}
     thinking: '', thinkingStart: null, thinkingEnd: null,
+    thinkBlocks: {}, thinkKey: null,   // 2026-11-25: one block per model call, in place (Claude shows each thinking where it happened)
     plan: null,
     todos: null,               // the agent's task list (todo_write, Claude Code's TodoWrite): [{content, status}]
     steps: {},                 // step_id -> step
@@ -44,7 +45,15 @@ export function reduce(run, ev) {
       run.thinking += ev.text || '';
       run.streamChars = (run.streamChars || 0) + (ev.text || '').length;   // live token estimate until the call's usage
       run.thinkingEnd = ts;
-      addItem(run, 'thinking', 'thinking');
+      {
+        // 2026-11-25 (UI audit B3): every call's thinking was appended to the FIRST thinking row, so text written after
+        // step 5 showed up above step 1. A new block starts when anything else came after the current one.
+        const last = run.items[run.items.length - 1];
+        if (!run.thinkKey) run.thinkKey = 'thinking';
+        else if (!(last && last.type === 'thinking' && last.key === run.thinkKey)) run.thinkKey = 'thinking:' + (Object.keys(run.thinkBlocks).length + 1);
+        run.thinkBlocks[run.thinkKey] = (run.thinkBlocks[run.thinkKey] || '') + (ev.text || '');
+        addItem(run, 'thinking', run.thinkKey);
+      }
       break;
     case 'todos':
       run.todos = (ev.todos || []).filter((t) => t && t.content);

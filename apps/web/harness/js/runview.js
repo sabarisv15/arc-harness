@@ -85,6 +85,15 @@ export class UserTurn {
       now.disabled = !!this.msg.sending;
       now.addEventListener('click', () => this.ctx.onSendNow && this.ctx.onSendNow(this));
       p.appendChild(now);
+      // 2026-11-25 premium phase 3: a queued message can be taken back to edit or removed (Perplexity Computer: queued
+      // messages with Send now / edit / delete; ChatGPT desktop "Follow-up behavior")
+      if (this.msg.pending === 'later' && !this.msg.sending && this.ctx.onUnqueue) {
+        const ed = el('button', 'u-sendnow', 'Edit'); ed.type = 'button';
+        ed.addEventListener('click', () => this.ctx.onUnqueue(this, true));
+        const rm = el('button', 'u-sendnow', 'Remove'); rm.type = 'button';
+        rm.addEventListener('click', () => this.ctx.onUnqueue(this, false));
+        p.append(ed, rm);
+      }
       this.el.appendChild(p);
     }
   }
@@ -172,7 +181,8 @@ function groupLabel(r, items, live) {
     if (!thought) return live ? 'Working' : 'Steps';
     return live ? 'Thinking' : `Thought for ${fmtDuration(Math.max(1, (r.thinkingEnd || 0) - (r.thinkingStart || 0)))}`;
   }
-  const s = parts.join(', ');
+  // 2026-11-25 (UI audit B3): a group that also holds thinking says so, so the text inside is not a surprise
+  const s = (thought && !live ? ['thought'] : []).concat(parts).join(', ');
   return s[0].toUpperCase() + s.slice(1);
 }
 /* A finished step reads in the past tense, as Claude's rows do ("Ran python --version", "Updated the task list"); the
@@ -586,6 +596,10 @@ export class RunView {
       const n = it.type === 'notice' ? r.notices[Number(it.key)] : null;
       if (n && n.kind === 'narration') { g = null; segs.push({ kind: 'say', key: 'say:' + it.key, text: n.text }); continue; }
       if (!g) { g = { kind: 'group', key: 'grp:' + it.type + ':' + it.key, items: [] }; segs.push(g); }
+      // 2026-11-25 (UI audit B11): one turn showed nine identical "Updated the task list" rows; the group label already
+      // folds them into one ("updated the task list")
+      // only the newest task-list update of a group is listed (the list's latest state); earlier ones drop out
+      if (isTodoStep(r, it)) { const j = g.items.findIndex((x) => isTodoStep(r, x)); if (j >= 0) g.items.splice(j, 1); }
       g.items.push(it);
     }
     return segs;
@@ -670,7 +684,7 @@ export class RunView {
       title = live ? 'Thinking' : `Thought for ${fmtDuration(Math.max(1, (r.thinkingEnd || 0) - (r.thinkingStart || 0)))}`;
       state = live ? 'running' : 'done';
       expandable = true;
-      body = () => { const p = el('div', 'tl-thinking'); p.textContent = r.thinking; return p; };
+      body = () => { const p = el('div', 'tl-thinking'); p.textContent = thinkText(r, it.key); return p; };
     } else if (it.type === 'plan') {
       ic = 'listChecks'; title = 'Plan';
       body = () => {
@@ -764,9 +778,9 @@ export class RunView {
       // Claude: the thinking text sits right under the "Thinking 12s" line, with no second "Thinking" title (owner
       // 2026-11-01: "thinking kula thinking varuthu"); a short, quiet, scrolling block
       const p = el('div', 'tl-thinking');
-      p.textContent = r.thinking;
+      p.textContent = thinkText(r, it.key);
       node.appendChild(p);
-      node._thinkEl = p; node._titleEl = null;
+      node._thinkEl = p; node._titleEl = null; node._thinkKey = it.key;
       if (r.status === 'running') p.scrollTop = p.scrollHeight;
       return;
     }
@@ -805,7 +819,7 @@ export class RunView {
   // appends only the new thinking text; follows it down only while the reader is already at the bottom
   updateThinking(node, title) {
     if (node._titleEl && node._titleEl.textContent !== title) node._titleEl.textContent = title;
-    const p = node._thinkEl, text = this.run.thinking;
+    const p = node._thinkEl, text = thinkText(this.run, node._thinkKey || 'thinking');
     if (!p) return;
     const have = p.textContent.length;
     if (have === text.length) return;
@@ -915,7 +929,7 @@ export class RunView {
     if (srcs.length > max) {
       const more = el('button', 'src-card src-more'); more.type = 'button';
       const stack = el('span', 'src-stack');
-      srcs.slice(max - 1, max + 2).forEach((s) => { const d = el('span', 'src-badge', String(s.n)); stack.appendChild(d); });
+      srcs.slice(max - 1, max + 2).forEach((s) => { const d = el('span', 'src-badge', String(s.kind === 'web' ? s.n - 100 : s.n)); stack.appendChild(d); });
       more.append(stack, el('span', 'src-more-text', `+${srcs.length - (max - 1)} more`));
       more.addEventListener('click', () => this.ctx.openSource(null, this));
       row.appendChild(more);
@@ -924,6 +938,17 @@ export class RunView {
   }
 
   sourceCard(s) {
+    // 2026-11-25 (audit B4): a web_search hit is a source too (bridge web_sources): title, site, opens the page
+    if (s.kind === 'web') {
+      const c = el('button', 'src-card src-card--web'); c.type = 'button';
+      c.setAttribute('aria-label', `Web source ${s.n - 100}: ${s.doc}, ${s.docId}`);
+      const foot = el('span', 'src-foot');
+      const badge = el('span', 'src-kind src-kind-web'); badge.appendChild(icon('globe', { size: 11 }));
+      foot.append(badge, el('span', 'src-doc', s.docId || ''), el('span', 'src-n', String(s.n - 100)));
+      c.append(el('span', 'src-title', s.doc), foot);
+      c.addEventListener('click', () => { if (s.url) window.open(s.url, '_blank', 'noopener'); });
+      return c;
+    }
     const c = el('button', 'src-card'); c.type = 'button';
     c.setAttribute('aria-label', `Source ${s.n}: ${s.doc}, page ${s.page}`);
     const top = el('span', 'src-title', s.snippet || s.doc);
@@ -940,6 +965,14 @@ export class RunView {
   renderAnswer() {
     const r = this.run;
     if (r.status === 'blocked') { this.answerEl.hidden = true; return; }
+    // an earlier version picked with the < k/N > arrows (renderActions) is shown whole, read-only
+    const old = this.versions && this.verIdx != null && this.verIdx < this.versions.length ? this.versions[this.verIdx] : null;
+    if (old) {
+      const t = old.text || '';
+      if (t !== this.lastText) { this.answer.set(t, false); this.lastText = t; this.lastTyping = false; }
+      this.answerEl.hidden = false; this.answerEl.classList.remove('typing');
+      return;
+    }
     const target = r.answer;
     const streaming = r.status === 'running';
     if (prefersReducedMotion() || !this.live) this.shown = target.length;
@@ -1096,9 +1129,19 @@ export class RunView {
       const t = el('div', 'run-error-text');
       t.append(el('strong', '', errorTitle(r.error.code)), el('span', '', errorHint(r.error.code) || r.error.message || ''));
       b.appendChild(t);
+      // 2026-11-25 nature theme: a model error also offers the model picker beside Send (Claude desktop: an error
+      // names the fix next to Retry); the button opens the same picker the composer chip opens.
+      const acts = el('div', 'run-error-acts');
       const retry = el('button', 'an-btn an-btn--secondary an-btn--sm', 'Try again'); retry.type = 'button';
       retry.addEventListener('click', () => this.ctx.onRetry(this));
-      b.appendChild(retry);
+      acts.appendChild(retry);
+      const chip = /^MODEL_/.test(r.error.code || '') && document.querySelector('.composer .c-model');
+      if (chip) {
+        const sw = el('button', 'an-btn an-btn--primary an-btn--sm', 'Switch model'); sw.type = 'button';
+        sw.addEventListener('click', (ev) => { ev.stopPropagation(); const c = document.querySelector('.composer .c-model'); if (c) { c.scrollIntoView({ block: 'nearest' }); c.click(); } });
+        acts.appendChild(sw);
+      }
+      b.appendChild(acts);
       this.noteEl.appendChild(b);
     } else if (this.conn === 'reconnecting') {
       const p = el('p', 'reconnecting'); p.append(spinner(13), el('span', 'shimmer', 'Connection dropped. Reconnecting…'));
@@ -1111,15 +1154,30 @@ export class RunView {
     const r = this.run;
     const show = (r.status === 'done' || r.status === 'cancelled' || r.status === 'blocked') && this.shown >= r.answer.length;
     const last = this.ctx.isLast(this);
-    const sig = [show, last, this.rating, r.status].join('|');
+    const sig = [show, last, this.rating, r.status, this.verIdx, (this.versions || []).length].join('|');
     if (this.actionsEl.dataset.sig === sig) return;
     this.actionsEl.dataset.sig = sig;
     this.actionsEl.textContent = '';
     this.el.classList.toggle('is-last', last);
     if (!show) return;
-    if (r.answer) {
+    // 2026-11-25 premium phase 3: answers replaced by Regenerate are kept (bridge "versions"): < k/N > like Claude's
+    // "Try again" versions and ChatGPT's regenerated answers
+    const vers = this.versions || [];
+    if (vers.length) {
+      const n = vers.length + 1, at = this.verIdx == null ? n - 1 : this.verIdx;
+      const nav = el('span', 'ver-nav');
+      const prev = iconBtn('chevronLeft', 'Earlier answer', { size: 14 }), next = iconBtn('chevronRight', 'Later answer', { size: 14 });
+      prev.disabled = at === 0; next.disabled = at === n - 1;
+      const go = (i) => { this.verIdx = i === n - 1 ? null : i; this.lastText = null; this.renderAnswer(); this.renderActions(); };
+      prev.addEventListener('click', () => go(at - 1)); next.addEventListener('click', () => go(at + 1));
+      const lab = el('span', 'ver-label', `${at + 1} / ${n}`); lab.setAttribute('aria-live', 'polite');
+      nav.append(prev, lab, next);
+      this.actionsEl.appendChild(nav);
+    }
+    const shownText = vers.length && this.verIdx != null && this.verIdx < vers.length ? (vers[this.verIdx].text || '') : r.answer;
+    if (shownText) {
       const copy = iconBtn('copy', 'Copy', { size: 15 });
-      copy.addEventListener('click', async () => { if (await copyText(r.answer)) flash(copy); else toast('Could not copy'); });
+      copy.addEventListener('click', async () => { if (await copyText(shownText)) flash(copy); else toast('Could not copy'); });
       this.actionsEl.appendChild(copy);
     }
     if (last) {
@@ -1143,7 +1201,7 @@ export class RunView {
       const chip = el('button', 'src-chip'); chip.type = 'button';
       const stack = el('span', 'src-chip-stack');
       for (const k of [...new Set(r.sources.map((s) => s.kind))].slice(0, 3)) {
-        const d = el('span', 'src-kind src-kind-' + k); d.appendChild(icon(k === 'upload' ? 'fileText' : 'bookOpen', { size: 10 })); stack.appendChild(d);
+        const d = el('span', 'src-kind src-kind-' + k); d.appendChild(icon(k === 'upload' ? 'fileText' : k === 'web' ? 'globe' : 'bookOpen', { size: 10 })); stack.appendChild(d);
       }
       chip.append(stack, el('span', '', `${r.sources.length} source${r.sources.length === 1 ? '' : 's'}`));
       chip.addEventListener('click', () => this.ctx.showSources(this));
@@ -1167,9 +1225,37 @@ export class RunView {
         ...(r.answer ? [{ label: 'Copy', icon: 'copy', onClick: async () => { if (!(await copyText(r.answer))) toast('Could not copy'); } }] : []),
         ...(last ? [{ label: 'Regenerate', icon: 'refreshCcw', onClick: () => this.ctx.onRegenerate(this) }] : []),
         { label: 'Steps', icon: 'listChecks', onClick: () => { this.userOpen = true; this.renderNow(); this.actEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } },
+        // 2026-11-25 premium phase 3: read aloud (Claude's action row), export one answer (Perplexity: export a thread
+        // as PDF / Markdown). Read aloud uses the system's own voices (speechSynthesis), nothing leaves the machine.
+        ...(r.answer && 'speechSynthesis' in window ? [{ label: speechSynthesis.speaking ? 'Stop reading' : 'Read aloud', icon: 'eye', onClick: () => readAloud(r.answer) }] : []),
+        ...(r.answer && this.ctx.onExport ? [{ label: 'Save as Markdown', icon: 'download', onClick: () => this.ctx.onExport('md', this) },
+          { label: 'Save as PDF', icon: 'fileText', onClick: () => this.ctx.onExport('pdf', this) }] : []),
       ], { align: 'end' });
     });
     this.actionsEl.appendChild(more);
+  }
+}
+
+const isTodoStep = (r, it) => it.type === 'step' && r.steps[it.key] && /^(todo_write|TaskCreate|TaskUpdate)$/.test(r.steps[it.key].tool || '');
+
+/** The text of one thinking block (reducer thinkBlocks); runs saved before 2026-11-25 have only run.thinking. */
+function thinkText(r, key) {
+  return r.thinkBlocks && r.thinkBlocks[key] != null ? r.thinkBlocks[key] : key === 'thinking' ? r.thinking : '';
+}
+
+/** Reads an answer with the system voices; a second call stops. Markdown marks, code and links are left out, and the
+ *  voice follows the text (Tamil script -> a Tamil voice when Windows has one). */
+function readAloud(md) {
+  if (speechSynthesis.speaking) { speechSynthesis.cancel(); return; }
+  const text = md.replace(/```[\s\S]*?```/g, ' ').replace(/`([^`]*)`/g, '$1').replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/\[\d+\]/g, '').replace(/[#*_>|~-]{1,3}/g, ' ').replace(/\s+/g, ' ').trim();
+  const tamil = /[஀-௿]/.test(text);
+  const voices = speechSynthesis.getVoices();
+  const voice = voices.find((v) => (tamil ? /^ta/i : /^en-(IN|GB|US)/i).test(v.lang));
+  for (const part of text.match(/[^.!?।]+[.!?।]?/g) || [text]) {
+    const u = new SpeechSynthesisUtterance(part.trim());
+    if (voice) { u.voice = voice; u.lang = voice.lang; } else if (tamil) u.lang = 'ta-IN';
+    speechSynthesis.speak(u);
   }
 }
 

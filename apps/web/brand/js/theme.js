@@ -5,7 +5,16 @@ const get = () => { try { return localStorage.getItem(KEY) || "system"; } catch 
 const mq = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null;
 export function applyTheme(pref = get()) {
   const dark = pref === "dark" || (pref === "system" && mq && mq.matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  const root = document.documentElement, next = dark ? "dark" : "light";
+  // 2026-11-25 (audit B7): every colour transition ran at once on a theme change and the text was near-invisible for
+  // about a second; switch with transitions off for two frames, as next-themes' disableTransitionOnChange does
+  const switching = root.dataset.theme && root.dataset.theme !== next && document.body;
+  if (switching) root.classList.add("theme-switching");
+  root.dataset.theme = next;
+  if (switching) {
+    void getComputedStyle(document.body).backgroundColor;          // apply the new colours now, with transitions off
+    setTimeout(() => root.classList.remove("theme-switching"), 1);  // next-themes does the same: force style, then remove
+  }
   return pref;
 }
 export function setTheme(pref) {

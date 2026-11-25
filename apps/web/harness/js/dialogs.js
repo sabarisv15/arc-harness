@@ -143,11 +143,29 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     pane.appendChild(r);
     return r;
   };
+  // 2026-11-25 nature theme: a segmented choice instead of <select>, whose popup is the OS's classic list in Electron on
+  // Windows (owner: "windows xp mari iruku"). Claude desktop Settings > Appearance uses the same kind of control.
+  // WAI-ARIA radio group: arrow keys move and choose, one tab stop.
   const select = (opts, cur, on) => {
-    const s = el('select', 'set-select');
-    for (const [v, l] of opts) { const o = el('option', '', l); o.value = v; o.selected = v === cur; s.appendChild(o); }
-    s.addEventListener('change', () => on(s.value));
-    return s;
+    const g = el('div', 'set-seg'); g.setAttribute('role', 'radiogroup');
+    const btns = opts.map(([v, l]) => {
+      const b = el('button', 'set-seg-btn', l); b.type = 'button'; b.setAttribute('role', 'radio'); b.dataset.v = v;
+      b.addEventListener('click', () => pick(v, true));
+      g.appendChild(b);
+      return b;
+    });
+    const pick = (v, fire) => {
+      for (const b of btns) { const on1 = b.dataset.v === v; b.setAttribute('aria-checked', String(on1)); b.tabIndex = on1 ? 0 : -1; }
+      if (fire) on(v);
+    };
+    g.addEventListener('keydown', (e) => {
+      const i = btns.indexOf(document.activeElement); if (i < 0) return;
+      const d = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+      if (!d) return;
+      e.preventDefault(); const n = btns[(i + d + btns.length) % btns.length]; n.focus(); pick(n.dataset.v, true);
+    });
+    pick(cur, false);
+    return g;
   };
   const toggle = (on, change) => {
     const t = el('input', 'an-toggle'); t.type = 'checkbox'; t.checked = on;
@@ -174,6 +192,16 @@ export function openSettings({ onChange, section = 'general' } = {}) {
       head('System');
       row('zap', 'Keep computer awake', 'Stops this computer from sleeping while Arcnave is open, so long agent tasks finish. The screen may still turn off.',
         toggle(store.get('keepAwake', false), (v) => { store.set('keepAwake', v); desk.setKeepAwake(v); }));
+      // 2026-11-25 phase 5: a shortcut that brings Arcnave up from any app with a new chat ready (Claude desktop quick
+      // entry, support.claude.com/en/articles/12626668; Windows: a shortcut set in Settings, Claude Academy)
+      if (desk.setQuickAsk) {
+        row('keyboard', 'Quick ask shortcut', 'Ctrl + Alt + Space opens Arcnave from any app with a new chat ready to type.',
+          toggle(store.get('quickAsk', false), async (v, t) => {
+            const ok = await desk.setQuickAsk(v);
+            if (v && !ok) { t.checked = false; toast('Another app already uses Ctrl + Alt + Space.'); v = false; }
+            store.set('quickAsk', v);
+          }));
+      }
     }
   }
 
@@ -182,10 +210,11 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     const C = mac ? '⌘' : 'Ctrl';
     const groups = [
       ['App shortcuts', [
-        ['New chat', 'Start a new chat', [C, 'Shift', 'O']], ['Search chats', 'Find a chat by its title or text', [C, 'K']],
+        ['New chat', 'Start a new chat', [C, 'N']], ['Search and commands', 'Find a chat, or run an action by name', [C, 'K']],
+        ['Find in this chat', 'Next match with Enter or ' + C + '+G', [C, 'F']], ['Bigger / smaller / reset size', 'The whole app', [C, '+ − 0']],
         ['Model and effort', 'Open the model picker', [C, 'M']], ['Effort', 'Low, Medium, High, Max', [C, '1 – 4']],
         ['Open settings', 'This window', [C, ',']],
-        ['Toggle sidebar', 'Show or hide the left list', [C, 'Shift', 'S']], ['Copy last answer', 'Copy the newest answer', [C, 'Shift', 'C']],
+        ['Toggle sidebar', 'Show or hide the left list', [C, 'B']], ['Details panel', 'Show or hide the right bar', [C, 'Shift', 'F']], ['Copy last answer', 'Copy the newest answer', [C, 'Shift', 'C']],
       ]],
       ['In the message box', [
         ['Send', '', ['Enter']], ['New line', '', ['Shift', 'Enter']], ['Stop the answer', 'While an answer is coming in', ['Esc']],
@@ -243,10 +272,15 @@ export function openSettings({ onChange, section = 'general' } = {}) {
   function permissions() {
     head('Permissions');
     const canNotify = 'Notification' in window;
-    row('info', 'Notifications', 'Show a notice when an answer finishes while Arcnave is in the background.',
-      toggle(canNotify && store.get('notify', false) && Notification.permission === 'granted', async (v, t) => {
-        if (v && canNotify && Notification.permission !== 'granted') v = (await Notification.requestPermission()) === 'granted';
-        t.checked = v; store.set('notify', v);
+    // 2026-11-25 phase 5: when to notify, as ChatGPT desktop's turn-completion alerts: never / only in background /
+    // always (learn.chatgpt.com/docs/notifications). The old on/off toggle maps to "In background".
+    const when = canNotify && Notification.permission === 'granted' ? store.get('notifyWhen', store.get('notify', false) ? 'background' : 'off') : 'off';
+    row('info', 'Notifications', 'A notice when an answer finishes or Arcnave needs your OK.',
+      select([['off', 'Off'], ['background', 'In background'], ['always', 'Always']], when, async (v) => {
+        if (v !== 'off' && canNotify && Notification.permission !== 'granted' && (await Notification.requestPermission()) !== 'granted') {
+          toast('Notifications are blocked for Arcnave in Windows settings.'); v = 'off';
+        }
+        store.set('notifyWhen', v); store.set('notify', v !== 'off');
       }));
     if (desk) row('folder', 'Local folder access', 'Chats started in a folder can read and save files there. Only folders you pick are used.', el('span', 'set-badge', 'Enabled'));
   }
