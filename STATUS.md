@@ -2,6 +2,28 @@
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
 
+**2026-11-25 Claude Code parity P1-P5** (owner: "ella gaps um claude docs oda compare panu latest ah ... proven fix panu
+elathaum"). Latest Claude Code docs fetched 2026-11-25 into `docs\reference\anthropic-raw\inv\raw\CC-20261125` (local,
+gitignored); gap ledger with doc line for every fix and the reason for every skip:
+`docs\reference\anthropic-rules\17-cc-gap-20261125.md`. In `harness/src`, no new crates:
+- P1 `permrules.rs`: `permissions.allow/ask/deny` for every tool (deny > ask > allow), modes default / acceptEdits / plan
+  / dontAsk / bypassPermissions, protected paths, `sandbox.filesystem` / `denied_domains` / credential deny into srt.
+- P2 `hooks.rs`: 16 more events (SessionStart, UserPromptSubmit, PermissionRequest, PreCompact, SessionEnd ...),
+  http / prompt / async handlers in parallel, `continue`, `systemMessage`, `updatedInput`, `updatedToolOutput`.
+- P3 `project_memory.rs`, `skills.rs`, `subagents.rs`: folder CLAUDE.md / AGENTS.md / .claude/rules (never above the
+  folder), folder skills + commands with the new frontmatter and `$ARGUMENTS`, `.claude/agents` definitions.
+- P4 `checkpoints.rs`: file snapshots for folder chats, rewind modes code / conversation / both / summarize, `/compact`,
+  `GET /sessions/{id}/checkpoints` and `/context`.
+- P5 `mcp.rs`, `plugins.rs`: stdio MCP client (`.mcp.json`, project servers need `POST /mcp` approval), plugin folders
+  under `<data>/plugins`.
+Skipped (reason in the ledger): auto mode, credential mask, managed settings, MCP http/OAuth, marketplaces, mods.
+Tests 216/216. Live check on :47911 with Sonnet 5.5: folder CLAUDE.md answered, UserPromptSubmit hook context arrived,
+`Read(**/secret.txt)` deny blocked the read, a write was undone by rewind `mode: code`. Branch `security-audit-20261125`
+(commits c95d771, e670480, merge d1222ae), not pushed. **Installed 2026-11-25 ~20:20** (owner: "Install pannu"): exe
+copied with the app closed (old `tools\arc-harness\arc-harness.old-20261125-ccgap.exe` sha1 a76c61be, new 6bf6820f; no
+UI change, so no `npm run dist`), app started from the Start menu: /health ok (claude-sonnet-5-5, sandbox native ok),
+bridge :47866 up. A chat was not sent in the app.
+
 **2026-11-25 security audit + fixes** (owner: "proven fixes panu invent panatha"). Cloudflare `security-audit` skill
 (installed in `~\.claude\skills`) ran a quick, source-only pass on harness/ + bridge/ (report in
 `~\security-audit-skill\arcnave\run-1`). Fixed with named sources (table in `harness/BUGS.md`, IDs SA-*): Monitor
