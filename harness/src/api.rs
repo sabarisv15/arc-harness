@@ -316,6 +316,14 @@ impl App {
         Ok((id, s))
     }
 
+    /// The model client for uploads (page rotation check, scanned-page reading): the picker's default row, like a new
+    /// chat. Bug 2026-11-25 (owner: "en intha file romba nerama uploading la iruku?"): ingest still used the base `llm`
+    /// (the model VM, stopped after its idle timer), so one 250 KB image took 391 s of connect retries before the
+    /// upload finished. Without a picker it stays the base `llm`.
+    fn ingest_llm(&self) -> LlmClient {
+        LlmClient::new(self.model_settings(None).map(|(_, s)| s).unwrap_or_else(|_| self.settings.clone()))
+    }
+
     /// GET /models: the picker rows (no keys, no URLs) and which one a new chat uses.
     fn models_list(&self) -> Response<Body> {
         let rows: Vec<Value> = self.settings.models.iter().map(|m| json!({"id": m.id, "label": m.label, "maker": m.maker, "note": m.note,
@@ -777,7 +785,7 @@ impl App {
             if !mine {
                 continue;
             }
-            let ing = Ingestor::new(self.settings.clone(), LlmClient::new(self.settings.clone()), self.index.clone());
+            let ing = Ingestor::new(self.settings.clone(), self.ingest_llm(), self.index.clone());
             let wd = PathBuf::from(&chat.workdir);
             let m2 = m.clone();
             match tokio::task::spawn_blocking(move || ing.link_into_workspace(&m2, &wd)).await {
@@ -1145,7 +1153,7 @@ impl App {
         if let Err(e) = std::fs::write(&dst, &up.data) {
             return json_resp(500, json!({"error": e.to_string()}));
         }
-        let ing = Ingestor::new(self.settings.clone(), LlmClient::new(self.settings.clone()), self.index.clone());
+        let ing = Ingestor::new(self.settings.clone(), self.ingest_llm(), self.index.clone());
         let r = ing.ingest(&dst, &scope, &sid, force).await;
         let _ = std::fs::remove_file(&dst);
         match r {
@@ -1752,7 +1760,7 @@ impl App {
             let me = me.clone();
             Box::pin(async move {
                 let me = me.upgrade().ok_or("the API has stopped")?;
-                let ing = Ingestor::new(me.settings.clone(), LlmClient::new(me.settings.clone()), me.index.clone());
+                let ing = Ingestor::new(me.settings.clone(), me.ingest_llm(), me.index.clone());
                 let f = PathBuf::from(p.get("file").and_then(Value::as_str).ok_or("KeyError: 'file'")?);
                 ing.ingest(&f, p.get("scope").and_then(Value::as_str).unwrap_or("local"), "ingest", false).await
             }) as HandlerFuture

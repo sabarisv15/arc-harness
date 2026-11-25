@@ -260,11 +260,13 @@ models:
     maker: Anthropic
     note: Fastest for quick answers
     llm: {base_url: "http://127.0.0.1:18100/v1", api_key_file: "", model: claude-haiku-5-5, template: qwen, temperature: 1.0, top_p: 0.95, top_k: 0, max_model_len: 1000000}
+  # 2026-11-25 owner ("context shows 131K"): Token Plan SG refused a 1.1M-token prompt with "Range of input length should
+  # be [1, 1048576]" and took 150k, so max_model_len = 1048576 (was 131072, no source recorded).
   - id: deepseek-v4.1-flash-1017
     label: DeepSeek V4.1 Flash
     maker: DeepSeek
-    note: Latest Flash (1017), quick and low cost
-    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: deepseek-v4.1-flash-1017, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 131072}
+    note: Latest Flash (1017), quick and low cost, 1M context
+    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: deepseek-v4.1-flash-1017, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1048576}
   - id: qwen3.8-flash
     label: Qwen 3.8 Flash
     maker: Qwen

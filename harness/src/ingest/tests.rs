@@ -160,3 +160,47 @@ fn link_uses_current_upload_folder_not_stale_dir() {
     assert!(work.join("docs").join(h).join("ab5a2a_a.pdf").is_file());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Chat t_d14eb660ae (2026-11-25): one picture, uploaded again while its first ingest was still running, was kept twice
+/// in its hash folder ("8f6e51_x.jpg" and "0f1874_x.jpg"), so the model saw two identical attachments.
+#[tokio::test]
+async fn same_upload_twice_keeps_one_original() {
+    let base = std::env::temp_dir().join(format!("arc-dup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let inc = base.join("incoming");
+    std::fs::create_dir_all(&inc).unwrap();
+    for p in ["aaaaaa", "bbbbbb"] {
+        std::fs::write(inc.join(format!("{p}_note.txt")), "Photosynthesis makes food in leaves.").unwrap();
+    }
+    let mut s = Settings::default();
+    s.paths.uploads_dir = base.join("uploads").display().to_string();
+    let s = Arc::new(s);
+    let index = Arc::new(Index::open(&base.join("index.sqlite").display().to_string(), "", "").unwrap());
+    let ing = Ingestor::new(s.clone(), LlmClient::new(s.clone()), index);
+    let top = |d: &Path| {
+        let mut f: Vec<String> = std::fs::read_dir(d).unwrap().flatten().filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        f.sort();
+        f
+    };
+    let h = file_hash(&inc.join("aaaaaa_note.txt")).unwrap();
+    let dir = base.join("uploads").join(&h);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cccccc_note.txt"), "Photosynthesis makes food in leaves.").unwrap(); // a copy from before the fix
+    let m = ing.ingest(&inc.join("aaaaaa_note.txt"), "owner", "t", false).await.unwrap();
+    assert_eq!(m["source"], "note.txt");
+    assert_eq!(top(&dir), ["full.md", "manifest.json", "note.txt"]);
+    // the second upload arrives before the first one's manifest exists (the first ingest took 391 s)
+    std::fs::remove_file(dir.join("manifest.json")).unwrap();
+    let m = ing.ingest(&inc.join("bbbbbb_note.txt"), "owner", "t", false).await.unwrap();
+    assert_eq!(m["source"], "note.txt");
+    assert_eq!(top(&dir), ["full.md", "manifest.json", "note.txt"]);
+    // an old folder that still holds a second copy loses it on the next (cached) upload
+    std::fs::write(dir.join("dddddd_note.txt"), "Photosynthesis makes food in leaves.").unwrap();
+    ing.ingest(&inc.join("aaaaaa_note.txt"), "owner", "t", false).await.unwrap();
+    assert_eq!(top(&dir), ["full.md", "manifest.json", "note.txt"]);
+    let work = base.join("work");
+    ing.link_into_workspace(&m, &work).unwrap();
+    assert_eq!(top(&work.join("docs").join(&h)), ["full.md", "manifest.json", "note.txt"]);
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -476,7 +476,13 @@ impl Ingestor {
                 let _ = std::fs::remove_file(old.path());
             }
         }
-        std::fs::copy(src, out.join(name_of(src))).map_err(|e| format!("OSError: {e}"))?;
+        // The original is kept under its own name, not the incoming "<6 hex>_" one: the same picture uploaded again
+        // while its first ingest was still running (or re-ingested later) got a second prefixed copy in this folder,
+        // and every chat it was attached to saw two identical files (chat t_d14eb660ae, 2026-11-25: one upload, the
+        // model said "both attachments are byte-identical duplicates").
+        let stored = stored_name(src, &display);
+        std::fs::copy(src, out.join(&stored)).map_err(|e| format!("OSError: {e}"))?;
+        drop_stale_originals(&out, &display, &stored);
         let t0 = crate::trajectory::now_s();
         let cfg = self.cfg().clone();
         let image_route = cfg.scan_route == "image";
@@ -488,8 +494,8 @@ impl Ingestor {
         let mut rotation: BTreeMap<usize, i64> = BTreeMap::new();
         let mut pdf_copy = None;
         let mut layout_pages: Vec<usize> = vec![];
-        let orig = format!("/work/docs/{h}/{}", name_of(src));
-        let srcname = name_of(src);
+        let orig = format!("/work/docs/{h}/{stored}");
+        let srcname = stored.clone();
         if ext == ".pdf" {
             let s2 = src.to_path_buf();
             let text_pages: Vec<String> = tokio::task::spawn_blocking(move || {
@@ -671,6 +677,10 @@ impl Ingestor {
         if !cache_ok(&m, self.cfg()) {
             return Ok(None);
         }
+        // a folder from before the fix above may still hold a second copy; keep only the one the manifest names
+        if let (Some(file), Some(src)) = (m.get("file").and_then(Value::as_str), m.get("source").and_then(Value::as_str)) {
+            drop_stale_originals(manifest.parent().unwrap(), file, src);
+        }
         if crate::llm::is_falsy(m.get("binary")) && !self.index.has_document(scope, display, h) {
             let n = m.get("pages").and_then(Value::as_u64).unwrap_or(0) as usize;
             let dir = manifest.parent().unwrap().join("pages");
@@ -789,8 +799,9 @@ impl Ingestor {
     /// A type ingest cannot read is kept as the original file, unparsed, for the agent's tools; nothing is indexed.
     fn keep_binary(&self, src: &Path, out: &Path, display: &str, h: &str, reason: &str) -> Result<Value, String> {
         std::fs::create_dir_all(out).map_err(|e| format!("OSError: {e}"))?;
-        let name = if ["manifest.json", "full.md", "pages"].contains(&display) { name_of(src) } else { display.to_string() };
+        let name = stored_name(src, display);
         std::fs::copy(src, out.join(&name)).map_err(|e| format!("OSError: {e}"))?;
+        drop_stale_originals(out, display, &name);
         let size = src.metadata().map(|m| m.len()).unwrap_or(0);
         let m = json!({"file": display, "hash": h, "pages": 0, "route": [], "chars": 0, "page_labels": [], "seconds": 0.0,
                        "dir": out.display().to_string(), "figures": 0, "ingest_version": INGEST_VERSION, "source": name, "binary": true,
@@ -823,6 +834,27 @@ impl Ingestor {
             }.map_err(|e| format!("OSError: {e}"))?;
         }
         copy_tree(&dir, &dst)
+    }
+}
+
+/// The name an upload's original is kept under in its folder: the user's own file name (the incoming "<6 hex>_" prefix
+/// dropped), unless that name is one the folder already uses for itself.
+fn stored_name(src: &Path, display: &str) -> String {
+    if display.is_empty() || ["manifest.json", "full.md", "pages"].contains(&display) { name_of(src) } else { display.to_string() }
+}
+
+/// Removes earlier copies of this same upload ("<6 hex>_<display>") from its folder, keeping `keep`. The folder is named
+/// by the content hash, so every such copy holds the same bytes; leaving them made one attachment look like several.
+fn drop_stale_originals(dir: &Path, display: &str, keep: &str) {
+    if display.is_empty() || keep.is_empty() || !dir.join(keep).is_file() {
+        return;
+    }
+    let rx = Regex::new(r"^[0-9a-f]{6}_").unwrap();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name != keep && rx.is_match(&name) && rx.replace(&name, "") == display && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
