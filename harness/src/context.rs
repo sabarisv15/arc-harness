@@ -663,25 +663,36 @@ impl Context {
 
     /// PreCompact hooks before a summary (hooks.md:3485-3519): exit 2 or `decision: "block"` skips this compaction
     /// (false); the plain stdout of the others becomes extra instructions for the summary, at most 10,000 characters
-    /// per hook. Compaction here is always automatic: trigger "auto", custom_instructions null.
+    /// per hook. Automatic compaction: trigger "auto", custom_instructions null.
     pub async fn pre_compact(&mut self) -> bool {
+        self.pre_compact_as("auto", None).await
+    }
+
+    /// PreCompact for either trigger. Source: hooks.md:3504 - for "manual", custom_instructions is what the user passed
+    /// to /compact (null when nothing); commands.md:72 and context-window.md:89 - those focus instructions guide the
+    /// summary, so they go first in the summary's extra instructions, before the hooks' stdout.
+    pub async fn pre_compact_as(&mut self, trigger: &str, instructions: Option<&str>) -> bool {
         self.summary_extra.clear();
-        let Some(h) = self.cmd_hooks.clone().filter(|h| h.active("PreCompact")) else { return true };
+        let focus = instructions.map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+        let Some(h) = self.cmd_hooks.clone().filter(|h| h.active("PreCompact")) else {
+            self.summary_extra = focus.unwrap_or_default();
+            return true;
+        };
         let mut f = Map::new();
-        f.insert("trigger".into(), json!("auto"));
-        f.insert("custom_instructions".into(), Value::Null);
-        let r = h.run("PreCompact", Some("auto"), f).await;
+        f.insert("trigger".into(), json!(trigger));
+        f.insert("custom_instructions".into(), focus.clone().map(Value::String).unwrap_or(Value::Null));
+        let r = h.run("PreCompact", Some(trigger), f).await;
         if r.blocked {
             return false;
         }
-        self.summary_extra = r.stdout.iter().map(|t| {
+        self.summary_extra = focus.into_iter().chain(r.stdout.iter().map(|t| {
             let n = t.chars().count();
             if n > crate::hooks::HOOK_OUTPUT_MAX {
                 format!("{}\n[cut at {} characters]", t.chars().take(crate::hooks::HOOK_OUTPUT_MAX).collect::<String>(), crate::hooks::HOOK_OUTPUT_MAX)
             } else {
                 t.clone()
             }
-        }).collect::<Vec<_>>().join("\n\n");
+        })).collect::<Vec<_>>().join("\n\n");
         true
     }
 
@@ -694,9 +705,20 @@ impl Context {
         while start > 0 && start < self.messages.len() && (role(&self.messages[start]) == "tool" || is_list(&self.messages[start])) {
             start -= 1;
         }
-        let (older, tail) = self.messages.split_at(start.min(self.messages.len()));
-        let users: Vec<Value> = older.iter().filter(|m| is_typed_user(m)).cloned().collect();
-        let middle: Vec<&Value> = older.iter().filter(|m| !is_typed_user(m)).collect();
+        self.summarize_span(llm, 0, start, true).await
+    }
+
+    /// Summarise messages[lo..hi] into one summary note; the messages before and after stay as they are. With
+    /// `keep_users` the typed user messages of the range stay verbatim (in front of the note); without, they are part
+    /// of the summary (checkpointing.md:37 "Summarize from here": the conversation from that point is compressed).
+    /// The range must start and end at a typed user message (or the ends), so no tool call loses its result.
+    pub async fn summarize_span(&mut self, llm: &LlmClient, lo: usize, hi: usize, keep_users: bool) -> Result<i64, String> {
+        let hi = hi.min(self.messages.len());
+        let lo = lo.min(hi);
+        let head: Vec<Value> = self.messages[..lo].to_vec();
+        let (older, tail) = (&self.messages[lo..hi], &self.messages[hi..]);
+        let users: Vec<Value> = if keep_users { older.iter().filter(|m| is_typed_user(m)).cloned().collect() } else { vec![] };
+        let middle: Vec<&Value> = older.iter().filter(|m| !keep_users || !is_typed_user(m)).collect();
         if middle.is_empty() {
             return Ok(0);
         }
@@ -779,9 +801,14 @@ impl Context {
         let g = &self.settings.gates;
         let summary = crate::gates::clean_untrusted(&summary, "conversation summary", g.injection_scan_enabled);
         self.last_summary = summary.clone();
-        let note = format!("{}\n(The user's messages above are kept verbatim; this summary covers the work done since the \
-                            conversation began, in order.)\n{summary}", py("context.SUMMARY_PREFIX"));
-        let mut msgs = users;
+        let scope = if keep_users {
+            "(The user's messages above are kept verbatim; this summary covers the work done since the conversation began, in order.)"
+        } else {
+            "(This summary covers the conversation from this point on, the user's messages included, in order.)"
+        };
+        let note = format!("{}\n{scope}\n{summary}", py("context.SUMMARY_PREFIX"));
+        let mut msgs = head;
+        msgs.extend(users);
         msgs.push(json!({"role": "system", "content": note}));
         msgs.extend(restate.into_iter().map(|t| json!({"role": "system", "content": t})));
         msgs.extend(tail);
@@ -981,3 +1008,5 @@ impl Context {
 mod tests;
 #[cfg(test)]
 mod tests_bcf;
+#[cfg(test)]
+mod tests_p4;

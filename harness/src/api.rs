@@ -1,6 +1,6 @@
 //! Port of harness/api.py: the HTTP API on the same routes (hyper instead of Starlette). OpenAI-compatible
 //! /v1/models and /v1/chat/completions (SSE chunks, tool steps as reasoning_content lines), and the harness routes:
-//! /events, /approve, /ingest, /docs, /search, /verdict, /tasks, /sessions (+ cancel, send_now, rewind), /memory, /pii,
+//! /events, /approve, /ingest, /docs, /search, /verdict, /tasks, /sessions (+ cancel, send_now, rewind, compact, checkpoints, context), /memory, /pii,
 //! /health, the UI.
 //!
 //! Fixes over Python (BUGS.md A1-A10, API2): a JSON body that is not an object is a 400 (A1); a scheduled ingest may not
@@ -432,6 +432,9 @@ impl App {
                 if !self.owner_ok(h, sid, &Map::new()) { forbidden() } else { json_resp(200, json!({"ok": crate::subagents::stop(sid, sub)})) }
             }
             (&Method::POST, ["sessions", sid, "rewind"]) => self.session_rewind(h, sid, &bytes).await,
+            (&Method::POST, ["sessions", sid, "compact"]) => self.session_compact(h, sid, &bytes).await,
+            (&Method::GET, ["sessions", sid, "checkpoints"]) => self.session_checkpoints(h, sid, &query_map(&query)).await,
+            (&Method::GET, ["sessions", sid, "context"]) => self.session_context(h, sid, &query_map(&query)).await,
             (&Method::GET, ["sessions", sid]) => self.session_detail(h, sid),
             (&Method::DELETE, ["sessions", sid]) => self.session_delete(h, sid).await,
             (&Method::GET, ["files"]) => self.files(h, &query).await,
@@ -528,7 +531,9 @@ impl App {
                 let shown: String = f.as_str().map(String::from).unwrap_or_else(|| f.to_string()).chars().take(200).collect();
                 return Err(err_obj(400, &format!("this harness cannot work in the folder {shown}"), "bad_folder"));
             }
-            return Ok(AnyWorkspace::Folder(FolderWorkspace::new(f.as_str().unwrap())));
+            // P4: a folder chat's file checkpoints live under <data>/checkpoints (checkpointing.md:13-22)
+            let fw = FolderWorkspace::new(f.as_str().unwrap()).with_checkpoints(Path::new(&self.settings.paths.data_dir));
+            return Ok(AnyWorkspace::Folder(fw));
         }
         let name = s_val(body.get("workspace")).unwrap_or_else(|| "default".into());
         let (s, u) = (self.settings.clone(), user.to_string());
@@ -641,6 +646,8 @@ impl App {
                 // its context goes with the first request
                 let mname = model_set.llm.model.clone();
                 orch.session_start_hook(if resumed { "resume" } else { "startup" }, &mname).await;
+                // P4: write / edit / NotebookEdit save a path's bytes before its first change in a turn (checkpointing.md:17)
+                orch.tctx.state.lock().unwrap().checkpoints = ws.tool_store(&sid);
                 let c = Arc::new(Chat { control: orch.control.clone(), workdir: orch.workdir.clone(), workspace: Arc::new(ws), hooks: orch.cmd_hooks.clone(),
                                         skills: orch.skills.clone(), mcp: Mutex::new(mcp_rows),
                                         orch: Arc::new(tokio::sync::Mutex::new(orch)), run: Mutex::new(None), model: Mutex::new(model_id.clone()) });
@@ -701,9 +708,14 @@ impl App {
                 }
             }
         }
+        // /compact [focus] (commands.md:72) starts no turn, so it makes no checkpoint (checkpointing.md:19); it runs
+        // after the safety screen below, since its focus text goes to the summarizer model
+        let compact_cmd = parse_compact(&text);
         let wsp = chat.workspace.clone();
-        let s2 = sid.clone();
-        let turn = tokio::task::spawn_blocking(move || wsp.checkpoint(&s2)).await.unwrap_or(0);
+        let (s2, typed) = (sid.clone(), text.clone());
+        let turn = if compact_cmd.is_some() { 0 } else {
+            tokio::task::spawn_blocking(move || wsp.checkpoint_prompt(&s2, &typed)).await.unwrap_or(0)
+        };
         // P3 skills.md:606-611: only user-invocable skills run from `/name`; the rest of the message is their arguments
         let names = chat.skills.user_names();
         let (mut invoked, text) = split_skill_command(&text, &names);
@@ -797,6 +809,27 @@ impl App {
             Ok(Some(d)) if d.sensitive && !d.footer.is_empty() => Some(d.footer),
             Ok(_) => None,
         };
+        if let Some(focus) = compact_cmd {
+            let (reply, info) = match chat.orch.try_lock() {
+                Err(_) => ("This chat is still working. Stop it or wait until it finishes, then send /compact again.".to_string(), Value::Null),
+                Ok(mut o) => match o.compact_now(focus.as_deref()).await {
+                    Ok(v) if v["summarized"] == json!(true) => (format!("Conversation compacted: about {} tokens before, {} after.",
+                                                                       v["tokens_before"], v["tokens_after"]), v),
+                    Ok(v) => ("Nothing to compact yet.".to_string(), v),
+                    Err(e) => (format!("The conversation was not compacted: {e}"), Value::Null),
+                },
+            };
+            if stream {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                let _ = tx.send(chunk(&cid, created, &model, json!({"content": reply}), None)).await;
+                let _ = tx.send(chunk(&cid, created, &model, json!({}), Some("stop"))).await;
+                let _ = tx.send("data: [DONE]\n\n".into()).await;
+                return sse(rx);
+            }
+            let mut out = completion(&cid, created, &model, &reply, 0, 0, None);
+            out["arcnave"] = json!({"session_id": sid, "compact": info});
+            return json_resp(200, out);
+        }
         // UserPromptSubmit (hooks.md:1523-1607): after the safety screen passed, before the message reaches a run or a
         // running run's queue. A block refuses the prompt with the reason shown to the user; context goes with it.
         if chat.hooks.active("UserPromptSubmit") {
@@ -862,7 +895,13 @@ impl App {
             move |r: Option<RunResult>| async move {
                 let w = chat.workspace.clone();
                 let msg = format!("session {sid}: {}", task.chars().take(60).collect::<String>());
-                let _ = tokio::task::spawn_blocking(move || { if let AnyWorkspace::Git(g) = &*w { g.commit(&msg); } }).await;
+                let s3 = sid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let AnyWorkspace::Git(g) = &*w {
+                        g.commit(&msg);
+                    }
+                    w.end_turn(&s3);
+                }).await;
                 if let (Some(r), true) = (r, use_memory) {
                     if let Ok(m) = Memory::new(&me.settings, &me.owner_of(&sid).unwrap_or_default()) {
                         m.note_session(&sid, &task, &r.final_text);
@@ -1252,11 +1291,59 @@ impl App {
         json_resp(200, json!({"id": sid, "records": Trajectory::read(&p)}))
     }
 
+    /// The chat's orchestrator for an operation outside a run: the open chat's, or one loaded from disk for it.
+    async fn held_orch(&self, sid: &str, body: &Map<String, Value>, ws: &AnyWorkspace, user: &str) -> Result<Held, Response<Body>> {
+        if let Some(c) = self.chat(sid) {
+            return Ok(Held::Live(c.orch.clone().lock_owned().await));
+        }
+        let mut o = OrchOpts::new(self.settings.clone(), &ws.path().display().to_string());
+        o.effort = s_val(body.get("effort")).unwrap_or_else(|| "standard".into());
+        o.tools = Some(Arc::new(crate::subagents::registry_with_subagents()));
+        o.tool_allowlist = Some(agent_tools(&self.settings));
+        o.skills = Some(self.skills.clone());
+        o.session_id = Some(sid.to_string());
+        o.user = user.to_string();
+        o.approvals = Some(self.gate.clone());
+        match Orchestrator::new(o).await {
+            Err(e) => Err(err_obj(503, &format!("sandbox unavailable (fail-closed): {e}"), "sandbox_unavailable")),
+            Ok(mut orch) => match orch.load_state() {
+                Err(e) => {
+                    orch.close();
+                    Err(json_resp(409, json!({"error": {"message": e.0, "type": "session_state_unreadable", "session_id": sid}})))
+                }
+                Ok(_) => Ok(Held::Temp(orch)),
+            },
+        }
+    }
+
+    /// Owner, id and idle checks shared by the session operations; the workspace of the session.
+    async fn session_op(&self, h: &HeaderMap, sid: &str, body: &Map<String, Value>, idle: bool) -> Result<(String, Arc<AnyWorkspace>), Response<Body>> {
+        if !valid_session_id(sid) {
+            return Err(bad_session_id());
+        }
+        if !self.owner_ok(h, sid, body) {
+            return Err(forbidden());
+        }
+        if idle && self.busy(sid) {
+            return Err(json_resp(409, json!({"error": "a run is in progress in this session; stop it first"})));
+        }
+        let user = self.user_of(h, body);
+        if let Some(c) = self.chat(sid) {
+            return Ok((user, c.workspace.clone()));
+        }
+        Ok((user.clone(), Arc::new(self.workspace_of(body, &user).await?)))
+    }
+
+    /// Rewind (Claude Code checkpointing.md:32-57). `mode`: "code" (files only), "conversation" (history only), "both",
+    /// "summarize_from" or "summarize_upto" (a summary of the history from / before that message; files untouched),
+    /// with optional `instructions` for a summary (checkpointing.md:55-57). Without `mode` the older flags `files` and
+    /// `conversation` (both default true) still decide. `prompt` is the selected message as typed, for the input field
+    /// after a conversation restore or summarize-from (checkpointing.md:43; empty for summarize-up-to: :45).
     async fn session_rewind(self: &Arc<Self>, h: &HeaderMap, sid: &str, bytes: &Bytes) -> Response<Body> {
+        let body: Map<String, Value> = serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
         if !valid_session_id(sid) {
             return bad_session_id();
         }
-        let body: Map<String, Value> = serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
         if !self.owner_ok(h, sid, &body) {
             return forbidden();
         }
@@ -1267,54 +1354,63 @@ impl App {
         if turn < 1 {
             return json_resp(400, json!({"error": "user_turn starts at 1"}));
         }
-        if self.busy(sid) {
-            return json_resp(409, json!({"error": "a run is in progress in this session; stop it first"}));
-        }
-        let user = self.user_of(h, &body);
-        let ws = match self.workspace_of(&body, &user).await {
-            Ok(w) => Arc::new(w),
+        let mode = s_val(body.get("mode"));
+        // (files, conversation, summarize: Some(from))
+        let (files, conv, summarize) = match mode.as_deref() {
+            None => (body.get("files") != Some(&Value::Bool(false)), body.get("conversation") != Some(&Value::Bool(false)), None),
+            Some("code") => (true, false, None),
+            Some("conversation") => (false, true, None),
+            Some("both") => (true, true, None),
+            Some("summarize_from") => (false, false, Some(true)),
+            Some("summarize_upto") => (false, false, Some(false)),
+            Some(m) => return json_resp(400, json!({"error": format!("unknown mode {}: use code, conversation, both, summarize_from or summarize_upto", crate::pystr::repr(m))})),
+        };
+        let instructions = s_val(body.get("instructions"));
+        let (user, ws) = match self.session_op(h, sid, &body, true).await {
+            Ok(x) => x,
             Err(r) => return r,
         };
-        let mut out = json!({"session_id": sid, "user_turn": turn});
-        if body.get("files") != Some(&Value::Bool(false)) {
+        let mut out = json!({"session_id": sid, "user_turn": turn, "mode": mode.clone().unwrap_or_else(|| "legacy".into())});
+        let typed = {
+            let (w, s2) = (ws.clone(), sid.to_string());
+            tokio::task::spawn_blocking(move || w.prompt_of(&s2, turn)).await.ok().flatten()
+        };
+        if files {
             let (w, s2) = (ws.clone(), sid.to_string());
             out["files"] = tokio::task::spawn_blocking(move || w.rewind_files(&s2, turn)).await.unwrap_or(Value::Null);
         }
-        if body.get("conversation") != Some(&Value::Bool(false)) {
-            let r = match self.chat(sid) {
-                Some(c) => c.orch.lock().await.rewind(turn - 1),
-                None => {
-                    // loaded only for this rewind (which saves the cut state) and closed again
-                    let mut o = OrchOpts::new(self.settings.clone(), &ws.path().display().to_string());
-                    o.effort = s_val(body.get("effort")).unwrap_or_else(|| "standard".into());
-                    o.tools = Some(Arc::new(crate::subagents::registry_with_subagents()));
-                    o.tool_allowlist = Some(agent_tools(&self.settings));
-                    o.skills = Some(self.skills.clone());
-                    o.session_id = Some(sid.to_string());
-                    o.user = user.clone();
-                    o.approvals = Some(self.gate.clone());
-                    match Orchestrator::new(o).await {
-                        Err(e) => return err_obj(503, &format!("sandbox unavailable (fail-closed): {e}"), "sandbox_unavailable"),
-                        Ok(mut orch) => {
-                            let r = match orch.load_state() {
-                                Err(e) => return json_resp(409, json!({"error": {"message": e.0, "type": "session_state_unreadable", "session_id": sid}})),
-                                Ok(_) => orch.rewind(turn - 1),
-                            };
-                            orch.close();
-                            if bus().subscribers(sid) == 0 {
-                                bus().drop_session(sid);
-                            }
-                            r
-                        }
-                    }
-                }
+        if conv || summarize.is_some() {
+            let mut held = match self.held_orch(sid, &body, &ws, &user).await {
+                Ok(x) => x,
+                Err(r) => return r,
             };
-            out["conversation"] = match r { Ok(v) => v, Err(e) => json!({"ok": false, "error": e}) };
+            let key = if conv { "conversation" } else { "summary" };
+            let r = match summarize {
+                None => held.get().rewind(turn - 1),
+                Some(from) => held.get().summarize_turns(turn - 1, from, instructions.as_deref()).await,
+            };
+            held.done(sid);
+            out[key] = match r { Ok(v) => v, Err(e) => json!({"ok": false, "error": e}) };
         }
-        let done = ["files", "conversation"].iter().any(|k| out.get(*k).and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true));
-        if done {
+        let ok_of = |k: &str| out.get(k).and_then(|v| v.get("ok")).and_then(Value::as_bool) == Some(true);
+        let done = if mode.is_none() {
+            ok_of("files") || ok_of("conversation")
+        } else {
+            (!files || ok_of("files")) && (!conv || ok_of("conversation")) && (summarize.is_none() || ok_of("summary"))
+        };
+        // the next message is number `turn` again when the history from that message on is gone
+        let cut = if mode.is_none() { done } else { (conv && ok_of("conversation")) || (summarize == Some(true) && ok_of("summary")) };
+        if cut {
             let (w, s2) = (ws.clone(), sid.to_string());
             let _ = tokio::task::spawn_blocking(move || w.mark_rewind(&s2, turn)).await;
+        }
+        if conv || summarize == Some(true) {
+            // Source: checkpointing.md:43 - the selected prompt goes back into the input field
+            let from_history = out.get("conversation").or_else(|| out.get("summary")).and_then(|v| v.get("message")).and_then(Value::as_str)
+                .map(strip_harness_parts);
+            out["prompt"] = json!(typed.or(from_history).unwrap_or_default());
+        } else {
+            out["prompt"] = json!("");
         }
         out["ok"] = json!(done);
         json_resp(if done { 200 } else { 409 }, out)
@@ -1414,6 +1510,53 @@ impl App {
         *o.tctx.mcp_tools.lock().unwrap() = reg.mcp_tools().to_vec();
         o.tools = Arc::new(reg);
         json_resp(200, out)
+    }
+
+    /// `POST /sessions/{id}/compact {instructions?}`: the API form of `/compact [instructions]` (commands.md:72).
+    async fn session_compact(self: &Arc<Self>, h: &HeaderMap, sid: &str, bytes: &Bytes) -> Response<Body> {
+        let body: Map<String, Value> = serde_json::from_slice::<Value>(bytes).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let (user, ws) = match self.session_op(h, sid, &body, true).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let mut held = match self.held_orch(sid, &body, &ws, &user).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let r = held.get().compact_now(s_val(body.get("instructions")).as_deref()).await;
+        held.done(sid);
+        match r {
+            Ok(v) => json_resp(200, v),
+            Err(e) => json_resp(409, json!({"ok": false, "error": e})),
+        }
+    }
+
+    /// `GET /sessions/{id}/checkpoints`: the rewind menu's rows, with `has_code_changes` per checkpoint
+    /// (checkpointing.md:32-41).
+    async fn session_checkpoints(self: &Arc<Self>, h: &HeaderMap, sid: &str, q: &Map<String, Value>) -> Response<Body> {
+        let (_, ws) = match self.session_op(h, sid, q, false).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let s2 = sid.to_string();
+        let rows = tokio::task::spawn_blocking(move || ws.checkpoints(&s2)).await.unwrap_or_default();
+        json_resp(200, json!({"session_id": sid, "checkpoints": rows}))
+    }
+
+    /// `GET /sessions/{id}/context`: what fills the context window, by part (commands.md:74 `/context`).
+    async fn session_context(self: &Arc<Self>, h: &HeaderMap, sid: &str, q: &Map<String, Value>) -> Response<Body> {
+        let (user, ws) = match self.session_op(h, sid, q, true).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let mut held = match self.held_orch(sid, q, &ws, &user).await {
+            Ok(x) => x,
+            Err(r) => return r,
+        };
+        let mut v = held.get().context_usage();
+        held.done(sid);
+        v["session_id"] = json!(sid);
+        json_resp(200, v)
     }
 
     fn memory_post(&self, h: &HeaderMap, body: Map<String, Value>) -> Response<Body> {
@@ -1659,6 +1802,57 @@ fn content_type_of(p: &Path) -> &'static str {
 
 fn query_map(q: &HashMap<String, String>) -> Map<String, Value> {
     q.iter().map(|(k, v)| (k.clone(), json!(v))).collect()
+}
+
+/// An orchestrator held for one operation: the open chat's (locked), or one loaded from disk and closed after.
+enum Held {
+    Live(tokio::sync::OwnedMutexGuard<Orchestrator>),
+    Temp(Orchestrator),
+}
+
+impl Held {
+    fn get(&mut self) -> &mut Orchestrator {
+        match self {
+            Held::Live(g) => g,
+            Held::Temp(o) => o,
+        }
+    }
+    fn done(self, sid: &str) {
+        if let Held::Temp(o) = self {
+            o.close();
+            if bus().subscribers(sid) == 0 {
+                bus().drop_session(sid);
+            }
+        }
+    }
+}
+
+/// `/compact [instructions]` (commands.md:72): Some(focus) for the command, None for any other message.
+pub fn parse_compact(text: &str) -> Option<Option<String>> {
+    let rest = text.trim().strip_prefix("/compact")?;
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None; // e.g. "/compaction"
+    }
+    let r = rest.trim();
+    Some((!r.is_empty()).then(|| r.to_string()))
+}
+
+/// A user message as stored in the history carries the harness's own additions after the typed text (the date note,
+/// the Web note, hook context); for refilling the input only the typed text is wanted.
+pub fn strip_harness_parts(stored: &str) -> String {
+    let t = match stored.find("\n\n[Today's date: ") {
+        Some(i) => &stored[..i],
+        None => stored,
+    };
+    // attachments go in front: "[Attached] ...\n\n<text>"
+    let mut t = t;
+    while t.starts_with("[Attached] ") || t.starts_with("[Attachment failed] ") {
+        match t.find("\n\n") {
+            Some(i) => t = &t[i + 2..],
+            None => break,
+        }
+    }
+    t.to_string()
 }
 
 fn not_busy(sid: &str) -> Response<Body> {

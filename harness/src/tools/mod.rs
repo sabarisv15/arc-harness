@@ -128,6 +128,18 @@ pub struct ToolState {
     pub skill_deny: Vec<String>,
     /// P3: the text after `/name` of a user-invoked skill (its $ARGUMENTS, skills.md:503-536)
     pub skill_args: String,
+    /// the chat's file checkpoints (checkpoints.rs); None in subagents (checkpointing.md:80-85) and git workspaces
+    pub checkpoints: Option<Arc<crate::checkpoints::Store>>,
+}
+
+impl ToolContext {
+    /// Before a file tool changes `p`: the chat's checkpoint keeps what it was (checkpointing.md:17).
+    pub fn checkpoint_before_write(&self, p: &std::path::Path) {
+        let s = self.state.lock().unwrap().checkpoints.clone();
+        if let Some(s) = s {
+            s.track(p);
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]

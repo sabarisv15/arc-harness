@@ -551,6 +551,7 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
         std::fs::create_dir_all(d).map_err(|e| format!("OSError: {e}"))?;
     }
     let (data, enc) = encode_like(&content, if existed { bom_of(&p) } else { b"" });
+    ctx.checkpoint_before_write(&p);
     std::fs::write(&p, &data).map_err(|e| format!("OSError: {e}"))?;
     {
         let mut st = ctx.state.lock().unwrap();
@@ -668,6 +669,7 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
                            unique, or set replace_all=true to change every one."));
     }
     let out = if replace_all { text.replace(old.as_str(), &new) } else { text.replacen(old.as_str(), &new, 1) };
+    ctx.checkpoint_before_write(&p);
     std::fs::write(&p, out.as_bytes()).map_err(|e| format!("OSError: {e}"))?;
     {
         let mut st = ctx.state.lock().unwrap();
@@ -1399,6 +1401,7 @@ async fn notebook_edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<Strin
         nb.serialize(&mut ser).map_err(|e| format!("ValueError: {e}"))?;
     }
     buf.push(b'\n');
+    ctx.checkpoint_before_write(&p);
     std::fs::write(&p, &buf).map_err(|e| format!("OSError: {e}"))?;
     mark_read(ctx, &p, Some(&buf), true);
     ctx.state.lock().unwrap().files_touched.insert(path.clone());
