@@ -68,7 +68,8 @@ pub fn skills_index_block(skills: &[&Skill]) -> String {
         return String::new();
     }
     let mut lines = vec!["Available skills (call load_skill(name) to read full instructions):".to_string()];
-    lines.extend(skills.iter().map(|s| format!("- {}: {}", s.name, s.description)));
+    // Source: skills.md:425 - description + when_to_use, cut at 1,536 characters in the listing
+    lines.extend(skills.iter().map(|s| format!("- {}: {}", s.name, s.listing())));
     lines.join("\n")
 }
 
@@ -134,7 +135,7 @@ mod tests {
             assert_eq!(with_round_lines(&once, &fx, 32000) == once, c["twice_same"].as_bool().unwrap());
         }
         let sk = |n: &str, d: &str| Skill { name: n.into(), description: d.into(), path: PathBuf::new(), depends: vec![],
-                                            scripts: vec![], references: vec![], paths: vec![] };
+                                            scripts: vec![], references: vec![], paths: vec![], ..Default::default() };
         let (a, b) = (sk("pdf", "Read PDFs"), sk("tamil-explain", "தமிழ் விளக்கம்"));
         assert_eq!(skills_index_block(&[&a, &b]), g["skills_index"].as_str().unwrap());
         assert_eq!(memory_block("# Memory\n- likes physics\n"), g["memory_block"].as_str().unwrap());

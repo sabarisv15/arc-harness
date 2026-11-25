@@ -346,6 +346,10 @@ pub struct Orchestrator {
     pub goal: Option<crate::goal::Goal>,
     /// how the chat's previous goal ended ("met", "impossible", "cleared")
     pub goal_last: Option<(String, crate::goal::Goal)>,
+    /// P3: a subagent definition's permissionMode, narrower than the shared gate's mode (subagents::narrowed_mode)
+    pub mode_cap: Option<Mode>,
+    /// P3: the chosen folder's CLAUDE.md / AGENTS.md / rules (project_memory.rs); None with `project_memory: false`
+    pub project_mem: Option<crate::project_memory::ProjectMemory>,
 }
 
 impl Orchestrator {
@@ -363,13 +367,16 @@ impl Orchestrator {
         };
         let tools = o.tools.clone().unwrap_or_else(|| Arc::new(default_registry()));
         let skills = o.skills.clone().unwrap_or_else(|| Arc::new(SkillRegistry::new(Path::new(&s.paths.skills_dir))));
+        // P3 skills.md:160-176: the chosen folder's .claude/skills and .claude/commands join the registry (once per chat;
+        // a subagent gets its parent's merged registry)
+        let skills = if skills.folder.as_deref() == Some(Path::new(&workdir)) { skills } else { Arc::new(skills.with_folder(Path::new(&workdir))) };
         let approvals = o.approvals.clone()
             .unwrap_or_else(|| Arc::new(ApprovalGate::new(crate::approvals::configured_mode(&s), None, s.gates.clone(), bus().clone())));
         let offered = |name: &str| tools.get(name).is_some_and(|t| t.is_available(&s))
             && o.tool_allowlist.as_ref().is_none_or(|a| a.iter().any(|x| x == name));
 
-        let all: Vec<&crate::skills::Skill> = skills.all().iter().collect();
-        let skills_index = crate::prompts::skills_index_block(&all);
+        // P3 skills.md:608: a disable-model-invocation skill is left out of the model's listing
+        let skills_index = crate::prompts::skills_index_block(&skills.model_visible());
         let mut system = o.system_prompt.clone().unwrap_or_else(|| crate::pytext::py_fx("prompts.SYSTEM", s.fixes.budget_context_fixes).to_string());
         let b = &s.budget;
         if b.max_tool_calls_per_step > 1 {
@@ -441,6 +448,8 @@ impl Orchestrator {
         tc.events = Some(bus().clone());
         tc.approvals = Some(approvals.clone());
         tc.llm = Some(llm.clone());
+        // P5: the chat's MCP tools, for the subagents it starts (subagents::mcp_for_def)
+        *tc.mcp_tools.lock().unwrap() = tools.mcp_tools().to_vec();
         let spent = o.budget.clone().unwrap_or_else(|| Arc::new(AtomicI64::new(0)));
         {
             let mut st = tc.state.lock().unwrap();
@@ -461,6 +470,12 @@ impl Orchestrator {
         let cmd_hooks = Arc::new(cmd_hooks);
         let mut ctx = ctx;
         ctx.cmd_hooks = Some(cmd_hooks.clone());
+        // P3 memory.md:57-64: the folder's instruction files, as a system block after the user's instructions
+        let mut project_mem = s.project_memory.then(|| crate::project_memory::ProjectMemory::new(Path::new(&workdir), &s.instruction_files,
+                                                                                           s.gates.injection_scan_enabled));
+        if let Some(pm) = project_mem.as_mut() {
+            ctx.project = pm.startup_text();
+        }
         let backend = sandbox.read().await.backend.clone();
         let me = Self {
             settings: s.clone(), session_id: session_id.clone(), effort_name: effort_name.clone(), effort, llm, workdir: workdir.clone(),
@@ -469,7 +484,7 @@ impl Orchestrator {
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
             state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, last_max_tokens: 0, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
-            run_t0: now_s(), changed_cache: None, goal: None, goal_last: None,
+            run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
         };
         me.tctx.state.lock().unwrap().wall_deadline = me.wall_deadline();
         bus().emit(&session_id, "session_start", data!("effort" => effort_name, "workdir" => workdir, "sandbox" => backend));
@@ -743,6 +758,9 @@ impl Orchestrator {
             let mut st = self.tctx.state.lock().unwrap();
             st.user_task = task.into();
             st.user_texts.get_or_insert_with(Vec::new).push(task.into());
+            // P3 skills.md:639: a skill's allowed-tools grant clears when the next message is sent
+            st.skill_allow.clear();
+            st.skill_deny.clear();
             for h in st.picture_tasks.drain(..) {
                 h.abort();
             }
@@ -977,7 +995,7 @@ impl Orchestrator {
     }
 
     fn read_only(&self, name: &str) -> bool {
-        self.tools.get(name).is_some_and(|t| t.read_only)
+        self.tools.is_read_only(name)
     }
 
     // ------------------------------------------------------------------ permission rules (P1, permrules.rs)
@@ -1011,6 +1029,17 @@ impl Orchestrator {
         let mut r = permrules::Rules::from_lists(&p.allow, &p.ask, &p.deny, &base);
         for raw in self.approvals.session_rules(&self.session_id) {
             r.add(Kind::Allow, &raw, "");
+        }
+        // P3 skills.md:426-427, 639: an invoked skill's allowed-tools / disallowed-tools, for this turn only
+        let (allow, deny) = {
+            let st = self.tctx.state.lock().unwrap();
+            (st.skill_allow.clone(), st.skill_deny.clone())
+        };
+        for raw in allow {
+            r.add(Kind::Allow, &raw, "");
+        }
+        for raw in deny {
+            r.add(Kind::Deny, &raw, "");
         }
         r
     }
@@ -1108,7 +1137,12 @@ impl Orchestrator {
     /// The hooks' `permission_mode` follows the gate's mode and plan mode (hooks.md:163).
     fn sync_hook_mode(&self) {
         let plan = self.tctx.state.lock().unwrap().plan_mode;
-        self.cmd_hooks.set_mode(mode_name(self.approvals.mode, plan));
+        self.cmd_hooks.set_mode(mode_name(self.gate_mode(), plan));
+    }
+
+    /// The approval mode this orchestrator runs in: the gate's, or a subagent definition's narrower permissionMode (P3).
+    fn gate_mode(&self) -> Mode {
+        self.mode_cap.unwrap_or(self.approvals.mode)
     }
 
     /// `continue: false` from a hook (hooks.md:1129-1130): the run ends after the current call with stopReason.
@@ -1195,7 +1229,7 @@ impl Orchestrator {
     /// The approval prompt. A PermissionRequest hook answers first when it can (hooks.md:2238-2310); a
     /// permission_prompt Notification fires when the prompt has waited about six seconds (hooks.md:2246, 2650).
     async fn ask_user(&mut self, tc: &ToolCall, args: &Map<String, Value>, why: &str, force: bool, akey: Option<Vec<String>>) -> Asked {
-        let mode = self.approvals.mode;
+        let mode = self.gate_mode();
         // bypassPermissions answers without anyone (Approvals::confirm): no prompt, so no PermissionRequest
         let would_prompt = !(mode == Mode::BypassPermissions && !force && !crate::approvals::is_always_ask(why, &self.settings.gates));
         if would_prompt && self.cmd_hooks.active("PermissionRequest") {
@@ -1584,8 +1618,10 @@ impl Orchestrator {
             return None;
         }
         let mut texts = vec![];
+        let args = std::mem::take(&mut self.tctx.state.lock().unwrap().skill_args);
         for n in names.iter().filter(|n| self.skills.get(n).is_some()) {
-            let t = misc::load_into(&self.tctx, n).await;
+            // P3 skills.md:503-536: `/name args` fills the skill's argument placeholders
+            let t = misc::load_into_args(&self.tctx, n, Some(&args)).await;
             if !t.is_empty() {
                 texts.push((n.clone(), t));
             }
@@ -1615,7 +1651,20 @@ impl Orchestrator {
         } else {
             return None;
         };
-        self.skill_note_for(&path.into_iter().collect::<Vec<_>>(), "opened").await
+        let paths: Vec<String> = path.into_iter().collect();
+        // P3 memory.md:148, 211: a subfolder's CLAUDE.md and matching path-scoped rules load when a file tool uses a path
+        let project = match (self.project_mem.as_mut(), paths.first()) {
+            (Some(pm), Some(p)) => pm.on_touch(p),
+            _ => None,
+        };
+        if let Some(n) = &project {
+            self.traj.record("project_memory", json!({"path": paths.first(), "chars": n.chars().count()}));
+        }
+        let skill = self.skill_note_for(&paths, "opened").await;
+        match (project, skill) {
+            (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+            (a, b) => a.or(b),
+        }
     }
 
     async fn skill_note_for(&mut self, paths: &[String], how: &str) -> Option<String> {
@@ -2293,14 +2342,15 @@ impl Orchestrator {
                         self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": obs, "denied": true}));
                         continue;
                     }
-                    let mode = self.approvals.mode;
+                    let mode = self.gate_mode();
                     // permission-modes.md:30 allow rules have no effect in bypassPermissions (everything runs anyway)
                     let ruled_allow = hit.as_ref().is_some_and(|h| h.kind == Kind::Allow) && mode != Mode::BypassPermissions;
                     // Source: hooks.md:2091 - a PreToolUse "allow" skips the prompt, except what no mode auto-approves
                     // (always_ask actions, protected paths); deny and ask rules are still evaluated (permissions.md:659)
                     let auto_ok = ruled_allow || hook_allow || (mode == Mode::AcceptEdits && self.accept_edits_ok(&tc).await);
                     let ask_rule = hit.as_ref().filter(|h| h.kind == Kind::Ask).map(|h| h.rule.clone());
-                    let mut why = self.approvals.needs_approval(&tc.name, &tc.arguments);
+                    let mut why = self.approvals.needs_approval(&tc.name, &tc.arguments)
+                        .or_else(|| crate::mcp::needs_approval(&self.tools, &tc.name, &tc.arguments));
                     // deletes only inside this chat's own scratchpad: no prompt (approvals::deletes_only_in_scratch)
                     if why.is_some() && tc.name == "bash" {
                         let scratch = self.tctx.sandbox.read().await.scratch.clone();
@@ -2331,6 +2381,12 @@ impl Orchestrator {
                     if let Some(rule) = &ask_rule {
                         why = Some(format!("permission rule {rule} asks before this {}: {}", tc.name,
                                            head(strip(&approval_details(&tc.name, &tc.arguments)), 160)));
+                        akey = None;
+                        force = true;
+                    }
+                    if let Some(w) = crate::mcp::must_ask(&self.tools, &tc.name, &tc.arguments) {
+                        // mcp.md:1708-1712: such a tool asks on every call, even when an allow rule or the mode would not
+                        why = Some(w);
                         akey = None;
                         force = true;
                     }
@@ -2839,6 +2895,12 @@ impl Orchestrator {
 
     /// After a summary the harness re-attaches the plan, the loaded skills and (auto mode) recent files and jobs.
     async fn compacted_note(&mut self) -> String {
+        // P3 context-window.md:64, 69-70: project-root CLAUDE.md and unscoped rules re-read from disk; path-scoped rules
+        // and subfolder CLAUDE.md load again on demand
+        if let Some(pm) = self.project_mem.as_mut() {
+            self.ctx.project = pm.startup_text();
+            pm.reset_on_demand();
+        }
         let (todos, loaded) = {
             let st = self.tctx.state.lock().unwrap();
             (st.todos.clone(), st.skills_loaded.clone())
@@ -2848,6 +2910,7 @@ impl Orchestrator {
         for n in &loaded {
             let Some(sk) = self.skills.get(n) else { continue };
             let b: String = strip(&sk.body()).chars().take(SKILL_REINJECT_CHARS).collect();
+            let b = if sk.from_folder() { crate::gates::clean_untrusted(&b, &format!("project skill {n}"), self.settings.gates.injection_scan_enabled) } else { b };
             let bl = b.chars().count();
             if total + bl > SKILL_REINJECT_TOTAL {
                 break;

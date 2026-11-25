@@ -263,3 +263,47 @@ async fn p2_user_prompt_submit_blocks_or_adds_context() {
     assert!(o.ctx.messages.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c|
         c.contains("[Harness note] UserPromptSubmit hook: Course: physics"))), "the hook's stdout went with the prompt");
 }
+
+/// P5: GET / POST /mcp (mcp.md:902, 255): a project server of the chat's folder is approved, started and its tools join
+/// the open chat; a deny stops it and takes them out. A plugin's skill reaches /skills as `<plugin>:<skill>` (plugins.md:37).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p5_mcp_endpoint_approves_project_servers() {
+    let s = server_with(|s| {
+        let p = Path::new(&s.paths.data_dir).join("plugins").join("p1").join("skills").join("hello");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("SKILL.md"), "---\ndescription: say hello\n---\nHello.").unwrap();
+    }).await;
+    use reqwest::Method as M;
+    let (_, v) = s.req(M::GET, "/skills", "owner", None).await;
+    assert!(v["skills"].as_array().unwrap().iter().any(|k| k["name"] == "p1:hello" && k["source"] == "plugin"), "{v}");
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "session_id": "m1", "web": false});
+    let (st, v) = s.req(M::POST, "/v1/chat/completions", "owner", Some(body)).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = s.req(M::GET, "/mcp?session_id=m1", "owner", None).await;
+    assert_eq!((st, v["servers"].clone()), (200, json!([])), "{v}");
+    let (st, _) = s.req(M::GET, "/mcp?session_id=m1", "ravi", None).await;
+    assert_eq!(st, 403);
+    let wd = s.app.chat("m1").unwrap().workdir.clone();
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp_server.py");
+    std::fs::write(Path::new(&wd).join(".mcp.json"), json!({"mcpServers": {"proj": {"command": "python", "args": ["-u", fake]}}}).to_string()).unwrap();
+    let (st, v) = s.req(M::POST, "/mcp", "owner", Some(json!({"session_id": "m1", "server": "proj", "decision": "maybe"}))).await;
+    assert_eq!(st, 400, "{v}");
+    let (st, v) = s.req(M::POST, "/mcp", "owner", Some(json!({"session_id": "m1", "server": "nope", "decision": "approve"}))).await;
+    assert_eq!(st, 400, "{v}");
+    let (st, v) = s.req(M::POST, "/mcp", "owner", Some(json!({"session_id": "m1", "server": "proj", "decision": "approve"}))).await;
+    assert_eq!(st, 200, "{v}");
+    let python = std::process::Command::new("python").arg("--version").output().is_ok_and(|o| o.status.success());
+    if python {
+        assert_eq!(v["status"], "connected", "{v}");
+        assert!(v["tools"].as_array().unwrap().iter().any(|t| t == "mcp__proj__echo"), "{v}");
+        let chat = s.app.chat("m1").unwrap();
+        assert!(chat.orch.lock().await.tools.mcp_tool("mcp__proj__echo").is_some(), "the tools joined the open chat");
+        let (_, v) = s.req(M::GET, "/mcp?session_id=m1", "owner", None).await;
+        assert!(v["servers"].as_array().unwrap().iter().any(|r| r["name"] == "proj" && r["status"] == "connected"), "{v}");
+    }
+    let (st, v) = s.req(M::POST, "/mcp", "owner", Some(json!({"session_id": "m1", "server": "proj", "decision": "deny"}))).await;
+    assert_eq!((st, v["status"].clone()), (200, json!("denied")), "{v}");
+    let chat = s.app.chat("m1").unwrap();
+    assert!(chat.orch.lock().await.tools.mcp_tools().is_empty(), "a denied server's tools leave the chat");
+    assert_eq!(crate::mcp::approval(&s.app.settings, Path::new(&wd), "proj"), Some(false));
+}

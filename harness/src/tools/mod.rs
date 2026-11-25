@@ -122,6 +122,12 @@ pub struct ToolState {
     pub budget: Option<BudgetShare>,
     /// run_subagent / wide_research slots: (subagents_allowed, semaphore)
     pub subagent_slots: Option<(i64, Arc<tokio::sync::Semaphore>)>,
+    /// P3: an invoked skill's `allowed-tools` / `disallowed-tools` as permission rule strings, for the turn that
+    /// invoked it; cleared when the next user message starts a run (skills.md:426-427, 639)
+    pub skill_allow: Vec<String>,
+    pub skill_deny: Vec<String>,
+    /// P3: the text after `/name` of a user-invoked skill (its $ARGUMENTS, skills.md:503-536)
+    pub skill_args: String,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -143,6 +149,8 @@ pub struct ToolContext {
     pub llm: Option<crate::llm::LlmClient>,
     pub state: Mutex<ToolState>,
     pub jobs: tokio::sync::Mutex<shell::BackgroundJobs>,
+    /// P5: the chat's MCP tools, which a subagent inherits when its definition allows them (sub-agents.md:447, 501-507)
+    pub mcp_tools: Mutex<Vec<crate::mcp::McpTool>>,
 }
 
 impl ToolContext {
@@ -156,7 +164,7 @@ impl ToolContext {
         let jobs = shell::BackgroundJobs::new(&settings, session_id);
         Self { settings, sandbox, workdir, session_id: session_id.into(),
                skills: None, events: None, approvals: None, llm: None, state: Mutex::new(ToolState::default()),
-               jobs: tokio::sync::Mutex::new(jobs) }
+               jobs: tokio::sync::Mutex::new(jobs), mcp_tools: Mutex::new(vec![]) }
     }
 }
 
@@ -201,6 +209,9 @@ impl Tool {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Tool>,
+    /// P5: tools of connected MCP servers (mcp.rs), named `mcp__<server>__<tool>` (mcp.md:825-831). They are not in the
+    /// static tool allowlist: a registry holds them only where they were meant to be offered.
+    mcp: Vec<crate::mcp::McpTool>,
 }
 
 impl ToolRegistry {
@@ -216,8 +227,8 @@ impl ToolRegistry {
         self.tools.iter().find(|t| t.name == name)
     }
 
-    pub fn names(&self) -> Vec<&'static str> {
-        self.tools.iter().map(|t| t.name).collect()
+    pub fn names(&self) -> Vec<&str> {
+        self.tools.iter().map(|t| t.name).chain(self.mcp.iter().map(|m| m.name.as_str())).collect()
     }
 
     pub fn schemas(&self, s: &Settings, skills: Option<&SkillRegistry>, allow: Option<&[&str]>) -> Vec<Value> {
@@ -226,16 +237,50 @@ impl ToolRegistry {
         let rules = crate::permrules::Rules::from_lists(&[], &[], &p.deny, "");
         self.tools.iter().filter(|t| allow.map(|a| a.contains(&t.name)).unwrap_or(true) && t.is_available(s)
                                  && !crate::permrules::tool_removed(&rules, t.name))
-            .map(|t| t.schema(s, skills)).collect()
+            .map(|t| t.schema(s, skills))
+            // P5: MCP tools load upfront (no tool-search deferral in v1); a deny rule removes them the same way
+            .chain(self.mcp.iter().filter(|m| !crate::permrules::tool_removed(&rules, &m.name)).map(|m| m.schema()))
+            .collect()
     }
 
     pub fn subset(&self, names: &[&str]) -> ToolRegistry {
-        ToolRegistry { tools: names.iter().filter_map(|n| self.get(n).cloned()).collect() }
+        ToolRegistry { tools: names.iter().filter_map(|n| self.get(n).cloned()).collect(), mcp: vec![] }
+    }
+
+    /// P5: this registry plus MCP tools (a tool of the same name replaces the earlier one).
+    pub fn with_mcp(mut self, tools: Vec<crate::mcp::McpTool>) -> ToolRegistry {
+        for t in tools {
+            self.mcp.retain(|m| m.name != t.name);
+            self.mcp.push(t);
+        }
+        self
+    }
+
+    /// P5: keep only the MCP tools `keep` accepts (a server the owner denied leaves the chat).
+    pub fn retain_mcp(&mut self, keep: impl Fn(&crate::mcp::McpTool) -> bool) {
+        self.mcp.retain(|m| keep(m));
+    }
+
+    pub fn mcp_tools(&self) -> &[crate::mcp::McpTool] {
+        &self.mcp
+    }
+
+    pub fn mcp_tool(&self, name: &str) -> Option<&crate::mcp::McpTool> {
+        self.mcp.iter().find(|m| m.name == name)
+    }
+
+    /// A built-in tool marked read-only, or an MCP tool with `readOnlyHint` (mcp.md:1741: its calls run in parallel
+    /// with other read-only calls).
+    pub fn is_read_only(&self, name: &str) -> bool {
+        self.get(name).map(|t| t.read_only).or_else(|| self.mcp_tool(name).map(|m| m.read_only)).unwrap_or(false)
     }
 
     /// The argument checks of call() without running the tool (the orchestrator runs this before asking the user).
     pub fn precheck(&self, name: &str, args: &Map<String, Value>, s: &Settings, skills: Option<&SkillRegistry>)
                     -> (Map<String, Value>, Option<String>) {
+        if let Some(m) = self.mcp_tool(name) {
+            return if invalid_json_args(args) { (args.clone(), None) } else { check_args(name, &m.parameters, args) };
+        }
         let Some(t) = self.get(name) else { return (args.clone(), None) };
         if invalid_json_args(args) {
             return (args.clone(), None);
@@ -246,10 +291,24 @@ impl ToolRegistry {
 
     pub async fn call(&self, name: &str, ctx: &ToolContext, args: Value) -> String {
         let s = ctx.settings.clone();
+        if let Some(m) = self.mcp_tool(name) {
+            // P5: an MCP server's tool (mcp.rs): the same argument checks, then the common output cap
+            let args = match args { Value::Object(m) => m, _ => Map::new() };
+            if invalid_json_args(&args) {
+                return invalid_json_result(name, &args);
+            }
+            let (args, err) = check_args(name, &m.parameters, &args);
+            if let Some(e) = err {
+                return e;
+            }
+            let out = crate::mcp::run_tool(m, ctx, args).await;
+            return cap_output(ctx, name, &out);
+        }
         let t = match self.get(name) {
             Some(t) if t.is_available(&s) => t,
             _ => {
-                let avail: Vec<&str> = self.tools.iter().filter(|t| t.is_available(&s)).map(|t| t.name).collect();
+                let avail: Vec<&str> = self.tools.iter().filter(|t| t.is_available(&s)).map(|t| t.name)
+                    .chain(self.mcp.iter().map(|m| m.name.as_str())).collect();
                 return format!("[error] unknown tool: {name}. Available: {}", avail.join(", "));
             }
         };
@@ -600,6 +659,21 @@ pub const STEERING_NOTE: &str = "Do not read this whole output again. Search it 
     output_mode='content') for the values you need, or read(path=<that file>, offset=..., limit=...) for the lines around \
     them (the grep / sed -n 'A,Bp' approach). Several small targeted lookups cost fewer tokens than one broad one.";
 
+/// Save a tool's full output as <data_dir>/spill/<session>/<n>-<tool>.txt; its path under /spill.
+pub fn spill_write(ctx: &ToolContext, n: u32, name: &str, out: &str) -> std::io::Result<String> {
+    let rel = format!("{}/{n:03}-{name}.txt", ctx.session_id);
+    let p = Path::new(&ctx.settings.paths.data_dir).join("spill").join(&rel);
+    p.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&p, out))?;
+    Ok(rel)
+}
+
+/// The next spill number of this chat.
+pub fn next_spill(ctx: &ToolContext) -> u32 {
+    let mut st = ctx.state.lock().unwrap();
+    st.spill_n += 1;
+    st.spill_n
+}
+
 /// One cap for every tool result: over budget.tool_output_max_tokens the full text is saved under
 /// <data_dir>/spill/<session>/<n>-<tool>.txt and the model gets head + tail + the /spill path.
 pub fn cap_output(ctx: &ToolContext, name: &str, out: &str) -> String {
@@ -615,15 +689,9 @@ pub fn cap_output(ctx: &ToolContext, name: &str, out: &str) -> String {
     if cap <= 0 || total <= cap {
         return out.to_string();
     }
-    let n = {
-        let mut st = ctx.state.lock().unwrap();
-        st.spill_n += 1;
-        st.spill_n
-    };
-    let rel = format!("{}/{n:03}-{name}.txt", ctx.session_id);
-    let p = Path::new(&ctx.settings.paths.data_dir).join("spill").join(&rel);
-    let where_ = match p.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&p, out)) {
-        Ok(()) => format!("saved to /spill/{rel}; page through it with read(path='/spill/{rel}', offset=..., limit=...) \
+    let n = next_spill(ctx);
+    let where_ = match spill_write(ctx, n, name, out) {
+        Ok(rel) => format!("saved to /spill/{rel}; page through it with read(path='/spill/{rel}', offset=..., limit=...) \
                            or grep(pattern=..., path='/spill/{}', output_mode='content')", ctx.session_id),
         Err(e) => format!("could not be saved ({:?}); re-run with a narrower command", e.kind()),
     };
@@ -689,3 +757,7 @@ mod tests_web;
 mod tests_docs;
 #[cfg(test)]
 mod tests_external;
+#[cfg(test)]
+mod tests_p3;
+#[cfg(test)]
+mod tests_p5;

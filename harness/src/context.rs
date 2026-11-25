@@ -211,6 +211,8 @@ pub struct Context {
     pub summary_extra: String,
     /// the text of the last summary (PostCompact's compact_summary, hooks.md:3532)
     pub last_summary: String,
+    /// P3: the chosen folder's CLAUDE.md files and unscoped rules (project_memory.rs), after the user's instructions
+    pub project: String,
 }
 
 impl Context {
@@ -223,7 +225,8 @@ impl Context {
                instructions: instructions.into(),
                memory: memory.into(), messages: vec![], compactions: 0, masked: 0, cleared: 0, thrash: 0,
                clear_warned: false, anchor: None, settings, out_reserve: 0, force_compact: false, aux_usage: (0, 0, 0),
-               compact_warned: false, dropped_images: vec![], cmd_hooks: None, summary_extra: String::new(), last_summary: String::new() }
+               compact_warned: false, dropped_images: vec![], cmd_hooks: None, summary_extra: String::new(), last_summary: String::new(),
+               project: String::new() }
     }
 
     // ---------------- assembly ----------------
@@ -235,6 +238,10 @@ impl Context {
         let mut out = vec![json!({"role": "system", "content": sys})];
         if !self.instructions.is_empty() {
             out.push(json!({"role": "system", "content": crate::prompts::instructions_block(&self.instructions)}));
+        }
+        // P3 memory.md:57: project instructions come after the user's own
+        if !self.project.is_empty() {
+            out.push(json!({"role": "system", "content": self.project}));
         }
         if !self.memory.is_empty() {
             out.push(json!({"role": "system", "content": crate::prompts::memory_block(&self.memory)}));

@@ -612,6 +612,42 @@ pub struct Settings {
     pub models: Vec<ModelChoice>,
     /// the entry a chat runs on when it names none; empty = the `llm` section itself
     pub default_model: String,
+    /// P3 (memory.md:57-64): load the chosen folder's CLAUDE.md / AGENTS.md / .claude/rules (project_memory.rs)
+    pub project_memory: bool,
+    /// P3 (memory.md:387-396): claude-md-or-agents-md (default) | claude-md-and-agents-md | claude-md | managed-only
+    pub instruction_files: String,
+    /// P3 (skills.md:734-824): which skills may run their !`cmd` lines: bundled-only (default) | all | none
+    pub skill_shell_execution: String,
+    /// P5: MCP stdio servers (mcp.rs)
+    pub mcp: McpConfig,
+    /// P5: load the owner's plugins from <data_dir>/plugins/*/ (plugins.rs; plugins-reference.md:30, 120-124)
+    pub plugins_enabled: bool,
+    /// P5: plugin names not to load (Claude Code's `claude plugin disable`, plugins.md:58)
+    pub disabled_plugins: Vec<String>,
+}
+
+/// P5 2026-11-25, Claude Code's MCP client settings (docs CC-20261125/mcp.md). The environment variables Claude Code
+/// reads for these (MCP_TIMEOUT, MCP_TOOL_TIMEOUT, MAX_MCP_OUTPUT_TOKENS) are config keys here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct McpConfig {
+    /// connect the configured stdio servers at all
+    pub enabled: bool,
+    /// MCP_TIMEOUT (mcp.md:454): how long a server may take to start, answer `initialize` and list its tools
+    pub startup_timeout_ms: u64,
+    /// MCP_TOOL_TIMEOUT (mcp.md:460-466): wall-clock limit per tool call when the server sets no `timeout` of at least
+    /// 1000; 0 = only the run's own time limit
+    pub tool_timeout_ms: u64,
+    /// MAX_MCP_OUTPUT_TOKENS (mcp.md:1614-1615): a successful result above this is saved to a file
+    pub max_output_tokens: i64,
+    /// disabledMcpServers (mcp.md:333-336): servers not to connect, by configured name
+    pub disabled_servers: Vec<String>,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self { enabled: true, startup_timeout_ms: 30_000, tool_timeout_ms: 0, max_output_tokens: 25_000, disabled_servers: vec![] }
+    }
 }
 
 /// One row of the model picker: `llm` holds the llm.* fields that differ from the `llm` section (base_url, model,
@@ -635,6 +671,8 @@ impl Default for Settings {
             fixes: FixesConfig::default(), web: WebConfig::default(), hooks: BTreeMap::new(), efforts: default_efforts(),
             host: "127.0.0.1".into(), port: 8080, offline_mode: true, api_token: String::new(),
             workspace_files: false, models: vec![], default_model: String::new(),
+            project_memory: true, instruction_files: "claude-md-or-agents-md".into(), skill_shell_execution: "bundled-only".into(),
+            mcp: McpConfig::default(), plugins_enabled: true, disabled_plugins: vec![],
         }
     }
 }
@@ -1084,6 +1122,14 @@ mod tests {
         // Rust-only keys of the 2026-11-25 model picker
         mine.as_object_mut().unwrap().remove("models");
         mine.as_object_mut().unwrap().remove("default_model");
+        // Rust-only keys of P3 (2026-11-25 project memory, folder skill shell policy)
+        for k in ["project_memory", "instruction_files", "skill_shell_execution"] {
+            mine.as_object_mut().unwrap().remove(k);
+        }
+        // Rust-only keys of P5 (2026-11-25 MCP stdio client, plugin folders)
+        for k in ["mcp", "plugins_enabled", "disabled_plugins"] {
+            mine.as_object_mut().unwrap().remove(k);
+        }
         assert_eq!(mine, golden["default_settings"]);
     }
 

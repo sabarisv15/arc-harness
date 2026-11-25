@@ -163,7 +163,8 @@ fn weekday(y: i32, m: u32, d: u32) -> usize {
 /// Claude Code user-invoked skills: a message that starts with /name loads that skill; the rest is the request.
 pub fn split_skill_command(text: &str, names: &[String]) -> (Vec<String>, String) {
     static R: OnceLock<Regex> = OnceLock::new();
-    let rx = R.get_or_init(|| Regex::new(r"^\s*/([a-z0-9][a-z0-9-]*)(\s|$)").unwrap());
+    // P3: folder skills and commands also use '_', '.', ':' and capitals (skills.md:470-471)
+    let rx = R.get_or_init(|| Regex::new(r"^\s*/([A-Za-z0-9][A-Za-z0-9._:-]*)(\s|$)").unwrap());
     let mut found: Vec<String> = vec![];
     let mut rest = text.to_string();
     loop {
@@ -235,6 +236,10 @@ pub struct Chat {
     model: Mutex<String>,
     /// the chat's Claude Code hooks (UserPromptSubmit, model switch and SessionEnd run here, outside a run)
     pub hooks: Arc<crate::hooks::CommandHooks>,
+    /// P3: the chat's skills (bundled + its folder's .claude/skills and .claude/commands)
+    pub skills: Arc<SkillRegistry>,
+    /// P5: one row per MCP server of the chat's folder (status, tools), for GET /mcp
+    pub mcp: Mutex<Vec<Value>>,
 }
 
 #[derive(Clone)]
@@ -274,8 +279,15 @@ fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
 impl App {
     pub fn new(settings: Arc<Settings>) -> Result<Arc<Self>, String> {
         let _ = settings.ensure_dirs();
+        // P5: the owner's plugins (plugins.rs): their hooks join the hook config, their skills the skill registry; their
+        // agents and MCP servers are read where those load (subagents::defs_with, mcp::configured)
+        let (plugins, pw) = crate::plugins::load(&settings);
+        for w in pw.iter().chain(plugins.iter().flat_map(|p| p.warnings.iter())) {
+            eprintln!("[arc-harness] plugins: {w}");
+        }
+        let settings = crate::plugins::with_plugin_hooks(settings, &plugins);
         let gate = Arc::new(ApprovalGate::new(crate::approvals::configured_mode(&settings), None, settings.gates.clone(), bus().clone()));
-        let skills = Arc::new(SkillRegistry::new(Path::new(&settings.paths.skills_dir)));
+        let skills = Arc::new(SkillRegistry::new(Path::new(&settings.paths.skills_dir)).with_plugins(&plugins));
         let index = Arc::new(Index::open(&settings.paths.index_db, "", "")?);
         let queue = Queue::open(&settings.paths.queue_db)?;
         let idle = std::env::var("ARCNAVE_SESSION_IDLE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(900.0);
@@ -436,6 +448,17 @@ impl App {
                 Err(r) => r,
             },
             (&Method::GET, ["health"]) => self.health().await,
+            // P3: the skills a chat can use, for the UI's `/` menu (argument-hint, user-invocable: skills.md:422-425)
+            (&Method::GET, ["skills"]) => {
+                let sid = query.get("session_id").cloned().unwrap_or_default();
+                let reg = if sid.is_empty() { None } else if !self.owner_ok(h, &sid, &Map::new()) { return forbidden() } else {
+                    self.chat(&sid).map(|c| c.skills.clone())
+                };
+                json_resp(200, json!({"skills": reg.unwrap_or_else(|| self.skills.clone()).ui_rows()}))
+            }
+            // P5: the chat folder's MCP servers; approve or deny a project server (mcp.md:902, 255)
+            (&Method::GET, ["mcp"]) => self.mcp_get(h, &query),
+            (&Method::POST, ["mcp"]) => match self.json_body(&bytes) { Ok(b) => self.mcp_post(h, b).await, Err(r) => r },
             (&Method::GET, ["models"]) => self.models_list(),
             (&Method::POST, ["complete"]) => match self.json_body(&bytes) { Ok(b) => self.complete(b).await, Err(r) => r },
             (&Method::GET, [""]) => match std::fs::read_to_string(self.ui_dir.join("index.html")) {
@@ -592,7 +615,8 @@ impl App {
             None => {
                 let mut o = OrchOpts::new(model_set.clone(), &ws.path().display().to_string());
                 o.effort = effort.clone();
-                o.tools = Some(Arc::new(crate::subagents::registry_with_subagents()));
+                let (reg, mcp_rows) = self.chat_tools(&sid, ws.path()).await;
+                o.tools = Some(Arc::new(reg));
                 o.tool_allowlist = Some(agent_tools(&self.settings));
                 o.skills = Some(self.skills.clone());
                 o.memory_text = if use_memory { mem.inject_text() } else { String::new() };
@@ -618,6 +642,7 @@ impl App {
                 let mname = model_set.llm.model.clone();
                 orch.session_start_hook(if resumed { "resume" } else { "startup" }, &mname).await;
                 let c = Arc::new(Chat { control: orch.control.clone(), workdir: orch.workdir.clone(), workspace: Arc::new(ws), hooks: orch.cmd_hooks.clone(),
+                                        skills: orch.skills.clone(), mcp: Mutex::new(mcp_rows),
                                         orch: Arc::new(tokio::sync::Mutex::new(orch)), run: Mutex::new(None), model: Mutex::new(model_id.clone()) });
                 self.chats.lock().unwrap().insert(sid.clone(), c.clone());
                 c
@@ -679,8 +704,10 @@ impl App {
         let wsp = chat.workspace.clone();
         let s2 = sid.clone();
         let turn = tokio::task::spawn_blocking(move || wsp.checkpoint(&s2)).await.unwrap_or(0);
-        let names = self.skills.names();
+        // P3 skills.md:606-611: only user-invocable skills run from `/name`; the rest of the message is their arguments
+        let names = chat.skills.user_names();
         let (mut invoked, text) = split_skill_command(&text, &names);
+        let mut skill_args = if invoked.is_empty() { String::new() } else { text.clone() };
         // /goal (Claude Code): set, show or clear this chat's completion condition. Status and clear are answered
         // here with no model call; setting one starts a turn with the condition as the directive.
         let mut text = text;
@@ -710,6 +737,9 @@ impl App {
             if names.iter().any(|x| x == n) && !invoked.iter().any(|x| x == n) {
                 invoked.push(n.into());
             }
+        }
+        if skill_args.is_empty() && !invoked.is_empty() {
+            skill_args = text.clone(); // the bridge sends the names in `skills` and the rest as the text
         }
         let mut task = format!("{text}\n\n{}", date_note(None));
         // the Web toggle, per message; A8: a message without it has Web off
@@ -826,7 +856,7 @@ impl App {
             // an allowed message on a sensitive topic: the helpline line goes under this answer (the UI reads the event)
             bus().emit(&sid, "sensitive_footer", data!("text" => f.clone()));
         }
-        let run = self.start_run(&sid, &chat, task.clone(), invoked);
+        let run = self.start_run(&sid, &chat, task.clone(), invoked, skill_args);
         let finish = {
             let (me, chat, task, sid) = (self.clone(), chat.clone(), task.clone(), sid.clone());
             move |r: Option<RunResult>| async move {
@@ -930,7 +960,7 @@ impl App {
 
     /// The run of one message: run_session in its own task; a supervisor records how it ended, closes a stopped
     /// run (on_cancelled), sends run_end, ends the session's waiting approvals and arms the idle eviction.
-    fn start_run(self: &Arc<Self>, sid: &str, chat: &Arc<Chat>, task: String, invoked: Vec<String>) -> Arc<RunHandleShared> {
+    fn start_run(self: &Arc<Self>, sid: &str, chat: &Arc<Chat>, task: String, invoked: Vec<String>, skill_args: String) -> Arc<RunHandleShared> {
         self.idle_since.lock().unwrap().remove(sid);
         let outcome = Arc::new(Mutex::new(None));
         let done = Arc::new(tokio::sync::Notify::new());
@@ -938,6 +968,7 @@ impl App {
         let inner = tokio::spawn(async move {
             let mut o = orch.lock().await;
             o.invoked_skills = invoked;
+            o.tctx.state.lock().unwrap().skill_args = skill_args;
             o.run_session(&task).await
         });
         let abort = inner.abort_handle();
@@ -1289,6 +1320,102 @@ impl App {
         json_resp(if done { 200 } else { 409 }, out)
     }
 
+    /// P5: a chat's tools: the subagent registry plus the MCP tools of the trusted and approved servers of its folder
+    /// (mcp.rs). Project servers not yet approved are announced with an `mcp_pending` event (mcp.md:902).
+    async fn chat_tools(&self, sid: &str, folder: &Path) -> (crate::tools::ToolRegistry, Vec<Value>) {
+        let reg = crate::subagents::registry_with_subagents();
+        let c = crate::mcp::connect_folder(&self.settings, folder).await;
+        for w in &c.warnings {
+            eprintln!("[arc-harness] mcp: {w}");
+        }
+        if !c.pending.is_empty() {
+            bus().emit(sid, "mcp_pending", data!("servers" => c.pending.clone(), "folder" => folder.display().to_string()));
+        }
+        (reg.with_mcp(c.tools), c.rows)
+    }
+
+    /// GET /mcp?session_id=: the MCP servers of the chat's folder with their status (connected, failed, pending,
+    /// approved, denied, disabled, trusted). Without a session: the user and plugin servers.
+    fn mcp_get(&self, h: &HeaderMap, q: &HashMap<String, String>) -> Response<Body> {
+        let sid = q.get("session_id").cloned().unwrap_or_default();
+        if sid.is_empty() {
+            return json_resp(200, crate::mcp::listing(&self.settings, None));
+        }
+        if !valid_session_id(&sid) {
+            return bad_session_id();
+        }
+        if !self.owner_ok(h, &sid, &Map::new()) {
+            return forbidden();
+        }
+        match self.chat(&sid) {
+            Some(c) => json_resp(200, json!({"folder": c.workdir, "servers": c.mcp.lock().unwrap().clone()})),
+            None => json_resp(404, json!({"error": "no open chat with this session_id"})),
+        }
+    }
+
+    /// POST /mcp {session_id, server, decision: approve | deny | reset}: the owner's choice for one project server of the
+    /// chat's folder, kept in <data_dir>/mcp_approvals.json. An approved server is started and its tools join the chat
+    /// when it is not running a turn; a denied one is stopped and its tools leave.
+    async fn mcp_post(&self, h: &HeaderMap, body: Map<String, Value>) -> Response<Body> {
+        let sid = s_val(body.get("session_id")).unwrap_or_default();
+        if !valid_session_id(&sid) {
+            return bad_session_id();
+        }
+        if !self.owner_ok(h, &sid, &body) {
+            return forbidden();
+        }
+        let Some(chat) = self.chat(&sid) else { return json_resp(404, json!({"error": "no open chat with this session_id"})) };
+        let server = s_val(body.get("server")).unwrap_or_default();
+        let decision = match s_val(body.get("decision")).unwrap_or_default().as_str() {
+            "approve" => Some(true),
+            "deny" => Some(false),
+            "reset" => None,
+            _ => return json_resp(400, json!({"error": "decision must be approve, deny or reset"})),
+        };
+        let folder = PathBuf::from(&chat.workdir);
+        let conf = crate::mcp::configured(&self.settings, Some(&folder));
+        if !conf.servers.iter().any(|c| c.name == server && c.scope == crate::mcp::Scope::Project) {
+            return json_resp(400, json!({"error": format!("{server:?} is not a server of this folder's .mcp.json (only those need approval)")}));
+        }
+        if let Err(e) = crate::mcp::set_approval(&self.settings, &folder, &server, decision) {
+            return err_obj(500, &e, "error");
+        }
+        let status = match decision { Some(true) => "approved", Some(false) => "denied", None => "pending" };
+        let set_row = |row: Value| {
+            let mut rows = chat.mcp.lock().unwrap();
+            rows.retain(|r| r["name"] != json!(server));
+            rows.push(row);
+        };
+        let Ok(mut o) = chat.orch.try_lock() else {
+            set_row(json!({"name": server, "scope": "project", "status": status, "tools": []}));
+            return json_resp(200, json!({"ok": true, "status": status, "note": "a turn is running: the change applies to the next chat"}));
+        };
+        // whatever the decision, this server's tools leave first (a deny or reset stops it: its client is dropped)
+        let mut reg = (*o.tools).clone();
+        reg.retain_mcp(|m| m.server != server);
+        let mut out = json!({"ok": true, "status": status});
+        if decision == Some(true) {
+            match crate::mcp::connect_one(&self.settings, &folder, &server).await {
+                Ok((st, row)) => {
+                    out["status"] = json!("connected");
+                    out["tools"] = row["tools"].clone();
+                    set_row(row);
+                    reg = reg.with_mcp(st.tools);
+                }
+                Err(e) => {
+                    out["status"] = json!("failed");
+                    out["error"] = json!(e);
+                    set_row(json!({"name": server, "scope": "project", "status": "failed", "error": e, "tools": []}));
+                }
+            }
+        } else {
+            set_row(json!({"name": server, "scope": "project", "status": status, "tools": []}));
+        }
+        *o.tctx.mcp_tools.lock().unwrap() = reg.mcp_tools().to_vec();
+        o.tools = Arc::new(reg);
+        json_resp(200, out)
+    }
+
     fn memory_post(&self, h: &HeaderMap, body: Map<String, Value>) -> Response<Body> {
         let m = match Memory::new(&self.settings, &self.user_of(h, &body)) {
             Ok(m) => m,
@@ -1461,7 +1588,7 @@ impl App {
                 // nobody watches a scheduled job: an action that needs approval is denied instead of waiting forever
                 let mut o = OrchOpts::new(me.settings.clone(), &ws.path.display().to_string());
                 o.effort = s_val(p.get("effort")).unwrap_or_else(|| "standard".into());
-                o.tools = Some(Arc::new(crate::subagents::registry_with_subagents()));
+                o.tools = Some(Arc::new(me.chat_tools(&sid, &ws.path).await.0));
                 o.tool_allowlist = Some(agent_tools(&me.settings));
                 o.skills = Some(me.skills.clone());
                 o.session_id = Some(sid.clone());

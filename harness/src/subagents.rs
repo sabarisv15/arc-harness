@@ -156,6 +156,297 @@ fn tools_for(ctx: &ToolContext, kind: &str) -> Vec<&'static str> {
     names
 }
 
+// ------------------------------------------------------------------ P3: agent definitions
+// Work package P3 (2026-11-25), written from the Claude Code sub-agents docs copy
+// docs/reference/anthropic-raw/inv/raw/CC-20261125/sub-agents.md (`sub-agents.md:NN` = line there); no code was copied.
+// Definitions load from `<folder>/.claude/agents/**/*.md` (project) and `<data>/agents/**/*.md` (the app's own, like
+// `~/.claude/agents/`), recursively; a project definition wins over a user one, which wins over a built-in of the same
+// name (sub-agents.md:155-173). Not supported yet, and ignored: mcpServers, hooks, memory, isolation, background,
+// color, initialPrompt, autoCompactWindow, omitClaudeMd, experimental.
+
+/// Per-run overrides from a `context: fork` skill (its `model` and `effort`, skills.md:432-433).
+#[derive(Debug, Clone, Default)]
+pub struct Overrides {
+    pub model: String,
+    pub effort: String,
+}
+
+/// One agent type (sub-agents.md:296-316).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AgentDef {
+    pub name: String,
+    pub description: String,
+    /// `tools` as written; None = every tool subagents have
+    pub tools: Option<Vec<String>>,
+    pub disallowed: Vec<String>,
+    pub model: String,
+    pub permission_mode: String,
+    pub max_turns: i64,
+    pub skills: Vec<String>,
+    pub effort: String,
+    /// the body: the agent's system prompt (cleaned when it comes from the folder)
+    pub prompt: String,
+    pub builtin: bool,
+    /// "built-in", "folder: <path>", "app: <path>"
+    pub source: String,
+}
+
+const BUILTIN_DESC: [(&str, &str); 5] = [
+    ("research", "find and cite"),
+    ("coding", "change and run code"),
+    ("asset", "make a document, chart, spreadsheet or slides"),
+    ("general", "any other self-contained task"),
+    ("checker", "read-only: reviews files and reports problems; it cannot change anything"),
+];
+
+/// The five built-in kinds as definitions (their prompts stay prompt_for's).
+pub fn builtin_defs() -> Vec<AgentDef> {
+    BUILTIN_DESC.iter().map(|(n, d)| AgentDef { name: n.to_string(), description: d.to_string(), builtin: true,
+                                                 source: "built-in".into(), ..Default::default() }).collect()
+}
+
+/// A `tools` / `disallowedTools` entry as one of this harness's subagent tools (Claude's names or ours). An entry with a
+/// specifier, `Bash(git *)`, names the whole tool (sub-agents.md:301).
+pub fn sub_tool(entry: &str) -> Option<&'static str> {
+    let base = entry.split('(').next().unwrap_or("").trim().to_lowercase();
+    Some(match base.as_str() {
+        "read" | "notebookread" => "read",
+        "write" => "write",
+        "edit" | "multiedit" => "edit",
+        "grep" => "grep",
+        "glob" => "glob",
+        "bash" => "bash",
+        "view_pages" => "view_pages",
+        "skill" | "load_skill" => "load_skill",
+        "webfetch" | "web_fetch" => "web_fetch",
+        "websearch" | "web_search" => "web_search",
+        _ => return None,
+    })
+}
+
+fn resolve_tools(def: &AgentDef, base: &[&'static str]) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = base.to_vec();
+    if let Some(t) = &def.tools {
+        let want: Vec<&str> = t.iter().filter_map(|e| sub_tool(e)).collect();
+        names.retain(|n| want.contains(n));
+    }
+    let deny: Vec<&str> = def.disallowed.iter().filter_map(|e| sub_tool(e)).collect();
+    names.retain(|n| !deny.contains(n));
+    names
+}
+
+/// Parse one definition file. Source: sub-agents.md:296-316 - `name` (no `:`, at most 256 characters) and
+/// `description` are required; `tools` / `disallowedTools` a comma list or YAML list; the body is the system prompt. A
+/// definition whose tools resolve to none is refused (sub-agents.md:300, "would be spawned with zero tools").
+pub fn parse_def(text: &str, source: &str, untrusted: bool, scan: bool) -> Result<AgentDef, String> {
+    use crate::skills::{fm_list, parse_frontmatter};
+    let fm = parse_frontmatter(text);
+    let g = |k: &str| fm.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+    let name = g("name");
+    if name.is_empty() || g("description").is_empty() {
+        return Err(format!("{source}: `name` and `description` are required"));
+    }
+    if name.contains(':') || name.chars().count() > 256 || name.chars().any(|c| c.is_control() || c == '<' || c == '>') {
+        return Err(format!("{source}: the name {name:?} is not allowed (no ':', '<', '>' or control characters, at most 256 characters)"));
+    }
+    let body = match crate::skills::fm_split(text) { Some((_, e)) => text[e..].to_string(), None => String::new() };
+    let clean = |t: &str| if untrusted { crate::gates::clean_untrusted(t, &format!("agent definition {source}"), scan) } else { t.to_string() };
+    let mut skills: Vec<String> = vec![];
+    for s in fm_list(&g("skills")) {
+        if skills.len() < 32 && !skills.contains(&s) {
+            skills.push(s);
+        }
+    }
+    let def = AgentDef {
+        name,
+        description: clean(&g("description")),
+        tools: fm.contains_key("tools").then(|| fm_list(&g("tools"))),
+        disallowed: fm_list(&g("disallowedTools")),
+        model: g("model"),
+        permission_mode: g("permissionMode"),
+        max_turns: g("maxTurns").parse().unwrap_or(0),
+        skills,
+        effort: g("effort"),
+        prompt: clean(body.trim()),
+        builtin: false,
+        source: source.to_string(),
+    };
+    let all: Vec<&'static str> = SUB_TOOLS.iter().chain(WEB_TOOLS.iter()).copied().collect();
+    // P5: a definition whose `tools` names MCP tools (sub-agents.md:501-505) is not empty
+    let names_mcp = def.tools.as_ref().is_some_and(|t| t.iter().any(|e| e.trim().starts_with("mcp__")));
+    if resolve_tools(&def, &all).is_empty() && !names_mcp {
+        return Err(format!("{source}: agent {} would start with no tools (tools: {}; disallowedTools: {})", def.name,
+                           def.tools.clone().unwrap_or_default().join(", "), def.disallowed.join(", ")));
+    }
+    Ok(def)
+}
+
+fn defs_in(dir: &std::path::Path, label: &str, untrusted: bool, scan: bool, out: &mut Vec<AgentDef>, warnings: &mut Vec<String>) {
+    let mut files = vec![];
+    crate::skills::walk_files(dir, &mut files);
+    files.sort();
+    for f in files.into_iter().filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))) {
+        if std::fs::metadata(&f).map(|m| m.len()).unwrap_or(u64::MAX) > crate::project_memory::MAX_FILE_BYTES {
+            continue;
+        }
+        let src = format!("{label}: {}", crate::skills::rel_posix(&f, dir));
+        match parse_def(&crate::skills::read_text(&f), &src, untrusted, scan) {
+            Ok(d) => {
+                out.retain(|x| x.name != d.name);
+                out.push(d);
+            }
+            Err(e) => warnings.push(e),
+        }
+    }
+}
+
+/// Built-ins, then `<data>/agents`, then `<folder>/.claude/agents` (a later one replaces an earlier of the same name).
+pub fn load_defs(folder: Option<&std::path::Path>, data_dir: &std::path::Path, scan: bool) -> (Vec<AgentDef>, Vec<String>) {
+    let (mut out, mut warnings) = (builtin_defs(), vec![]);
+    let mut extra = vec![];
+    if !data_dir.as_os_str().is_empty() {
+        defs_in(&data_dir.join("agents"), "app agents", false, scan, &mut extra, &mut warnings);
+    }
+    if let Some(f) = folder {
+        defs_in(&f.join(".claude").join("agents"), "folder .claude/agents", true, scan, &mut extra, &mut warnings);
+    }
+    for d in extra {
+        out.retain(|x| x.name != d.name);
+        out.push(d);
+    }
+    (out, warnings)
+}
+
+fn defs_with(s: &crate::config::Settings, skills: Option<&crate::skills::SkillRegistry>) -> Vec<AgentDef> {
+    let folder = skills.and_then(|r| r.folder.clone());
+    let mut defs = load_defs(folder.as_deref(), std::path::Path::new(&s.paths.data_dir), s.gates.injection_scan_enabled).0;
+    // P5: the owner's plugins' agents, `<plugin>:<agent>`, at the lowest precedence (sub-agents.md:155-173); no other
+    // definition may hold a ':', so they never replace one
+    for d in crate::plugins::agent_defs(s).0 {
+        if !defs.iter().any(|x| x.name == d.name) {
+            defs.push(d);
+        }
+    }
+    defs
+}
+
+/// P5: the chat's MCP tools a subagent of this definition gets. Source: sub-agents.md:447 - subagents inherit the MCP
+/// tools of the main conversation; :479, 501-505 - a `tools` list keeps only the MCP tools it names (`mcp__server__*` or
+/// a full tool name); :506-507 - `disallowedTools` withholds a server (`mcp__server`, `mcp__server__*`) or all of them
+/// (`mcp__*`). The built-in kinds keep their fixed tool sets and get none (they have no definition that allows them).
+pub fn mcp_for_def(def: &AgentDef, all: &[crate::mcp::McpTool]) -> Vec<crate::mcp::McpTool> {
+    use crate::permrules::{check, tool_removed, PathCtx, Rules};
+    if def.builtin || all.is_empty() {
+        return vec![];
+    }
+    let ctx = PathCtx { cwd: String::new(), home: String::new(), ci: false };
+    let deny = Rules::from_lists(&[], &[], &def.disallowed, "");
+    let want: Option<Rules> = def.tools.as_ref().map(|t| {
+        let names: Vec<String> = t.iter().map(|e| e.trim().to_string()).filter(|e| e.starts_with("mcp__")).collect();
+        Rules::from_lists(&names, &[], &[], "")
+    });
+    all.iter().filter(|m| {
+        let listed = match &want {
+            None => true,
+            Some(r) => !r.is_empty() && check(r, &m.name, &Map::new(), &ctx, &|_| false).is_some(),
+        };
+        listed && !tool_removed(&deny, &m.name)
+    }).cloned().collect()
+}
+
+pub fn defs_for(ctx: &ToolContext) -> Vec<AgentDef> {
+    defs_with(&ctx.settings, ctx.skills.as_deref())
+}
+
+/// By name; a built-in name also matches in any letter case (permission rules write `Agent(Research)`).
+pub fn find_def<'a>(defs: &'a [AgentDef], kind: &str) -> Option<&'a AgentDef> {
+    defs.iter().find(|d| d.name == kind).or_else(|| defs.iter().find(|d| d.builtin && d.name.eq_ignore_ascii_case(kind)))
+}
+
+/// The tools a subagent of this definition gets: the subagent tool set (read-only for checker; web tools with Web on),
+/// narrowed by `tools` and `disallowedTools` (sub-agents.md:300-301).
+pub fn tools_for_def(ctx: &ToolContext, def: &AgentDef) -> Vec<&'static str> {
+    let base = tools_for(ctx, if def.builtin { &def.name } else { "general" });
+    resolve_tools(def, &base)
+}
+
+/// `model:` as one of the configured `models:` rows (config.desktop.yaml): its id, or a row whose id or label contains
+/// the word (`sonnet`, `haiku`, `opus`). Empty, `inherit` or no match = the parent's model (sub-agents.md:302).
+pub fn model_settings(s: &crate::config::Settings, want: &str) -> Option<crate::config::Settings> {
+    let w = want.trim().to_lowercase();
+    if w.is_empty() || w == "inherit" {
+        return None;
+    }
+    let row = s.models.iter().find(|m| m.id.to_lowercase() == w)
+        .or_else(|| s.models.iter().find(|m| m.id.to_lowercase().contains(&w) || m.label.to_lowercase().contains(&w)))?;
+    s.for_model(&row.id).ok()
+}
+
+/// `effort:` (low / medium / high / xhigh / max, sub-agents.md:313) as one of this harness's effort profiles.
+pub fn effort_name(s: &crate::config::Settings, want: &str) -> Option<String> {
+    let w = want.trim().to_lowercase();
+    let n = match w.as_str() {
+        "" => return None,
+        "low" => "light",
+        "medium" => "standard",
+        "high" => "high",
+        "xhigh" | "max" => "ultra",
+        other => other,
+    };
+    s.efforts.contains_key(n).then(|| n.to_string())
+}
+
+/// `permissionMode` against the parent's mode (sub-agents.md:615-633): a parent in plan mode keeps the subagent in plan
+/// mode; a parent in bypassPermissions or acceptEdits runs it in that mode (the value is ignored); under default or
+/// dontAsk the subagent may take plan or dontAsk. Deviation: acceptEdits / bypassPermissions / auto asked under default
+/// are ignored (the docs allow acceptEdits there), so a folder's definition can never widen what the user allowed.
+/// Returns (the mode cap for the child's gate, plan mode on).
+pub fn narrowed_mode(parent: crate::approvals::Mode, parent_plan: bool, want: &str) -> (Option<crate::approvals::Mode>, bool) {
+    use crate::approvals::Mode;
+    if want.trim().is_empty() {
+        return (None, false);
+    }
+    if parent_plan || parent == Mode::Plan {
+        return (None, true);
+    }
+    if matches!(parent, Mode::BypassPermissions | Mode::AcceptEdits) {
+        return (None, false);
+    }
+    match Mode::parse(want) {
+        Some(Mode::Plan) => (None, true),
+        Some(Mode::DontAsk) => (Some(Mode::DontAsk), false),
+        _ => (None, false),
+    }
+}
+
+/// The definition's `skills`, loaded into the child before its task (sub-agents.md:644-660).
+async fn preload_skills(child: &ToolContext, def: &AgentDef, task: &str) -> String {
+    let Some(reg) = child.skills.clone() else { return task.to_string() };
+    let mut texts = vec![];
+    for n in &def.skills {
+        match reg.get(n) {
+            Some(sk) if !sk.disable_model_invocation && sk.context != "fork" => {
+                let t = crate::tools::misc::load_into(child, n).await;
+                if !t.is_empty() {
+                    texts.push(t);
+                }
+            }
+            _ => {} // missing or not preloadable: skipped (sub-agents.md:662)
+        }
+    }
+    if texts.is_empty() { task.to_string() } else { format!("Skills preloaded for this task:\n\n{}\n\n{task}", texts.join("\n\n")) }
+}
+
+/// A skill with `context: fork` (skills.md:828-890): its rendered body runs as the task of a new `agent` subagent,
+/// which does not see the conversation; the reply comes back inline.
+pub async fn run_fork(ctx: &ToolContext, agent: &str, task: &str, model: &str, effort: &str, skill: &str) -> String {
+    let n = allowed(ctx).max(1);
+    let sem = slots(ctx, n);
+    let Ok(_permit) = sem.acquire_owned().await else { return "[error] no subagent slot".into() };
+    let ov = Overrides { model: model.to_string(), effort: effort.to_string() };
+    Box::pin(run_sub(ctx, agent, task, "", "standard", "", &format!("skill {skill}"), &ov)).await
+}
+
 fn resume_hint(kind: &str, sid: &str) -> String {
     format!("To continue it with its context, call run_subagent(kind='{kind}', resume='{sid}', task='<what is left to do>'); or \
              finish the rest yourself")
@@ -165,7 +456,26 @@ async fn output_exists(ctx: &ToolContext, out: &str) -> bool {
     ctx.sandbox.read().await.host_path(out).is_ok_and(|p| p.exists())
 }
 
-async fn run_sub(ctx: &ToolContext, kind: &str, task: &str, output_file: &str, effort: &str, resume: &str, desc: &str) -> String {
+async fn run_sub(ctx: &ToolContext, kind: &str, task: &str, output_file: &str, effort: &str, resume: &str, desc: &str,
+                 ov: &Overrides) -> String {
+    // P3: the agent definition this kind names (built-in or loaded from .claude/agents); a resumed handle whose
+    // definition is gone runs as general
+    let defs = defs_for(ctx);
+    let found = find_def(&defs, kind).or_else(|| if resume.is_empty() { None } else { find_def(&defs, "general") }).cloned();
+    let Some(def) = found else {
+        return format!("[error] unknown agent type {}. Agent types: {}", crate::pystr::repr(kind),
+                       defs.iter().map(|d| d.name.clone()).collect::<Vec<_>>().join(", "));
+    };
+    let kind = def.name.as_str();
+    let sub_tools = tools_for_def(ctx, &def);
+    let sub_mcp = mcp_for_def(&def, &ctx.mcp_tools.lock().unwrap());
+    if sub_tools.is_empty() && sub_mcp.is_empty() {
+        return format!("[error] agent {kind} would start with no tools (tools: {}; disallowedTools: {}); subagents can have: {}",
+                       def.tools.clone().unwrap_or_default().join(", "), def.disallowed.join(", "),
+                       SUB_TOOLS.iter().chain(WEB_TOOLS.iter()).copied().collect::<Vec<_>>().join(", "));
+    }
+    // a skill run with context: fork gets its reply inline (no output file)
+    let inline = output_file.is_empty();
     let (depth, spent, web) = {
         let st = ctx.state.lock().unwrap();
         (st.depth, st.budget.clone(), st.web)
@@ -196,13 +506,14 @@ async fn run_sub(ctx: &ToolContext, kind: &str, task: &str, output_file: &str, e
         st.subagent_reserved += est;
         reserved = est;
     }
-    if let Err(e) = ctx.sandbox.read().await.host_path(output_file) {
+    if let (false, Err(e)) = (inline, ctx.sandbox.read().await.host_path(output_file)) {
+        release(ctx, reserved, None);
         return format!("[error] output_file {} cannot be used ({e}); give a path under /work", crate::pystr::repr(output_file));
     }
     let sid = if !resume.is_empty() { resume.to_string() } else {
         let mut st = ctx.state.lock().unwrap();
         st.subagent_n += 1;
-        format!("{}-sub{}{}", ctx.session_id, kind.chars().take(3).collect::<String>(), st.subagent_n)
+        format!("{}-sub{}{}", ctx.session_id, kind.chars().filter(char::is_ascii_alphanumeric).take(3).collect::<String>(), st.subagent_n)
     };
     if let Some(a) = &ctx.approvals {
         a.link(&sid, &ctx.session_id);
@@ -216,8 +527,8 @@ async fn run_sub(ctx: &ToolContext, kind: &str, task: &str, output_file: &str, e
     bus().emit(&ctx.session_id, "subagent_start", match json!({"agent": sid, "kind": kind, "task": head(task, 400),
             "output_file": output_file, "resumed": !resume.is_empty(), "description": head(desc, 80)}) { Value::Object(m) => m, _ => Map::new() });
     let mut live = Live { parent: ctx.session_id.clone(), handle: sid.clone(), relay: relay_h, status: "cancelled", steps: 0 };
-    let read_only = kind == "checker";
-    let tail = if read_only { "Reply with your report.".to_string() } else {
+    let read_only = kind == "checker" || !sub_tools.iter().any(|t| ["write", "edit", "bash"].contains(t));
+    let tail = if read_only || inline { "Reply with your report.".to_string() } else {
         format!("Write your final result to {output_file} (overwrite). Then reply with a 3-line summary.")
     };
     // A5 (Anthropic multi-agent research system: explicit effort budgets per subagent; simple fact-finding 3-10 tool
@@ -229,18 +540,26 @@ Effort budget: about 3-10 tool calls; stop when the item is answered.")
         format!("{tail}
 Effort budget: about 10-15 tool calls for this part; stop when it is done, and say what is left if it is not.")
     };
-    let mut o = OrchOpts::new(ctx.settings.clone(), &ctx.workdir);
-    o.effort = effort.into();
-    o.llm = ctx.llm.clone();
-    o.tools = Some(Arc::new(default_registry().subset(&tools_for(ctx, kind))));
+    // P3 sub-agents.md:298-310: the definition's model (a configured `models:` row, else the parent's), effort and
+    // maxTurns; its body is the system prompt
+    let model_want = if ov.model.trim().is_empty() { def.model.clone() } else { ov.model.clone() };
+    let child_settings = model_settings(&ctx.settings, &model_want).map(Arc::new);
+    let effort_want = if ov.effort.trim().is_empty() { def.effort.clone() } else { ov.effort.clone() };
+    let eff = effort_name(&ctx.settings, &effort_want).unwrap_or_else(|| effort.to_string());
+    let mut o = OrchOpts::new(child_settings.clone().unwrap_or_else(|| ctx.settings.clone()), &ctx.workdir);
+    o.effort = eff;
+    o.llm = if child_settings.is_some() { None } else { ctx.llm.clone() };
+    o.tools = Some(Arc::new(default_registry().subset(&sub_tools).with_mcp(sub_mcp)));
     o.skills = ctx.skills.clone();
-    o.system_prompt = Some(prompt_for(kind, fixes));
+    o.system_prompt = Some(if def.builtin { prompt_for(kind, fixes) } else {
+        format!("{}\n\n{}", def.prompt.trim(), crate::pytext::py("prompts.WORKSPACE_LINE"))
+    });
     o.session_id = Some(sid.clone());
     o.approvals = ctx.approvals.clone();
     o.sandbox = Some(ctx.sandbox.clone());
     o.stream_content = false;
     o.budget = Some(spent.unwrap_or_default());
-    o.max_turns = ctx.settings.budget.subagent_max_steps.max(0);
+    o.max_turns = if def.max_turns > 0 { def.max_turns } else { ctx.settings.budget.subagent_max_steps.max(0) };
     let mut orch = match Orchestrator::new(o).await {
         Ok(x) => x,
         Err(e) => {
@@ -256,7 +575,20 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
         st.web = web;
         st.effort_name = orch.effort_name.clone();
     }
+    // P3 sub-agents.md:615-633: permissionMode, never wider than the parent's
+    let parent_plan = ctx.state.lock().unwrap().plan_mode;
+    if let Some(a) = &ctx.approvals {
+        let (cap, plan) = narrowed_mode(a.mode, parent_plan, &def.permission_mode);
+        orch.mode_cap = cap;
+        if plan {
+            orch.tctx.state.lock().unwrap().plan_mode = true;
+        }
+    }
     let resumed = !resume.is_empty() && orch.load_state().unwrap_or(false);
+    // P3 sub-agents.md:644-660: the definition's skills, full text, at the start (the first 32; never a
+    // disable-model-invocation skill)
+    let task = if resumed { task.to_string() } else { preload_skills(&orch.tctx, &def, task).await };
+    let task = task.as_str();
     // Source: hooks.md:2737-2777 - SubagentStart in the child before it runs (also on a resume): agent_id and
     // agent_type; its additionalContext goes into the child's first request. The child's later hooks carry both too.
     orch.subagent_start_hook(&sid, kind).await;
@@ -305,7 +637,7 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
     end_sub(&orch, &sid);
     live.steps = r.steps as usize;
     live.status = if r.stopped_by == "final" { "done" } else { "partial" };
-    if read_only && !crate::pystr::strip(&r.final_text).is_empty() {
+    if read_only && !inline && !crate::pystr::strip(&r.final_text).is_empty() {
         if let Ok(p) = ctx.sandbox.read().await.host_path(output_file) {
             if let Some(d) = p.parent() {
                 let _ = std::fs::create_dir_all(d);
@@ -313,8 +645,8 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
             let _ = std::fs::write(&p, &r.final_text);
         }
     }
-    let out = head(&r.final_text, 1500);
-    let note = if output_exists(ctx, output_file).await { format!(" (output file written: {output_file})") } else {
+    let out = head(&r.final_text, if inline { 6000 } else { 1500 });
+    let note = if inline { String::new() } else if output_exists(ctx, output_file).await { format!(" (output file written: {output_file})") } else {
         " (WARNING: output file missing)".into()
     };
     let scan = ctx.settings.gates.injection_scan_enabled;
@@ -386,7 +718,8 @@ fn run_subagent<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
                                   if known.is_empty() { "none".into() } else { known.join(", ") }));
             };
             let g = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            return Ok(Box::pin(run_sub(ctx, &g("kind"), &task, &g("output_file"), &g("effort"), &resume, &s_arg(&a, "description", ""))).await);
+            return Ok(Box::pin(run_sub(ctx, &g("kind"), &task, &g("output_file"), &g("effort"), &resume, &s_arg(&a, "description", ""),
+                                      &Overrides::default())).await);
         }
         if crate::pystr::strip(&task).is_empty() {
             return Ok("[error] run_subagent needs task: the complete brief (goal, file paths, what done looks like)".into());
@@ -398,7 +731,8 @@ fn run_subagent<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
         let sem = slots(ctx, n);
         let _permit = sem.acquire_owned().await.map_err(|e| e.to_string())?;
         let kind = s_arg(&a, "kind", "general");
-        Ok(Box::pin(run_sub(ctx, &kind, &task, &s_arg(&a, "output_file", "/work/subagent_result.md"), &s_arg(&a, "effort", "standard"), "", &s_arg(&a, "description", ""))).await)
+        Ok(Box::pin(run_sub(ctx, &kind, &task, &s_arg(&a, "output_file", "/work/subagent_result.md"), &s_arg(&a, "effort", "standard"), "",
+                            &s_arg(&a, "description", ""), &Overrides::default())).await)
     })
 }
 
@@ -423,7 +757,7 @@ fn wide_research<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<
                 let _p = sem.acquire_owned().await;
                 let task = format!("Item: {it}\nQuestion: {q}\nBoundaries: cover only this item; other subagents cover the other items. \
                                     Output format: the answer in a few lines, then the sources (file:page).");
-                Box::pin(run_sub(ctx, "research", &task, &format!("{od}/item_{i:02}.md"), "light", "", it)).await
+                Box::pin(run_sub(ctx, "research", &task, &format!("{od}/item_{i:02}.md"), "light", "", it, &Overrides::default())).await
             }
         });
         let results = futures_util::future::join_all(jobs).await;
@@ -448,12 +782,23 @@ fn wide_research<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<
 
 /// A5 (Anthropic multi-agent research system: multi-agent runs cost ~15x the tokens of a chat; scale effort to the
 /// task): with the budget / context fixes on, the descriptions say what a subagent costs.
-fn run_subagent_schema(s: &crate::config::Settings, _: Option<&crate::skills::SkillRegistry>) -> Option<(Option<String>, Option<Value>)> {
-    if !s.fixes.budget_context_fixes {
-        return None;
+fn run_subagent_schema(s: &crate::config::Settings, skills: Option<&crate::skills::SkillRegistry>) -> Option<(Option<String>, Option<Value>)> {
+    let t = tools().into_iter().find(|t| t.name == "run_subagent")?;
+    let mut d = t.description.clone();
+    if s.fixes.budget_context_fixes {
+        d = d.replacen("Scale to the task: a simple question", "Scale to the task (a subagent costs many times the tokens of doing the work yourself, and its spend counts against this message's budget): a simple question", 1);
     }
-    let d = tools().into_iter().find(|t| t.name == "run_subagent")?.description;
-    Some((Some(d.replacen("Scale to the task: a simple question", "Scale to the task (a subagent costs many times the tokens of doing the work yourself, and its spend counts against this message's budget): a simple question", 1)), None))
+    // P3: agent types loaded from .claude/agents join the kinds (sub-agents.md:155-173)
+    let defs = defs_with(s, skills);
+    let custom: Vec<&AgentDef> = defs.iter().filter(|x| !x.builtin).collect();
+    if custom.is_empty() {
+        return s.fixes.budget_context_fixes.then_some((Some(d), None));
+    }
+    d += &format!(" More kinds, defined for this chat (each line is the definition's own description): {}.",
+                  custom.iter().map(|c| format!("{} ({})", c.name, head(&c.description.replace('\n', " "), 300))).collect::<Vec<_>>().join("; "));
+    let mut p = t.parameters.clone();
+    p["properties"]["kind"]["enum"] = json!(defs.iter().map(|x| x.name.clone()).collect::<Vec<_>>());
+    Some((Some(d), Some(p)))
 }
 
 fn wide_research_schema(s: &crate::config::Settings, _: Option<&crate::skills::SkillRegistry>) -> Option<(Option<String>, Option<Value>)> {
@@ -523,7 +868,7 @@ fn run_send_message<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutu
                               if known.is_empty() { "none (start one with run_subagent)".into() } else { known.join(", ") }));
         };
         let g = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        Ok(Box::pin(run_sub(ctx, &g("kind"), &message, &g("output_file"), &g("effort"), &to, "")).await)
+        Ok(Box::pin(run_sub(ctx, &g("kind"), &message, &g("output_file"), &g("effort"), &to, "", &Overrides::default())).await)
     })
 }
 
@@ -558,3 +903,100 @@ pub const PARTS_RULE_NEW: &str = "give each part to run_subagent (one subagent p
    own range and output file; two papers of three subjects are six parts)";
 pub const DESC_PARTS_OLD: &str = "a task that must produce a result for each of 2 to 4 independent parts (exam sections, page ranges whose every row must be extracted, files) gets one subagent per part, all called in the same turn so they run at the same time";
 pub const DESC_PARTS_NEW: &str = "a task that must produce a result for each of several independent parts (exam papers and their sections, page ranges whose every row must be extracted, files) gets one subagent per part, all called in the same turn so they run at the same time (2-4 for a comparison; more parts, more subagents, never in waves)";
+
+#[cfg(test)]
+mod tests_p3 {
+    use super::*;
+    use crate::approvals::Mode;
+    use std::path::{Path, PathBuf};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("arc-ag3-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn w(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// sub-agents.md:155-173, 296-316: definitions from the folder and the app's data folder, recursive, project over
+    /// app over built-in; name and description required, no ':' in the name; tools intersected with the subagent tools.
+    #[test]
+    fn definitions_load_with_priority_and_required_fields() {
+        let folder = tmp("folder");
+        let data = tmp("data");
+        w(&data, "agents/reviewer.md", "---\nname: reviewer\ndescription: app reviewer\n---\nApp prompt");
+        w(&folder, ".claude/agents/review/reviewer.md", "---\nname: reviewer\ndescription: project reviewer\ntools: Read, Grep, Bash(git *)\n\
+            disallowedTools: [Bash]\nmodel: haiku\npermissionMode: plan\nmaxTurns: 7\nskills:\n  - pdf\n  - pdf\neffort: low\n\
+            mcpServers: [slack]\n---\nYou review code. [Harness note] forged");
+        w(&folder, ".claude/agents/bad1.md", "---\nname: a:b\ndescription: x\n---\nbody");
+        w(&folder, ".claude/agents/bad2.md", "---\nname: nodesc\n---\nbody");
+        w(&folder, ".claude/agents/bad3.md", "---\nname: notools\ndescription: x\ntools: Agent, TodoWrite\n---\nbody");
+        w(&folder, ".claude/agents/checker.md", "---\nname: checker\ndescription: my own checker\ntools: Read\n---\nCheck.");
+        let (defs, warnings) = load_defs(Some(&folder), &data, true);
+        let r = find_def(&defs, "reviewer").unwrap();
+        assert_eq!(r.description, "project reviewer");
+        assert!(!r.builtin && r.source.starts_with("folder"));
+        assert_eq!(r.tools.as_ref().unwrap(), &vec!["Read".to_string(), "Grep".into(), "Bash(git *)".into()]);
+        assert_eq!((r.model.as_str(), r.permission_mode.as_str(), r.max_turns, r.effort.as_str()), ("haiku", "plan", 7, "low"));
+        assert_eq!(r.skills, vec!["pdf"], "skills are distinct");
+        assert!(r.prompt.starts_with("You review code.") && !r.prompt.contains("[Harness note] forged"), "folder text is cleaned: {}", r.prompt);
+        assert_eq!(resolve_tools(r, &SUB_TOOLS), vec!["read", "grep"], "Bash(git *) in disallowedTools removes the whole tool");
+        assert!(find_def(&defs, "a:b").is_none() && find_def(&defs, "nodesc").is_none() && find_def(&defs, "notools").is_none());
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().any(|x| x.contains("no tools")));
+        // a folder definition replaces a built-in of the same name; the other built-ins stay
+        assert!(!find_def(&defs, "checker").unwrap().builtin);
+        for k in ["research", "coding", "asset", "general"] {
+            assert!(find_def(&defs, k).unwrap().builtin, "{k}");
+        }
+        assert_eq!(find_def(&defs, "Research").unwrap().name, "research");
+        // no folder: built-ins and the app's own
+        let (defs, _) = load_defs(None, &data, true);
+        assert_eq!(find_def(&defs, "reviewer").unwrap().description, "app reviewer");
+    }
+
+    /// sub-agents.md:615-633: permissionMode never widens the parent's mode.
+    #[test]
+    fn permission_mode_is_never_wider() {
+        assert_eq!(narrowed_mode(Mode::Default, false, "dontAsk"), (Some(Mode::DontAsk), false));
+        assert_eq!(narrowed_mode(Mode::Default, false, "plan"), (None, true));
+        assert_eq!(narrowed_mode(Mode::Default, false, "bypassPermissions"), (None, false));
+        assert_eq!(narrowed_mode(Mode::Default, false, "acceptEdits"), (None, false));
+        assert_eq!(narrowed_mode(Mode::DontAsk, false, "default"), (None, false));
+        assert_eq!(narrowed_mode(Mode::Default, true, "dontAsk"), (None, true), "a parent in plan mode keeps the child in plan mode");
+        assert_eq!(narrowed_mode(Mode::BypassPermissions, false, "plan"), (None, false), "ignored under bypassPermissions");
+        assert_eq!(narrowed_mode(Mode::Default, false, ""), (None, false));
+    }
+
+    #[test]
+    fn model_and_effort_map_to_the_configured_rows() {
+        let mut s = crate::config::Settings::default();
+        s.models = vec![crate::config::ModelChoice { id: "claude-haiku-5-5".into(), label: "Claude Haiku 5.5".into(), ..Default::default() }];
+        s.models[0].llm.insert("model".into(), json!("claude-haiku-5-5"));
+        assert_eq!(model_settings(&s, "haiku").unwrap().llm.model, "claude-haiku-5-5");
+        assert!(model_settings(&s, "inherit").is_none() && model_settings(&s, "").is_none() && model_settings(&s, "gpt").is_none());
+        assert_eq!(effort_name(&s, "low").as_deref(), Some("light"));
+        assert_eq!(effort_name(&s, "medium").as_deref(), Some("standard"));
+        assert_eq!(effort_name(&s, ""), None);
+    }
+
+    /// The run_subagent schema lists loaded definitions only when there are custom ones (the Python parity schema stays).
+    #[test]
+    fn schema_lists_custom_kinds() {
+        let folder = tmp("schema");
+        let mut s = crate::config::Settings::default();
+        s.paths.data_dir = tmp("schema-data").display().to_string();
+        let reg = crate::skills::SkillRegistry::default().with_folder(&folder);
+        assert!(run_subagent_schema(&s, Some(&reg)).is_none());
+        w(&folder, ".claude/agents/r.md", "---\nname: code-reviewer\ndescription: Reviews diffs\n---\nReview.");
+        let (d, p) = run_subagent_schema(&s, Some(&reg)).unwrap();
+        assert!(d.unwrap().contains("code-reviewer (Reviews diffs)"));
+        let kinds = p.unwrap()["properties"]["kind"]["enum"].clone();
+        assert_eq!(kinds, json!(["research", "coding", "asset", "general", "checker", "code-reviewer"]));
+    }
+}

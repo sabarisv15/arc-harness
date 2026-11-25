@@ -229,38 +229,180 @@ pub fn native_paths(sb: &crate::sandbox::Sandbox, text: &str) -> String {
     t.replace("/work/.skills/", &format!("{sk}/")).replace("/work/", "")
 }
 
-async fn one(ctx: &ToolContext, name: &str, needed_by: &str) -> String {
+/// P3: the effort level name a skill sees in ${CLAUDE_EFFORT} (skills.md:509).
+fn effort_level(name: &str) -> &'static str {
+    match name {
+        "light" => "low",
+        "high" => "high",
+        "ultra" => "max",
+        _ => "medium",
+    }
+}
+
+/// P3: may an injected skill command run? Source: skills.md:814-824 - checked against the permission rules with no
+/// prompt: a deny or ask rule aborts, an allow rule (configured, this chat's "always" answers, or the skill's own
+/// `allowed-tools`) runs it; anything else aborts unless it is a read-only command (which needs no rule,
+/// permissions.md:240).
+fn inject_permitted(ctx: &ToolContext, sb: &crate::sandbox::Sandbox, cmd: &str, extra_allow: &[String]) -> Result<(), String> {
+    use crate::permrules::{check, Kind, PathCtx, Rules};
+    let p = &ctx.settings.permissions;
+    let base = if p.config_dir.is_empty() { String::new() } else { crate::sandbox::to_bash(&p.config_dir) };
+    let mut rules = Rules::from_lists(&p.allow, &p.ask, &p.deny, &base);
+    if let Some(a) = &ctx.approvals {
+        for raw in a.session_rules(&ctx.session_id) {
+            rules.add(Kind::Allow, &raw, "");
+        }
+    }
+    for raw in extra_allow {
+        rules.add(Kind::Allow, raw, "");
+    }
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    let pctx = PathCtx { cwd: crate::sandbox::to_bash(&ctx.workdir), home: crate::sandbox::to_bash(&home), ci: cfg!(windows) };
+    let roots = vec![sb.bash_path(None)];
+    let ro = |c: &str| crate::readonly::read_only_command(c, &roots);
+    let mut args = Map::new();
+    args.insert("cmd".into(), json!(cmd));
+    match check(&rules, "bash", &args, &pctx, &ro) {
+        Some(h) if h.kind == Kind::Allow => Ok(()),
+        Some(h) => Err(format!("the {} rule {} matches it", if h.kind == Kind::Deny { "deny" } else { "ask" }, h.rule)),
+        None if ro(cmd) => Ok(()),
+        None => Err("no allow rule covers it (add it to the skill's allowed-tools or to permissions.allow)".into()),
+    }
+}
+
+/// P3: a skill's text as the model gets it (skills.md:503-536, 734-824): `!`cmd`` / ```! blocks run first through the
+/// chat's sandboxed bash (120 s, the Bash tool's default; their output replaces them and is not scanned again), then the
+/// argument placeholders and ${CLAUDE_*} variables. A failed or refused command aborts the whole invocation.
+/// `skill_shell_execution`: bundled-only (folder skills get "[shell command execution disabled by policy]", the
+/// placeholder of skills.md:770), all, or none.
+async fn render_body(ctx: &ToolContext, sk: &crate::skills::Skill, args: Option<&str>, sb: &crate::sandbox::Sandbox) -> Result<String, String> {
+    use crate::skills::{exit1_ok, shell_pieces, substitute_args, substitute_vars, Piece, SkillSource};
+    let native = sb.backend == "native";
+    let skill_dir = match (sk.source, ctx.skills.as_ref().and_then(|r| r.folder.clone())) {
+        (SkillSource::Command, Some(f)) => format!("/work/{}", crate::skills::rel_posix(&sk.path, &f)).trim_end_matches('/').to_string(),
+        _ => format!("/work/.skills/{}", sk.dir_name()),
+    };
+    let project_dir = if native { sb.bash_path(None) } else { "/work".to_string() };
+    let effort = effort_level(&ctx.state.lock().unwrap().effort_name.clone()).to_string();
+    // P5 plugins-reference.md:567: a plugin skill's text also gets ${CLAUDE_PLUGIN_ROOT} (the Git Bash form on the
+    // native backend; the host path elsewhere)
+    let plugin_root = sk.plugin_root.as_ref().map(|r| if native { sb.bash_path(Some(&r.display().to_string())) } else { r.display().to_string() })
+        .unwrap_or_default();
+    let mut vars = vec![("CLAUDE_SKILL_DIR", skill_dir.as_str()), ("CLAUDE_PROJECT_DIR", project_dir.as_str()),
+                        ("CLAUDE_SESSION_ID", ctx.session_id.as_str()), ("CLAUDE_EFFORT", effort.as_str())];
+    if sk.plugin_root.is_some() {
+        vars.push(("CLAUDE_PLUGIN_ROOT", plugin_root.as_str()));
+    }
+    let allow: Vec<String> = sk.allowed_tools.iter().map(|r| substitute_vars(r, &vars)).collect();
+    let policy = ctx.settings.skill_shell_execution.trim();
+    let may_run = match policy { "all" => true, "none" => false, _ => !sk.from_folder() };
+    let pieces = shell_pieces(&sk.body());
+    // the text pieces joined with a NUL where each command goes: arguments are substituted in the text only, so a value
+    // can never become a command (skills.md:532), and "no placeholder took them" is judged on the whole text
+    let mut texts = String::new();
+    for p in &pieces {
+        match p {
+            Piece::Text(t) => texts.push_str(&t.replace('\u{0}', "")),
+            Piece::Shell(..) => texts.push('\u{0}'),
+        }
+    }
+    let text_done = substitute_vars(&substitute_args(&texts, args.unwrap_or(""), &sk.arguments), &vars);
+    let mut text_parts = text_done.split('\u{0}');
+    let mut out = String::new();
+    for p in &pieces {
+        let Piece::Shell(pat, cmd) = p else { continue };
+        out.push_str(text_parts.next().unwrap_or(""));
+        if !may_run {
+            out.push_str("[shell command execution disabled by policy]");
+            continue;
+        }
+        let mut c = substitute_vars(cmd, &vars);
+        if native {
+            c = native_paths(sb, &c);
+        }
+        inject_permitted(ctx, sb, &c, &allow).map_err(|why| format!("Shell command permission check failed for pattern \"{pat}\": {why}"))?;
+        let r = sb.run(&c, Some(120), &[]).await.map_err(|e| format!("Shell command failed for pattern \"{pat}\": {}", e.0))?;
+        let mut text = r.stdout.clone();
+        if !r.stderr.trim().is_empty() {
+            text = format!("{}\n{}", text.trim_end(), r.stderr.trim_end());
+        }
+        if r.timed_out || (r.exit_code != 0 && !(r.exit_code == 1 && exit1_ok(&c))) {
+            return Err(format!("Shell command failed for pattern \"{pat}\" (exit {}): {}", r.exit_code, crate::pystr::strip(&text)));
+        }
+        out.push_str(text.trim_end());
+    }
+    for rest in text_parts {
+        out.push_str(rest);
+    }
+    {
+        let mut st = ctx.state.lock().unwrap();
+        st.skill_allow.extend(allow);
+        st.skill_deny.extend(sk.disallowed_tools.iter().map(|r| substitute_vars(r, &vars)));
+    }
+    Ok(out)
+}
+
+async fn one(ctx: &ToolContext, name: &str, needed_by: &str, args: Option<&str>) -> Result<String, String> {
+    use crate::skills::SkillSource;
     let reg = ctx.skills.as_ref().unwrap();
     let sk = reg.get(name).unwrap();
     let sb = ctx.sandbox.read().await;
     let native = sb.backend == "native";
     let root = if native { Some(sb.skills_root()) } else { None };
-    let _ = reg.materialize(name, &sb.workdir, root.as_deref());
-    let res = resource_list(&sk.path, 40);
-    let attrs = format!(" name=\"{name}\"{}", if needed_by.is_empty() { String::new() } else { format!(" needed_by=\"{needed_by}\"") });
-    let mut tail = format!("\nSkill folder: /work/.skills/{name}/ (relative paths in these instructions, such as scripts/..., are inside it){}",
-                           if res.is_empty() { String::new() } else {
-                               format!("\nResources (run scripts with bash; read the other files when needed): {}", res.join(", ")) });
-    if sk.path.join("LICENSE.txt").exists() {
+    let command = sk.source == SkillSource::Command;
+    if !command {
+        let _ = reg.materialize(name, &sb.workdir, root.as_deref());
+    }
+    let res = if command { vec![] } else { resource_list(&sk.path, 40) };
+    let mut attrs = format!(" name=\"{name}\"{}", if needed_by.is_empty() { String::new() } else { format!(" needed_by=\"{needed_by}\"") });
+    let skill_dir = sk.dir_name();
+    let mut tail = if command { String::new() } else {
+        format!("\nSkill folder: /work/.skills/{skill_dir}/ (relative paths in these instructions, such as scripts/..., are inside it){}",
+                if res.is_empty() { String::new() } else {
+                    format!("\nResources (run scripts with bash; read the other files when needed): {}", res.join(", ")) })
+    };
+    if sk.path.join("LICENSE.txt").exists() && !command {
         tail += "\nTool names in this skill are Claude's; here use: the view tool or Read tool -> read (images and PDF pages too) \
                  or view_pages; Bash -> bash; subagents -> run_subagent; present_files -> name the deliverables in the final \
                  answer's \"Files:\" line.";
     }
-    let text = format!("<skill_content{attrs}>\n{}\n{tail}\n</skill_content>", crate::pystr::strip(&sk.body()));
-    if native { native_paths(&sb, &text) } else { text }
+    let mut body = render_body(ctx, sk, args, &sb).await?;
+    if sk.from_folder() {
+        // P3: a skill from the chosen folder is project content: cleaned like the folder's other files
+        attrs += " source=\"folder\"";
+        body = crate::gates::clean_untrusted(&body, &format!("project skill {name}"), ctx.settings.gates.injection_scan_enabled);
+    }
+    let text = format!("<skill_content{attrs}>\n{}\n{tail}\n</skill_content>", crate::pystr::strip(&body));
+    Ok(if native { native_paths(&sb, &text) } else { text })
 }
 
 /// Mark the skill (and its dependencies) loaded, copy its files and return the text; "" when unknown or loaded.
 pub async fn load_into(ctx: &ToolContext, name: &str) -> String {
+    load_into_args(ctx, name, None).await
+}
+
+/// load_into for a skill the user ran with `/name args` (`args` = the text after the name, skills.md:503-536).
+pub async fn load_into_args(ctx: &ToolContext, name: &str, args: Option<&str>) -> String {
     let Some(reg) = ctx.skills.clone() else { return String::new() };
     let Some(sk) = reg.get(name) else { return String::new() };
+    if sk.context == "fork" {
+        return run_forked(ctx, sk, args).await;
+    }
     {
         let mut st = ctx.state.lock().unwrap();
         if !st.skills_loaded.insert(name.to_string()) {
             return String::new();
         }
     }
-    let mut parts = vec![one(ctx, name, "").await];
+    let first = match one(ctx, name, "", args).await {
+        Ok(t) => t,
+        Err(e) => {
+            // skills.md:797: the whole invocation is aborted; nothing of the skill reaches the model
+            ctx.state.lock().unwrap().skills_loaded.remove(name);
+            return format!("[error] skill {name} was not loaded: {e}");
+        }
+    };
+    let mut parts = vec![first];
     let mut todo: Vec<String> = sk.depends.clone();
     while !todo.is_empty() {
         let dn = todo.remove(0);
@@ -268,20 +410,55 @@ pub async fn load_into(ctx: &ToolContext, name: &str) -> String {
         if !ctx.state.lock().unwrap().skills_loaded.insert(dn.clone()) {
             continue;
         }
-        parts.push(one(ctx, &dn, name).await);
+        match one(ctx, &dn, name, None).await {
+            Ok(t) => parts.push(t),
+            Err(e) => parts.push(format!("[error] skill {dn} (needed by {name}) was not loaded: {e}")),
+        }
         todo.extend(dep.depends.clone());
     }
     parts.join("\n\n")
+}
+
+/// P3 `context: fork` (skills.md:828-890): the rendered skill body is the task of a new subagent of the `agent` type
+/// (default general); it does not see the conversation; its result comes back here.
+async fn run_forked(ctx: &ToolContext, sk: &crate::skills::Skill, args: Option<&str>) -> String {
+    let body = {
+        let sb = ctx.sandbox.read().await;
+        match render_body(ctx, sk, args, &sb).await {
+            Ok(b) => b,
+            Err(e) => return format!("[error] skill {} was not run: {e}", sk.name),
+        }
+    };
+    let body = if sk.from_folder() {
+        crate::gates::clean_untrusted(&body, &format!("project skill {}", sk.name), ctx.settings.gates.injection_scan_enabled)
+    } else {
+        body
+    };
+    let agent = if sk.agent.trim().is_empty() { "general" } else { sk.agent.trim() };
+    let r = Box::pin(crate::subagents::run_fork(ctx, agent, crate::pystr::strip(&body), &sk.model, &sk.effort, &sk.name)).await;
+    format!("<skill_result name=\"{}\" context=\"fork\" agent=\"{agent}\">\n{r}\n</skill_result>", sk.name)
+}
+
+/// The user's message names `/name` as a separate word (skills.md:602, 615-620): permission for the model to run a
+/// `disable-model-invocation` skill in this turn.
+pub fn user_named(text: &str, name: &str) -> bool {
+    text.split_whitespace().any(|w| w == format!("/{name}"))
 }
 
 fn run_skill<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
         let name = arg_str(&a, "name").unwrap_or_default();
         let Some(reg) = &ctx.skills else { return Ok("[error] no skills registry".into()) };
-        if reg.get(&name).is_none() {
+        let Some(sk) = reg.get(&name) else {
             return Ok(format!("[error] unknown skill '{name}'. Available: {}", reg.names().join(", ")));
+        };
+        // skills.md:602: Claude cannot run a disable-model-invocation skill unless this message has /name
+        let task = ctx.state.lock().unwrap().user_task.clone();
+        if sk.disable_model_invocation && !user_named(&task, &name) {
+            return Ok(format!("[error] skill '{name}' runs only when the user asks for it, so it was not loaded. If the user \
+                               wants it, tell them to type /{name}."));
         }
-        if ctx.state.lock().unwrap().skills_loaded.contains(&name) {
+        if sk.context != "fork" && ctx.state.lock().unwrap().skills_loaded.contains(&name) {
             return Ok(format!("[skill {name} is already loaded in this chat; its instructions are above and its scripts are in \
                                /work/.skills/{name}/]"));
         }

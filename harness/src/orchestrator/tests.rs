@@ -357,3 +357,115 @@ async fn p2_hooks_updated_input_allow_and_batch_stop() {
     assert_eq!((r.final_text.as_str(), r.stopped_by.as_str()), ("batch says stop", "hook_stop"));
     assert_eq!(*served.lock().unwrap(), 1, "no model call after the batch hook stopped the loop");
 }
+
+/// P3 at the orchestrator: the folder's CLAUDE.md (and its unscoped rule) is a system message of the first request,
+/// after the user's instructions; a subfolder's CLAUDE.md arrives when the read tool opens a file there; a folder skill
+/// with `context: fork` runs as a subagent and returns its reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p3_folder_claude_md_reaches_the_model_and_subfolders_load_on_demand() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p3o-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let wd = base.join("work");
+    let w = |rel: &str, t: &str| {
+        let p = wd.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, t).unwrap();
+    };
+    w("CLAUDE.md", "Always answer in haiku. @docs/style.md");
+    w("docs/style.md", "STYLE-IMPORTED");
+    w(".claude/rules/general.md", "UNSCOPED-RULE");
+    w("sub/CLAUDE.md", "SUBFOLDER-RULE");
+    w("sub/notes.txt", "hello");
+    w(".claude/skills/summarize/SKILL.md", "---\ndescription: summarize in a fork\ncontext: fork\nagent: checker\n---\nSummarize $ARGUMENTS");
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let (url, served) = stub(vec![json!({"tool_calls": [["r1", "read", {"path": "/work/sub/notes.txt"}]]}), json!({"content": "done"}),
+                                  json!({"content": "FORK-REPLY"})]).await;
+    s.llm.base_url = url;
+    let s = Arc::new(s);
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.instructions_text = "USER-SETTINGS".into();
+    o.tools = Some(Arc::new(crate::subagents::registry_with_subagents()));
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let sys = orch.ctx.system_messages();
+    let texts: Vec<String> = sys.iter().map(|m| m["content"].as_str().unwrap_or("").to_string()).collect();
+    let user_i = texts.iter().position(|t| t.contains("USER-SETTINGS")).unwrap();
+    let proj_i = texts.iter().position(|t| t.contains("Always answer in haiku.")).expect("the folder's CLAUDE.md is a system message");
+    assert!(proj_i > user_i && sys[proj_i]["role"] == "system", "after the user's instructions");
+    assert!(texts[proj_i].contains("STYLE-IMPORTED") && texts[proj_i].contains("UNSCOPED-RULE") && !texts[proj_i].contains("SUBFOLDER-RULE"));
+    // the folder skill is listed for the model
+    assert!(texts[0].contains("- summarize: summarize in a fork"), "{}", texts[0]);
+    orch.run_session("read the notes").await.unwrap();
+    let after_read = orch.ctx.messages.iter().filter_map(|m| m["content"].as_str()).any(|c| c.contains("SUBFOLDER-RULE"));
+    assert!(after_read, "the subfolder CLAUDE.md came with the read: {:?}", orch.ctx.messages);
+    // context: fork - the body runs as a checker subagent; its reply comes back inline
+    let r = orch.tools.call("load_skill", &orch.tctx, json!({"name": "summarize"})).await;
+    assert!(r.contains("<skill_result name=\"summarize\" context=\"fork\" agent=\"checker\">") && r.contains("FORK-REPLY"), "{r}");
+    assert_eq!(*served.lock().unwrap(), 3);
+}
+
+/// P5: MCP tools through the orchestrator's permission path. permissions.md:14-20 (a tool that is not read-only asks;
+/// dontAsk refuses it), mcp.md:1741 (readOnlyHint runs without asking), mcp.md:1708-1712 (requiresUserInteraction asks
+/// even with an allow rule), permissions.md:214 (a deny rule removes the tool).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p5_mcp_tools_follow_permission_rules() {
+    if !std::process::Command::new("python").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no python");
+        return;
+    }
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p5o-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let data = base.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp_server.py");
+    std::fs::write(data.join("mcp.json"), json!({"mcpServers": {"fake": {"command": "python", "args": ["-u", fake]}}}).to_string()).unwrap();
+    let (url, _) = stub(vec![json!({"tool_calls": [["c1", "mcp__fake__echo", {"text": "hi"}], ["c2", "mcp__fake__fail", {}],
+        ["c3", "mcp__fake__consent", {}], ["c4", "mcp__fake__env", {"name": "PATH"}], ["c5", "mcp__fake__dot_name", {}]]}),
+        json!({"content": "done"})]).await;
+    let mut s = Settings::default();
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    s.budget.max_tool_calls_per_step = 8;
+    s.permissions.allow = vec!["mcp__fake__fail".into(), "mcp__fake__consent".into()];
+    s.permissions.deny = vec!["mcp__fake__env".into()];
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let c = crate::mcp::connect_folder(&s, &wd).await;
+    assert!(!c.tools.is_empty(), "{:?}", c.rows);
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.tools = Some(Arc::new(default_registry().with_mcp(c.tools)));
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DontAsk), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    assert_eq!(orch.tctx.mcp_tools.lock().unwrap().len(), orch.tools.mcp_tools().len(), "subagents can inherit them");
+    assert!(!orch.schemas().iter().any(|t| t["function"]["name"] == "mcp__fake__env"), "the deny rule removed it");
+    assert!(orch.schemas().iter().any(|t| t["function"]["name"] == "mcp__fake__echo"));
+    orch.run_session("use the tools").await.unwrap();
+    let res = |id: &str| orch.ctx.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+    assert_eq!(res("c1"), "echo: hi", "readOnlyHint: no prompt");
+    assert_eq!(res("c2"), "[error] mcp__fake__fail returned an error: it broke", "the allow rule let it run");
+    assert!(res("c3").starts_with("[denied by user]"), "requiresUserInteraction asks despite the allow rule: {}", res("c3"));
+    assert!(res("c4").contains("No such tool available"), "{}", res("c4"));
+    assert!(res("c5").starts_with("[denied by user]"), "not read-only, no rule, dontAsk: {}", res("c5"));
+}
