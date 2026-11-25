@@ -85,7 +85,14 @@ HDATA = Path(os.environ.get("ARCNAVE_DATA_DIR", "~/arcnave-ui/data")).expanduser
 DATA = Path(os.environ.get("BRIDGE_DATA", "~/arcnave-ui/bridge-data")).expanduser()
 WEB = Path(os.environ.get("BRIDGE_WEB", str(HERE.parent / "web"))).expanduser()
 LOGIN = os.environ.get("BRIDGE_USER", "owner")
-PASSWORD = os.environ.get("BRIDGE_PASSWORD", "arcnave-test")
+# ARCNAVE 2026-11-25 (security audit, hardening): no fixed default password. The desktop app passes a random one per
+# launch (apps/desktop/local.cjs); a bridge started by hand gets a random one too, printed once on stderr, as Jupyter
+# does with its launch token (OWASP ASVS: no default credentials). Was "arcnave-test".
+PASSWORD = os.environ.get("BRIDGE_PASSWORD") or ""
+if not PASSWORD:
+    PASSWORD = secrets.token_urlsafe(18)
+    print(f"harness_bridge: BRIDGE_PASSWORD not set; this run's password for user {os.environ.get('BRIDGE_USER', 'owner')!r}: {PASSWORD}",
+          file=sys.stderr, flush=True)
 def _huser(login: str) -> str:
     """The harness's folder name for a user (harness/memory.py _safe): only dots -> "x", a leading dot -> "_"."""
     out = re.sub(r"[^A-Za-z0-9_.-]", "_", login)[:64]
@@ -95,7 +102,9 @@ def _huser(login: str) -> str:
 
 
 HUSER = _huser(LOGIN)                                          # the harness's user folder name (memory, workspaces)
-EFFORT = {"quick": "light", "think": "standard", "deep": "high"}
+# 2026-11-25 owner ("agent ku bathila models and efforts vei"): the composer's effort menu Low / Medium / High / Max
+# sends quick / think / deep / max (the stored mode names stay, so old chats still load)
+EFFORT = {"quick": "light", "think": "standard", "deep": "high", "max": "ultra"}
 # The reply format (chat answer in the user's language, LaTeX, a closing "Files:" line naming only the deliverables)
 # is in the harness system prompt's <final_answer> section since 2026-10-28; the bridge no longer adds a note to
 # every message pretending to be the user. FILES_LINE still reads that closing line.
@@ -680,19 +689,24 @@ class Run:
                                 url=f"/api/threads/{self.thread['id']}/files/{p}")
 
     # ---------------------------------------------------------------- one run
+    def model_arg(self) -> dict:
+        """The composer's model picker row for this chat (the harness's `models` list); none = the harness default."""
+        return {"arc_model": self.thread["model"]} if self.thread.get("model") else {}
+
     async def title(self) -> None:
         text = self.text
         title = ""
         try:
+            # 2026-11-25: through the harness (POST /complete, thinking off) on the chat's own model; the direct call to
+            # BRIDGE_LLM_URL went to the VM link, which answers nothing while the VM is off and is not the chosen model
             async with httpx.AsyncClient(verify=SSL_CTX, timeout=25) as c:
-                r = await c.post(f"{LLM_URL}/chat/completions", headers=LHEAD, json={
-                    "model": await title_model(c), "max_tokens": 24, "temperature": 0.2,
-                    "chat_template_kwargs": {"enable_thinking": False},
+                r = await c.post(f"{HARNESS}/complete", headers=HHEAD, json={
+                    **self.model_arg(), "max_tokens": 24,
                     "messages": [{"role": "system", "content": "You name chats. Read the user's message and write a title of 3 to 6 "
                                   "words that names its topic, like a file name. Never answer or explain the message. Same "
                                   "language as the message. Output the title only."},
                                  {"role": "user", "content": f'Message:\n"""\n{text[:600]}\n"""\nTitle:'}]})
-                title = r.json()["choices"][0]["message"]["content"] or ""
+                title = r.json().get("content") or ""
         except Exception:
             title = ""
         title = re.sub(r"^[\"'“”‘’#*\s]+|[\"'“”‘’.*\s]+$", "", title.strip().splitlines()[0] if title.strip() else "")[:80]
@@ -715,7 +729,7 @@ class Run:
         the harness answer 409 then; without it the harness started a second, complete run whose answer nobody saw
         (2026-11-10). The caller then runs the message after this run. Raises when the harness says no otherwise."""
         body = {"model": "arcnave", "stream": False, "session_id": self.session, "effort": EFFORT[self.mode],
-                "workspace": self.thread["id"], "messages": [{"role": "user", "content": text}],
+                **self.model_arg(), "workspace": self.thread["id"], "messages": [{"role": "user", "content": text}],
                 "attachments": attachments, "web": self.web, "queue_only": True, "memory": mem_enabled(),
                 **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
         async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=10, read=120, write=60, pool=10)) as c:
@@ -741,7 +755,8 @@ class Run:
 
     async def play(self) -> None:
         tid = self.thread["id"]
-        await self.emit("run.started", thread_id=tid, run_id=self.id, user_msg_id=self.user_msg_id, mode=self.mode)
+        await self.emit("run.started", thread_id=tid, run_id=self.id, user_msg_id=self.user_msg_id, mode=self.mode,
+                        model=self.thread.get("model") or "")
         await self.emit("run.status", phase="screening")
         decision = screen_input(self.text)                 # before ANY model call, the title call included
         blocks = decision.blocks_model() if callable(decision.blocks_model) else decision.blocks_model
@@ -780,7 +795,7 @@ class Run:
         # apart because older chat context may come before the text. The harness keeps only real skill names.
         skills = re.findall(r"/([a-z0-9][a-z0-9-]*)", (re.match(r"\s*(?:/[a-z0-9][a-z0-9-]*\s*)+", self.text) or [""])[0])
         body = {"model": "arcnave", "stream": True, "session_id": self.session, "effort": EFFORT[self.mode],
-                "skills": skills,
+                **self.model_arg(), "skills": skills,
                 "workspace": tid, "messages": [{"role": "user", "content": task}], "attachments": self.attachments,
                 "include_reasoning": True, "web": self.web,
                 # memory off: the harness injects no memory and writes no session note for this message
@@ -949,6 +964,16 @@ def run_error(receipt: str) -> tuple[str, str]:
     if any(w in cause.lower() for w in _CONN_WORDS):
         return "MODEL_DOWN", (f"The model could not be reached ({cause}). Check that the VM is on and the connection "
                               "is up, then send the message again.")
+    # 2026-11-25 (owner: "premium ah maathu"): provider refusals in words, not the raw JSON (the model picker made a
+    # refused key on one provider an everyday case: Qwen Cloud 401 while Claude answers)
+    low = cause.lower()
+    if "http 401" in low or "http 403" in low or "invalid_api_key" in low or "api-key" in low or "api key" in low:
+        return "MODEL_KEY", ("This model's provider refused its API key. Pick another model from the model menu beside "
+                             "Send, or renew the key for this one.")
+    if "http 429" in low or "rate limit" in low or "overloaded" in low:
+        return "MODEL_BUSY", "This model is busy or over its rate limit right now. Wait a minute and send again, or pick another model."
+    if re.search(r"http 5\d\d", low):
+        return "MODEL_BUSY", "This model's provider had a server error. Send the message again, or pick another model."
     return "MODEL_ERROR", f"The model stopped with an error: {cause}. Send the message again; if it repeats, start a new chat."
 
 
@@ -1081,14 +1106,33 @@ def session_of(req: Request) -> dict | None:
     return SESSIONS.get(hashlib.sha256(tok.encode()).hexdigest()) if tok else None
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def host_is_loopback(host: str) -> bool:
+    """The Host header names this machine (port ignored). `[::1]:8766` -> ::1."""
+    h = (host or "").strip().lower()
+    if h.startswith("["):
+        h = h[1:h.find("]")] if "]" in h else h[1:]
+    else:
+        h = h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+    return h in LOOPBACK_HOSTS
+
+
 @app.middleware("http")
 async def auth_mw(req: Request, call_next):
     p = req.url.path
+    # ARCNAVE 2026-11-25 (security audit, hardening): DNS rebinding. The bridge listens on 127.0.0.1 only, so a request
+    # whose Host is another name came through a rebound DNS name. MCP transport spec (Streamable HTTP, security
+    # warning): validate Origin/Host to prevent DNS rebinding and bind to localhost; the harness guard does the same.
+    if not host_is_loopback(req.headers.get("host", "")):
+        return err(403, "FORBIDDEN", "This address is not served here.")
     if p.startswith("/api/") and p not in ("/api/auth/login", "/api/health"):
         s = session_of(req)
         if not s:
             return err(401, "AUTH", "Please sign in.")
-        if req.method not in ("GET", "HEAD") and req.headers.get("x-csrf-token") != s["csrf"]:
+        # constant-time compare (Python docs, secrets.compare_digest: "reduce the risk of timing attacks")
+        if req.method not in ("GET", "HEAD") and not secrets.compare_digest(str(req.headers.get("x-csrf-token") or ""), s["csrf"]):
             return err(403, "FORBIDDEN", "Missing or wrong CSRF token.")
     res = await call_next(req)
     if not p.startswith("/api/"):
@@ -1099,6 +1143,16 @@ async def auth_mw(req: Request, call_next):
 @app.get("/")
 async def root():
     return RedirectResponse("/harness/")
+
+
+@app.get("/api/models")
+async def models():
+    """The composer's model picker: the harness's `models` rows (labels only; no URLs or keys) and its default."""
+    try:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=8) as c:
+            return (await c.get(f"{HARNESS}/models", headers=HHEAD)).json()
+    except Exception:
+        return {"default": "", "models": []}
 
 
 @app.get("/api/health")
@@ -1113,6 +1167,10 @@ async def health():
 
 @app.post("/api/auth/login")
 async def login(req: Request):
+    # ARCNAVE 2026-11-25 (hardening): only a JSON request, which a cross-site HTML form cannot send without a CORS
+    # preflight (OWASP CSRF prevention cheat sheet, "custom request headers" / content type); the UI sends JSON.
+    if not (req.headers.get("content-type") or "").lower().startswith("application/json"):
+        return err(415, "UNSUPPORTED", "Send the sign-in as JSON.")
     body = await req.json()
     await asyncio.sleep(0.3)
     if body.get("login") != LOGIN or not secrets.compare_digest(str(body.get("password") or ""), PASSWORD):
@@ -1143,7 +1201,7 @@ async def me(req: Request):
 
 def thread_row(t: dict) -> dict:
     return {"id": t["id"], "title": t["title"], "updated_at": t["updated_at"], "created_at": t["created_at"],
-            "pinned": t["pinned"], "project": t["project"], "folder": t.get("folder"), "running": bool(t["running_run"]),
+            "pinned": t["pinned"], "project": t["project"], "folder": t.get("folder"), "model": t.get("model") or "", "running": bool(t["running_run"]),
             # a run waiting for the user's OK (Claude Code Projects: the Overview marks threads "Waiting on you")
             "needs_input": bool(t["running_run"] and getattr(RUNS.get(t["running_run"]), "pending_approvals", None))}
 
@@ -1359,6 +1417,8 @@ async def start_run(tid: str, req: Request):
     t = new_thread(folder_of(body) or (pr or {}).get("folder")) if tid == "new" else get_thread(tid)
     if not t:
         return err(404, "NOT_FOUND", "This chat does not exist.")
+    if isinstance(body.get("model"), str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", body["model"]):
+        t["model"] = body["model"]       # the composer's model picker: this chat's model from this message on
     if pr:
         t["project"] = pr["id"]
     if t.get("folder") and not Path(t["folder"]).is_dir():
@@ -1574,6 +1634,7 @@ async def upload_get(h: str, download: int = 0):
         m = "text/plain"                         # same rule as agent files: never run HTML on this origin
     headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"} if download else {}
     headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+    headers["X-Content-Type-Options"] = "nosniff"     # (OWASP secure headers; the harness /files sends it too)
     return Response(f.read_bytes(), media_type=m + ("; charset=utf-8" if m.startswith("text/") else ""), headers=headers)
 
 
@@ -1587,8 +1648,11 @@ async def file_get(tid: str, path: str, download: int = 0):
     m = mime_of(path)
     if m == "text/html":
         m = "text/plain"                         # never run agent-written HTML on this origin
-    headers = {"Content-Disposition": f'attachment; filename="{f.name}"'} if download else {}
+    # ARCNAVE 2026-11-25: RFC 6266 / RFC 5987 filename* (as upload_get): a Tamil file name in filename="..." failed
+    # latin-1 header encoding and the download was a 500
+    headers = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(f.name)}"} if download else {}
     headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'"
+    headers["X-Content-Type-Options"] = "nosniff"
     return Response(f.read_bytes(), media_type=m + ("; charset=utf-8" if m.startswith("text/") else ""), headers=headers)
 
 

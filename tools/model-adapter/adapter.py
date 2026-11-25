@@ -33,7 +33,7 @@ VERTEX_ACCOUNT = os.environ.get("VERTEX_ACCOUNT", "arcnave15@gmail.com")
 ANTHROPIC_KEY_FILE = os.environ.get("ANTHROPIC_KEY_FILE") or os.path.expanduser("~/.arcnave/anthropic_api_key")
 SARVAM_KEY_FILE = os.path.expanduser("~/.arcnave/sarvam_api_key")
 DUMMY_SIG = "skip_thought_signature_validator"
-EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh"}   # 2026-11-15: 5.5 models take xhigh
+EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}   # 2026-11-15: 5.5 models take xhigh; 2026-11-25 the app's Max effort = "max"
 
 SIG = {}      # gemini tool_call id -> extra_content
 THINK = {}    # claude first tool_use id of a turn -> [thinking blocks]
@@ -322,6 +322,10 @@ def claude_body(body):
         b["thinking"] = {"type": "adaptive", "display": "summarized",   # 2026-11-15: default "omitted" = long blank pause
                          "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
         b["output_config"] = {"effort": EFFORT.get(ctk.get("reasoning_effort"), "medium")}
+    else:
+        # 2026-11-25: a no-think call (chat titles). Opus 5.5 and Sonnet 5.5 refuse thinking "disabled" (400); the
+        # Claude API docs give lower effort as the control, so a no-think call runs adaptive at effort low
+        b["output_config"] = {"effort": "low"}
     return b
 
 
@@ -469,6 +473,8 @@ class H(BaseHTTPRequestHandler):
             {"id": "gemini-4-neon", "object": "model", "max_input_tokens": 1048576},
             {"id": "claude-haiku-5-5", "object": "model", "max_input_tokens": 1000000},
             {"id": "claude-sonnet-5-5", "object": "model", "max_input_tokens": 1000000},
+            # 2026-11-25 app model picker: Opus 5.5 (Claude API skill models table: 1M context)
+            {"id": "claude-opus-5-5", "object": "model", "max_input_tokens": 1000000},
             # Sarvam docs (chat completions): sarvam-105b 128K context
             {"id": "sarvam-105b", "object": "model", "max_input_tokens": 128000}]})
 

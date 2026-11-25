@@ -6,6 +6,7 @@ import { icon, aiMark } from './icons.js';
 import { AnswerView } from './answer.js';
 import { renderTextInto } from '../../js/markdown.js';
 import { currentStep, pendingApproval } from './reducer.js';
+import { modelLabel, effortLabel } from './composer.js';
 
 /* ------------------------------------------------------------------ user turn */
 export class UserTurn {
@@ -1149,11 +1150,13 @@ export class RunView {
       this.actionsEl.appendChild(chip);
     }
     this.actionsEl.appendChild(el('span', 'ai-actions-space'));
+    // which model wrote this answer (the composer's picker can change it between messages)
+    if (r.model) { const tag = el('span', 'ai-model', modelLabel(r.model).replace(/^Claude\s+/, '')); tag.dataset.id = r.model; tag.dataset.mode = r.mode; tag.dataset.tip = `${modelLabel(r.model)} · ${effortLabel(r.mode)} effort`; this.actionsEl.appendChild(tag); }
     const more = iconBtn('more', 'More', { size: 16, cls: 'ib ai-more' });
     more.setAttribute('aria-haspopup', 'menu');
     more.addEventListener('click', () => {
       const u = r.usage;
-      const rows = [['Mode', r.mode]];
+      const rows = [...(r.model ? [['Model', modelLabel(r.model)]] : []), ['Effort', effortLabel(r.mode) || r.mode]];
       if (r.endedAt) rows.push(['Time', fmtDuration(r.endedAt - r.startedAt)]);
       if (u) rows.push(['Tokens', `${fmtTokens(u.prompt_tokens)} in · ${fmtTokens(u.completion_tokens)} out`]);
       if (u && u.reasoning_tokens) rows.push(['Thinking', `${fmtTokens(u.reasoning_tokens)} tokens`]);
@@ -1256,12 +1259,13 @@ function PAT4_ROW(pts) {
 const GLYPH_KINDS = new Set(['thinking', 'running', 'creating', 'reading', 'searching', 'web', 'writing', 'agents', 'needs-input']);
 
 function errorHint(code) {
-  return ({ MODEL_DOWN: 'Check that the model server is running, then try again.', TIMEOUT: 'Try again, or pick Quick mode for a shorter answer.',
+  return ({ MODEL_DOWN: 'Check that the model server is running, then try again.', TIMEOUT: 'Try again, or pick Low effort for a shorter answer.',
     CONNECTION_LOST: 'Check that the harness is still running, then try again.', NETWORK: 'Check that the harness is running, then try again.' })[code] || '';
 }
 
 function errorTitle(code) {
-  return ({ MODEL_DOWN: 'The model stopped answering', TIMEOUT: 'This took too long', CONNECTION_LOST: 'Lost the connection',
+  return ({ MODEL_DOWN: 'The model stopped answering', MODEL_KEY: 'This model is not connected', MODEL_BUSY: 'The model is busy',
+    TIMEOUT: 'This took too long', CONNECTION_LOST: 'Lost the connection',
     SANDBOX_UNAVAILABLE: 'The sandbox is not available', RUN_LOST: 'The harness restarted during this answer',
     NETWORK: 'Cannot reach the harness' })[code] || 'Something went wrong';
 }

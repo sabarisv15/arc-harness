@@ -277,6 +277,7 @@ function startApp(me) {
     onFolder: (p) => { S.folder = p; ui.sidebar.setActive(null, p); if (!S.tid) ui.landing.querySelector('.hero-title').textContent = heroText(); },
   });
   dock.append(jump, composer.el);
+  composer.loadModels();            // the model picker's rows (harness `models`)
   const drop = el('div', 'drop');
   const dropCard = el('div', 'drop-card');
   dropCard.append(icon('upload', { size: 28 }), el('strong', '', 'Drop files to add them'), el('span', '', 'PDF, images, Office files, text and code · up to 25 MB each'));
@@ -666,6 +667,7 @@ function openNew(folder = null, project = null) {
   S.project = project; ui.sidebar.activeProject = project;
   if (ui.landing.querySelector('.hero-title')) ui.landing.querySelector('.hero-title').textContent = heroText();
   ui.composer.setFolder(folder);
+  ui.composer.setModel(store.get('model', '') || ui.composer.defaultModel, { remember: false });
   restoreDraft('new');
   ui.sidebar.setActive(null, folder);
   setTitle('');
@@ -705,6 +707,7 @@ async function openThread(id) {
   ui.thread.textContent = '';
   S.folder = d.thread.folder || null;
   ui.composer.setFolder(S.folder, { locked: true });
+  if (d.thread.model) ui.composer.setModel(d.thread.model, { remember: false });
   setTitle(d.thread.title, d.thread.pinned);
   const showThinking = store.get('showThinking', false);
   for (const m of d.messages) {
@@ -899,7 +902,7 @@ function send({ text, mode, attachments, web = ui.composer.web, folder = null, l
   pinToTop(uv, view);
   // the folder is fixed when the chat is made; later messages in the chat do not send it
   if (first) { S.folder = folder; ui.composer.setFolder(folder, { locked: true }); }
-  const body = { text, mode, web, attachments: (attachments || []).map((a) => a.hash), ...(first && folder ? { folder } : {}),
+  const body = { text, mode, web, model: ui.composer.model, attachments: (attachments || []).map((a) => a.hash), ...(first && folder ? { folder } : {}),
     ...(first && S.project ? { project: S.project } : {}), ...extra };
   attach(view, run, { path: `/api/threads/${S.tid || 'new'}/runs`, body, userTurn: uv, first });
   return true;
@@ -920,7 +923,7 @@ function steer({ text, mode, attachments, web }, uv = null) {
   }
   const item = { uv, kind: 'next', tid: S.tid, payload: { text, mode, attachments, web } };
   S.pending.push(item);
-  return api(`/api/threads/${S.tid}/runs`, { method: 'POST', body: { text, mode, web, attachments: (attachments || []).map((a) => a.hash) } })
+  return api(`/api/threads/${S.tid}/runs`, { method: 'POST', body: { text, mode, web, model: ui.composer.model, attachments: (attachments || []).map((a) => a.hash) } })
     .then((r) => { uv.msg.id = r && r.user_msg_id; uv.msg.pending = uv.msg.pending && 'next'; uv.render(); return true; })
     .catch((e) => {
       dropPending(item, true);
@@ -1152,7 +1155,7 @@ function regenerate(view) {
   const run = newRun({ mode: view.run.mode });
   const v = addAi(run, { live: true, showThinking: store.get('showThinking', false) });
   S.stick = true; scrollToEnd(true);
-  attach(v, run, { path: `/api/threads/${S.tid}/runs`, body: { regenerate_of: msgId, mode: ui.composer.mode, web: ui.composer.web } });
+  attach(v, run, { path: `/api/threads/${S.tid}/runs`, body: { regenerate_of: msgId, mode: ui.composer.mode, web: ui.composer.web, model: ui.composer.model } });
 }
 
 function retry(view) {
@@ -1599,10 +1602,9 @@ function setupKeys() {
     if (mod && e.shiftKey && k === 'o') { e.preventDefault(); newChat(S.folder); }
     else if (mod && !e.shiftKey && k === 'k') { e.preventDefault(); openPalette(pageCtx); }
     else if (mod && !e.shiftKey && e.key === ',') { e.preventDefault(); openSettings({ onChange: () => {} }); }
-    // Perplexity: Ctrl+M switches Search / Computer, Ctrl+1 / Ctrl+2 pick one (Arcnave: Quick / Agent)
-    else if (mod && !e.shiftKey && k === 'm') { e.preventDefault(); ui.composer.setMode(ui.composer.kind() === 'quick' ? store.get('effort', 'think') : 'quick'); ui.composer.focus(); }
-    else if (mod && !e.shiftKey && e.key === '1') { e.preventDefault(); ui.composer.setMode('quick'); ui.composer.focus(); }
-    else if (mod && !e.shiftKey && e.key === '2') { e.preventDefault(); ui.composer.setMode(store.get('effort', 'think')); ui.composer.focus(); }
+    // 2026-11-25: Ctrl+M opens the model and effort picker; Ctrl+1..4 pick the effort (Low, Medium, High, Max)
+    else if (mod && !e.shiftKey && k === 'm') { e.preventDefault(); ui.composer.togglePicker(); }
+    else if (mod && !e.shiftKey && /^[1-4]$/.test(e.key)) { e.preventDefault(); ui.composer.setMode(['quick', 'think', 'deep', 'max'][+e.key - 1]); ui.composer.focus(); }
     else if (mod && e.shiftKey && k === 's') { e.preventDefault(); setSidebar(ui.shell.dataset.sb !== 'open'); }
     else if (mod && e.shiftKey && k === 'f') { e.preventDefault(); if (S.tid) togglePanel(); }
     else if (mod && k === '/') { e.preventDefault(); openShortcuts(); }

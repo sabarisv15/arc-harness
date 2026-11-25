@@ -1,6 +1,41 @@
-# Arcnave — current status (2026-11-23)
+# Arcnave — current status (2026-11-25)
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
+
+**2026-11-25 security audit + fixes** (owner: "proven fixes panu invent panatha"). Cloudflare `security-audit` skill
+(installed in `~\.claude\skills`) ran a quick, source-only pass on harness/ + bridge/ (report in
+`~\security-audit-skill\arcnave\run-1`). Fixed with named sources (table in `harness/BUGS.md`, IDs SA-*): Monitor
+cmd/command split and delete gate (Claude Code: Monitor = Bash rules), read-only + unquoted glob (Claude Code
+permissions), web_fetch www-redirect pin and allowlist order (OWASP SSRF / Claude Code sandboxing), XML depth 256
+(libxml2), Electron child-window navigation + IPC sender check (Electron checklist 13/14/15/17). Round 2 ("ellam fix
+paniru"): write/edit refuse links, Claude Code protected paths in the sandbox, un-offered tools refused, read-only
+link check, hook-context tag defusing, sub-agent named in approvals, wrapper keys, zip total cap, /work/docs link,
+bridge (random password if unset, Host check, JSON login, constant-time CSRF, Tamil filenames, nosniff), test env race.
+Items left unchanged are listed with their reason in BUGS.md. `build.sh test`: 171/171 (parallel).
+**Installed 2026-11-25 18:06**: exe copied (old `tools\arc-harness\arc-harness.old-20261125-secaudit.exe`, new sha1
+a76c61be), `npm run dist` (old installer `...before-secaudit-20261125.exe`), `/S /allusers`, started via Explorer:
+/health ok (claude-sonnet-5-5, sandbox native ok), bridge evil Host 403, form login 415. A chat was not sent.
+
+**2026-11-25 model picker (owner: "sonnet 5.5, haiku 5.5, opus 5.5 and deepseek recent flash ... qwen 3.8 flash aprm
+4 max elathaum connect panu, agent ku bathila models and efforts vei", "premium ah maathu").** The composer's "Agent"
+badge is now a model + effort chip ("Sonnet 5.5 · Medium") opening one panel: 6 models (Claude Opus / Sonnet / Haiku
+5.5, DeepSeek V4.1 Flash 1017, Qwen 3.8 Flash, Qwen 4 Max) and Low / Medium / High / Max (Ctrl+M, Ctrl+1..4).
+- Harness: `config.desktop.yaml` `models:` + `default_model: claude-sonnet-5-5` (config.rs `ModelChoice`,
+  `Settings::for_model`); a chat sends `arc_model`, can switch between messages (`model_changed` event); `GET /models`,
+  `POST /complete` (chat titles on the chat's own model, thinking off); /health probes the default row. Efforts: high
+  now asks `high` (was medium), ultra asks `max` (was xhigh). Test `models_override_only_their_llm_fields`.
+- Adapter (`tools\model-adapterdapter.py`): Opus 5.5 row, effort `max`, a no-think call = adaptive at effort low
+  (Opus/Sonnet 5.5 refuse thinking disabled). The desktop app now starts it itself (`local.cjs`, desktop key).
+- Bridge: thread keeps `model`; Max = `ultra`; provider 401/429/5xx shown in words (MODEL_KEY / MODEL_BUSY).
+- UI: answers name their model on the action row; the More menu shows Model + Effort (was "Mode: think").
+- Checked on a test stack (:47911/:47867/:47862): Haiku High answered Tanglish in a new chat, the same chat switched to
+  Opus Max (adapter log + `model_changed`/`effort_changed` in the trajectory), titles OK, all 3 Claude rows answer.
+  **The 3 Qwen Cloud rows (DeepSeek, Qwen 3.8 Flash, Qwen 4 Max) get 401 "Invalid API-key" on every Model Studio
+  endpoint**: `~/.arcnave/qwencloud_api_key` (worked 2026-11-22) needs renewing. **Installed 2026-11-25 17:03** (owner: "Yes, install it"): new installer
+  (old one kept as `apps\desktop\dist\Arcnave-Setup-0.1.0.before-20261125.exe`), exe copied (old
+  `toolsrc-harnessrc-harness.old-20261125-models.exe`, new sha1 8f971f36), reinstalled `/S /allusers`, started
+  through Explorer: picker shows the 6 models; "hi, 1 line la reply pannu" answered on Sonnet 5.5 Medium in 4 s.
+  That start reused the test adapter already on :18100; the next app start launches its own.
 
 **2026-11-23 app model = Inkling 2 Mini on VM v8** (owner: "recent ah release aana model ah app la connect panu",
 "official NVFP4 ye podu", "1M"). `thinkingmachines/Inkling-2-Mini` @7a67ae23 (Thinking Machines, 2026-11-20, Apache

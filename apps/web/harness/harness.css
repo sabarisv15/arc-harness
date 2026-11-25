@@ -1085,7 +1085,8 @@ html:not(.serif-answers) .tl-thinking { font-family: var(--font-ui); font-size: 
 @container main (max-width: 760px) {
   .c-seg-btn:not(.on) .c-seg-label { display: none; }
   .c-seg-btn:not(.on) { width: 32px; padding: 0; justify-content: center; }
-  .c-effort > span { display: none; }
+  .c-effort:not(.c-model) > span { display: none; }
+  .c-model .cm-effort { display: none; }
   .c-folder-pill > span { display: none; }
   .c-folder-pill { width: 32px; padding: 0; justify-content: center; }
 }

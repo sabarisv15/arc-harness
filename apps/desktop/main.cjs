@@ -96,11 +96,39 @@ ipcMain.handle('folder:reveal', async (_e, p) => {
   return (await shell.openPath(p)) === '';
 });
 
+// ARCNAVE 2026-11-25 (security audit SA-E1): every window other than the main one (file previews the main window
+// opens with "Open in a new tab", which can be agent-written HTML) gets the same navigation limits. The main window's
+// own handlers are set in createWindow and attached only to win.webContents, so a child window could navigate
+// anywhere: a page whose script set location.href carried data off the machine even with Web off. Electron security
+// checklist, items 13 "Disable or limit navigation" and 14 "Disable or limit creation of new windows", attach these
+// in app.on('web-contents-created'); item 15: no shell.openExternal for untrusted content, so a child's links are not
+// opened in the system browser.
+app.on('web-contents-created', (_e, contents) => {
+  const isMain = () => !!win && contents === win.webContents;
+  const sameOrigin = (url) => { try { return /^https?:/.test(url) && new URL(url).origin === local; } catch { return false; } };
+  contents.on('will-navigate', (e, url) => {
+    if (isMain() || sameOrigin(url)) return;
+    e.preventDefault();
+  });
+  contents.on('will-frame-navigate', (e) => {
+    if (isMain() || e.isMainFrame) return;                       // main frame: will-navigate above
+    const u = e.url || '';
+    if (u === 'about:srcdoc' || u === 'about:blank') return;
+    e.preventDefault();
+  });
+  // children open no further windows; createWindow replaces this handler on the main window right after
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+});
+
 ipcMain.handle('folder:exists', (_e, p) => typeof p === 'string' && picked.has(p) && fs.existsSync(p));
 
 // ARCNAVE 2026-11-07 (audit F24): the local bridge's per-launch sign-in (local.cjs), given only to the app's own page
 ipcMain.handle('auth:local', (e) => {
   if (!localHarness || !localHarness.password) return null;
+  // ARCNAVE 2026-11-25 (security audit SA-E1): only the main window gets the password. A page opened in a child
+  // window (an agent-written .html from "Open in a new tab") has the same URL prefix. Electron security checklist,
+  // item 17 "Validate the sender of all IPC messages".
+  if (!win || e.sender !== win.webContents) return null;
   const u = (e.sender && e.sender.getURL && e.sender.getURL()) || '';
   if (!local || !u.startsWith(local)) return null;
   return { login: 'owner', password: localHarness.password };

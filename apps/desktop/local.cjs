@@ -70,6 +70,17 @@ class Local {
     // BRIDGE_LLM_KEY_FILE.
     const modelUrl = this.c.modelUrl || `http://127.0.0.1:${this.c.modelPort}/v1`;
     const keyFile = this.c.modelKeyFile ? this.c.modelKeyFile.replace(/^~(?=[\\/])/, require('node:os').homedir()) : '';
+    // 2026-11-25 owner: "sonnet 5.5, haiku 5.5, opus 5.5 ... elathaum connect panu": the Claude rows of the composer's
+    // model picker (harness config `models`) go through the T7 adapter on 127.0.0.1:18100 (tools\model-adapter\adapter.py,
+    // Anthropic Messages API). It was started by hand before; the app starts it now with the desktop key (config.json
+    // "local": {"anthropicKeyFile": ...} overrides it). One already listening there is used as it is.
+    const adapter = path.join(r, 'tools', 'model-adapter', 'adapter.py');
+    const adapterPort = this.c.adapterPort || 18100;
+    if (fs.existsSync(adapter) && !(await open(adapterPort))) {
+      const akey = (this.c.anthropicKeyFile || '~/.arcnave/anthropic_api_key_desktop').replace(/^~(?=[\\/])/, require('node:os').homedir());
+      this.procs.push(spawn(py, [adapter, String(adapterPort)], { cwd: path.dirname(adapter), windowsHide: true,
+        stdio: ['ignore', log('adapter.log'), log('adapter.log')], env: this.env({ ANTHROPIC_KEY_FILE: akey }) }));
+    }
     const henv = { ARCNAVE_CONFIG: path.join(r, 'harness', 'config.desktop.yaml'), ARCNAVE_DATA_DIR: path.join(data, 'harness'),
       ARCNAVE_API_TOKEN: token, ARCNAVE_PORT: String(this.c.harnessPort), ARCNAVE_HOST: '127.0.0.1',
       ARCNAVE_LLM_BASE_URL: modelUrl,   // the model tunnel (vm.cjs model mode) or the HTTPS link

@@ -1221,3 +1221,54 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
   color: var(--color-text-2); white-space: pre-wrap; max-height: 180px; overflow: auto; animation: cm-rise 180ms var(--cm-ease) both; }
 :root[data-motion="reduced"] .ov-pulse, :root[data-motion="reduced"] .ag-card, :root[data-motion="reduced"] .ag-act.is-live,
 :root[data-motion="reduced"] .ag-mark { animation: none !important; }
+
+/* ======================================================================== 2026-11-25 model + effort picker
+   owner: "agent ku bathila models and efforts vei" + "premium ah maathu". Claude desktop: the model chip beside Send
+   opens one panel with the models (name + one line) and the effort levels. */
+.c-bar .c-model { height: 32px; padding: 0 10px 0 12px; gap: 6px; border-radius: 999px; font-size: 13.5px; font-weight: 500;
+  color: var(--color-text); background: transparent; border: 0; cursor: pointer;
+  transition: background-color 140ms var(--cm-ease), color 140ms; }
+.c-bar .c-model:hover, .c-bar .c-model[aria-expanded="true"] { background: var(--color-hover); }
+.c-model .cm-name { font-weight: 560; letter-spacing: -0.005em; }
+.c-model .cm-effort { color: var(--color-muted); font-weight: 450; }
+.c-model .cm-effort::before { content: "·"; margin-right: 6px; opacity: .7; }
+.c-model > svg { color: var(--color-muted); transition: transform 160ms var(--cm-ease); }
+.c-model[aria-expanded="true"] > svg { transform: rotate(180deg); }
+@media (max-width: 720px) { .c-bar .c-model > span { display: inline !important; } .c-model .cm-effort { display: none !important; } }
+
+.model-menu { width: 320px; max-width: calc(100vw - 16px); padding: 6px; border-radius: 14px; background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line-strong), 0 12px 32px -8px rgba(0, 0, 0, .18), 0 2px 6px rgba(0, 0, 0, .05);
+  transform: translateY(4px) scale(.985); transform-origin: bottom right;
+  transition: opacity 140ms var(--cm-ease), transform 160ms var(--cm-ease); }
+.model-menu.in { opacity: 1; transform: none; }
+.model-menu .menu-sep { height: 1px; margin: 6px 4px; background: var(--color-line); }
+.mm-head { padding: 6px 10px 4px; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--color-muted); }
+.mm-head-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.mm-effort-note { font-size: 12px; font-weight: 450; letter-spacing: 0; text-transform: none; color: var(--color-text-2); }
+.mm-empty { padding: 8px 10px; font-size: 13px; color: var(--color-muted); }
+.mm-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 0; border-radius: 9px;
+  background: transparent; color: var(--color-text); text-align: left; cursor: pointer; font: inherit;
+  transition: background-color 120ms var(--cm-ease); }
+.mm-row:hover, .mm-row:focus-visible { background: var(--color-hover); outline: 0; }
+.mm-row.on { background: var(--color-selected); }
+.mm-mark { flex: none; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; font-size: 12.5px;
+  font-weight: 650; color: #fff; letter-spacing: 0; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18); }
+.mm-anthropic { background: linear-gradient(135deg, #d97757, #b85c3e); }
+.mm-deepseek { background: linear-gradient(135deg, #5b7cfa, #3b5bdb); }
+.mm-qwen { background: linear-gradient(135deg, #8b5cf6, #6d3fd8); }
+.mm-other { background: linear-gradient(135deg, #6a706d, #4a4f4d); }
+.mm-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.mm-label { font-size: 14px; font-weight: 520; line-height: 19px; }
+.mm-note { font-size: 12px; line-height: 16px; color: var(--color-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mm-check { flex: none; color: var(--color-brand); }
+.mm-seg { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; margin: 2px 4px 4px; padding: 3px; border-radius: 10px;
+  background: var(--color-hover); }
+.mm-seg-btn { height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--color-text-2); font: inherit;
+  font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color 140ms var(--cm-ease), color 140ms, box-shadow 140ms; }
+.mm-seg-btn:hover { color: var(--color-text); }
+.mm-seg-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--color-brand) 55%, transparent); outline-offset: 1px; }
+.mm-seg-btn.on { background: var(--color-raised); color: var(--color-text); font-weight: 600;
+  box-shadow: 0 0 0 1px var(--color-line-strong), 0 1px 3px rgba(0, 0, 0, .08); }
+:root[data-motion="reduced"] .model-menu, :root[data-motion="reduced"] .c-model > svg { transition: none; transform: none; }
+/* the model that wrote an answer, quiet at the end of its action row */
+.ai-model { flex: none; margin-right: 4px; font-size: 12px; font-weight: 500; color: var(--color-muted); white-space: nowrap; cursor: default; }

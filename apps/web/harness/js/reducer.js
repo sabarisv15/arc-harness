@@ -34,7 +34,7 @@ export function reduce(run, ev) {
   const ts = ev.ts || Date.now() / 1000;
   switch (ev.event) {
     case 'run.started':
-      run.id = ev.run_id; run.mode = ev.mode || run.mode; run.startedAt = ts; run.userMsgId = ev.user_msg_id || run.userMsgId;
+      run.id = ev.run_id; run.mode = ev.mode || run.mode; run.model = ev.model || run.model || ''; run.startedAt = ts; run.userMsgId = ev.user_msg_id || run.userMsgId;
       break;
     case 'thread.title': run.title = ev.title; break;
     case 'run.status': run.phase = ev.phase; break;

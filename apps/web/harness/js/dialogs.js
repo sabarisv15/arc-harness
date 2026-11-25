@@ -183,8 +183,8 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     const groups = [
       ['App shortcuts', [
         ['New chat', 'Start a new chat', [C, 'Shift', 'O']], ['Search chats', 'Find a chat by its title or text', [C, 'K']],
-        ['Switch Quick / Agent', 'Switch the box between Quick and Agent', [C, 'M']], ['Quick mode', 'A fast answer, no tools', [C, '1']],
-        ['Agent mode', 'Plans, uses tools and works on your files', [C, '2']], ['Open settings', 'This window', [C, ',']],
+        ['Model and effort', 'Open the model picker', [C, 'M']], ['Effort', 'Low, Medium, High, Max', [C, '1 – 4']],
+        ['Open settings', 'This window', [C, ',']],
         ['Toggle sidebar', 'Show or hide the left list', [C, 'Shift', 'S']], ['Copy last answer', 'Copy the newest answer', [C, 'Shift', 'C']],
       ]],
       ['In the message box', [

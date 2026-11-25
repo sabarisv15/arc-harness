@@ -3,7 +3,7 @@
 // toggle (internet for the agent, per message), and Send / Stop.
 import { el, iconBtn, fileTile, fmtBytes, menu, closeMenu, store, toast, attCard } from './util.js';
 import { icon } from './icons.js';
-import { upload } from './api.js';
+import { upload, api } from './api.js';
 import { desktop, folders, folderName, pickFolder } from './desktop.js';
 
 export const MODES = {
@@ -11,6 +11,21 @@ export const MODES = {
   think: { label: 'Think', icon: 'brain', hint: 'Thinks and plans, uses tools. Best for most tasks.' },
   deep: { label: 'Deep', icon: 'telescope', hint: 'Most effort, for hard or long tasks. Slower.' },
 };
+// 2026-11-25 owner: "agent ku bathila models and efforts vei" -> the Agent badge became a model + effort picker (Claude
+// desktop / claude.ai: the model menu beside Send, with its effort levels). The values sent stay the old mode names
+// (bridge EFFORT: quick / think / deep / max -> the harness's light / standard / high / ultra), so old chats still load.
+export const EFFORTS = [
+  ['quick', 'Low', 'Quick replies, light thinking'],
+  ['think', 'Medium', 'Balanced, best for most work'],
+  ['deep', 'High', 'Thinks longer and checks its work'],
+  ['max', 'Max', 'Deepest thinking, for the hardest tasks'],
+];
+const MAKER = { Anthropic: 'anthropic', DeepSeek: 'deepseek', Qwen: 'qwen' };
+const shortName = (m) => (m ? m.label.replace(/^Claude\s+/, '') : 'Model');
+// the rows the harness listed, for labels elsewhere (an answer names the model and effort it ran with)
+const MODEL_ROWS = new Map();
+export const modelLabel = (id) => (MODEL_ROWS.get(id) || {}).label || id || '';
+export const effortLabel = (mode) => (EFFORTS.find((e) => e[0] === mode) || [null, ''])[1];
 const MAX_FILES = 20, MAX_MB = 25;
 const ACCEPT = '.pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.pptx,.xlsx,.txt,.md,.csv,.json,.jsonl,.py,image/*,application/pdf';
 
@@ -18,7 +33,9 @@ export class Composer {
   constructor({ onSubmit, onStop, onFolder }) {
     this.onSubmit = onSubmit; this.onStop = onStop; this.onFolder = onFolder || (() => {});
     this.folder = null; this.folderLocked = false;
-    this.mode = 'think';                              // owner 2026-11-01: Agent only (no Quick, no Deep)
+    this.mode = EFFORTS.some((e) => e[0] === store.get('effortMode')) ? store.get('effortMode') : 'think';
+    this.models = []; this.defaultModel = '';
+    this.model = store.get('model', '');           // the last model picked; a chat opened later shows its own
     this.web = true;                                  // owner 2026-11-01: Web always on (no toggle)
     this.atts = [];
     this.busy = false;
@@ -57,9 +74,9 @@ export class Composer {
     }
     this.effortBtn = el('button', 'c-effort'); this.effortBtn.type = 'button';
     this.effortBtn.setAttribute('aria-haspopup', 'menu');
-    // one mode chip on the right (Claude desktop: the model picker beside Send) replaces the Quick/Agent switch, the
-    // effort chip and the Web button (owner 2026-11-01: "composer neat ah irukanum")
-    this.effortBtn.addEventListener('click', () => this.focus());
+    // one chip beside Send (Claude desktop: the model picker): the model and its effort, one panel for both
+    this.effortBtn.classList.add('c-model');
+    this.effortBtn.addEventListener('click', (e) => { e.preventDefault(); this.togglePicker(); });
     if (false) this.effortBtn.addEventListener('click', () => menu(this.effortBtn, [
       { label: 'Quick', hint: MODES.quick.hint, icon: 'zap', checked: this.mode === 'quick', onClick: () => { this.setMode('quick'); this.focus(); } },
       { label: 'Agent', hint: 'Plans, uses tools and works on your files.', icon: 'agent', checked: this.mode === 'think', onClick: () => { this.setMode('think'); this.focus(); } },
@@ -204,14 +221,107 @@ export class Composer {
     this.hint.textContent = this.uploading() ? 'Uploading…' : '';
   }
 
-  kind() { return this.mode === 'quick' ? 'quick' : 'agent'; }
+  // every effort runs as the agent (tools on); Low only thinks less
+  kind() { return 'agent'; }
 
   setMode(k) {
-    const was = this.kind();
-    this.mode = k; store.set('mode', k);
-    if (k !== 'quick') store.set('effort', k);
+    if (!EFFORTS.some((e) => e[0] === k)) return;
+    this.mode = k; store.set('effortMode', k);
     this.renderMode();
-    if (was !== this.kind() && this.onKind) this.onKind(this.kind());
+  }
+
+  /** The picker rows from the harness (GET /api/models). A stored or chat model that is gone falls back to the default. */
+  async loadModels() {
+    try {
+      const d = await api('/api/models');
+      this.models = Array.isArray(d.models) ? d.models : [];
+      for (const m of this.models) MODEL_ROWS.set(m.id, m);
+      // answers drawn before the list came name their model by id: relabel them
+      for (const t of document.querySelectorAll('.ai-model[data-id]')) {
+        t.textContent = modelLabel(t.dataset.id).replace(/^Claude\s+/, '');
+        t.dataset.tip = `${modelLabel(t.dataset.id)} · ${effortLabel(t.dataset.mode)} effort`;
+      }
+      this.defaultModel = d.default || (this.models[0] && this.models[0].id) || '';
+    } catch { this.models = []; }
+    if (!this.modelRow(this.model)) this.model = this.defaultModel;
+    this.renderMode();
+  }
+
+  modelRow(id) { return this.models.find((m) => m.id === id); }
+
+  /** A chat opened from the list shows the model it last ran on (claude.ai keeps a chat's model). */
+  setModel(id, { remember = true } = {}) {
+    if (!id || (this.models.length && !this.modelRow(id))) return;
+    this.model = id;
+    if (remember) store.set('model', id);
+    this.renderMode();
+  }
+
+  togglePicker() {
+    if (this.picker) { this.closePicker(); return; }
+    closeMenu();
+    const p = el('div', 'menu model-menu'); p.setAttribute('role', 'dialog'); p.setAttribute('aria-label', 'Model and effort');
+    this.picker = p;
+    const paint = () => {
+      p.textContent = '';
+      p.appendChild(el('div', 'mm-head', 'Model'));
+      if (!this.models.length) p.appendChild(el('div', 'mm-empty', 'No models listed. Check that the harness is running.'));
+      let lastMaker = null;
+      for (const m of this.models) {
+        if (lastMaker !== null && m.maker !== lastMaker) p.appendChild(el('div', 'menu-sep'));
+        lastMaker = m.maker;
+        const on = m.id === this.model;
+        const b = el('button', 'mm-row' + (on ? ' on' : '')); b.type = 'button'; b.setAttribute('role', 'menuitemradio');
+        b.setAttribute('aria-checked', String(on));
+        const mark = el('span', 'mm-mark mm-' + (MAKER[m.maker] || 'other'), (m.maker || m.label || '?').slice(0, 1));
+        const txt = el('span', 'mm-text');
+        txt.append(el('span', 'mm-label', m.label), el('span', 'mm-note', m.note || m.maker || ''));
+        b.append(mark, txt);
+        if (on) { const c = icon('check', { size: 16 }); c.classList.add('mm-check'); b.appendChild(c); }
+        b.addEventListener('click', () => { this.setModel(m.id); this.closePicker(); this.focus(); });
+        p.appendChild(b);
+      }
+      p.appendChild(el('div', 'menu-sep'));
+      const eh = el('div', 'mm-head mm-head-row');
+      eh.append(el('span', '', 'Effort'), el('span', 'mm-effort-note', (EFFORTS.find((e) => e[0] === this.mode) || EFFORTS[1])[2]));
+      p.appendChild(eh);
+      const seg = el('div', 'mm-seg'); seg.setAttribute('role', 'radiogroup'); seg.setAttribute('aria-label', 'Effort');
+      for (const [k, label, hint] of EFFORTS) {
+        const b = el('button', 'mm-seg-btn' + (k === this.mode ? ' on' : ''), label); b.type = 'button';
+        b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', String(k === this.mode)); b.title = hint;
+        b.addEventListener('click', () => { this.setMode(k); paint(); p.querySelector('.mm-seg-btn.on')?.focus(); });
+        seg.appendChild(b);
+      }
+      p.appendChild(seg);
+    };
+    paint();
+    document.body.appendChild(p);
+    const r = this.effortBtn.getBoundingClientRect(), w = p.offsetWidth, h = p.offsetHeight;
+    const x = Math.max(8, Math.min(r.right - w, innerWidth - w - 8));
+    let y = r.top - h - 8; if (y < 8) y = Math.min(r.bottom + 8, innerHeight - h - 8);
+    p.style.left = Math.round(x) + 'px'; p.style.top = Math.round(y) + 'px';
+    this.effortBtn.setAttribute('aria-expanded', 'true');
+    requestAnimationFrame(() => { p.classList.add('in'); (p.querySelector('.mm-row.on') || p.querySelector('.mm-row'))?.focus({ preventScroll: true }); });
+    this.pickerOff = (e) => {
+      if (e.type === 'keydown') {
+        const rows = [...p.querySelectorAll('.mm-row, .mm-seg-btn')], i = rows.indexOf(document.activeElement);
+        if (e.key === 'Escape') { e.preventDefault(); this.closePicker(); this.effortBtn.focus(); }
+        else if (e.key === 'ArrowDown') { e.preventDefault(); rows[(i + 1) % rows.length]?.focus(); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); rows[(i - 1 + rows.length) % rows.length]?.focus(); }
+        else if (e.key === 'Tab') this.closePicker();
+        return;
+      }
+      if (!p.contains(e.target) && !this.effortBtn.contains(e.target)) this.closePicker();
+    };
+    setTimeout(() => { document.addEventListener('pointerdown', this.pickerOff, true); document.addEventListener('keydown', this.pickerOff, true); });
+  }
+
+  closePicker() {
+    if (!this.picker) return;
+    document.removeEventListener('pointerdown', this.pickerOff, true); document.removeEventListener('keydown', this.pickerOff, true);
+    const p = this.picker; this.picker = null;
+    this.effortBtn.setAttribute('aria-expanded', 'false');
+    p.classList.remove('in'); setTimeout(() => p.remove(), 140);
   }
 
   /** + : a small menu beside the button (Claude: add files, and here the working folder), not a list across the box. */
@@ -265,13 +375,14 @@ export class Composer {
       b.tabIndex = on ? 0 : -1;
     }
     this.el.classList.toggle('is-agent', kind === 'agent');
-    // Agent only: a quiet badge whose screen "looks around" while it works (CSS .c-agent), no menu
+    // the model + effort chip (Claude desktop: "Sonnet 5.5" beside Send)
+    const m = this.modelRow(this.model);
+    const eff = (EFFORTS.find((e) => e[0] === this.mode) || EFFORTS[1])[1];
     this.effortBtn.hidden = false;
     this.effortBtn.textContent = '';
-    this.effortBtn.classList.add('c-agent');
-    this.effortBtn.append(icon('agent', { size: 16 }), el('span', '', 'Agent'));
-    this.effortBtn.setAttribute('aria-label', 'Agent');
-    this.effortBtn.dataset.tip = 'Arcnave plans, uses tools and works on your files';
+    this.effortBtn.append(el('span', 'cm-name', shortName(m)), el('span', 'cm-effort', eff), icon('chevronDown', { size: 14 }));
+    this.effortBtn.setAttribute('aria-label', `Model ${m ? m.label : 'not chosen'}, effort ${eff}. Change`);
+    this.effortBtn.dataset.tip = 'Model and effort';
     if (this.where) this.setPlaceholder(this.where);
   }
 
