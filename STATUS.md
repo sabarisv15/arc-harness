@@ -1,6 +1,24 @@
-# Arcnave — current status (2026-11-25)
+# Arcnave — current status (2026-11-26)
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
+
+**2026-11-26 speed: 4 min vs Claude 19 s** (owner: "same question same prompt same model same effort ... root cause",
+then "ela proven fix um panu"). Chat t_6358c8a213 (two images + "answer", Opus 5.5 at max, Web on): 253 s = 11 model
+calls, 22.8k output tokens (~95% thinking), 26 s tools; adapter speed normal (~110 tok/s, TTFT ~4 s). Fixes in
+`harness/src`: (1) `attached_paths` now keeps upload names with spaces ("Screenshot 2026-11-11 210203.png" was never
+attached, so the model spent a step opening it; bug from the log); (2) fixes-on SYSTEM `<grounding>`: "every number and
+claim from a tool result" now applies to the user's files/data only, plus "use web_search/web_fetch when they add to or
+change the answer, not to re-confirm" (Anthropic prompting best practices, fetched 2026-11-26: carried-over verification
+instructions cause over-verification; replace blanket defaults with "Use [tool] when ..."). Python text unchanged; 219
+tests pass (2 new); backup `py_prompts.json.bak-20261126-speed`. Replay of the same chat on a test instance (:47922,
+data in `D:\Testing arcnaves\speed-replay-20261126`): 184 s, 5 calls, both images attached, same answers (0; GATE (D)).
+What is left is max-effort thinking on the first call (11.7k tokens, 105 s); the Anthropic effort docs make effort the
+control for that, so Ultra stays slow by design. Same replay on Opus 5.5 at medium (effort "standard"; Opus 5.5's API
+default): **15.8 s, 1 call, 1,463 output tokens, no tools, same two answers** — the Claude 19 s case. **Installed 2026-11-26 00:22** (owner: "Install pannu"): app
+closed from its window, exe copied to `tools\arc-harness` (hash = release build; old one
+`arc-harness.exe.bak-20261126-speed`), app started: harness /health ok, bridge /api/health 200, UI :47861 200. A chat was
+not sent in the app after the install. A second arc-harness from 2026-11-25 19:56 still listens on :47911 (not the app's;
+left running). Committed and pushed (owner: "commit pannu push").
 
 **2026-11-25 night: UI/UX audit + premium pass, all 6 phases** (owner: "page break scroll pana, ella drop down um system
 default theme ah iruku, dark theme la words not visible ... plan for implementation", then "comple all phases").

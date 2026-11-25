@@ -469,3 +469,33 @@ async fn p5_mcp_tools_follow_permission_rules() {
     assert!(res("c4").contains("No such tool available"), "{}", res("c4"));
     assert!(res("c5").starts_with("[denied by user]"), "not read-only, no rule, dontAsk: {}", res("c5"));
 }
+
+/// Chat t_6358c8a213 (2026-11-25): an upload named with spaces was not attached; names without spaces still match.
+#[test]
+fn attached_paths_keeps_names_with_spaces() {
+    let task = "[Attached] Document Screenshot 2026-11-11 210203.png: 1 pages. Parsed text at /work/docs/9995867d023e8268/pages/NNN.md \
+                (grep it). Original file (for view_pages): /work/docs/9995867d023e8268/0e2026_Screenshot 2026-11-11 210203.png Pages 1 \
+                are scans. Look at them with view_pages(path='/work/docs/9995867d023e8268/0e2026_Screenshot 2026-11-11 210203.png', pages=[N]).\n\
+                [Attached] Document a.jpg: Original file (for view_pages): /work/docs/91e1ea4bf224ecdd/0f1874_1000281294.jpg Pages 1.\n\
+                [Attached] Notes: /work/docs/abc/notes v2.final.pdf, then /work/docs/abc/data.csv.\n\
+                plain line /work/docs/zzz/ignored.png";
+    assert_eq!(attached_paths(task), vec![
+        "/work/docs/9995867d023e8268/0e2026_Screenshot 2026-11-11 210203.png".to_string(),
+        "/work/docs/91e1ea4bf224ecdd/0f1874_1000281294.jpg".to_string(),
+        "/work/docs/abc/notes v2.final.pdf".to_string(),
+        "/work/docs/abc/data.csv".to_string(),
+    ]);
+}
+
+/// Chat t_6358c8a213 (2026-11-25, 4 min vs 19 s in Claude): the blanket "every claim from a tool result" line sent the
+/// model to the web to re-confirm an answer it had already worked out. Anthropic prompting best practices: verification
+/// instructions carried over from older prompts cause over-verification (remove them); use "Use [tool] when it would
+/// enhance ..." instead of blanket defaults. Fixes-on text only; Python's text unchanged.
+#[test]
+fn grounding_scoped_to_files_and_no_reconfirm_searches() {
+    let (on, off) = (crate::pytext::py_fx("prompts.SYSTEM", true), crate::pytext::py_fx("prompts.SYSTEM", false));
+    assert!(!on.contains("- Every number and claim in the answer comes from a tool result"));
+    assert!(on.contains("When the answer is about the user's files or data, every number and claim in it comes from a tool result"));
+    assert!(on.contains("not to re-confirm an answer you already worked out"));
+    assert!(off.contains("- Every number and claim in the answer comes from a tool result"));
+}

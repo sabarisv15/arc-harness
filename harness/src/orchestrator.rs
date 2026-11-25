@@ -3035,13 +3035,20 @@ pub fn native_env_line(wsl: bool, win: &str, bash: &str, scratch: &str, scratch_
 }
 
 /// The original uploads (/work/docs/<id>/<file>.<ext>, not their pages/ text) named by the [Attached] lines.
+/// A name with spaces ("Screenshot 2026-11-11 210203.png", the Windows default) is matched up to a readable extension
+/// (bug from chat t_6358c8a213, 2026-11-25: the space cut the path, so the screenshot was not attached and the model
+/// spent a step opening it with read).
 pub fn attached_paths(task: &str) -> Vec<String> {
-    static R: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
-    let rx = R.get_or_init(|| fancy_regex::Regex::new(r"/work/docs/[^/\s]+/(?!pages/)[^/\s]+\.\w+").unwrap());
+    static R: std::sync::OnceLock<[fancy_regex::Regex; 2]> = std::sync::OnceLock::new();
+    let rxs = R.get_or_init(|| {
+        let exts = crate::ingest::READABLE_EXTS.iter().map(|e| fancy_regex::escape(&e[1..]).into_owned()).collect::<Vec<_>>().join("|");
+        [fancy_regex::Regex::new(&format!(r#"(?i)/work/docs/[^/\s]+/(?!pages/)[^/\n]+?\.(?:{exts})(?=[.,;)'"]*(?:\s|$))"#)).unwrap(),
+         fancy_regex::Regex::new(r"/work/docs/[^/\s]+/(?!pages/)[^/\s]+\.\w+").unwrap()]
+    });
     let mut paths: Vec<String> = vec![];
     for line in crate::pystr::splitlines(task) {
         if line.starts_with("[Attached]") {
-            for m in rx.find_iter(line).flatten() {
+            for m in rxs.iter().flat_map(|rx| rx.find_iter(line).flatten()) {
                 let p = m.as_str().trim_end_matches(['.', ',', ';', ')', '\'', '"']).to_string();
                 if !paths.contains(&p) {
                     paths.push(p);
