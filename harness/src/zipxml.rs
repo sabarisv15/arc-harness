@@ -7,9 +7,20 @@ use std::collections::HashMap;
 use std::io::Read;
 
 pub const MAX_ENTRY: u64 = 256 << 20;
+/// Fix SA-I1 (security audit 2026-11-25): the per-entry cap alone let a .pptx with many 256 MB slides unpack without
+/// limit. Python zipfile docs, "Decompression pitfalls" (decompression bomb), and the OWASP File Upload cheat sheet:
+/// limit what one archive unpacks to in all.
+pub const MAX_TOTAL: u64 = 1 << 30;
+
+/// Fix SA-X1 (security audit 2026-11-25): no limit on element nesting, while Element::iter/itertext and Element's drop
+/// recurse once per level on a 2 MiB tokio worker stack, so a few-KB .pptx of nested tags could abort the whole
+/// harness. libxml2's safety boundary: `xmlParserMaxDepth = 256`, error "Excessive depth in document" (parser.c).
+pub const MAX_XML_DEPTH: usize = 256;
 
 pub struct Zip {
     data: Vec<u8>,
+    /// bytes unpacked so far from this archive (MAX_TOTAL)
+    inflated: std::cell::Cell<u64>,
     /// (name, method, compressed size, size, local header offset), in central-directory order
     entries: Vec<(String, u16, u64, u64, u64)>,
 }
@@ -75,7 +86,7 @@ impl Zip {
             entries.push((name, method, csize, size, off));
             p = xend + clen;
         }
-        Ok(Self { data, entries })
+        Ok(Self { data, entries, inflated: std::cell::Cell::new(0) })
     }
 
     pub fn namelist(&self) -> Vec<String> {
@@ -98,6 +109,11 @@ impl Zip {
                 if out.len() as u64 > MAX_ENTRY {
                     return Err(format!("BadZipFile: {name} unpacks to more than {} MB", MAX_ENTRY >> 20));
                 }
+                let total = self.inflated.get() + out.len() as u64;
+                if total > MAX_TOTAL {
+                    return Err(format!("BadZipFile: the archive unpacks to more than {} MB", MAX_TOTAL >> 20));
+                }
+                self.inflated.set(total);
                 Ok(out)
             }
             m => Err(format!("NotImplementedError: That compression method is not supported ({m})")),
@@ -342,6 +358,9 @@ pub fn parse_xml(bytes: &[u8]) -> Result<Element, String> {
                     None => root = Some(el),
                 }
             } else {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(format!("ParseError: Excessive depth in document: {MAX_XML_DEPTH}"));
+                }
                 stack.push((el, raw_attrs));
             }
             i = lt + k + 1;
@@ -455,5 +474,15 @@ mod tests {
         assert_eq!(x.itertext(), vec!["Hi & ", "bye", "tail", "<raw>"]);
         assert_eq!(x.find("{urn:w}p/{urn:w}t").unwrap().get("x"), Some(">"));
         assert!(parse_xml(b"<a>&bomb;</a>").is_err());
+    }
+
+    /// Fix SA-X1: nesting deeper than MAX_XML_DEPTH is refused before any recursive walk or drop (libxml2's 256).
+    #[test]
+    fn xml_depth_is_bounded() {
+        let nest = |n: usize| format!("{}x{}", "<a>".repeat(n), "</a>".repeat(n)).into_bytes();
+        let ok = parse_xml(&nest(MAX_XML_DEPTH)).unwrap();
+        assert_eq!(ok.itertext(), vec!["x"]);
+        let e = parse_xml(&nest(1_000_000)).err().unwrap();
+        assert!(e.contains("Excessive depth"), "{e}");
     }
 }

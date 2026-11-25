@@ -221,7 +221,11 @@ impl ToolRegistry {
     }
 
     pub fn schemas(&self, s: &Settings, skills: Option<&SkillRegistry>, allow: Option<&[&str]>) -> Vec<Value> {
-        self.tools.iter().filter(|t| allow.map(|a| a.contains(&t.name)).unwrap_or(true) && t.is_available(s))
+        // P1: a bare deny rule (`Bash`, `Bash(*)`, `mcp__*`) takes the tool out of the model's list (permissions.md:60, 105)
+        let p = &s.permissions;
+        let rules = crate::permrules::Rules::from_lists(&[], &[], &p.deny, "");
+        self.tools.iter().filter(|t| allow.map(|a| a.contains(&t.name)).unwrap_or(true) && t.is_available(s)
+                                 && !crate::permrules::tool_removed(&rules, t.name))
             .map(|t| t.schema(s, skills)).collect()
     }
 

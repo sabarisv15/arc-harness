@@ -235,6 +235,47 @@ budget:
 # xhigh/max "start at 64k tokens and tune". So light/standard/high = 64,000 (were 8,192 / 32,768 / 32,768; a Qwen 4
 # Max call on 2026-11-15 used 27,611); ultra keeps 81,920 (already above 64k). Qwen 4 Max (template dashscope) gets no
 # thinking_budget, only reasoning_effort = Claude 5.x adaptive thinking; the budgets below apply to vLLM models only.
+
+# 2026-11-25 owner: "app kuda sonnet 5.5, haiku 5.5, opus 5.5 and deepseek recent flash ... qwen 3.8 flash aprm 4 max
+# elathaum connect panu agent ku bathila models and efforts vei" -> the app's model picker (Claude desktop / claude.ai:
+# a model menu and an effort menu beside the message box). Each row overrides only the llm fields it names (config.rs
+# ModelChoice / Settings::for_model); a chat sends the row id and can switch rows between messages.
+# Claude rows go through the T7 adapter on 127.0.0.1:18100 (tools/model-adapter/adapter.py; the app starts it with the
+# desktop key, apps/desktop/local.cjs). The Qwen Cloud rows use the Token Plan Singapore key (same settings as the
+# 2026-11-16..22 entries above); the key was refused ("Invalid API-key") on 2026-11-25 and needs renewing.
+default_model: claude-sonnet-5-5
+models:
+  - id: claude-opus-5-5
+    label: Claude Opus 5.5
+    maker: Anthropic
+    note: Most capable, for hard work
+    llm: {base_url: "http://127.0.0.1:18100/v1", api_key_file: "", model: claude-opus-5-5, template: qwen, temperature: 1.0, top_p: 0.95, top_k: 0, max_model_len: 1000000}
+  - id: claude-sonnet-5-5
+    label: Claude Sonnet 5.5
+    maker: Anthropic
+    note: Smart and fast for everyday work
+    llm: {base_url: "http://127.0.0.1:18100/v1", api_key_file: "", model: claude-sonnet-5-5, template: qwen, temperature: 1.0, top_p: 0.95, top_k: 0, max_model_len: 1000000}
+  - id: claude-haiku-5-5
+    label: Claude Haiku 5.5
+    maker: Anthropic
+    note: Fastest for quick answers
+    llm: {base_url: "http://127.0.0.1:18100/v1", api_key_file: "", model: claude-haiku-5-5, template: qwen, temperature: 1.0, top_p: 0.95, top_k: 0, max_model_len: 1000000}
+  - id: deepseek-v4.1-flash-1017
+    label: DeepSeek V4.1 Flash
+    maker: DeepSeek
+    note: Latest Flash (1017), quick and low cost
+    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: deepseek-v4.1-flash-1017, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 131072}
+  - id: qwen3.8-flash
+    label: Qwen 3.8 Flash
+    maker: Qwen
+    note: Fast, long 1M context
+    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: qwen3.8-flash, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1000000}
+  - id: qwen4-max
+    label: Qwen 4 Max
+    maker: Qwen
+    note: Qwen's largest model
+    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: qwen4-max, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 20, max_model_len: 1000000}
+
 efforts:
   light:    {reasoning_effort: low,    thinking_budget: 2048,  max_tokens: 64000, max_steps: 0, subagents_allowed: 0, plan_preview: false}
   # 2026-10-30 owner test: standard and high think up to 24K (was 6K / 12K: GATE 6K 33/100 vs 24K 60/100 on Qwen3.8);
@@ -245,9 +286,12 @@ efforts:
   # ARCNAVE-DESKTOP 2026-11-01: plan_preview off (it planned even for "hi"); the model decides, as in Claude Code:
   # todo_write for 3+ steps, none for a greeting or a simple question; the list shows in Progress
   standard: {reasoning_effort: medium, thinking_budget: 4000, max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
-  high:     {reasoning_effort: medium, thinking_budget: 8000, max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  # 2026-11-25 owner ("models and efforts vei"): the picker's High now asks the model for high (was medium, same as
+  # standard) and Max for max (was xhigh): Claude API effort levels low / medium / high / max; DeepSeek / Qwen tables
+  # in llm.rs map them to what each model takes
+  high:     {reasoning_effort: high,   thinking_budget: 8000, max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
   # ultra max_tokens 81,920: Qwen3.6 card, "highly complex problems such as math and programming competitions"
-  ultra:    {reasoning_effort: xhigh,  thinking_budget: 24000, max_tokens: 81920, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  ultra:    {reasoning_effort: max,    thinking_budget: 24000, max_tokens: 81920, max_steps: 0, subagents_allowed: 20, plan_preview: false}
 ingest:
   vlm_parallel: 6
   vlm_long_side_px: 2800
@@ -275,6 +319,16 @@ gates:
   pii_enabled: true
   injection_scan_enabled: true
   require_approval_for: [delete, send]   # network: the allowlist proxy decides (Claude Code: no prompt inside it)
+# P1 2026-11-25: Claude Code permission rules (docs/reference/anthropic-raw/inv/raw/CC-20261125/permissions.md).
+# Deny, then ask, then allow; the first match wins. Empty lists + default mode = the approvals as before.
+# Rule forms: Bash(npm run *), Read(./.env), Edit(/src/**), WebFetch(domain:docs.rs), Agent(research), mcp__server__*.
+# Modes: default | acceptEdits | plan | dontAsk | bypassPermissions (auto is not ported).
+permissions:
+  default_mode: default
+  allow: []
+  ask: []
+  deny: []
+  additional_directories: []
 # fixes-v1 as the UI used them with ARCNAVE_FIXES_ALL=1, except completion_gate (it forced a tool call before any
 # answer, so "hi" got a plan, and it ran a checking pass after the answer: 8-70 s before the next message could be sent)
 fixes:

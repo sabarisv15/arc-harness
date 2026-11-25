@@ -125,3 +125,47 @@ build; the Python harness's index.sqlite and queue.sqlite open as they are (test
 | A8 | api.py `chat_completions` | Web on/off sticks: a message without a `web` field keeps the previous message's setting (no note to the model). The bridge always sends `web`, so the desktop app is not affected; other clients are. | fixed in Rust (no `web` field = Web off, with the Web-off note; CLAUDE.md "Stay offline") |
 | A9 | api.py `verdict` | `n_samples` has no cap: one request can start any number of model calls (cost on a hosted model). | fixed in Rust (n_samples 1 to 8) |
 | A10 | api.py `events` | A client can subscribe to `/events/<id>` before that session exists (no owner yet) and then receives its events once another user opens it. Low risk with random 12-hex ids; real with client-chosen ids. | fixed in Rust (the first subscriber of an unopened session claims it for their user) |
+
+## Security audit 2026-11-25 (Cloudflare security-audit skill, quick profile, source-only)
+
+Report: `C:\Users\HAI\security-audit-skill\arcnave\run-1\REPORT.md` (findings.json, NEEDS-VALIDATION.md). Each fix
+names its source; none was observed end to end (no sandbox for target code on this host), the tests below cover the
+source paths.
+
+| ID | Where | What happened | Source of the fix | Status |
+|----|-------|---------------|-------------------|--------|
+| SA-M1 | orchestrator.rs `native_approval` / tools/claude.rs `run_monitor` | Approval read `cmd` first, Monitor ran `command` first: `{cmd:"true", command:"cmd.exe /c ..."}` was judged as `true` and ran a Windows host command with no card | Claude Code tools-reference, Monitor: "uses the same permission rules as Bash"; one Monitor call can't combine two inputs | fixed: `approvals::monitor_command` used by both; differing `cmd`/`command` refused (`monitor_uses_bash_rules_and_one_command`) |
+| SA-M2 | approvals.rs `needs_approval` | delete/send gate ran only for tool `bash`; Monitor `rm -rf ./*` in the WSL sandbox deleted the user's folder with no card | same rule; hooks "Match Monitor commands" (Bash matcher also runs on Monitor) | fixed (same test) |
+| SA-G1 | readonly.rs `read_only_command` | checked words before glob expansion: planted files `--compress-program=sh` + `sort * D:/f/x` ran `sh` on the host with no card | Claude Code permissions, Read-only commands: commands with write/exec-capable flags (find, sort, sed, git) prompt when an unquoted glob is present; `ls *.ts`, `head src/*.py` don't | fixed (`unquoted_glob_with_flag_programs_is_not_read_only`) |
+| SA-W1 | tools/web.rs `download` | a www./bare sibling redirect was followed with no address check and no DNS pin (port oracle to loopback/LAN/metadata) | Claude Code WebFetch follows www-only redirects (kept); OWASP SSRF prevention: validate every redirect destination, connect to the checked address | fixed: `resolve_checked` + new pinned client per sibling hop |
+| SA-W2 | tools/web.rs `web_fetch` | host joined the WSL sandbox allowlist before the private-address check and stayed after a refusal | Claude Code sandboxing, "Hostnames that resolve to local addresses" (allow only after checking where the name resolves) | fixed: added after `page()` succeeds. Note: srt itself, like Claude Code's proxy, still lets an allowed name that resolves to RFC1918 connect |
+| SA-X1 | zipxml.rs `parse_xml` | unlimited nesting; recursive itertext/drop on a 2 MiB worker could abort arc-harness.exe from a few-KB .pptx | libxml2 safety boundary `xmlParserMaxDepth = 256` ("Excessive depth in document") | fixed (`xml_depth_is_bounded`) |
+| SA-E1 | apps/desktop/main.cjs | "Open in a new tab" opened agent HTML in a child window with no navigation guard (self-navigation exfil, Web off); `auth:local` gave the bridge password to any sender whose URL matched | Electron security checklist 13, 14 (guards in `app.on('web-contents-created')`), 15 (no openExternal for untrusted content), 17 (validate IPC sender) | fixed in source; ships with the next `npm run dist` + reinstall; not run in Electron yet |
+| SA-L1 | sandbox.rs `resolve` / fs.rs `write` | dangling links are not refused before a write | — | rejected on this host (Developer Mode off, no symlink privilege, WSL makes LX links Windows can't follow); re-check if Developer Mode is turned on |
+
+### Round 2 (owner 2026-11-25: "ellam fix paniru, proven fix matum with claude docs")
+
+| ID | Where | What happened | Source of the fix | Status |
+|----|-------|---------------|-------------------|--------|
+| SA-L1 | sandbox.rs `requested_is_link`, fs.rs write/edit/NotebookEdit | a write path that is itself a link (dangling too) was followed | Claude Code permissions, symlinks: "If the path Claude asks to edit or write is itself a symlink, the Edit and Write tools refuse" | fixed (`requested_link_is_detected`); replaces the "rejected on this host" row above |
+| SA-P1 | sandbox.rs `PROTECTED_REL` / `protected_existing` (srt denyWrite, bwrap ro-bind) | only .git/hooks and .git/config were held | Claude Code sandboxing, "Protected paths" (.bashrc/.zshrc, .gitconfig, .vscode, .idea, .git hooks+config, .claude settings, .mcp.json, bare-repo HEAD/objects/refs, a `config` file) | fixed (`protected_paths_follow_claude_code`). As Claude Code on Linux/WSL2, a path that does not exist yet is not held |
+| SA-T1 | orchestrator.rs tool loop | a registered tool not offered to this agent still ran when called by name | Claude Code errors reference: "Error: No such tool available: <name>", before hooks | fixed |
+| SA-R1 | orchestrator.rs `ro_paths_resolve_inside` | auto-allowed read-only commands read through links to outside the folder | Claude Code permissions: the check "covers two paths: the one Claude requested and the file it resolves to" | fixed: an argument that resolves outside asks |
+| SA-H1 | hooks.rs additionalContext | forged `<system-reminder>` from hook output entered the context | Claude Code hooks reference: a system-reminder tag in hook context is defused | fixed (gates::neutralise_reminders) |
+| SA-S1 | approvals.rs `confirm` | a sub-agent's approval looked like the main chat's | Claude Code sub-agents: the prompt "names the subagent that is asking" | fixed (details line + `subagent` field) |
+| SA-K1 | readonly.rs `command_keys` | "always" keys for bash.exe/env.exe/nice/stdbuf... covered any program they run | Claude Code permissions, Wrappers and Exec wrappers | fixed |
+| SA-I1 | zipxml.rs `MAX_TOTAL` | no cap on what one archive unpacks to in all | Python zipfile "Decompression pitfalls"; OWASP File Upload cheat sheet | fixed (1 GiB per archive) |
+| SA-I2 | ingest.rs `link_into_workspace` | /work/docs itself could be a planted link | Claude Code hooks: refuse a path "that passes through a symlink below the repository root" | fixed |
+| SA-B1..B5 | bridge/harness_bridge.py | fixed password "arcnave-test" when BRIDGE_PASSWORD unset; no Host check; login took a form body; CSRF compared with !=; Tamil filename download = 500; no nosniff | OWASP ASVS (no default credentials, Jupyter-style launch secret); MCP transport spec + mcp-builder skill (validate Host on localhost, DNS rebinding); OWASP CSRF cheat sheet; Python `secrets.compare_digest`; RFC 6266/5987; OWASP secure headers | fixed; checked with TestClient and on the installed app (evil Host 403, form login 415) |
+| SA-ENV | sandbox.rs `unsafe_flag_ok`, sandbox/tests.rs | a test removed ARCNAVE_ALLOW_UNSAFE_SANDBOX while others ran: 2 failures in parallel runs | Rust std docs: set_var/remove_var are not safe while other threads read the environment | fixed: 171/171 in a parallel run |
+
+Not changed, with the reason:
+- empty `api_token` on a loopback `serve`: the desktop launcher always sets one; Host/Origin are checked (the mcp-builder rule). No Claude Code rule requires refusing to start.
+- `/health` without a token, `json_body` accepting any Content-Type: every other route needs the token header, which already forces a CORS preflight (OWASP CSRF: custom request header). No rule found for /health.
+- srt letting an allowed name that resolves to RFC1918 connect: Claude Code's own proxy does the same ("An allowed intranet hostname that resolves to a private range such as 10.0.0.0/8 connects").
+- NAT64 64:ff9b::/96: RFC 6052 3.1 says a NAT64 translator must not translate non-global IPv4, so it cannot reach 127.0.0.1.
+- check_page egress: Claude Code documents no address limit for its browser; page_probe.py's private-address check stays.
+- memory: MEMORY.md is injected capped at 2000 chars and through clean_untrusted, under Claude Code's 200 lines / 25 KB.
+- sub-agents sharing the parent's approval root: Claude Code "Each inherits the parent conversation's permission rules".
+- bridge sessions outliving the per-launch password: kept by the owner's earlier choice (sign-ins survive restarts); the app signs itself in with the new password each launch.
+- session_rewind `folder`: folder rewind is a no-op, so A7 binding there changes nothing.

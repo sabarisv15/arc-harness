@@ -239,6 +239,10 @@ fn spill_read_only(ctx: &ToolContext, path: &str, p: &Path) -> Option<String> {
          it. Save your own files under /work."))
 }
 
+fn link_refused(path: &str) -> String {
+    format!("[error] {path} is a link (symlink or junction), and write/edit do not follow links: the file it points to may              be outside the chat's folder. Write to the real file's path instead, or remove the link first.")
+}
+
 fn git_protected(ctx: &ToolContext, p: &Path) -> Option<String> {
     let rp = resolve(p);
     let root = resolve(Path::new(&ctx.workdir));
@@ -524,6 +528,9 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
     if let Some(e) = spill_read_only(ctx, &path, &p).or_else(|| git_protected(ctx, &p)) {
         return Ok(e);
     }
+    if ctx.sandbox.read().await.requested_is_link(&path) {
+        return Ok(link_refused(&path)); // Fix SA-L1 (Sandbox::requested_is_link)
+    }
     if p.is_file() && !known(ctx, &p, true) {
         let st = ctx.state.lock().unwrap();
         let k = key(&p);
@@ -588,6 +595,9 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     let p = ctx.sandbox.read().await.host_path(&path).map_err(perm)?;
     if let Some(e) = spill_read_only(ctx, &path, &p).or_else(|| git_protected(ctx, &p)) {
         return Ok(e);
+    }
+    if ctx.sandbox.read().await.requested_is_link(&path) {
+        return Ok(link_refused(&path)); // Fix SA-L1 (Sandbox::requested_is_link)
     }
     if !p.is_file() {
         return Ok(format!("[error] not found: {path}. Use write to create a new file."));
@@ -1297,6 +1307,9 @@ async fn notebook_edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<Strin
     let p = ctx.sandbox.read().await.host_path(&path).map_err(perm)?;
     if let Some(e) = spill_read_only(ctx, &path, &p).or_else(|| git_protected(ctx, &p)) {
         return Ok(e);
+    }
+    if ctx.sandbox.read().await.requested_is_link(&path) {
+        return Ok(link_refused(&path)); // Fix SA-L1 (Sandbox::requested_is_link)
     }
     if !p.is_file() {
         return Ok(format!("[error] not found: {path}. NotebookEdit changes an existing .ipynb file; create one with write."));

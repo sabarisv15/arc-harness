@@ -257,6 +257,9 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
         st.effort_name = orch.effort_name.clone();
     }
     let resumed = !resume.is_empty() && orch.load_state().unwrap_or(false);
+    // Source: hooks.md:2737-2777 - SubagentStart in the child before it runs (also on a resume): agent_id and
+    // agent_type; its additionalContext goes into the child's first request. The child's later hooks carry both too.
+    orch.subagent_start_hook(&sid, kind).await;
     let mut stopped = false;
     let r: Result<RunResult, String> = {
         let work = async {

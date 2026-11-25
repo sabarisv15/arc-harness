@@ -120,6 +120,31 @@ fn norm_component(c: Component) -> String {
 }
 
 /// pathlib's is_relative_to, per component (case-insensitive on Windows).
+/// Paths in the work folder that sandboxed commands may not write, when they exist. Fix SA-P1 (security audit
+/// 2026-11-25): only .git/hooks and .git/config were protected. Claude Code sandboxing, "Protected paths": in the
+/// working directory, shell startup files (.bashrc, .zshrc), .gitconfig, .vscode and .idea, `hooks` and `config` in
+/// .git, the .claude settings and .mcp.json, and the top-level `HEAD`, `objects`, `refs`, `config` that would make the
+/// folder a bare git repository. As in Claude Code on Linux and WSL2, a path that does not exist yet is not held.
+pub const PROTECTED_REL: [&str; 21] = [".git/hooks", ".git/config", ".bashrc", ".bash_profile", ".profile", ".zshrc",
+    ".zprofile", ".gitconfig", ".gitmodules", ".vscode", ".idea", ".claude/settings.json", ".claude/settings.local.json",
+    ".claude/hooks", ".claude/skills", ".claude/agents", ".mcp.json", "HEAD", "objects", "refs", "config"];
+
+/// The PROTECTED_REL entries present in `workdir` (a link counts). A top-level `config` counts only as a file, as in
+/// Claude Code ("A file named config is denied even with no HEAD"); a project's config/ folder stays writable.
+pub fn protected_existing(workdir: &str) -> Vec<&'static str> {
+    PROTECTED_REL.iter().copied().filter(|rel| match std::fs::symlink_metadata(Path::new(workdir).join(rel)) {
+        Ok(md) => *rel != "config" || !md.is_dir(),
+        Err(_) => false,
+    }).collect()
+}
+
+/// The unsafe backend runs only with ARCNAVE_ALLOW_UNSAFE_SANDBOX=1. A pure function so the test checks it without
+/// changing the process environment: removing the variable in one test failed the orchestrator and API tests running
+/// alongside (std::env::set_var / remove_var docs: not safe while other threads read the environment).
+pub fn unsafe_flag_ok(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
 pub fn is_within(child: &Path, root: &Path) -> bool {
     let c: Vec<String> = child.components().map(norm_component).collect();
     let r: Vec<String> = root.components().map(norm_component).collect();
@@ -248,6 +273,117 @@ const WIN_EXT: [&str; 5] = [".exe", ".bat", ".cmd", ".ps1", ".com"];
 /// 755, the folder owned by the distro user (created once with `install -d -o arcnave -m 700`). swc verifies what it
 /// loads from it, so it is shared by all chats like Claude Code's ~/.cache.
 pub const WSL_SWC_CACHE: &str = "/opt/arcnave/cache/swc";
+/// P1 2026-11-25: what the settings add to the WSL `srt` settings. Claude Code merges sandbox.filesystem, `Edit` allow
+/// rules, `Read` / `Edit` deny rules, credentials.files `deny` entries and `WebFetch(domain:...)` rules into the sandbox
+/// (sandboxing.md:686-700, 407; permissions.md:568-575). Paths are WSL paths (/mnt/<drive>/...).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SrtExtra {
+    pub allow_read: Vec<String>,
+    pub allow_write: Vec<String>,
+    pub deny_read: Vec<String>,
+    pub deny_write: Vec<String>,
+    pub allowed_domains: Vec<String>,
+    pub denied_domains: Vec<String>,
+    /// credentials.env_vars `deny`: unset before each sandboxed command (sandboxing.md:407)
+    pub unset_env: Vec<String>,
+}
+
+/// A Git Bash form or Windows path as the distro sees it: `/c/x` and `C:\x` -> `/mnt/c/x`; other absolute paths as they are.
+fn wsl_form(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        return format!("/mnt/{}{}", s[..1].to_lowercase(), &s[2..]);
+    }
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+        return format!("/mnt/{}{}", s[1..2].to_lowercase(), &s[2..]);
+    }
+    s
+}
+
+/// A sandbox.filesystem / credentials path (settings-reference.md:1472-1482): `/` and `//` absolute, `~/` the home
+/// folder, `./` or no prefix the working folder; a trailing slash is dropped.
+fn sandbox_setting_path(p: &str, workdir_bash: &str, home_bash: &str) -> Option<String> {
+    let s = p.trim().replace('\\', "/");
+    if s.is_empty() {
+        return None;
+    }
+    let abs = if let Some(r) = s.strip_prefix("//") {
+        format!("/{r}")
+    } else if s == "~" || s.starts_with("~/") {
+        format!("{home_bash}{}", &s[1..])
+    } else if s.starts_with('/') || (s.len() >= 2 && s.as_bytes()[1] == b':') {
+        s
+    } else {
+        format!("{workdir_bash}/{}", s.trim_start_matches("./"))
+    };
+    let t = abs.trim_end_matches('/');
+    Some(wsl_form(if t.is_empty() { "/" } else { t }))
+}
+
+/// Linux / WSL2 srt honours only a trailing `/**` in write lists (settings-reference.md:1491): such a pattern becomes
+/// its folder, any other wildcard pattern is left out (it would cover nothing).
+fn write_list_path(p: String) -> Option<String> {
+    let p = p.strip_suffix("/**").map(str::to_string).unwrap_or(p);
+    (!p.contains(['*', '?'])).then_some(p)
+}
+
+pub fn srt_extra(s: &Settings, workdir: &str, home: &str, network: bool) -> SrtExtra {
+    use crate::permrules::{rule_path, Kind, PathCtx, Rules};
+    let (wd, hm) = (to_bash(workdir), to_bash(home));
+    let fs = &s.sandbox.filesystem;
+    let conv = |l: &[String]| l.iter().filter_map(|p| sandbox_setting_path(p, &wd, &hm)).collect::<Vec<_>>();
+    let mut x = SrtExtra {
+        allow_read: conv(&fs.allow_read),
+        allow_write: conv(&fs.allow_write).into_iter().filter_map(write_list_path).collect(),
+        deny_read: conv(&fs.deny_read),
+        deny_write: conv(&fs.deny_write).into_iter().filter_map(write_list_path).collect(),
+        denied_domains: s.sandbox.denied_domains.clone(),
+        ..Default::default()
+    };
+    // additional working directories: sandboxed commands may read and write there (sandboxing.md:266)
+    for d in &s.permissions.additional_directories {
+        if let Some(w) = sandbox_setting_path(&to_bash(d), &wd, &hm) {
+            x.allow_read.push(w.clone());
+            x.allow_write.push(w);
+        }
+    }
+    for c in &s.sandbox.credentials.files {
+        if c.mode == "deny" {
+            x.deny_read.extend(sandbox_setting_path(&c.path, &wd, &hm));
+        }
+    }
+    for c in &s.sandbox.credentials.env_vars {
+        if c.mode == "deny" && !c.name.trim().is_empty() {
+            x.unset_env.push(c.name.trim().to_string());
+        }
+    }
+    let p = &s.permissions;
+    let base = if p.config_dir.is_empty() { String::new() } else { to_bash(&p.config_dir) };
+    let rules = Rules::from_lists(&p.allow, &p.ask, &p.deny, &base);
+    let ctx = PathCtx { cwd: wd.clone(), home: hm.clone(), ci: false };
+    let rp = |r: &crate::permrules::Rule, k: Kind| r.spec.as_deref().and_then(|sp| rule_path(sp, k, &r.base, &ctx)).map(|q| wsl_form(&q));
+    for r in &rules.allow {
+        if r.tool == "Edit" {
+            x.allow_write.extend(rp(r, Kind::Allow).and_then(write_list_path));
+        }
+        if r.tool == "WebFetch" && network {
+            if let Some(d) = r.spec.as_deref().and_then(|sp| sp.strip_prefix("domain:")) {
+                x.allowed_domains.push(d.trim().to_lowercase());
+            }
+        }
+    }
+    for r in &rules.deny {
+        match r.tool.as_str() {
+            "Read" => x.deny_read.extend(rp(r, Kind::Deny)),
+            "Edit" => x.deny_write.extend(rp(r, Kind::Deny).and_then(write_list_path)),
+            "WebFetch" => x.denied_domains.extend(r.spec.as_deref().and_then(|sp| sp.strip_prefix("domain:")).map(|d| d.trim().to_lowercase())),
+            _ => {}
+        }
+    }
+    x
+}
+
 /// sandbox.wsl_private_tmp: run before `srt`, outside its sandbox. $1 = the chat's name, the rest = the srt command.
 /// The chat's folder under the distro user's home (hidden from the command: srt denies reading /home) is mounted over
 /// /tmp for this command only, so /tmp is writable, keeps its files for the whole chat and is not shared with other
@@ -357,9 +493,10 @@ impl Sandbox {
     }
 
     // ------------------------------------------------------------ self test
+    /// (see `unsafe_flag_ok`)
     pub async fn self_test(&mut self) -> bool {
         if self.backend == "unsafe" {
-            if std::env::var("ARCNAVE_ALLOW_UNSAFE_SANDBOX").as_deref() != Ok("1") {
+            if !unsafe_flag_ok(std::env::var("ARCNAVE_ALLOW_UNSAFE_SANDBOX").ok().as_deref()) {
                 return self.fail("unsafe backend requires ARCNAVE_ALLOW_UNSAFE_SANDBOX=1");
             }
             return self.pass("UNSAFE backend (dev only)");
@@ -615,11 +752,17 @@ impl Sandbox {
                 merged.push((k, v));
             }
         }
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let extra = srt_extra(&self.settings, &self.workdir, &home, network.unwrap_or(self.network));
+        let unset = |k: &str| extra.unset_env.iter().any(|u| u == k);
         let mut script = String::new();
         for (k, v) in &merged {
-            if var_ok.is_match(k) && !v.contains('\0') {
+            if var_ok.is_match(k) && !v.contains('\0') && !unset(k) {
                 script.push_str(&format!("export {k}={}\n", sh_quote(v)));
             }
+        }
+        for k in extra.unset_env.iter().filter(|k| var_ok.is_match(k)) {
+            script.push_str(&format!("unset {k}\n")); // sandboxing.md:407 credentials.env_vars deny
         }
         script.push_str(&format!("cd {} || exit 1\n{cmd}\n", sh_quote(&self.bash_path(None))));
         std::fs::write(d.join("cmd.sh"), script.as_bytes()).map_err(|e| e.to_string())?;
@@ -646,8 +789,7 @@ impl Sandbox {
                 reads.push(w);
             }
         }
-        let mut deny_w: Vec<String> = [".git/hooks", ".git/config"].iter()
-            .filter(|rel| Path::new(&self.workdir).join(rel).exists()).map(|rel| format!("{folder}/{rel}")).collect();
+        let mut deny_w: Vec<String> = protected_existing(&self.workdir).iter().map(|rel| format!("{folder}/{rel}")).collect();
         // Claude Code sandboxing, "Filesystem isolation > Git worktrees": "when the working directory is a linked git
         // worktree, the sandbox also allows writes to the main repository's shared .git directory so commands such as
         // git commit can update refs and the index. Writes to hooks/ and config inside that directory remain denied."
@@ -671,15 +813,22 @@ impl Sandbox {
         let net = network.unwrap_or(self.network);
         let mut domains: Vec<String> = vec![];
         if net {
-            for h in cfg.wsl_web_domains.iter().cloned().chain(self.web_hosts.lock().unwrap().iter().cloned()) {
+            // WebFetch(domain:...) allow rules join the allowlist only while Web is on (CLAUDE.md "Stay offline")
+            for h in cfg.wsl_web_domains.iter().cloned().chain(self.web_hosts.lock().unwrap().iter().cloned())
+                .chain(extra.allowed_domains.iter().cloned()) {
                 if !domains.contains(&h) {
                     domains.push(h);
                 }
             }
         }
+        reads.extend(extra.allow_read.iter().cloned());
+        writes.extend(extra.allow_write.iter().cloned());
+        deny_w.extend(extra.deny_write.iter().cloned());
+        let mut deny_r: Vec<String> = vec!["/mnt".into(), "/home".into(), "/root".into()];
+        deny_r.extend(extra.deny_read.iter().cloned());
         let mut conf = serde_json::json!({
-            "network": {"allowedDomains": domains, "deniedDomains": []},
-            "filesystem": {"denyRead": ["/mnt", "/home", "/root"], "allowRead": reads, "allowWrite": writes,
+            "network": {"allowedDomains": domains, "deniedDomains": extra.denied_domains},
+            "filesystem": {"denyRead": deny_r, "allowRead": reads, "allowWrite": writes,
                            "denyWrite": deny_w}});
         if Self::runs_libreoffice(cmd) {
             // LibreOffice binds and connects to its own pipe: only that filter is lifted for this command
@@ -707,6 +856,7 @@ impl Sandbox {
             "/bin/bash".into(), format!("{dw}/cmd.sh")]);
         let penv: Vec<(String, String)> = std::env::vars()
             .filter(|(k, _)| { let u = k.to_uppercase(); !(u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") || u.starts_with("WSLENV")) })
+            .filter(|(k, _)| !unset(k))
             .collect();
         Ok(Prepared { argv, cwd: None, env: Some(penv), cleanup: Some(d) })
     }
@@ -794,7 +944,7 @@ impl Sandbox {
             "--bind"].iter().map(|s| s.to_string()).collect();
         a.push(self.workdir.clone());
         a.push("/work".into());
-        for rel in [".git/hooks", ".git/config"] {
+        for rel in protected_existing(&self.workdir) {
             let p = Path::new(&self.workdir).join(rel);
             if p.exists() {
                 a.extend(["--ro-bind".into(), p.to_string_lossy().into_owned(), format!("/work/{rel}")]);
@@ -983,6 +1133,27 @@ impl Sandbox {
             return Err(PathDenied(format!("path escapes workspace: {sandbox_path}")));
         }
         Ok(hp)
+    }
+
+    /// True when the path a write/edit names is itself a link (also a dangling one). Fix SA-L1 (security audit
+    /// 2026-11-25): resolve() cannot follow a dangling link, so `/work/l -> ../../outside` passed the folder check and
+    /// std::fs::write then created the target outside the folder. Claude Code permissions, symlinks: "If the path
+    /// Claude asks to edit or write is itself a symlink, the Edit and Write tools refuse".
+    pub fn requested_is_link(&self, p: &str) -> bool {
+        let rest = |prefix: &str| p[prefix.len()..].trim_start_matches('/').to_string();
+        let cand = if p == "/work/.skills" || p.starts_with("/work/.skills/") {
+            self.skills_root().join(rest("/work/.skills"))
+        } else if let (Some(sc), true) = (&self.scratch, p == "/work/scratchpad" || p.starts_with("/work/scratchpad/")) {
+            sc.join(rest("/work/scratchpad"))
+        } else if let (Some(sc), true) = (&self.scratch, p == "/work/rows" || p.starts_with("/work/rows/")) {
+            sc.join(rest("/work/"))
+        } else if p == "/work" || p.starts_with("/work/") {
+            PathBuf::from(&self.workdir).join(rest("/work"))
+        } else {
+            let h = PathBuf::from(if self.backend == "native" { from_bash(p) } else { p.to_string() });
+            if h.is_absolute() { h } else { PathBuf::from(&self.workdir).join(h) }
+        };
+        std::fs::symlink_metadata(&cand).is_ok_and(|md| md.file_type().is_symlink())
     }
 
     fn native_host_path(&self, p: &str) -> Result<PathBuf, PathDenied> {

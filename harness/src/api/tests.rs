@@ -104,6 +104,10 @@ impl Srv {
 }
 
 async fn server() -> Srv {
+    server_with(|_| {}).await
+}
+
+async fn server_with(edit: impl FnOnce(&mut Settings)) -> Srv {
     std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
     let base = std::env::temp_dir().join(format!("arc-api-{}-{}", std::process::id(), hex(4)));
     let _ = std::fs::remove_dir_all(&base);
@@ -129,6 +133,7 @@ async fn server() -> Srv {
     s.llm.model = "m".into();
     s.llm.max_retries = 0;
     s.port = port as i64;
+    edit(&mut s);
     let app = App::new(Arc::new(s)).unwrap();
     tokio::spawn(serve_listener(app.clone(), l));
     Srv { url: format!("http://127.0.0.1:{port}"), c: reqwest::Client::new(), app }
@@ -227,4 +232,34 @@ async fn server_routes_and_fixes() {
     assert_eq!(v["ok"], true, "{v}");
     let (st, _) = s.req(M::GET, "/nope", "owner", None).await;
     assert_eq!(st, 404);
+}
+
+/// P2: a UserPromptSubmit hook that blocks refuses the message with its reason and the original prompt
+/// (hooks.md:1567-1607); one that passes adds its stdout as context and the run goes on (hooks.md:1571-1574).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_user_prompt_submit_blocks_or_adds_context() {
+    let dir = std::env::temp_dir().join(format!("arc-p2api-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("ups.out");
+    std::fs::write(&out, "{\"decision\": \"block\", \"reason\": \"no homework answers\"}").unwrap();
+    // the hook blocks only prompts that mention "homework" (findstr exits 0 on a match)
+    let cmd = format!("findstr /C:homework >nul && (type \"{}\" & exit 0) || (echo Course: physics & exit 0)", out.display());
+    let s = server_with(|s| {
+        s.hooks = serde_json::from_value(json!({"UserPromptSubmit": [{"hooks": [{"type": "command", "command": cmd}]}]})).unwrap();
+    }).await;
+    use reqwest::Method as M;
+    let body = json!({"messages": [{"role": "user", "content": "do my homework"}], "session_id": "ups1", "web": false});
+    let (st, v) = s.req(M::POST, "/v1/chat/completions", "owner", Some(body)).await;
+    assert_eq!(st, 200, "{v}");
+    let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(content.contains("blocked by a UserPromptSubmit hook: no homework answers") && content.contains("Original prompt: do my homework"), "{content}");
+    assert_eq!(v["arcnave"]["hook_blocked"], true);
+    let body = json!({"messages": [{"role": "user", "content": "what is light?"}], "session_id": "ups2", "web": false});
+    let (st, v) = s.req(M::POST, "/v1/chat/completions", "owner", Some(body)).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(v["choices"][0]["message"]["content"].as_str().unwrap().starts_with("Answer: "), "{v}");
+    let chat = s.app.chat("ups2").unwrap();
+    let o = chat.orch.lock().await;
+    assert!(o.ctx.messages.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c|
+        c.contains("[Harness note] UserPromptSubmit hook: Course: physics"))), "the hook's stdout went with the prompt");
 }

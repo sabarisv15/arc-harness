@@ -18,6 +18,35 @@ fn settings(data: &Path) -> Arc<Settings> {
     Arc::new(s)
 }
 
+/// P1: settings and permission rules merged into the srt settings (sandboxing.md:686-700, 407; permissions.md:568-575).
+#[test]
+fn p1_srt_extra_merges_settings_and_rules() {
+    let mut s = Settings::default();
+    s.sandbox.filesystem.allow_write = vec!["~/.kube".into(), "/tmp/build/**".into(), "./src/*".into()];
+    s.sandbox.filesystem.deny_read = vec!["~/.aws".into(), r"C:\secrets".into()];
+    s.sandbox.denied_domains = vec!["evil.com".into()];
+    s.sandbox.credentials.files = vec![crate::config::CredentialEntry { path: "~/.ssh/".into(), ..Default::default() }];
+    s.sandbox.credentials.env_vars = vec![crate::config::CredentialEntry { name: "GITHUB_TOKEN".into(), ..Default::default() },
+                                          crate::config::CredentialEntry { name: "NPM_TOKEN".into(), mode: "mask".into(), ..Default::default() }];
+    s.permissions.allow = vec!["Edit(/out/**)".into(), "WebFetch(domain:docs.rs)".into()];
+    s.permissions.deny = vec!["Read(.env)".into(), "Edit(./locked)".into(), "WebFetch(domain:*.bad.io)".into(), "Read(!x)".into()];
+    s.permissions.additional_directories = vec![r"E:\extra".into()];
+    s.permissions.config_dir = r"D:\cfg".into();
+    let x = srt_extra(&s, r"D:\proj", r"C:\Users\me", true);
+    assert_eq!(x.allow_write, vec!["/mnt/c/Users/me/.kube", "/tmp/build", "/mnt/e/extra", "/mnt/d/cfg/out"]);
+    assert_eq!(x.deny_read, vec!["/mnt/c/Users/me/.aws", "/mnt/c/secrets", "/mnt/c/Users/me/.ssh", "/mnt/d/proj/**/.env"]);
+    assert_eq!(x.deny_write, vec!["/mnt/d/proj/locked"]);
+    assert_eq!(x.allow_read, vec!["/mnt/e/extra"]);
+    assert_eq!(x.allowed_domains, vec!["docs.rs"]);
+    assert_eq!(x.denied_domains, vec!["evil.com", "*.bad.io"]);
+    assert_eq!(x.unset_env, vec!["GITHUB_TOKEN"]);
+    // Web off: allow rules add no host (offline rule); denials stay
+    let x = srt_extra(&s, r"D:\proj", r"C:\Users\me", false);
+    assert!(x.allowed_domains.is_empty() && x.denied_domains.len() == 2);
+    // defaults add nothing (today's srt settings unchanged)
+    assert_eq!(srt_extra(&Settings::default(), r"D:\proj", r"C:\Users\me", true), SrtExtra::default());
+}
+
 #[test]
 fn path_helpers_match_python() {
     let g = golden();
@@ -206,8 +235,50 @@ async fn native_runs_git_bash_and_kills_the_tree_at_the_timeout() {
 #[tokio::test]
 async fn unsafe_backend_needs_the_flag() {
     let d = tmpdir("unsafe");
+    // the environment is not changed here: other tests running alongside need the flag (see unsafe_flag_ok)
+    assert!(!unsafe_flag_ok(None) && !unsafe_flag_ok(Some("0")) && !unsafe_flag_ok(Some("true")) && unsafe_flag_ok(Some("1")));
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
     let mut sb = Sandbox::new(settings(&d.join("data")), &d.join("wd").to_string_lossy(), Some("unsafe"), None);
-    std::env::remove_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX");
-    assert!(!sb.self_test().await);
-    assert!(sb.reason.contains("ARCNAVE_ALLOW_UNSAFE_SANDBOX"));
+    assert!(sb.self_test().await, "with the flag the unsafe backend passes");
+}
+
+/// Fix SA-P1: Claude Code's protected paths in the work folder are held when present; a config/ folder is not.
+#[test]
+fn protected_paths_follow_claude_code() {
+    let d = tmpdir("prot");
+    let wd = d.join("wd");
+    std::fs::create_dir_all(wd.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(wd.join(".vscode")).unwrap();
+    std::fs::create_dir_all(wd.join("config")).unwrap();
+    std::fs::write(wd.join(".bashrc"), "").unwrap();
+    std::fs::write(wd.join("HEAD"), "").unwrap();
+    let got = protected_existing(&wd.to_string_lossy());
+    for want in [".git/hooks", ".vscode", ".bashrc", "HEAD"] {
+        assert!(got.contains(&want), "{want} in {got:?}");
+    }
+    assert!(!got.contains(&"config"), "a config/ folder stays writable: {got:?}");
+    assert!(!got.contains(&".git/config"), "absent paths are not listed: {got:?}");
+    std::fs::remove_dir_all(wd.join("config")).unwrap();
+    std::fs::write(wd.join("config"), "").unwrap();
+    assert!(protected_existing(&wd.to_string_lossy()).contains(&"config"), "a top-level config file is held");
+}
+
+/// Fix SA-L1: a write path that is itself a link (dangling too) is reported. Skipped where links cannot be made.
+#[test]
+fn requested_link_is_detected() {
+    let d = tmpdir("link");
+    let wd = d.join("wd");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut sb = Sandbox::new(settings(&d.join("data")), &wd.to_string_lossy(), Some("native"), None);
+    sb.ok = true;
+    std::fs::write(wd.join("plain.txt"), "x").unwrap();
+    assert!(!sb.requested_is_link("/work/plain.txt"));
+    assert!(!sb.requested_is_link("/work/new.txt"));
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(d.join("outside.txt"), wd.join("l")).is_ok();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(d.join("outside.txt"), wd.join("l")).is_ok();
+    if made {
+        assert!(sb.requested_is_link("/work/l"), "a dangling link is a link");
+    }
 }

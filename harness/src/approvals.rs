@@ -1,7 +1,8 @@
 //! Approval gate (port of harness/approvals.py): pauses the loop until the user answers or a policy decides.
 //!
-//! Modes: interactive (an approval_request event, then /approve), auto_allow (ARCNAVE_AUTO_APPROVE=1; gates.always_ask
-//! actions are still asked), deny_all (headless, nobody can answer).
+//! Modes (Claude Code's names since P1, 2026-11-25; see `Mode`): default (an approval_request event, then /approve),
+//! acceptEdits and plan (prompt like default), bypassPermissions (ARCNAVE_AUTO_APPROVE=1; gates.always_ask actions and
+//! ask rules are still asked), dontAsk (headless, nobody can answer). Permission rules: permrules.rs.
 //!
 //! Fix A11 (reproduced on Python, BUGS.md): `needs_approval` also checks the program each subcommand runs, through
 //! `VAR=` prefixes, process wrappers, xargs and find -exec (Claude Code: every subcommand checked by its program,
@@ -158,18 +159,42 @@ pub fn deletes_only_in_scratch(cmd: &str, scratch: &str) -> bool {
     deleted
 }
 
-/// Why this tool call needs the user's approval, or None (the orchestrator asks before running it).
-pub fn needs_approval(tool: &str, args: &Map<String, Value>, g: &GatesConfig) -> Option<String> {
-    if tool != "bash" {
-        return None;
+fn arg_text(a: &Map<String, Value>, k: &str) -> String {
+    match a.get(k) {
+        Some(Value::String(s)) => crate::pystr::strip(s).to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
     }
+}
+
+/// The one command a Monitor call runs. Fix SA-M1 (security audit 2026-11-25): approval read `cmd` first while
+/// run_monitor ran `command` first, so a call carrying both had one string checked and another run. Claude Code:
+/// "When Monitor runs a command, it uses the same permission rules as Bash", and "a single Monitor call can't
+/// combine" two inputs (tools-reference, Monitor tool). So a call whose `command` and `cmd` differ is refused, and
+/// approval and the tool both use this function.
+pub fn monitor_command(a: &Map<String, Value>) -> Result<String, String> {
+    let (c, d) = (arg_text(a, "command"), arg_text(a, "cmd"));
+    if !c.is_empty() && !d.is_empty() && c != d {
+        return Err("[error] Monitor takes one command: pass it as `command` only (this call had different `command` and `cmd`).".into());
+    }
+    Ok(if c.is_empty() { d } else { c })
+}
+
+/// Why this tool call needs the user's approval, or None (the orchestrator asks before running it).
+/// Fix SA-M2 (security audit 2026-11-25): Monitor commands go through the same delete/send gate as bash, because
+/// Claude Code applies Bash permission rules to Monitor (tools-reference, Monitor tool; hooks "Match Monitor commands").
+pub fn needs_approval(tool: &str, args: &Map<String, Value>, g: &GatesConfig) -> Option<String> {
+    let cmd = match tool {
+        "bash" => match args.get("cmd") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(v) => crate::llm::py_dumps(v),
+        },
+        "Monitor" => monitor_command(args).unwrap_or_default(),
+        _ => return None,
+    };
     let cats = &g.require_approval_for;
     let has = |c: &str| cats.iter().any(|x| x == c);
-    let cmd = match args.get("cmd") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        Some(v) => crate::llm::py_dumps(v),
-    };
     let short = first_chars(&cmd, 120);
     if let Some(cat) = always_category(&cmd, g) {
         let p = ALWAYS_PREFIX.iter().find(|(c, _)| *c == cat).map(|(_, p)| *p).unwrap_or(cat);
@@ -198,11 +223,55 @@ pub fn needs_approval(tool: &str, args: &Map<String, Value>, g: &GatesConfig) ->
     None
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Claude Code's permission modes (permission-modes.md:20-26, permissions.md:74-81). The harness's older names stay as
+/// aliases so ARCNAVE_AUTO_APPROVE and every caller keep working: Interactive = Default, AutoAllow = BypassPermissions
+/// (gates.always_ask and ask rules are still asked), DenyAll = DontAsk (nobody can answer, every prompt is a denial).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    Interactive,
-    AutoAllow,
-    DenyAll,
+    Default,
+    /// edits and mkdir/touch/rm/rmdir/mv/cp/sed inside the working directories run without asking
+    /// (permission-modes.md:269-281; orchestrator + permrules::accept_edits_bash)
+    AcceptEdits,
+    /// the chat starts in plan mode (tools/claude.rs EnterPlanMode / ExitPlanMode); prompts as Default
+    Plan,
+    /// anything that would prompt is denied; allow rules and read-only calls still run (permission-modes.md:652-669)
+    DontAsk,
+    /// everything runs except deny rules, ask rules and gates.always_ask actions (permission-modes.md:32-44, 680)
+    BypassPermissions,
+}
+
+#[allow(non_upper_case_globals)]
+impl Mode {
+    pub const Interactive: Mode = Mode::Default;
+    pub const AutoAllow: Mode = Mode::BypassPermissions;
+    pub const DenyAll: Mode = Mode::DontAsk;
+
+    /// A `permissions.default_mode` value; `manual` is Claude Code's alias of default (permission-modes.md:26). None for
+    /// values this harness does not run (`auto`).
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s.trim() {
+            "" | "default" | "manual" | "interactive" => Some(Mode::Default),
+            "acceptEdits" | "accept_edits" => Some(Mode::AcceptEdits),
+            "plan" => Some(Mode::Plan),
+            "dontAsk" | "dont_ask" | "deny_all" => Some(Mode::DontAsk),
+            "bypassPermissions" | "bypass_permissions" | "auto_allow" => Some(Mode::BypassPermissions),
+            _ => None,
+        }
+    }
+
+    /// Someone can answer a prompt in this mode.
+    pub fn prompts(self) -> bool {
+        matches!(self, Mode::Default | Mode::AcceptEdits | Mode::Plan)
+    }
+}
+
+/// The mode the settings ask for, or None to keep ApprovalGate::new's own choice (ARCNAVE_AUTO_APPROVE=1, else
+/// default). The environment switch wins, as every ARCNAVE_* variable does over the config file.
+pub fn configured_mode(s: &crate::config::Settings) -> Option<Mode> {
+    if std::env::var("ARCNAVE_AUTO_APPROVE").as_deref() == Ok("1") {
+        return None;
+    }
+    Mode::parse(&s.permissions.default_mode).filter(|m| *m != Mode::Default)
 }
 
 struct Pending {
@@ -220,6 +289,9 @@ pub struct ApprovalGate {
     pending: Mutex<HashMap<String, Pending>>,
     parent: Mutex<HashMap<String, String>>,
     always: Mutex<HashSet<(String, String)>>,
+    /// P1: the "always" answers of each chat as Claude Code rule strings (`Bash(npm run *)`, `WebFetch(domain:h)`,
+    /// `Edit`), session-only like Claude Code's session rules (permissions.md:29, 412)
+    session_rules: Mutex<HashMap<String, Vec<String>>>,
 }
 
 fn rid() -> String {
@@ -228,10 +300,11 @@ fn rid() -> String {
 
 impl ApprovalGate {
     pub fn new(mode: Option<Mode>, timeout: Option<Duration>, gates: GatesConfig, bus: Arc<EventBus>) -> Self {
-        let mode = mode.unwrap_or(if std::env::var("ARCNAVE_AUTO_APPROVE").as_deref() == Ok("1") { Mode::AutoAllow }
-                                  else { Mode::Interactive });
+        let mode = mode.unwrap_or(if std::env::var("ARCNAVE_AUTO_APPROVE").as_deref() == Ok("1") { Mode::BypassPermissions }
+                                  else { Mode::Default });
         Self { mode, timeout, gates, bus, pending: Mutex::new(HashMap::new()), parent: Mutex::new(HashMap::new()),
-               always: Mutex::new(HashSet::new()) }
+               always: Mutex::new(HashSet::new()),
+               session_rules: Mutex::new(HashMap::new()) }
     }
 
     pub fn needs_approval(&self, tool: &str, args: &Map<String, Value>) -> Option<String> {
@@ -270,6 +343,11 @@ impl ApprovalGate {
         }
     }
 
+    /// This chat's session allow rules (from its "always" answers).
+    pub fn session_rules(&self, session: &str) -> Vec<String> {
+        self.session_rules.lock().unwrap().get(&self.root(session)).cloned().unwrap_or_default()
+    }
+
     pub fn always_allowed(&self, session: &str, kind: &str) -> bool {
         self.always.lock().unwrap().contains(&(self.root(session), kind.to_string()))
     }
@@ -298,16 +376,23 @@ impl ApprovalGate {
     /// always_keys: what "always" would allow (kinds such as "edit", or bash command-prefix keys).
     pub async fn confirm(&self, session: &str, action: &str, details: &str, force: bool,
                          always_keys: Option<Vec<String>>) -> bool {
-        if self.mode == Mode::AutoAllow && !force && !is_always_ask(action, &self.gates) {
+        if self.mode == Mode::BypassPermissions && !force && !is_always_ask(action, &self.gates) {
             self.bus.emit(session, "approval_auto", crate::data!("action" => action, "details" => details, "approved" => true));
             return true;
         }
-        if self.mode == Mode::DenyAll {
+        if self.mode == Mode::DontAsk {
             self.bus.emit(session, "approval_auto", crate::data!("action" => action, "details" => details, "approved" => false));
             return false;
         }
         let (id, rx) = self.register(session, "confirm");
+        // Fix SA-S1 (security audit 2026-11-25): a sub-agent's request looked like the main chat's. Claude Code
+        // sub-agents: the prompt shows "in your main session and names the subagent that is asking".
+        let root = self.root(session);
+        let details = if root != session { format!("asked by the sub-agent {session}\n{details}") } else { details.to_string() };
         let mut d = crate::data!("request_id" => id, "action" => action, "details" => details, "kind" => "confirm");
+        if root != session {
+            d.insert("subagent".into(), json!(session));
+        }
         if let Some(k) = &always_keys {
             d.insert("allow_always".into(), json!(true));
             d.insert("always_keys".into(), json!(k));
@@ -319,7 +404,14 @@ impl ApprovalGate {
             if let Some(keys) = always_keys {
                 let root = self.root(session);
                 let mut a = self.always.lock().unwrap();
+                let mut sr = self.session_rules.lock().unwrap();
+                let rules = sr.entry(root.clone()).or_default();
                 for k in keys {
+                    if let Some(r) = crate::permrules::rule_for_key(&k) {
+                        if !rules.contains(&r) {
+                            rules.push(r);
+                        }
+                    }
                     a.insert((root.clone(), k));
                 }
             }
@@ -331,7 +423,7 @@ impl ApprovalGate {
     /// One question; any answer text is accepted. None when nobody can answer (not interactive) or on the timeout.
     pub async fn ask(&self, session: &str, question: &str, options: &[String], multi_select: bool, header: &str,
                      details: &str) -> Option<Value> {
-        if self.mode != Mode::Interactive {
+        if !self.mode.prompts() {
             return None;
         }
         let (id, rx) = self.register(session, "question");
@@ -405,6 +497,20 @@ mod tests {
     /// The commands Python let through that fix A11 now asks about.
     const A11: [&str; 7] = ["rm -f notes.txt", "rm /d/Users/me/notes.txt", "rm ./notes.txt", "rm \"my notes.txt\"",
                             "find . -name '*.log' -exec rm {} +", "ls | xargs rm -f", "rm -- -weird"];
+
+    /// Fix SA-M1/SA-M2: Monitor runs one command, and it goes through the same delete/send gate as bash.
+    #[test]
+    fn monitor_uses_bash_rules_and_one_command() {
+        let g = GatesConfig::default();
+        let m = |pairs: &[(&str, &str)]| -> Map<String, Value> { pairs.iter().map(|(k, v)| (k.to_string(), json!(v))).collect() };
+        assert!(needs_approval("bash", &args("rm -rf ./x"), &g).is_some());
+        assert!(needs_approval("Monitor", &m(&[("command", "rm -rf ./x")]), &g).is_some());
+        assert!(needs_approval("Monitor", &m(&[("cmd", "rm -rf ./x")]), &g).is_some());
+        assert!(needs_approval("Monitor", &m(&[("command", "tail -f build.log")]), &g).is_none());
+        assert!(monitor_command(&m(&[("cmd", "true"), ("command", "cmd.exe /c echo X")])).is_err());
+        assert_eq!(monitor_command(&m(&[("command", "tail -f a"), ("cmd", "tail -f a")])).unwrap(), "tail -f a");
+        assert_eq!(monitor_command(&m(&[("cmd", "tail -f a")])).unwrap(), "tail -f a");
+    }
 
     #[test]
     fn needs_approval_matches_python_except_fixed_deletes() {
@@ -487,6 +593,40 @@ mod tests {
         let deny = ApprovalGate::new(Some(Mode::DenyAll), None, GatesConfig::default(), bus);
         assert!(!deny.confirm("s", "x", "", false, None).await);
         assert!(deny.ask("s", "q?", &[], false, "", "").await.is_none());
+    }
+
+    #[test]
+    fn p1_mode_names_and_aliases() {
+        // permission-modes.md:20-26; the harness's older names stay aliases
+        assert_eq!(Mode::Interactive, Mode::Default);
+        assert_eq!(Mode::AutoAllow, Mode::BypassPermissions);
+        assert_eq!(Mode::DenyAll, Mode::DontAsk);
+        for (s, m) in [("default", Mode::Default), ("manual", Mode::Default), ("acceptEdits", Mode::AcceptEdits), ("plan", Mode::Plan),
+                       ("dontAsk", Mode::DontAsk), ("bypassPermissions", Mode::BypassPermissions)] {
+            assert_eq!(Mode::parse(s), Some(m), "{s}");
+        }
+        assert_eq!(Mode::parse("auto"), None);
+        assert!(Mode::AcceptEdits.prompts() && Mode::Plan.prompts() && !Mode::DontAsk.prompts() && !Mode::BypassPermissions.prompts());
+    }
+
+    #[tokio::test]
+    async fn p1_always_answers_become_session_rules() {
+        let bus = EventBus::new(100);
+        let gate = Arc::new(ApprovalGate::new(Some(Mode::Default), None, GatesConfig::default(), bus.clone()));
+        let g2 = gate.clone();
+        let t = tokio::spawn(async move {
+            g2.confirm("chat", "Run a command", "", false, Some(vec!["bash:npm run".into(), "web:docs.rs".into()])).await
+        });
+        let rid = loop {
+            if let Some(r) = gate.pending_for("chat").first().cloned() {
+                break r;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(gate.resolve(&rid, json!("always"), Some("chat")));
+        assert!(t.await.unwrap());
+        assert_eq!(gate.session_rules("chat"), vec!["Bash(npm run *)", "WebFetch(domain:docs.rs)"]);
+        assert!(gate.session_rules("other").is_empty());
     }
 
     #[test]

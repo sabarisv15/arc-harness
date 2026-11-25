@@ -3125,7 +3125,7 @@
      "hooks": [
       {
        "type": "command",
-       "command": "echo {not json"
+       "command": "echo {not json}"
       }
      ]
     },
@@ -3260,7 +3260,7 @@
     "runs": [
      {
       "event": "PreToolUse",
-      "command": "echo {not json",
+      "command": "echo {not json}",
       "exit": 0,
       "failed": "its output is not valid JSON"
      }

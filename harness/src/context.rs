@@ -205,6 +205,12 @@ pub struct Context {
     compact_warned: bool,
     /// A18: labels of the images that were in the range the last summary replaced
     pub dropped_images: Vec<String>,
+    /// Claude Code hooks (PreCompact runs before a summary: hooks.md:3485-3519)
+    pub cmd_hooks: Option<Arc<crate::hooks::CommandHooks>>,
+    /// PreCompact stdout: extra instructions for the next summary (hooks.md:3517-3519)
+    pub summary_extra: String,
+    /// the text of the last summary (PostCompact's compact_summary, hooks.md:3532)
+    pub last_summary: String,
 }
 
 impl Context {
@@ -217,7 +223,7 @@ impl Context {
                instructions: instructions.into(),
                memory: memory.into(), messages: vec![], compactions: 0, masked: 0, cleared: 0, thrash: 0,
                clear_warned: false, anchor: None, settings, out_reserve: 0, force_compact: false, aux_usage: (0, 0, 0),
-               compact_warned: false, dropped_images: vec![] }
+               compact_warned: false, dropped_images: vec![], cmd_hooks: None, summary_extra: String::new(), last_summary: String::new() }
     }
 
     // ---------------- assembly ----------------
@@ -648,6 +654,30 @@ impl Context {
         self.summarize_all_users(llm, keep_last).await
     }
 
+    /// PreCompact hooks before a summary (hooks.md:3485-3519): exit 2 or `decision: "block"` skips this compaction
+    /// (false); the plain stdout of the others becomes extra instructions for the summary, at most 10,000 characters
+    /// per hook. Compaction here is always automatic: trigger "auto", custom_instructions null.
+    pub async fn pre_compact(&mut self) -> bool {
+        self.summary_extra.clear();
+        let Some(h) = self.cmd_hooks.clone().filter(|h| h.active("PreCompact")) else { return true };
+        let mut f = Map::new();
+        f.insert("trigger".into(), json!("auto"));
+        f.insert("custom_instructions".into(), Value::Null);
+        let r = h.run("PreCompact", Some("auto"), f).await;
+        if r.blocked {
+            return false;
+        }
+        self.summary_extra = r.stdout.iter().map(|t| {
+            let n = t.chars().count();
+            if n > crate::hooks::HOOK_OUTPUT_MAX {
+                format!("{}\n[cut at {} characters]", t.chars().take(crate::hooks::HOOK_OUTPUT_MAX).collect::<String>(), crate::hooks::HOOK_OUTPUT_MAX)
+            } else {
+                t.clone()
+            }
+        }).collect::<Vec<_>>().join("\n\n");
+        true
+    }
+
     /// Claude Code compaction: every typed user message stays verbatim, the last `keep_last` messages stay, the rest is
     /// summarised in chunks. Fix (CX1): the summary is made from tool results and web pages but goes back as a system
     /// message, so it is cleaned like other text that re-enters the context (gates.clean_untrusted: forged harness
@@ -681,7 +711,12 @@ impl Context {
             for attempt in 0..tries {
                 let o = RequestOpts { enable_thinking: Some(false), max_tokens: Some(cap),
                                       reasoning_effort: Some("low".into()), ..Default::default() };
-                let res = llm.chat(&[json!({"role": "system", "content": crate::pytext::py_fx("prompts.SUMMARIZER_AUTO_SYSTEM", fx)}),
+                let mut sys = crate::pytext::py_fx("prompts.SUMMARIZER_AUTO_SYSTEM", fx).to_string();
+                if !self.summary_extra.is_empty() {
+                    // Source: hooks.md:3519 - PreCompact stdout: instructions for the compaction summary
+                    sys = format!("{sys}\n\nAdditional instructions for this summary:\n{}", self.summary_extra);
+                }
+                let res = llm.chat(&[json!({"role": "system", "content": sys}),
                                      json!({"role": "user", "content": text.clone()})], &o).await.map_err(|e| e.0)?;
                 self.aux_usage.0 += res.prompt_tokens;
                 self.aux_usage.1 += res.completion_tokens;
@@ -736,6 +771,7 @@ impl Context {
         }
         let g = &self.settings.gates;
         let summary = crate::gates::clean_untrusted(&summary, "conversation summary", g.injection_scan_enabled);
+        self.last_summary = summary.clone();
         let note = format!("{}\n(The user's messages above are kept verbatim; this summary covers the work done since the \
                             conversation began, in order.)\n{summary}", py("context.SUMMARY_PREFIX"));
         let mut msgs = users;
@@ -804,7 +840,16 @@ impl Context {
             self.compact_warned = true;
             info.insert("compact_warning".into(), json!(true));
         }
-        if let Some(l) = llm.filter(|_| before >= trigger || forced) {
+        let gated = match llm.filter(|_| before >= trigger || forced) {
+            Some(l) if !self.pre_compact().await => {
+                // Source: hooks.md:3493 - a blocked proactive compaction is skipped; the conversation goes on uncompacted
+                info.insert("compact_blocked".into(), json!(true));
+                let _ = l;
+                None
+            }
+            x => x,
+        };
+        if let Some(l) = gated {
             self.compact_warned = false;
             let n = self.compactions;
             match self.summarize_all_users(l, self.settings.budget.keep_last_turns_unmasked).await {
@@ -870,7 +915,15 @@ impl Context {
             let c = self.clear_old_tool_results();
             info.insert("cleared".into(), json!(c));
         }
-        if let Some(l) = llm.filter(|_| self.total_tokens() > b.summarize_after_tokens) {
+        let over = self.total_tokens() > b.summarize_after_tokens;
+        let gated = match llm.filter(|_| over) {
+            Some(_) if !self.pre_compact().await => {
+                info.insert("compact_blocked".into(), json!(true));
+                None
+            }
+            x => x,
+        };
+        if let Some(l) = gated {
             match self.summarize(l, 6).await {
                 Ok(_) => {
                     info.insert("summarized".into(), json!(true));

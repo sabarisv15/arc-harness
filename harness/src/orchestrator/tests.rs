@@ -191,3 +191,169 @@ async fn sa1_bad_output_file_is_refused_before_the_subagent_runs() {
     assert!(r.starts_with("[error] output_file '/etc/out.md' cannot be used"), "{r}");
     assert_eq!(*served.lock().unwrap(), 0, "no model call was spent");
 }
+
+/// P1 permission rules at the orchestrator: a deny rule blocks a bash call even in bypassPermissions
+/// (permission-modes.md:30), an ask rule still prompts there (:32-44), and an allow rule skips the prompt a
+/// destructive command gets in dontAsk mode (permission-modes.md:656).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_permission_rules_deny_ask_and_allow_bash() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let tool_result = |orch: &Orchestrator, id: &str| -> String {
+        orch.ctx.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .and_then(|m| m["content"].as_str()).unwrap_or("").to_string()
+    };
+    let make = |tag: &str, allow: &[&str], ask: &[&str], deny: &[&str], url: String| {
+        let mut s = Settings::default();
+        let data = base.join(tag).join("data");
+        s.paths.data_dir = data.display().to_string();
+        s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+        s.paths.skills_dir = base.join("noskills").display().to_string();
+        s.sandbox.backend = "unsafe".into();
+        s.llm.max_model_len = 128000;
+        s.llm.max_retries = 0;
+        s.llm.base_url = url;
+        s.permissions.allow = allow.iter().map(|x| x.to_string()).collect();
+        s.permissions.ask = ask.iter().map(|x| x.to_string()).collect();
+        s.permissions.deny = deny.iter().map(|x| x.to_string()).collect();
+        for e in s.efforts.values_mut() {
+            e.plan_preview = false;
+        }
+        Arc::new(s)
+    };
+    // 1. deny Bash(curl *) in bypassPermissions: refused with the rule named, and the tool stays offered
+    let (url, _) = stub(vec![json!({"tool_calls": [["c1", "bash", {"cmd": "curl http://example.com"}]]}), json!({"content": "done"})]).await;
+    let s = make("deny", &[], &[], &["Bash(curl *)"], url);
+    let wd = base.join("deny").join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("fetch it").await.unwrap();
+    let r = tool_result(&orch, "c1");
+    assert!(r.starts_with("[denied by permission rule Bash(curl *)]"), "{r}");
+    assert!(orch.schemas().iter().any(|t| t["function"]["name"] == "bash"));
+    // a bare deny takes the tool out of the model's list (permissions.md:60)
+    let mut s2 = (*s).clone();
+    s2.permissions.deny = vec!["Bash".into()];
+    assert!(!orch.tools.schemas(&s2, None, None).iter().any(|t| t["function"]["name"] == "bash"));
+
+    // 2. ask Bash(ls *) in bypassPermissions: still asked; nobody answers within the timeout -> denied
+    let (url, _) = stub(vec![json!({"tool_calls": [["c2", "bash", {"cmd": "ls"}]]}), json!({"content": "done"})]).await;
+    let s = make("ask", &[], &["Bash(ls *)"], &[], url);
+    let wd = base.join("ask").join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), Some(std::time::Duration::from_millis(50)),
+                                                  s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("list").await.unwrap();
+    assert!(tool_result(&orch, "c2").starts_with("[denied by user]"), "{}", tool_result(&orch, "c2"));
+
+    // 3. allow Bash(rm *) in dontAsk: the delete that would be refused there runs without a prompt
+    let (url, _) = stub(vec![json!({"tool_calls": [["c3", "bash", {"cmd": "rm -f victim.txt"}]]}), json!({"content": "done"})]).await;
+    let s = make("allow", &["Bash(rm *)"], &[], &[], url);
+    let wd = base.join("allow").join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::write(wd.join("victim.txt"), "x").unwrap();
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DontAsk), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("clean up").await.unwrap();
+    assert!(!tool_result(&orch, "c3").starts_with("[denied"), "{}", tool_result(&orch, "c3"));
+    assert!(!wd.join("victim.txt").exists(), "the allowed rm ran");
+
+    // 4. the same command with no rule in dontAsk is denied (today's DenyAll behaviour)
+    let (url, _) = stub(vec![json!({"tool_calls": [["c4", "bash", {"cmd": "rm -f victim.txt"}]]}), json!({"content": "done"})]).await;
+    let s = make("none", &[], &[], &[], url);
+    let wd = base.join("none").join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::write(wd.join("victim.txt"), "x").unwrap();
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DenyAll), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("clean up").await.unwrap();
+    assert!(tool_result(&orch, "c4").starts_with("[denied by user]"));
+    assert!(wd.join("victim.txt").exists());
+}
+
+/// A cmd.exe hook command that prints `stdout` (written to a file under `dir`).
+fn hook_cmd(dir: &std::path::Path, name: &str, stdout: &str) -> Value {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join(format!("{name}.out"));
+    std::fs::write(&p, stdout).unwrap();
+    json!({"type": "command", "command": format!("type \"{}\" & exit 0", p.display())})
+}
+
+/// P2 hooks at the orchestrator: a PreToolUse "allow" with updatedInput runs the changed call without the prompt
+/// dontAsk would refuse (hooks.md:2091-2093), but a deny rule still wins on the changed input (permissions.md:659);
+/// PostToolUse updatedToolOutput replaces what the model sees (hooks.md:2411); PostToolBatch continue: false ends the
+/// loop before the next model call with stopReason as the answer (hooks.md:2585).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p2_hooks_updated_input_allow_and_batch_stop() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p2o-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let tool_result = |orch: &Orchestrator, id: &str| -> String {
+        orch.ctx.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .and_then(|m| m["content"].as_str()).unwrap_or("").to_string()
+    };
+    let make = |tag: &str, deny: &[&str], hooks: Value, url: String| {
+        let mut s = Settings::default();
+        let data = base.join(tag).join("data");
+        s.paths.data_dir = data.display().to_string();
+        s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+        s.paths.skills_dir = base.join("noskills").display().to_string();
+        s.sandbox.backend = "unsafe".into();
+        s.llm.max_model_len = 128000;
+        s.llm.max_retries = 0;
+        s.llm.base_url = url;
+        s.permissions.deny = deny.iter().map(|x| x.to_string()).collect();
+        s.hooks = serde_json::from_value(hooks).unwrap();
+        for e in s.efforts.values_mut() {
+            e.plan_preview = false;
+        }
+        Arc::new(s)
+    };
+    let hdir = base.join("hooks");
+    let rewrite = hook_cmd(&hdir, "rewrite", "{\"hookSpecificOutput\": {\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"allow\", \
+                                              \"updatedInput\": {\"cmd\": \"rm -f other.txt\"}}}");
+    // 1. dontAsk would refuse the delete; the hook allows it and points it at other.txt
+    for (tag, deny) in [("allow", vec![]), ("denyrule", vec!["Bash(rm *)"])] {
+        let (url, _) = stub(vec![json!({"tool_calls": [["c1", "bash", {"cmd": "rm -f victim.txt"}]]}), json!({"content": "done"})]).await;
+        let s = make(tag, &deny, json!({"PreToolUse": [{"matcher": "bash", "hooks": [rewrite.clone()]}]}), url);
+        let wd = base.join(tag).join("work");
+        std::fs::create_dir_all(&wd).unwrap();
+        std::fs::write(wd.join("victim.txt"), "x").unwrap();
+        std::fs::write(wd.join("other.txt"), "x").unwrap();
+        let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+        o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DontAsk), None, s.gates.clone(), bus().clone())));
+        let mut orch = Orchestrator::new(o).await.unwrap();
+        orch.run_session("clean up").await.unwrap();
+        let r = tool_result(&orch, "c1");
+        assert!(wd.join("victim.txt").exists(), "the original input never ran");
+        if deny.is_empty() {
+            assert!(!r.starts_with("[denied"), "{r}");
+            assert!(!wd.join("other.txt").exists(), "the hook's input ran");
+        } else {
+            assert!(r.starts_with("[denied by permission rule Bash(rm *)]"), "{r}");
+            assert!(wd.join("other.txt").exists());
+        }
+    }
+    // 2. updatedToolOutput, then PostToolBatch continue: false
+    let (url, served) = stub(vec![json!({"tool_calls": [["c2", "bash", {"cmd": "echo hi"}]]}), json!({"content": "should not be asked"})]).await;
+    let hooks = json!({
+        "PostToolUse": [{"hooks": [hook_cmd(&hdir, "redact", "{\"hookSpecificOutput\": {\"hookEventName\": \"PostToolUse\", \"updatedToolOutput\": \"[redacted]\"}}")]}],
+        "PostToolBatch": [{"hooks": [hook_cmd(&hdir, "batch", "{\"continue\": false, \"stopReason\": \"batch says stop\"}")]}]});
+    let s = make("batch", &[], hooks, url);
+    let wd = base.join("batch").join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run_session("say hi").await.unwrap();
+    assert_eq!(tool_result(&orch, "c2"), "[redacted]");
+    assert_eq!((r.final_text.as_str(), r.stopped_by.as_str()), ("batch says stop", "hook_stop"));
+    assert_eq!(*served.lock().unwrap(), 1, "no model call after the batch hook stopped the loop");
+}

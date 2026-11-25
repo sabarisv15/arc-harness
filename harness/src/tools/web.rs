@@ -573,16 +573,21 @@ struct Got {
     cut: bool,
 }
 
-async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
-    let host = urlsplit(url).hostname().unwrap_or_default();
+/// A client that connects `host` only to `pin` (W1), with redirects left to the caller.
+fn pinned_client(host: &str, pin: &[IpAddr]) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(60)).no_proxy();
     if !pin.is_empty() {
         // W1: connect only to the addresses that passed the check
         let addrs: Vec<SocketAddr> = pin.iter().map(|ip| SocketAddr::new(*ip, 443)).collect();
-        b = b.resolve_to_addrs(&host, &addrs);
+        b = b.resolve_to_addrs(host, &addrs);
     }
-    let client = b.build().map_err(|e| e.to_string())?;
+    b.build().map_err(|e| e.to_string())
+}
+
+async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
+    let host = urlsplit(url).hostname().unwrap_or_default();
+    let mut client = pinned_client(&host, &pin)?;
     let mut cur = url.to_string();
     let mut waited = false;
     for _ in 0..MAX_REDIRECTS + 2 {
@@ -616,6 +621,18 @@ async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
                 let bare = |u: &str| urlsplit(u).hostname().map(|h| { let h = h.to_lowercase(); h.strip_prefix("www.").map(String::from).unwrap_or(h) });
                 if bare(&nxt) != bare(&cur) || !err.is_empty() {
                     return Ok(Got { final_url: cur, redirect: nxt, ctype: String::new(), status, body: vec![], cut: false });
+                }
+                // Fix SA-W1 (security audit 2026-11-25): the www./bare sibling is another DNS name, and the pin above
+                // covered only the first one, so it was resolved again with no address check. OWASP SSRF prevention:
+                // validate every redirect destination and connect only to the addresses that passed (same as W1).
+                let (old_h, new_h) = (urlsplit(&cur).hostname().unwrap_or_default(), urlsplit(&norm).hostname().unwrap_or_default());
+                if !new_h.eq_ignore_ascii_case(&old_h) {
+                    let (p2, e2) = tokio::task::spawn_blocking({ let h = new_h.clone(); move || resolve_checked(&h) }).await
+                        .unwrap_or((vec![], "[error] web_fetch: resolver failed".into()));
+                    if !e2.is_empty() {
+                        return Err(format!("redirect to {norm} refused: {e2}"));
+                    }
+                    client = pinned_client(&new_h, &p2)?;
                 }
                 cur = norm;
                 continue;
@@ -822,11 +839,15 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
         }
     }
     ctx.state.lock().unwrap().web_hosts_allowed.insert(host.clone());
-    ctx.sandbox.read().await.web_hosts.lock().unwrap().insert(host.clone());
     let (fin, text, err, cached) = page(ctx, &norm).await;
     if !err.is_empty() {
         return Ok(err);
     }
+    // Fix SA-W2 (security audit 2026-11-25): the host joins the sandbox network allowlist only after page() checked
+    // that it resolves to public addresses; it used to be added first and kept even when the check refused it.
+    // Claude Code's sandbox proxy likewise lets an allowed name through only after checking where it resolves
+    // (sandboxing, "Hostnames that resolve to local addresses").
+    ctx.sandbox.read().await.web_hosts.lock().unwrap().insert(host.clone());
     let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
     let off = arg_i64(&a, "offset").unwrap_or(0).max(0) as usize;

@@ -8,7 +8,8 @@
 
 pub mod text;
 
-use crate::approvals::ApprovalGate;
+use crate::approvals::{ApprovalGate, Mode};
+use crate::permrules::{self, Hit, Kind, PathCtx};
 use crate::config::{EffortProfile, Settings};
 use crate::context::{msg_tokens, repair_open_tool_calls, stub_images, CompactionThrashing, Context, Image, PageImage};
 use crate::data;
@@ -70,6 +71,50 @@ const TODO_EMPTY: &str = "[Harness note] Your task list is empty. If this work h
 
 fn stored(text: impl Into<String>) -> Note {
     Note { text: text.into(), transient: false }
+}
+
+/// What the PreToolUse hooks decided for one call.
+#[derive(Debug, Default)]
+struct PreHook {
+    /// the tool result when a hook blocked the call
+    blocked: Option<String>,
+    /// permissionDecision "allow" (hooks.md:2091): the call skips the approval prompt (deny / ask rules still apply)
+    allow: bool,
+    /// updatedInput (hooks.md:2093)
+    input: Option<Map<String, Value>>,
+}
+
+/// The answer to an approval prompt (or a PermissionRequest hook's decision instead of it).
+struct Asked {
+    ok: bool,
+    /// a PermissionRequest hook's updatedInput
+    input: Option<Map<String, Value>>,
+    /// a PermissionRequest hook's deny message (hooks.md:2290)
+    message: Option<String>,
+}
+
+/// Source: hooks.md:2246, 2650 - the permission_prompt notification fires when the prompt has waited about six seconds
+const NOTIFY_AFTER_S: u64 = 6;
+
+fn denied_text(hook_message: Option<&str>) -> String {
+    match hook_message {
+        Some(m) => format!("[denied by a PermissionRequest hook] {m}. Do not try another way to do it; choose an alternative or finish."),
+        None => "[denied by user] do not perform this action; choose an alternative or finish".into(),
+    }
+}
+
+/// Claude Code's name of a permission mode for hook input (hooks.md:163).
+pub fn mode_name(mode: Mode, plan: bool) -> &'static str {
+    if plan {
+        return "plan";
+    }
+    match mode {
+        Mode::Default => "default",
+        Mode::AcceptEdits => "acceptEdits",
+        Mode::Plan => "plan",
+        Mode::DontAsk => "dontAsk",
+        Mode::BypassPermissions => "bypassPermissions",
+    }
 }
 
 /// What the /goal check at the end of a turn decided: go on with this note, or end the turn (with a line to add
@@ -163,6 +208,28 @@ fn s_arg(a: &Map<String, Value>, k: &str) -> String {
     }
 }
 
+/// Fix SA-R1 (security audit 2026-11-25): read_only_command checks the words as written, so `cat l/key` with `l` a
+/// link (made in the WSL sandbox) to a folder outside ran on the host with no card. Claude Code permissions, symlinks:
+/// "the permission check covers two paths: the one Claude requested and the file it resolves to". Every argument
+/// that names an existing file must also resolve inside the chat's folder, its scratch folder or the skills copy.
+fn ro_paths_resolve_inside(sb: &crate::sandbox::Sandbox, cmd: &str) -> bool {
+    use crate::sandbox::{from_bash, is_within, resolve};
+    let mut roots = vec![resolve(Path::new(&sb.workdir)), resolve(&sb.skills_root())];
+    if let Some(sc) = &sb.scratch {
+        roots.push(resolve(sc));
+    }
+    for words in crate::shell::segments(cmd).unwrap_or_default() {
+        for w in words.iter().skip(1).filter(|w| !w.starts_with('-') && !w.is_empty()) {
+            let h = PathBuf::from(from_bash(w));
+            let cand = if h.is_absolute() { h } else { Path::new(&sb.workdir).join(w) };
+            if std::fs::symlink_metadata(&cand).is_ok() && !roots.iter().any(|r| is_within(&resolve(&cand), r)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn cmd_of(a: &Map<String, Value>) -> String {
     let c = s_arg(a, "cmd");
     if c.is_empty() { s_arg(a, "command") } else { c }
@@ -247,7 +314,12 @@ pub struct Orchestrator {
     pub log: EpisodeLog,
     gate: Option<CompletionGate>,
     arb: NoteArbiter,
-    cmd_hooks: CommandHooks,
+    /// Claude Code hooks (hooks.rs CommandHooks), shared with the API (UserPromptSubmit, model switch, SessionEnd)
+    pub cmd_hooks: Arc<CommandHooks>,
+    /// a hook returned `continue: false` (hooks.md:1129): the run ends with this stopReason
+    hook_stop: Option<String>,
+    /// hook context for the next run's first request (SessionStart, SubagentStart, PostModelSwitch: hooks.md:1158-1164)
+    pub hook_carry: Vec<String>,
     stop_blocks: i64,
     tool_calls_n: i64,
     state_failed: bool,
@@ -292,7 +364,7 @@ impl Orchestrator {
         let tools = o.tools.clone().unwrap_or_else(|| Arc::new(default_registry()));
         let skills = o.skills.clone().unwrap_or_else(|| Arc::new(SkillRegistry::new(Path::new(&s.paths.skills_dir))));
         let approvals = o.approvals.clone()
-            .unwrap_or_else(|| Arc::new(ApprovalGate::new(None, None, s.gates.clone(), bus().clone())));
+            .unwrap_or_else(|| Arc::new(ApprovalGate::new(crate::approvals::configured_mode(&s), None, s.gates.clone(), bus().clone())));
         let offered = |name: &str| tools.get(name).is_some_and(|t| t.is_available(&s))
             && o.tool_allowlist.as_ref().is_none_or(|a| a.iter().any(|x| x == name));
 
@@ -374,17 +446,27 @@ impl Orchestrator {
             let mut st = tc.state.lock().unwrap();
             st.effort_name = effort_name.clone();
             st.budget = Some(spent.clone());
+            // P1: permissions.default_mode "plan" starts the chat in plan mode (the EnterPlanMode / ExitPlanMode state;
+            // permission-modes.md "Analyze before you edit with plan mode"); a subagent keeps its own tools' state
+            if approvals.mode == Mode::Plan && o.budget.is_none() {
+                st.plan_mode = true;
+            }
         }
         let tctx = Arc::new(tc);
         let control = Arc::new(RunControl { session_id: session_id.clone(), traj: Mutex::new(Some(traj.clone())), ..Default::default() });
         let log = EpisodeLog::new(&session_id, None, &s.paths.data_dir, s.fixes.progress_draft);
         let cmd_hooks = CommandHooks::new(s.hooks.clone(), &session_id, &workdir, &traj.path.display().to_string(), &s.paths.data_dir);
+        *cmd_hooks.llm.lock().unwrap() = Some(llm.clone());
+        cmd_hooks.set_mode(mode_name(approvals.mode, approvals.mode == Mode::Plan));
+        let cmd_hooks = Arc::new(cmd_hooks);
+        let mut ctx = ctx;
+        ctx.cmd_hooks = Some(cmd_hooks.clone());
         let backend = sandbox.read().await.backend.clone();
         let me = Self {
             settings: s.clone(), session_id: session_id.clone(), effort_name: effort_name.clone(), effort, llm, workdir: workdir.clone(),
             todo_reminded_at: -1, tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
             control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0,
-            denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, stop_blocks: 0, tool_calls_n: 0,
+            denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
             state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, last_max_tokens: 0, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None,
@@ -396,6 +478,13 @@ impl Orchestrator {
 
     fn allow_refs(&self) -> Option<Vec<&str>> {
         self.tool_allow.as_ref().map(|a| a.iter().map(String::as_str).collect())
+    }
+
+    /// Every tool this agent is offered, deferred ones included (a deferred tool is a known name the model may load).
+    fn offered_names(&self) -> std::collections::HashSet<String> {
+        let allow = self.allow_refs();
+        self.tools.schemas(&self.settings, Some(&self.skills), allow.as_deref()).iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(String::from)).collect()
     }
 
     fn schemas(&self) -> Vec<Value> {
@@ -661,6 +750,8 @@ impl Orchestrator {
             st.scan_run.clear();
         }
         self.stop_blocks = 0;
+        self.hook_stop = None;
+        self.sync_hook_mode();
         self.scan_checked = false;
         self.log.begin_episode();
         self.log.write_notes = fx.progress_draft;
@@ -695,6 +786,7 @@ impl Orchestrator {
             Err(RunErr::Other(e)) => {
                 let err = head(&e, 500);
                 self.end_interrupted("error", &format!("Run stopped by an error: {err}"), &err);
+                self.stop_failure_hook(&err);
                 Err(err)
             }
         }
@@ -736,6 +828,8 @@ impl Orchestrator {
             notes.push(stored(iv.note.clone()));
             self.log_hook(&iv);
         }
+        // SessionStart / SubagentStart / PostModelSwitch context waits for this request (hooks.md:1158-1164)
+        notes.extend(std::mem::take(&mut self.hook_carry).into_iter().map(stored));
         if let Some(n) = self.invoked_skill_note().await {
             notes.push(stored(n));
         }
@@ -848,16 +942,14 @@ impl Orchestrator {
             return (Some(format!("Run a PowerShell command on your computer, outside the sandbox: {}", head(strip(&s_arg(&tc.arguments, "command")), 200))), None);
         }
         if tc.name == "bash" || tc.name == "Monitor" {
-            let cmd = cmd_of(&tc.arguments);
+            // Fix SA-M1: judge exactly the string Monitor runs (approvals::monitor_command); a call with two different
+            // commands gets "" here and is refused by the tool itself.
+            let cmd = if tc.name == "Monitor" { crate::approvals::monitor_command(&tc.arguments).unwrap_or_default() } else { cmd_of(&tc.arguments) };
             if strip(&cmd).is_empty() || sb.runs_isolated(&cmd) {
                 return (None, None);
             }
-            let mut roots = vec![sb.bash_path(None)];
-            if let Some(sc) = &sb.scratch {
-                roots.push(sb.bash_path(Some(&sc.display().to_string())));
-            }
-            roots.push(sb.bash_path(Some(&sb.skills_root().display().to_string())));
-            if read_only_command(&cmd, &roots) {
+            let roots = self.work_roots(&sb);
+            if read_only_command(&cmd, &roots) && ro_paths_resolve_inside(&sb, &cmd) {
                 return (None, None);
             }
             let keys = command_keys(&cmd);
@@ -888,6 +980,97 @@ impl Orchestrator {
         self.tools.get(name).is_some_and(|t| t.read_only)
     }
 
+    // ------------------------------------------------------------------ permission rules (P1, permrules.rs)
+    /// The working directories in Git Bash form: the folder, the chat's scratchpad, the skills copy and
+    /// permissions.additional_directories (permissions.md:691-699).
+    fn work_roots(&self, sb: &Sandbox) -> Vec<String> {
+        let mut roots = vec![sb.bash_path(None)];
+        if let Some(sc) = &sb.scratch {
+            roots.push(sb.bash_path(Some(&sc.display().to_string())));
+        }
+        roots.push(sb.bash_path(Some(&sb.skills_root().display().to_string())));
+        for d in &self.settings.permissions.additional_directories {
+            let d = crate::sandbox::to_bash(d.trim());
+            if !d.is_empty() && !roots.contains(&d) {
+                roots.push(d);
+            }
+        }
+        roots
+    }
+
+    fn perm_ctx(&self) -> PathCtx {
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        PathCtx { cwd: crate::sandbox::to_bash(&self.workdir), home: crate::sandbox::to_bash(&home), ci: cfg!(windows) }
+    }
+
+    /// The configured rules plus this chat's "always allow" answers (session rules anchor at the working directory,
+    /// permissions.md:412).
+    fn perm_rules(&self) -> permrules::Rules {
+        let p = &self.settings.permissions;
+        let base = if p.config_dir.is_empty() { String::new() } else { crate::sandbox::to_bash(&p.config_dir) };
+        let mut r = permrules::Rules::from_lists(&p.allow, &p.ask, &p.deny, &base);
+        for raw in self.approvals.session_rules(&self.session_id) {
+            r.add(Kind::Allow, &raw, "");
+        }
+        r
+    }
+
+    /// The permission rule that decides this call, if any (deny, then ask, then allow; permissions.md:56-58).
+    async fn perm_hit(&self, tc: &ToolCall) -> Option<Hit> {
+        let rules = self.perm_rules();
+        if rules.is_empty() {
+            return None;
+        }
+        let ctx = self.perm_ctx();
+        let sb = self.tctx.sandbox.read().await;
+        let roots = self.work_roots(&sb);
+        let ro = |c: &str| read_only_command(c, &roots);
+        let mut hit = permrules::check(&rules, &tc.name, &tc.arguments, &ctx, &ro);
+        // sandboxing.md:196: a bare `Bash` ask rule is skipped for a command that runs sandboxed, except in plan mode
+        if hit.as_ref().is_some_and(|h| h.kind == Kind::Ask && h.bare) && tc.name == "bash" && sb.runs_isolated(&cmd_of(&tc.arguments))
+            && !self.tctx.state.lock().unwrap().plan_mode {
+            hit = None;
+        }
+        hit
+    }
+
+    /// acceptEdits (permission-modes.md:269-281): an edit inside the working directories, or a shell command made only
+    /// of read-only and filesystem commands on paths inside them.
+    async fn accept_edits_ok(&self, tc: &ToolCall) -> bool {
+        let ctx = self.perm_ctx();
+        let sb = self.tctx.sandbox.read().await;
+        let bash_roots = self.work_roots(&sb);
+        let roots: Vec<String> = bash_roots.iter().map(|r| permrules::norm_path(r, &ctx)).collect();
+        match tc.name.as_str() {
+            "write" | "edit" | "NotebookEdit" => {
+                let arg = if tc.name == "NotebookEdit" && tc.arguments.contains_key("notebook_path") { "notebook_path" } else { "path" };
+                let raw = s_arg(&tc.arguments, arg);
+                if raw.is_empty() {
+                    return false;
+                }
+                let p = permrules::norm_path(&raw, &ctx);
+                roots.iter().any(|r| permrules::inside(&p, r, ctx.ci)) && !permrules::protected(&p)
+            }
+            "bash" => {
+                let ro = |c: &str| read_only_command(c, &bash_roots);
+                permrules::accept_edits_bash(&cmd_of(&tc.arguments), &roots, &ctx, &ro)
+            }
+            _ => false,
+        }
+    }
+
+    /// A protected path this call writes (permission-modes.md:756-812), if any.
+    fn protected_target(&self, tc: &ToolCall) -> Option<String> {
+        let ctx = self.perm_ctx();
+        let raws: Vec<String> = match tc.name.as_str() {
+            "write" | "edit" => vec![s_arg(&tc.arguments, "path")],
+            "NotebookEdit" => vec![s_arg(&tc.arguments, "notebook_path"), s_arg(&tc.arguments, "path")],
+            "bash" => permrules::write_targets(&cmd_of(&tc.arguments)),
+            _ => vec![],
+        };
+        raws.into_iter().filter(|r| !r.trim().is_empty()).map(|r| permrules::norm_path(&r, &ctx)).find(|p| permrules::protected(p))
+    }
+
     // ------------------------------------------------------------------ tools and hooks
     async fn exec_tool(&self, tc: &ToolCall) -> (String, f64, Vec<docs::AttachedImage>) {
         self.emit("tool_start", data!("id" => tc.id.clone(), "name" => tc.name.clone(), "args" => Value::Object(tc.arguments.clone()), "step" => self.hooks.s.steps));
@@ -907,60 +1090,245 @@ impl Orchestrator {
         (obs, now_s() - t1, scope.images.into_iter().filter(|i| !i.data.is_empty()).collect())
     }
 
-    async fn pre_tool_hook(&mut self, tc: &ToolCall, pending: &mut Vec<Note>) -> Option<String> {
-        self.stop_blocks = 0;
-        if !self.cmd_hooks.active("PreToolUse") {
-            return None;
+    /// A tool call's `if` filter for hooks (hooks.md:419): the permission rule in `if` must match the call.
+    async fn if_checker(&self, name: &str, args: &Map<String, Value>) -> impl Fn(&str) -> bool + Send + Sync {
+        let ctx = self.perm_ctx();
+        let roots = {
+            let sb = self.tctx.sandbox.read().await;
+            self.work_roots(&sb)
+        };
+        let (name, args) = (name.to_string(), args.clone());
+        move |rule: &str| {
+            let r = permrules::Rules::from_lists(&[rule.to_string()], &[], &[], "");
+            let ro = |c: &str| read_only_command(c, &roots);
+            permrules::check(&r, &name, &args, &ctx, &ro).is_some_and(|h| h.kind == Kind::Allow)
         }
+    }
+
+    /// The hooks' `permission_mode` follows the gate's mode and plan mode (hooks.md:163).
+    fn sync_hook_mode(&self) {
+        let plan = self.tctx.state.lock().unwrap().plan_mode;
+        self.cmd_hooks.set_mode(mode_name(self.approvals.mode, plan));
+    }
+
+    /// `continue: false` from a hook (hooks.md:1129-1130): the run ends after the current call with stopReason.
+    fn request_hook_stop(&mut self, event: &str, reason: &str) {
+        if self.hook_stop.is_none() {
+            self.traj.record("hook_continue_false", json!({"event": event, "reason": head(reason, 500)}));
+            self.hook_stop = Some(reason.to_string());
+        }
+    }
+
+    /// The run ends because a hook said so: the reason is shown to the user and stays in the conversation
+    /// (hooks.md:1130, 2585).
+    fn end_by_hook(&mut self, why: &str) -> String {
+        let text = if strip(why).is_empty() { "Stopped by a hook.".to_string() } else { why.to_string() };
+        self.ctx.add_assistant(&text, None, "");
+        if self.stream_content {
+            self.emit("content", data!("text" => text.clone()));
+        }
+        self.emit("hook_stop", data!("text" => text.clone()));
+        self.traj.record("hook_stop", json!({"reason": text}));
+        text
+    }
+
+    async fn pre_tool_hook(&mut self, tc: &ToolCall, pending: &mut Vec<Note>) -> PreHook {
+        self.stop_blocks = 0;
+        let mut out = PreHook::default();
+        if !self.cmd_hooks.active("PreToolUse") {
+            return out;
+        }
+        self.sync_hook_mode();
         let mut f = Map::new();
         f.insert("tool_input".into(), Value::Object(tc.arguments.clone()));
-        let r = self.cmd_hooks.run("PreToolUse", Some(&tc.name), f).await;
+        // Source: hooks.md:198-202 - tool_use_id
+        f.insert("tool_use_id".into(), json!(tc.id));
+        let iff = self.if_checker(&tc.name, &tc.arguments).await;
+        let hooks = self.cmd_hooks.clone();
+        let r = hooks.run_if("PreToolUse", Some(&tc.name), f, Some(&iff)).await;
         self.record_hook_runs(&r.runs);
         for c in &r.context {
             pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", "PreToolUse".into()), ("text", c.clone().into())])));
+        }
+        if let Some(why) = &r.stop {
+            // Source: hooks.md:1129 - continue: false does not block the call by itself; the run stops after it
+            self.request_hook_stop("PreToolUse", why);
         }
         if r.blocked {
             let mut iv = Intervention::new("hook_pre_tool", &head(&r.reason, 300), "continue");
             iv.meta.insert("tool".into(), json!(tc.name));
             self.push_iv(iv);
-            return Some(pyfmt(py("prompts.HOOK_BLOCKED_TOOL"), &[("reason", r.reason.clone().into())]));
+            out.blocked = Some(pyfmt(py("prompts.HOOK_BLOCKED_TOOL"), &[("reason", r.reason.clone().into())]));
+            return out;
+        }
+        // Source: hooks.md:2093 - updatedInput replaces the whole input before the call is checked and run
+        let args = r.updated_input.clone().unwrap_or_else(|| tc.arguments.clone());
+        if r.updated_input.is_some() {
+            self.traj.record("hook_updated_input", json!({"tool": tc.name, "args": args}));
         }
         if r.ask {
             let why = head(&format!("hook asks before {}: {}", tc.name,
                                     if r.ask_reason.is_empty() { "a PreToolUse hook wants your confirmation" } else { &r.ask_reason }), 300);
             self.traj.record("approval", json!({"why": why, "hook": true}));
-            let ok = self.approvals.confirm(&self.session_id, &why, &approval_details(&tc.name, &tc.arguments), true, None).await;
-            if let Some(n) = self.count_denial(!ok, &why) {
+            let a = self.ask_user(tc, &args, &why, true, None).await;
+            if let Some(n) = self.count_denial(!a.ok, &why) {
                 pending.push(stored(n));
             }
-            if !ok {
+            if !a.ok {
                 let mut iv = Intervention::new("hook_pre_tool", &format!("the user did not approve: {}", head(&why, 260)), "continue");
                 iv.meta.insert("tool".into(), json!(tc.name));
                 iv.meta.insert("ask".into(), json!(true));
                 self.push_iv(iv);
-                return Some("[denied by user] do not perform this action; choose an alternative or finish".into());
+                out.blocked = Some(denied_text(a.message.as_deref()));
+                return out;
             }
+            // the user answered this prompt: the call does not ask again (deny and ask rules still apply)
+            out.allow = true;
+            out.input = a.input.or(r.updated_input);
+            return out;
         }
-        None
+        out.allow = r.allow;
+        out.input = r.updated_input;
+        out
     }
 
-    async fn post_tool_hook(&mut self, tc: &ToolCall, obs: &str, pending: &mut Vec<Note>) {
-        if !self.cmd_hooks.active("PostToolUse") {
-            return;
+    /// The approval prompt. A PermissionRequest hook answers first when it can (hooks.md:2238-2310); a
+    /// permission_prompt Notification fires when the prompt has waited about six seconds (hooks.md:2246, 2650).
+    async fn ask_user(&mut self, tc: &ToolCall, args: &Map<String, Value>, why: &str, force: bool, akey: Option<Vec<String>>) -> Asked {
+        let mode = self.approvals.mode;
+        // bypassPermissions answers without anyone (Approvals::confirm): no prompt, so no PermissionRequest
+        let would_prompt = !(mode == Mode::BypassPermissions && !force && !crate::approvals::is_always_ask(why, &self.settings.gates));
+        if would_prompt && self.cmd_hooks.active("PermissionRequest") {
+            self.sync_hook_mode();
+            let mut f = Map::new();
+            f.insert("tool_input".into(), Value::Object(args.clone()));
+            f.insert("permission_suggestions".into(), json!([]));
+            let iff = self.if_checker(&tc.name, args).await;
+            let hooks = self.cmd_hooks.clone();
+            let r = hooks.run_if("PermissionRequest", Some(&tc.name), f, Some(&iff)).await;
+            self.record_hook_runs(&r.runs);
+            if let Some(why) = &r.stop {
+                self.request_hook_stop("PermissionRequest", why);
+            }
+            if let Some(p) = r.permission {
+                self.traj.record("permission_hook", json!({"tool": tc.name, "behavior": p.behavior, "message": head(&p.message, 300)}));
+                if p.behavior == "deny" {
+                    // Source: hooks.md:2290-2291 - message tells Claude why; interrupt stops Claude
+                    if p.interrupt {
+                        let m = if p.message.is_empty() { "A PermissionRequest hook denied a tool call and stopped the run.".to_string() } else { p.message.clone() };
+                        self.request_hook_stop("PermissionRequest", &m);
+                    }
+                    let m = if p.message.is_empty() { "a PermissionRequest hook denied this call".to_string() } else { p.message };
+                    return Asked { ok: false, input: None, message: Some(m) };
+                }
+                match p.updated_input {
+                    None => return Asked { ok: true, input: None, message: None },
+                    Some(u) => {
+                        // Source: hooks.md:2289 - the modified input is re-evaluated against deny and ask rules
+                        let probe = ToolCall { arguments: u.clone(), ..tc.clone() };
+                        match self.perm_hit(&probe).await {
+                            Some(h) if h.kind == Kind::Deny => {
+                                return Asked { ok: false, input: None, message: Some(format!("the changed call is blocked by permission rule {}", h.rule)) };
+                            }
+                            Some(h) if h.kind == Kind::Ask => {} // an ask rule still asks the user
+                            _ => return Asked { ok: true, input: Some(u), message: None },
+                        }
+                    }
+                }
+            }
         }
+        let answered = Arc::new(AtomicBool::new(false));
+        if would_prompt && mode != Mode::DontAsk && self.cmd_hooks.active("Notification") {
+            let (h, a) = (self.cmd_hooks.clone(), answered.clone());
+            let msg = format!("Arc needs your permission to use {}", tc.name);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(NOTIFY_AFTER_S)).await;
+                if !a.load(Ordering::SeqCst) {
+                    let mut f = Map::new();
+                    f.insert("message".into(), json!(msg));
+                    f.insert("notification_type".into(), json!("permission_prompt"));
+                    h.fire_and_forget("Notification", Some("permission_prompt"), f);
+                }
+            });
+        }
+        let ok = self.approvals.confirm(&self.session_id, why, &approval_details(&tc.name, args), force, akey).await;
+        answered.store(true, Ordering::SeqCst);
+        Asked { ok, input: None, message: None }
+    }
+
+    /// PostToolUse, or PostToolUseFailure when the tool failed (hooks.md:2350-2529). Returns the text Claude sees
+    /// (PostToolUse updatedToolOutput replaces it).
+    async fn post_tool_hook(&mut self, tc: &ToolCall, obs: &str, dt: f64, pending: &mut Vec<Note>) -> String {
+        // Source: hooks.md:2471 - a tool that started and failed (here: its result is an "[error] ..." line)
+        let failed = obs.trim_start().starts_with("[error]");
+        let event = if failed { "PostToolUseFailure" } else { "PostToolUse" };
+        if !self.cmd_hooks.active(event) {
+            return obs.to_string();
+        }
+        self.sync_hook_mode();
         let mut f = Map::new();
         f.insert("tool_input".into(), Value::Object(tc.arguments.clone()));
-        f.insert("tool_response".into(), json!(obs));
-        let r = self.cmd_hooks.run("PostToolUse", Some(&tc.name), f).await;
+        if failed {
+            // Source: hooks.md:2504-2508 - error, is_interrupt, duration_ms
+            f.insert("tool_use_id".into(), json!(tc.id));
+            f.insert("error".into(), json!(obs));
+            f.insert("is_interrupt".into(), json!(false));
+        } else {
+            f.insert("tool_response".into(), json!(obs));
+            f.insert("tool_use_id".into(), json!(tc.id));
+        }
+        // Source: hooks.md:2400 - duration_ms excludes prompts and PreToolUse hooks
+        f.insert("duration_ms".into(), json!((dt * 1000.0).round() as i64));
+        let iff = self.if_checker(&tc.name, &tc.arguments).await;
+        let hooks = self.cmd_hooks.clone();
+        let r = hooks.run_if(event, Some(&tc.name), f, Some(&iff)).await;
         self.record_hook_runs(&r.runs);
         if r.blocked {
             let mut iv = Intervention::new("hook_post_tool", &head(&r.reason, 300), "continue");
             iv.meta.insert("tool".into(), json!(tc.name));
             self.push_iv(iv);
-            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", "PostToolUse".into()), ("text", r.reason.clone().into())])));
+            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", event.into()), ("text", r.reason.clone().into())])));
         }
         for c in &r.context {
-            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", "PostToolUse".into()), ("text", c.clone().into())])));
+            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", event.into()), ("text", c.clone().into())])));
+        }
+        if let Some(why) = &r.stop {
+            self.request_hook_stop(event, why);
+        }
+        // Source: hooks.md:2411 - updatedToolOutput must match the tool's output shape; this harness's tools return
+        // text, so a string replaces the result and any other value is ignored
+        if !failed {
+            if let Some(Value::String(u)) = &r.updated_output {
+                self.traj.record("hook_updated_output", json!({"tool": tc.name, "chars": u.chars().count()}));
+                return u.clone();
+            }
+        }
+        obs.to_string()
+    }
+
+    /// PostToolBatch (hooks.md:2531-2586): once after every call of a step resolved, before the next model call.
+    /// additionalContext goes to the next request; decision block or continue: false ends the loop.
+    async fn post_batch_hook(&mut self, calls: &[ToolCall], pending: &mut Vec<Note>) {
+        if calls.is_empty() || !self.cmd_hooks.active("PostToolBatch") {
+            return;
+        }
+        self.sync_hook_mode();
+        let list: Vec<Value> = calls.iter().map(|c| {
+            let resp = self.ctx.messages.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("tool")
+                && m.get("tool_call_id").and_then(Value::as_str) == Some(c.id.as_str())).and_then(|m| m.get("content").cloned()).unwrap_or(Value::Null);
+            json!({"tool_name": c.name, "tool_input": c.arguments, "tool_use_id": c.id, "tool_response": resp})
+        }).collect();
+        let mut f = Map::new();
+        f.insert("tool_calls".into(), Value::Array(list));
+        let hooks = self.cmd_hooks.clone();
+        let r = hooks.run("PostToolBatch", None, f).await;
+        self.record_hook_runs(&r.runs);
+        for c in &r.context {
+            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", "PostToolBatch".into()), ("text", c.clone().into())])));
+        }
+        if r.blocked || r.stop.is_some() {
+            let why = r.stop.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| r.reason.clone());
+            self.request_hook_stop("PostToolBatch", &why);
         }
     }
 
@@ -970,13 +1338,28 @@ impl Orchestrator {
         if !self.cmd_hooks.active(event) {
             return None;
         }
+        self.sync_hook_mode();
         let pending_pic = !self.tctx.state.lock().unwrap().picture_tasks.is_empty();
         let mut f = Map::new();
         f.insert("last_assistant_message".into(), json!(final_text));
         f.insert("stop_hook_active".into(), json!(self.stop_blocks > 0));
         f.insert("picture_pending".into(), json!(pending_pic));
-        let r = self.cmd_hooks.run(event, None, f).await;
+        // Source: hooks.md:2787 - SubagentStop adds agent_id, agent_type (payload) and agent_transcript_path; its
+        // matcher filters the agent type
+        let agent = self.cmd_hooks.agent.lock().unwrap().clone();
+        if event == "SubagentStop" {
+            f.insert("agent_transcript_path".into(), json!(self.traj.path.display().to_string()));
+        }
+        let key = agent.map(|a| a.1);
+        let hooks = self.cmd_hooks.clone();
+        let r = hooks.run(event, key.as_deref(), f).await;
         self.record_hook_runs(&r.runs);
+        // Source: hooks.md:855 - continue: false takes precedence over a block: the turn ends; hooks.md:4174 - a prompt
+        // hook's `impossible` lets the turn end
+        if r.stop.is_some() || r.impossible {
+            self.traj.record("hook_stop_allowed", json!({"event": event, "continue_false": r.stop.is_some(), "impossible": r.impossible}));
+            return None;
+        }
         if !(r.blocked || !r.context.is_empty()) {
             return None;
         }
@@ -1000,6 +1383,73 @@ impl Orchestrator {
         }
         notes.extend(r.context.iter().map(|c| format!("[Harness note] {event} hook feedback: {c}")));
         Some(notes.join("\n"))
+    }
+
+    /// SessionStart (hooks.md:1287-1376): source startup / resume / compact; additionalContext and plain stdout go to
+    /// the next request. It cannot block.
+    pub async fn session_start_hook(&mut self, source: &str, model: &str) -> Vec<String> {
+        if !self.cmd_hooks.active("SessionStart") {
+            return vec![];
+        }
+        self.sync_hook_mode();
+        let mut f = Map::new();
+        f.insert("source".into(), json!(source));
+        if !model.is_empty() {
+            f.insert("model".into(), json!(model));
+        }
+        let hooks = self.cmd_hooks.clone();
+        let r = hooks.run("SessionStart", Some(source), f).await;
+        self.record_hook_runs(&r.runs);
+        let notes: Vec<String> = r.context.iter()
+            .map(|c| pyfmt(py("prompts.HOOK_NOTE"), &[("event", "SessionStart".into()), ("text", c.clone().into())])).collect();
+        if source != "compact" {
+            self.hook_carry.extend(notes.iter().cloned());
+        }
+        notes
+    }
+
+    /// SubagentStart (hooks.md:2737-2777), fired in the child before it runs: agent_id and agent_type; its
+    /// additionalContext goes into the child's first request. It cannot block.
+    pub async fn subagent_start_hook(&mut self, agent_id: &str, agent_type: &str) {
+        *self.cmd_hooks.agent.lock().unwrap() = Some((agent_id.to_string(), agent_type.to_string()));
+        if !self.cmd_hooks.active("SubagentStart") {
+            return;
+        }
+        self.sync_hook_mode();
+        let hooks = self.cmd_hooks.clone();
+        let r = hooks.run("SubagentStart", Some(agent_type), Map::new()).await;
+        self.record_hook_runs(&r.runs);
+        self.hook_carry.extend(r.context.iter()
+            .map(|c| pyfmt(py("prompts.HOOK_NOTE"), &[("event", "SubagentStart".into()), ("text", c.clone().into())])));
+    }
+
+    /// PostCompact then SessionStart(compact) after a summary replaced the history (hooks.md:3521-3547, 1300).
+    async fn after_compaction(&mut self, pending: &mut Vec<Note>) {
+        if self.cmd_hooks.active("PostCompact") {
+            let mut f = Map::new();
+            f.insert("trigger".into(), json!("auto"));
+            f.insert("compact_summary".into(), json!(self.ctx.last_summary));
+            let hooks = self.cmd_hooks.clone();
+            let r = hooks.run("PostCompact", Some("auto"), f).await;
+            self.record_hook_runs(&r.runs);
+        }
+        let model = self.settings.llm.model.clone();
+        for n in self.session_start_hook("compact", &model).await {
+            pending.push(stored(n));
+        }
+    }
+
+    /// StopFailure (hooks.md:3035-3061): the turn ended on an error; output and exit code are ignored.
+    fn stop_failure_hook(&self, err: &str) {
+        if !self.cmd_hooks.active("StopFailure") {
+            return;
+        }
+        let ty = crate::hooks::stop_failure_type(err);
+        let mut f = Map::new();
+        f.insert("error".into(), json!(ty));
+        f.insert("error_details".into(), json!(err));
+        f.insert("last_assistant_message".into(), json!(format!("API Error: {}", head(err, 300))));
+        self.cmd_hooks.fire_and_forget("StopFailure", Some(ty), f);
     }
 
     /// `/goal` without a model call: show the goal or clear it (Some(reply)), or set it (None: the condition then
@@ -1106,7 +1556,7 @@ impl Orchestrator {
         Ok(step)
     }
 
-    fn record_hook_runs(&self, runs: &[Value]) {
+    pub fn record_hook_runs(&self, runs: &[Value]) {
         for r in runs {
             self.traj.record("hook_command", r.clone());
         }
@@ -1493,6 +1943,10 @@ impl Orchestrator {
                 drop(jobs);
                 self.tctx.state.lock().unwrap().monitors = keep;
             }
+            // Source: hooks.md:4299 - an async hook's additionalContext and systemMessage reach Claude on the next turn
+            for (ev, t) in self.cmd_hooks.take_async() {
+                pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", ev.into()), ("text", t.into())])));
+            }
             if self.settings.fixes.todo_reminder {
                 let lt = self.log.last_index(&["todo_write", "TaskCreate", "TaskUpdate"]);
                 let since = self.log.events.len() as i64 - 1 - lt;
@@ -1546,6 +2000,7 @@ impl Orchestrator {
                 }
                 if truthy("summarized") {
                     pending.push(stored(self.compacted_note().await));
+                    self.after_compaction(&mut pending).await;
                 }
             }
             if truthy("clear_warning") {
@@ -1746,6 +2201,9 @@ impl Orchestrator {
                 let (mut last_write, mut is_poll) = (false, false);
                 if pre.is_none() {
                     let tc = calls[k].clone();
+                    if skip.is_empty() && self.hook_stop.is_some() {
+                        skip = "[harness] not executed: a hook stopped the run.".into();
+                    }
                     if !skip.is_empty() {
                         self.ctx.add_tool_result(&tc.id, &tc.name, &skip);
                         continue;
@@ -1778,11 +2236,28 @@ impl Orchestrator {
                         skip = msg;
                         continue;
                     }
-                    if let Some(blocked) = self.pre_tool_hook(&tc, &mut pending).await {
+                    // Fix SA-T1 (security audit 2026-11-25): a tool that exists but was not offered to this agent (a
+                    // read-only checker, an allowlist, a tool switched off for the desktop) still ran when called by
+                    // name. Claude Code: a call to "a name that isn't in the session's tool list" gets "Error: No such
+                    // tool available: <name>" as its result, before any hook (errors reference; hooks PreToolUse).
+                    if !self.offered_names().contains(&tc.name) {
+                        let bad = format!("Error: No such tool available: {}", tc.name);
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &bad);
+                        self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": bad, "blocked": true}));
+                        continue;
+                    }
+                    let ph = self.pre_tool_hook(&tc, &mut pending).await;
+                    if let Some(blocked) = ph.blocked {
                         self.ctx.add_tool_result(&tc.id, &tc.name, &blocked);
                         self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": blocked, "blocked": true}));
                         continue;
                     }
+                    let hook_allow = ph.allow;
+                    if let Some(u) = ph.input {
+                        // Source: hooks.md:2093 - the hook's input replaces the call's before it is checked and run
+                        calls[k].arguments = u;
+                    }
+                    let tc = calls[k].clone();
                     let (fixed, bad) = self.tools.precheck(&tc.name, &tc.arguments, &self.settings, Some(&self.skills));
                     if let Some(bad) = bad {
                         self.ctx.add_tool_result(&tc.id, &tc.name, &bad);
@@ -1803,6 +2278,28 @@ impl Orchestrator {
                         self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": nw, "blocked": true}));
                         continue;
                     }
+                    // P1 permission rules (permrules.rs): deny refuses in every mode (permission-modes.md:30), ask forces
+                    // a prompt even in bypassPermissions (:32-44), allow skips this harness's own approval heuristics
+                    // except gates.always_ask and protected paths (permission-modes.md:774)
+                    let hit = self.perm_hit(&tc).await;
+                    if let Some(h) = hit.as_ref().filter(|h| h.kind == Kind::Deny) {
+                        let obs = format!("[denied by permission rule {}] the user's settings block this call; do not try another way \
+                                           to do it. Choose an alternative or finish.", h.rule);
+                        self.traj.record("permission_rule", json!({"tool": tc.name, "kind": "deny", "rule": h.rule}));
+                        if let Some(n) = self.count_denial(true, &format!("permission rule {}", h.rule)) {
+                            pending.push(stored(n));
+                        }
+                        self.ctx.add_tool_result(&tc.id, &tc.name, &obs);
+                        self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": obs, "denied": true}));
+                        continue;
+                    }
+                    let mode = self.approvals.mode;
+                    // permission-modes.md:30 allow rules have no effect in bypassPermissions (everything runs anyway)
+                    let ruled_allow = hit.as_ref().is_some_and(|h| h.kind == Kind::Allow) && mode != Mode::BypassPermissions;
+                    // Source: hooks.md:2091 - a PreToolUse "allow" skips the prompt, except what no mode auto-approves
+                    // (always_ask actions, protected paths); deny and ask rules are still evaluated (permissions.md:659)
+                    let auto_ok = ruled_allow || hook_allow || (mode == Mode::AcceptEdits && self.accept_edits_ok(&tc).await);
+                    let ask_rule = hit.as_ref().filter(|h| h.kind == Kind::Ask).map(|h| h.rule.clone());
                     let mut why = self.approvals.needs_approval(&tc.name, &tc.arguments);
                     // deletes only inside this chat's own scratchpad: no prompt (approvals::deletes_only_in_scratch)
                     if why.is_some() && tc.name == "bash" {
@@ -1814,28 +2311,59 @@ impl Orchestrator {
                             }
                         }
                     }
+                    if auto_ok && why.as_ref().is_some_and(|w| !crate::approvals::is_always_ask(w, &self.settings.gates)) {
+                        let by = hit.as_ref().filter(|h| h.kind == Kind::Allow).map(|h| format!("permission rule {}", h.rule))
+                            .unwrap_or_else(|| if hook_allow { "PreToolUse hook allow".into() } else { "acceptEdits mode".into() });
+                        self.traj.record("approval_skipped", json!({"why": why, "reason": by}));
+                        why = None;
+                    }
                     let mut akey = None;
-                    if why.is_none() && self.tctx.sandbox.read().await.backend == "native" {
+                    if why.is_none() && !auto_ok && self.tctx.sandbox.read().await.backend == "native" {
                         (why, akey) = self.native_approval(&tc).await;
+                    }
+                    // protected paths: an allow rule or acceptEdits does not pre-approve the write (permission-modes.md:774)
+                    if why.is_none() && auto_ok {
+                        if let Some(p) = self.protected_target(&tc) {
+                            why = Some(format!("write to a protected path: {}", head(&p, 160)));
+                        }
+                    }
+                    let mut force = false;
+                    if let Some(rule) = &ask_rule {
+                        why = Some(format!("permission rule {rule} asks before this {}: {}", tc.name,
+                                           head(strip(&approval_details(&tc.name, &tc.arguments)), 160)));
+                        akey = None;
+                        force = true;
+                    }
+                    if why.is_none() && ruled_allow && tc.name == "web_fetch" {
+                        // the allow rule stands in for web_fetch's own "a site the user did not name" prompt
+                        if let Some(h) = tc.arguments.get("url").and_then(Value::as_str).and_then(permrules::host_of) {
+                            self.tctx.state.lock().unwrap().web_hosts_allowed.insert(h);
+                        }
                     }
                     if let Some(why) = why {
                         self.traj.record("approval", json!({"why": why}));
-                        let ok = self.approvals.confirm(&self.session_id, &why, &approval_details(&tc.name, &tc.arguments), false, akey).await;
+                        let a = self.ask_user(&tc, &tc.arguments, &why, force, akey).await;
+                        let ok = a.ok;
                         if let Some(n) = self.count_denial(!ok, &why) {
                             pending.push(stored(n));
                         }
                         if !ok {
-                            let obs = "[denied by user] do not perform this action; choose an alternative or finish";
-                            self.ctx.add_tool_result(&tc.id, &tc.name, obs);
+                            let obs = denied_text(a.message.as_deref());
+                            self.ctx.add_tool_result(&tc.id, &tc.name, &obs);
                             self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": obs, "denied": true}));
                             continue;
+                        }
+                        if let Some(u) = a.input {
+                            // Source: hooks.md:2289 - a PermissionRequest allow with updatedInput runs the changed call
+                            calls[k].arguments = u;
                         }
                     }
                     // read-only calls (Read / Glob / Grep) run in parallel; subagent calls with their own output files too
                     let mut group = vec![k];
                     if parallel && !last_write && self.read_only(&tc.name) {
                         for g in k + 1..calls.len() {
-                            if !self.read_only(&calls[g].name) || self.approvals.needs_approval(&calls[g].name, &calls[g].arguments).is_some() {
+                            if !self.read_only(&calls[g].name) || self.approvals.needs_approval(&calls[g].name, &calls[g].arguments).is_some()
+                                || self.perm_hit(&calls[g]).await.is_some_and(|h| h.kind != Kind::Allow) {
                                 break;
                             }
                             group.push(g);
@@ -1845,7 +2373,8 @@ impl Orchestrator {
                         for g in k + 1..calls.len() {
                             let c = &calls[g];
                             if c.name != "run_subagent" || outs.contains(&subagent_out(&c.arguments))
-                                || self.approvals.needs_approval(&c.name, &c.arguments).is_some() {
+                                || self.approvals.needs_approval(&c.name, &c.arguments).is_some()
+                                || self.perm_hit(c).await.is_some_and(|h| h.kind != Kind::Allow) {
                                 break;
                             }
                             outs.insert(subagent_out(&c.arguments));
@@ -1853,7 +2382,7 @@ impl Orchestrator {
                         }
                     }
                     if group.len() > 1 {
-                        self.run_group(&calls, &group, &mut prerun, &mut pending).await;
+                        self.run_group(&mut calls, &group, &mut prerun, &mut pending).await;
                         pre = prerun.remove(&k);
                     }
                 }
@@ -1880,7 +2409,8 @@ impl Orchestrator {
                                             "result" => head(&obs, 1500), "step" => self.hooks.s.steps));
                 self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments,
                     "result": if self.settings.fixes.full_trace { obs.clone() } else { head(&obs, 4000) }, "duration_s": dt, "files": files}));
-                self.ctx.add_tool_result(&tc.id, &tc.name, &obs);
+                let shown = self.post_tool_hook(&tc, &obs, dt, &mut pending).await;
+                self.ctx.add_tool_result(&tc.id, &tc.name, &shown);
                 self.log.add(self.hooks.s.steps, &tc.name, &tc.arguments, &obs);
                 self.save_state();
                 if tc.name == "confirm_action" {
@@ -1913,17 +2443,24 @@ impl Orchestrator {
                         skip = format!("[harness] not executed: {}", iv.note);
                     }
                 }
-                self.post_tool_hook(&tc, &obs, &mut pending).await;
                 if let Some(n) = self.path_skill_note(&tc).await {
                     pending.push(stored(n));
                 }
             }
+            let mut batch = calls.clone();
+            batch.extend(over_calls.iter().cloned());
             for tc in over_calls {
                 self.ctx.add_tool_result(&tc.id, &tc.name, &format!("[harness] not executed: at most {cap_n} tool calls run per turn. Call \
                                                                      it again in your next turn if you still need it."));
             }
             for (name, imgs) in images_after {
                 self.add_images(&name, imgs);
+            }
+            self.post_batch_hook(&batch, &mut pending).await;
+            if let Some(why) = self.hook_stop.take() {
+                final_text = self.end_by_hook(&why);
+                stopped_by = "hook_stop".into();
+                break;
             }
         }
         // ---------------- wrap up
@@ -1947,17 +2484,24 @@ impl Orchestrator {
 
     /// Consecutive read-only calls (or subagent calls with their own output files) run concurrently; calls[group[0]]
     /// passed its checks, the others get their PreToolUse hooks here. Results go into prerun by index.
-    async fn run_group(&mut self, calls: &[ToolCall], group: &[usize], prerun: &mut BTreeMap<usize, (String, f64, Vec<docs::AttachedImage>, bool)>,
+    async fn run_group(&mut self, calls: &mut [ToolCall], group: &[usize], prerun: &mut BTreeMap<usize, (String, f64, Vec<docs::AttachedImage>, bool)>,
                        pending: &mut Vec<Note>) {
         let mut todo = vec![group[0]];
         for &g in &group[1..] {
-            match self.pre_tool_hook(&calls[g], pending).await {
+            let ph = self.pre_tool_hook(&calls[g], pending).await;
+            match ph.blocked {
                 Some(b) => {
                     prerun.insert(g, (b, 0.0, vec![], false));
                 }
-                None => todo.push(g),
+                None => {
+                    if let Some(u) = ph.input {
+                        calls[g].arguments = u;
+                    }
+                    todo.push(g);
+                }
             }
         }
+        let calls: &[ToolCall] = calls;
         let me: &Self = self;
         let outs = futures_util::future::join_all(todo.iter().map(|&g| me.exec_tool(&calls[g]))).await;
         for (g, (obs, dt, imgs)) in todo.iter().zip(outs) {
@@ -2101,6 +2645,11 @@ impl Orchestrator {
                             self.ctx.mask_old_observations(2, 0);
                         }
                         "summarize" => {
+                            // Source: hooks.md:3494 - a PreCompact block on a compaction that recovers from a context-limit
+                            // error lets the underlying error surface and the request fail
+                            if !self.ctx.pre_compact().await {
+                                return Err(format!("RuntimeError: {es} (compaction blocked by a PreCompact hook)"));
+                            }
                             let l = self.llm.clone();
                             if self.ctx.summarize(&l, 4).await.is_err() {
                                 self.ctx.mask_old_observations(1, 0);

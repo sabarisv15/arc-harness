@@ -804,6 +804,12 @@ impl Ingestor {
         // the upload's folder now, not the absolute path stored at ingest (stale after the data folder moved)
         let here = self.root.join(h);
         let dir = if !h.is_empty() && here.join("manifest.json").is_file() { here } else { PathBuf::from(m["dir"].as_str().unwrap_or("")) };
+        // Fix SA-I2 (security audit 2026-11-25): /work/docs itself could be a link the model planted, and copy_tree (or
+        // remove_dir_all of an old copy) then worked wherever it pointed. Claude Code refuses a path "that passes
+        // through a symlink below the repository root" (hooks, WorktreeCreate) for the same reason.
+        if std::fs::symlink_metadata(workdir.join("docs")).is_ok_and(|md| md.file_type().is_symlink()) {
+            return Err("OSError: /work/docs is a link; remove it so the attached files can be copied there".into());
+        }
         let dst = workdir.join("docs").join(h);
         if std::fs::symlink_metadata(&dst).is_ok() {
             let old = dst.join("manifest.json");

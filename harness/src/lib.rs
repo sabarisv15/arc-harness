@@ -18,6 +18,7 @@ pub mod netguard;
 pub mod netproxy;
 pub mod orchestrator;
 pub mod parsers;
+pub mod permrules;
 pub mod prompts;
 pub mod pystr;
 pub mod pytext;

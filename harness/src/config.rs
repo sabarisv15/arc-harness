@@ -96,6 +96,74 @@ pub struct SandboxConfig {
     /// Rust only (2026-11-18, owner "strict + log"): Claude Code's sandbox.failIfUnavailable. When the WSL sandbox
     /// probe fails, the chat stops with the reason instead of running bash on Windows unsandboxed.
     pub wsl_fail_if_unavailable: bool,
+    /// P1 2026-11-25, Claude Code's sandbox.filesystem (sandboxing.md:266-297; settings-reference.md:1470-1491 path
+    /// prefixes). Merged into the WSL `srt` settings (Sandbox::wsl_prepare). Empty = today's lists only.
+    pub filesystem: SandboxFilesystem,
+    /// Claude Code's sandbox.network.deniedDomains (sandboxing.md:33, 698): blocked for sandboxed commands even inside
+    /// an allowed wildcard. Written in YAML as `sandbox.network: {denied_domains: [...]}` too (sandbox.network stays
+    /// the on/off switch when it is true / false).
+    pub denied_domains: Vec<String>,
+    /// Claude Code's sandbox.credentials (sandboxing.md:403-442): `deny` entries only (`mask` is not ported and is
+    /// ignored with a warning).
+    pub credentials: SandboxCredentials,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SandboxFilesystem {
+    pub allow_write: Vec<String>,
+    pub deny_write: Vec<String>,
+    pub deny_read: Vec<String>,
+    pub allow_read: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SandboxCredentials {
+    /// {path, mode}: a `deny` file joins denyRead (sandboxing.md:407)
+    pub files: Vec<CredentialEntry>,
+    /// {name, mode}: a `deny` variable is unset before each sandboxed command (sandboxing.md:407)
+    pub env_vars: Vec<CredentialEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CredentialEntry {
+    pub path: String,
+    pub name: String,
+    pub mode: String,
+}
+
+impl Default for CredentialEntry {
+    fn default() -> Self {
+        Self { path: String::new(), name: String::new(), mode: "deny".into() }
+    }
+}
+
+/// P1 2026-11-25, Claude Code's `permissions` settings (settings-reference.md:905-1045; permissions.md:48-89).
+/// Defaults reproduce the harness before P1: no rules, mode "default" (the approval gate's own interactive mode).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PermissionsConfig {
+    /// default | acceptEdits | plan | dontAsk | bypassPermissions (permission-modes.md:20-26; `manual` = default;
+    /// `auto` is not ported and runs as default with a warning)
+    pub default_mode: String,
+    pub allow: Vec<String>,
+    pub ask: Vec<String>,
+    pub deny: Vec<String>,
+    /// more working directories (permissions.md:691-699): read-only commands and acceptEdits reach them and the WSL
+    /// sandbox may write there (sandboxing.md:266)
+    pub additional_directories: Vec<String>,
+    /// the folder of the config file the rules came from: where a `/path` rule anchors (permissions.md:404-412)
+    #[serde(skip)]
+    pub config_dir: String,
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self { default_mode: "default".into(), allow: vec![], ask: vec![], deny: vec![], additional_directories: vec![],
+               config_dir: String::new() }
+    }
 }
 
 impl Default for SandboxConfig {
@@ -119,6 +187,9 @@ impl Default for SandboxConfig {
                                     "*.github.com", "*.githubusercontent.com", "nodejs.org"]),
             wsl_private_tmp: false,
             wsl_fail_if_unavailable: false,
+            filesystem: SandboxFilesystem::default(),
+            denied_domains: vec![],
+            credentials: SandboxCredentials::default(),
         }
     }
 }
@@ -524,6 +595,7 @@ pub struct Settings {
     pub browser: BrowserConfig,
     pub manim: ManimConfig,
     pub gates: GatesConfig,
+    pub permissions: PermissionsConfig,
     pub fixes: FixesConfig,
     pub web: WebConfig,
     /// Claude Code hook protocol entries, kept as JSON (hooks phase reads them).
@@ -534,6 +606,24 @@ pub struct Settings {
     pub offline_mode: bool,
     pub api_token: String,
     pub workspace_files: bool,
+    /// 2026-11-25 owner: "sonnet 5.5, haiku 5.5, opus 5.5 ... elathaum connect panu, agent ku bathila models and efforts
+    /// vei": the app's model picker. Each entry overrides only the `llm` fields it names; a chat sends the entry's id
+    /// (`arc_model`) and runs on it (Claude desktop / claude.ai: the model picker beside the message box).
+    pub models: Vec<ModelChoice>,
+    /// the entry a chat runs on when it names none; empty = the `llm` section itself
+    pub default_model: String,
+}
+
+/// One row of the model picker: `llm` holds the llm.* fields that differ from the `llm` section (base_url, model,
+/// template, api_key_file, sampling, max_model_len).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ModelChoice {
+    pub id: String,
+    pub label: String,
+    pub maker: String,
+    pub note: String,
+    pub llm: Map<String, Value>,
 }
 
 impl Default for Settings {
@@ -541,10 +631,10 @@ impl Default for Settings {
         Self {
             llm: LlmConfig::default(), sandbox: SandboxConfig::default(), budget: BudgetConfig::default(),
             paths: PathsConfig::default(), ingest: IngestConfig::default(), browser: BrowserConfig::default(),
-            manim: ManimConfig::default(), gates: GatesConfig::default(), fixes: FixesConfig::default(),
-            web: WebConfig::default(), hooks: BTreeMap::new(), efforts: default_efforts(),
+            manim: ManimConfig::default(), gates: GatesConfig::default(), permissions: PermissionsConfig::default(),
+            fixes: FixesConfig::default(), web: WebConfig::default(), hooks: BTreeMap::new(), efforts: default_efforts(),
             host: "127.0.0.1".into(), port: 8080, offline_mode: true, api_token: String::new(),
-            workspace_files: false,
+            workspace_files: false, models: vec![], default_model: String::new(),
         }
     }
 }
@@ -657,6 +747,28 @@ fn apply_dict(obj: &mut Map<String, Value>, d: &Value, path: &str, set: &mut Vec
         if path.is_empty() && k == "efforts" {
             merge_efforts(obj, v, &key)?;
             set.push(key);
+        } else if path.is_empty() && k == "models" {
+            // a list of picker rows, checked when the settings are rebuilt (ModelChoice) and per row in for_model
+            if !v.is_array() {
+                return err(format!("config: {key} must be a list"));
+            }
+            obj.insert(k.clone(), v.clone());
+            set.push(key);
+        } else if path == "sandbox." && k == "network" && v.is_object() {
+            // P1: Claude Code's sandbox.network mapping (sandboxing.md:33); `enabled` is this harness's on/off switch
+            for (nk, nv) in v.as_object().into_iter().flatten() {
+                let (field, nkey) = match nk.as_str() {
+                    "denied_domains" => ("denied_domains", format!("{key}.denied_domains")),
+                    "enabled" => ("network", format!("{key}.enabled")),
+                    _ => {
+                        warn.push(format!("config: unknown setting {key}.{nk} (ignored; check the spelling)"));
+                        continue;
+                    }
+                };
+                let c = obj.get(field).cloned().unwrap_or(Value::Null);
+                obj.insert(field.into(), coerce(&nkey, &c, nv)?);
+                set.push(nkey);
+            }
         } else if path.is_empty() && k == "hooks" {
             obj.insert(k.clone(), coerce(&key, &cur, v)?);
             set.push(key);
@@ -821,7 +933,13 @@ pub fn load_settings_with(path: Option<&str>, env: &dyn Env) -> Result<Loaded, C
             .map_err(|e| ConfigError(format!("config file not found or unreadable: {p} ({e})")))?;
         load_yaml_into(&mut s, &text, &mut warnings)?;
     }
+    permission_warnings(&s, &mut warnings);
     apply_env(&mut s, env)?;
+    // permissions.md:411: a `/path` rule from a settings file anchors at that file's folder (set after the settings'
+    // last rebuild: the field is not serialized)
+    if let Some(p) = path.map(String::from).or_else(|| env.get("ARCNAVE_CONFIG")).filter(|p| !p.is_empty()) {
+        s.permissions.config_dir = crate::sandbox::resolve(Path::new(&p)).parent().map(|d| d.display().to_string()).unwrap_or_default();
+    }
     if !s.llm.api_key_file.is_empty() && (s.llm.api_key.is_empty() || s.llm.api_key == "EMPTY") {
         let kf = expand_user(&s.llm.api_key_file);
         if !kf.is_file() {
@@ -834,6 +952,20 @@ pub fn load_settings_with(path: Option<&str>, env: &dyn Env) -> Result<Loaded, C
         s.sandbox.network = false; // offline_mode is the switch; sandbox.network cannot override it
     }
     Ok(Loaded { settings: s, warnings })
+}
+
+/// P1: the permission and sandbox settings this harness does not port are named, not silently dropped.
+fn permission_warnings(s: &Settings, warnings: &mut Vec<String>) {
+    let m = s.permissions.default_mode.as_str();
+    if crate::approvals::Mode::parse(m).is_none() {
+        warnings.push(format!("config: permissions.default_mode {m:?} is not supported here (auto mode is not ported); running in default mode"));
+    }
+    for e in s.sandbox.credentials.files.iter().chain(&s.sandbox.credentials.env_vars) {
+        if e.mode != "deny" {
+            warnings.push(format!("config: sandbox.credentials entry {} has mode {:?}; only \"deny\" is supported (mask is not ported), ignored",
+                                  if e.path.is_empty() { &e.name } else { &e.path }, e.mode));
+        }
+    }
 }
 
 pub fn load_yaml_into(s: &mut Settings, text: &str, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
@@ -879,6 +1011,31 @@ impl Settings {
     pub fn effort(&self, name: &str) -> Option<&EffortProfile> {
         self.efforts.get(name)
     }
+
+    /// The settings a chat on picker row `id` runs with: these settings with the row's llm fields laid over `llm`.
+    /// The key is read again from the row's api_key_file (or the inherited one), never carried over from `llm`.
+    pub fn for_model(&self, id: &str) -> Result<Settings, ConfigError> {
+        let Some(m) = self.models.iter().find(|m| m.id == id) else {
+            return err(format!("unknown model {id:?}"));
+        };
+        let mut llm = serde_json::to_value(&self.llm).map_err(|e| ConfigError(e.to_string()))?;
+        let o = llm.as_object_mut().expect("llm is a mapping");
+        o.insert("api_key".into(), Value::String("EMPTY".into()));
+        for (k, v) in &m.llm {
+            if !o.contains_key(k) {
+                return err(format!("config: models.{id}.llm.{k} is not an llm setting"));
+            }
+            o.insert(k.clone(), v.clone());
+        }
+        let mut l: LlmConfig = serde_json::from_value(llm).map_err(|e| ConfigError(format!("config: models.{id}: {e}")))?;
+        if !l.api_key_file.is_empty() && (l.api_key.is_empty() || l.api_key == "EMPTY") {
+            let kf = expand_user(&l.api_key_file);
+            l.api_key = std::fs::read_to_string(&kf).map_err(|e| ConfigError(format!("{}: {e}", kf.display())))?.trim().to_string();
+        }
+        let mut s = self.clone();
+        s.llm = l;
+        Ok(s)
+    }
 }
 
 #[cfg(test)]
@@ -919,6 +1076,14 @@ mod tests {
         // Rust-only key: a private /tmp per chat in the WSL sandbox
         mine["sandbox"].as_object_mut().unwrap().remove("wsl_private_tmp");
         mine["sandbox"].as_object_mut().unwrap().remove("wsl_fail_if_unavailable");
+        // Rust-only keys of P1 (2026-11-25 Claude Code permissions and sandbox settings)
+        for k in ["filesystem", "denied_domains", "credentials"] {
+            mine["sandbox"].as_object_mut().unwrap().remove(k);
+        }
+        mine.as_object_mut().unwrap().remove("permissions");
+        // Rust-only keys of the 2026-11-25 model picker
+        mine.as_object_mut().unwrap().remove("models");
+        mine.as_object_mut().unwrap().remove("default_model");
         assert_eq!(mine, golden["default_settings"]);
     }
 
@@ -935,6 +1100,32 @@ mod tests {
                 assert_eq!(got.unwrap(), c["expected"], "{c}");
             }
         }
+    }
+
+    #[test]
+    fn p1_permissions_and_sandbox_keys_load() {
+        let y = "permissions:\n  default_mode: acceptEdits\n  allow: ['Bash(npm run *)']\n  deny: ['Read(./.env)']\n  \
+                 additional_directories: ['D:/extra']\nsandbox:\n  network: {denied_domains: [evil.com]}\n  \
+                 filesystem: {deny_read: ['~/.aws']}\n  credentials:\n    files: [{path: ~/.ssh, mode: deny}]\n    \
+                 env_vars: [{name: GITHUB_TOKEN, mode: deny}, {name: NPM_TOKEN, mode: mask}]\n";
+        let l = load_text(y, &env(&[]), "p1").unwrap();
+        let p = &l.settings.permissions;
+        assert_eq!(p.default_mode, "acceptEdits");
+        assert_eq!(p.allow, vec!["Bash(npm run *)"]);
+        assert_eq!(p.additional_directories, vec!["D:/extra"]);
+        assert!(p.config_dir.ends_with(&format!("arc-harness-test-p1-{}", std::process::id())), "{}", p.config_dir);
+        assert!(!l.settings.sandbox.network, "network stays off");
+        assert_eq!(l.settings.sandbox.denied_domains, vec!["evil.com"]);
+        assert_eq!(l.settings.sandbox.filesystem.deny_read, vec!["~/.aws"]);
+        assert_eq!(l.settings.sandbox.credentials.files[0].path, "~/.ssh");
+        assert_eq!(l.settings.sandbox.credentials.env_vars[0].mode, "deny");
+        assert!(l.warnings.iter().any(|w| w.contains("NPM_TOKEN") && w.contains("mask")), "{:?}", l.warnings);
+        // a plain on/off sandbox.network still loads; defaults are today's behaviour (no rules, default mode)
+        let l = load_text("offline_mode: false\nsandbox:\n  network: true\npermissions:\n  default_mode: auto\n", &env(&[]), "p1b").unwrap();
+        assert!(l.settings.sandbox.network);
+        assert!(l.warnings.iter().any(|w| w.contains("auto")), "{:?}", l.warnings);
+        let d = Settings::default();
+        assert!(d.permissions.allow.is_empty() && d.permissions.deny.is_empty() && d.permissions.default_mode == "default");
     }
 
     #[test]
@@ -1000,6 +1191,44 @@ mod tests {
         assert!(!l.settings.sandbox.network);
         let l = load_text("offline_mode: false\nsandbox:\n  network: true\n", &env(&[]), "i").unwrap();
         assert!(l.settings.sandbox.network);
+    }
+
+    #[test]
+    fn models_override_only_their_llm_fields() {
+        let d = tmpdir("models");
+        let kf = d.join("k.txt");
+        std::fs::write(&kf, "  sk-row  
+").unwrap();
+        let y = format!("llm:
+  base_url: http://base/v1
+  model: base
+  api_key: base-key
+  top_p: 0.9
+default_model: b
+models:
+  - id: a
+    label: A
+    llm: {{model: m-a, template: dashscope, api_key_file: {}}}
+  - id: b
+    label: B
+    llm: {{base_url: http://b/v1, model: m-b}}
+", serde_json::to_string(kf.to_str().unwrap()).unwrap());
+        let s = load_text(&y, &env(&[]), "models2").unwrap().settings;
+        assert_eq!(s.models.len(), 2);
+        assert_eq!(s.default_model, "b");
+        let a = s.for_model("a").unwrap();
+        assert_eq!((a.llm.base_url.as_str(), a.llm.model.as_str(), a.llm.template.as_str()), ("http://base/v1", "m-a", "dashscope"));
+        assert_eq!(a.llm.api_key, "sk-row");
+        assert_eq!(a.llm.top_p, 0.9);
+        let b = s.for_model("b").unwrap();
+        assert_eq!((b.llm.base_url.as_str(), b.llm.api_key.as_str()), ("http://b/v1", "EMPTY"));   // the base key stays put
+        assert_eq!(s.llm.model, "base");
+        assert!(s.for_model("zzz").is_err());
+        let bad = "models:
+  - id: c
+    llm: {modle: x}
+";
+        assert!(load_text(bad, &env(&[]), "models3").unwrap().settings.for_model("c").unwrap_err().0.contains("not an llm setting"));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::events::{bus, sse_format};
 use crate::gates::{neutralise_markers, scan_pii};
 use crate::index::Index;
 use crate::ingest::{manifest_summary, Ingestor};
-use crate::llm::{is_falsy, py_dumps, LlmClient};
+use crate::llm::{is_falsy, py_dumps, LlmClient, RequestOpts};
 use crate::memory::Memory;
 use crate::orchestrator::{OrchOpts, Orchestrator, RunControl, RunResult};
 use crate::pytext::{py, pyfmt};
@@ -231,6 +231,10 @@ pub struct Chat {
     pub workdir: String,
     pub workspace: Arc<AnyWorkspace>,
     run: Mutex<Option<RunHandle>>,
+    /// the picker row this chat runs on now ("" = the llm section)
+    model: Mutex<String>,
+    /// the chat's Claude Code hooks (UserPromptSubmit, model switch and SessionEnd run here, outside a run)
+    pub hooks: Arc<crate::hooks::CommandHooks>,
 }
 
 #[derive(Clone)]
@@ -259,6 +263,8 @@ pub struct App {
     health_cache: Mutex<Option<(f64, String)>>,
     pub idle_evict_s: f64,
     pub ui_dir: PathBuf,
+    /// picker row id -> its settings (Settings::for_model), built on first use
+    model_cache: Mutex<HashMap<String, Arc<Settings>>>,
 }
 
 fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
@@ -268,7 +274,7 @@ fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
 impl App {
     pub fn new(settings: Arc<Settings>) -> Result<Arc<Self>, String> {
         let _ = settings.ensure_dirs();
-        let gate = Arc::new(ApprovalGate::new(None, None, settings.gates.clone(), bus().clone()));
+        let gate = Arc::new(ApprovalGate::new(crate::approvals::configured_mode(&settings), None, settings.gates.clone(), bus().clone()));
         let skills = Arc::new(SkillRegistry::new(Path::new(&settings.paths.skills_dir)));
         let index = Arc::new(Index::open(&settings.paths.index_db, "", "")?);
         let queue = Queue::open(&settings.paths.queue_db)?;
@@ -277,9 +283,48 @@ impl App {
         let ui_dir = std::env::var_os("ARCNAVE_UI_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
             .unwrap_or_else(|| crate::config::install_root().join("ui"));
         let app = Arc::new(Self { settings, gate, skills, index, queue, chats: Mutex::new(HashMap::new()), session_user: Mutex::new(HashMap::new()),
-                                  idle_since: Mutex::new(HashMap::new()), health_cache: Mutex::new(None), idle_evict_s: idle, ui_dir });
+                                  idle_since: Mutex::new(HashMap::new()), health_cache: Mutex::new(None), idle_evict_s: idle, ui_dir,
+                                  model_cache: Mutex::new(HashMap::new()) });
         app.register_handlers();
         Ok(app)
+    }
+
+    /// The picker row a request names (`arc_model`), else the configured default; ("", base settings) when the config
+    /// has no picker. An unknown id is an error, so a chat never runs quietly on another model than the one chosen.
+    fn model_settings(&self, asked: Option<&str>) -> Result<(String, Arc<Settings>), String> {
+        let id = asked.filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| self.settings.default_model.clone());
+        if id.is_empty() || self.settings.models.is_empty() {
+            return Ok((String::new(), self.settings.clone()));
+        }
+        if let Some(s) = self.model_cache.lock().unwrap().get(&id) {
+            return Ok((id, s.clone()));
+        }
+        let s = Arc::new(self.settings.for_model(&id).map_err(|e| e.0)?);
+        self.model_cache.lock().unwrap().insert(id.clone(), s.clone());
+        Ok((id, s))
+    }
+
+    /// GET /models: the picker rows (no keys, no URLs) and which one a new chat uses.
+    fn models_list(&self) -> Response<Body> {
+        let rows: Vec<Value> = self.settings.models.iter().map(|m| json!({"id": m.id, "label": m.label, "maker": m.maker, "note": m.note,
+            "model": m.llm.get("model").cloned().unwrap_or(Value::Null)})).collect();
+        json_resp(200, json!({"default": self.settings.default_model, "models": rows, "efforts": self.settings.efforts.keys().collect::<Vec<_>>()}))
+    }
+
+    /// POST /complete {arc_model, messages, max_tokens}: one plain model call, thinking off and no tools (chat titles from
+    /// the bridge), on the same model as the chat.
+    async fn complete(&self, body: Map<String, Value>) -> Response<Body> {
+        let (_, ms) = match self.model_settings(body.get("arc_model").and_then(Value::as_str)) {
+            Ok(x) => x,
+            Err(e) => return err_obj(400, &e, "unknown_model"),
+        };
+        let msgs = body.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        let o = RequestOpts { enable_thinking: Some(false), max_tokens: Some(body.get("max_tokens").and_then(Value::as_i64).unwrap_or(64).clamp(1, 4096)),
+                              reasoning_effort: Some("low".into()), ..Default::default() };
+        match LlmClient::new(ms).chat(&msgs, &o).await {
+            Ok(r) => json_resp(200, json!({"content": r.content})),
+            Err(e) => err_obj(502, &e.to_string(), "model_error"),
+        }
     }
 
     fn user_of(&self, h: &HeaderMap, body: &Map<String, Value>) -> String {
@@ -391,6 +436,8 @@ impl App {
                 Err(r) => r,
             },
             (&Method::GET, ["health"]) => self.health().await,
+            (&Method::GET, ["models"]) => self.models_list(),
+            (&Method::POST, ["complete"]) => match self.json_body(&bytes) { Ok(b) => self.complete(b).await, Err(r) => r },
             (&Method::GET, [""]) => match std::fs::read_to_string(self.ui_dir.join("index.html")) {
                 Ok(t) => text_resp(200, "text/html; charset=utf-8", t),
                 Err(_) => text_resp(200, "text/plain; charset=utf-8", "UI not built".into()),
@@ -505,6 +552,11 @@ impl App {
         }
         let effort_req = s_val(body.get("effort")).or_else(|| header(h, "x-effort").map(String::from)).unwrap_or_default();
         let effort = if effort_req.is_empty() { "standard".to_string() } else { effort_req.clone() };
+        let model_req = s_val(body.get("arc_model"));
+        let (model_id, model_set) = match self.model_settings(model_req.as_deref()) {
+            Ok(x) => x,
+            Err(e) => return err_obj(400, &e, "unknown_model"),
+        };
         let created = now_s() as i64;
         let cid = format!("chatcmpl-{}", hex(12));
         if !self.owner_ok(h, &sid, &body) {
@@ -538,7 +590,7 @@ impl App {
                 c
             }
             None => {
-                let mut o = OrchOpts::new(self.settings.clone(), &ws.path().display().to_string());
+                let mut o = OrchOpts::new(model_set.clone(), &ws.path().display().to_string());
                 o.effort = effort.clone();
                 o.tools = Some(Arc::new(crate::subagents::registry_with_subagents()));
                 o.tool_allowlist = Some(agent_tools(&self.settings));
@@ -553,20 +605,70 @@ impl App {
                     Err(e) => return err_obj(503, &format!("sandbox unavailable (fail-closed): {e}"), "sandbox_unavailable"),
                 };
                 orch.tctx.state.lock().unwrap().effort_name = effort.clone();
-                match orch.load_state() {
+                let resumed = match orch.load_state() {
                     Ok(true) => {
                         bus().emit(&sid, "session_resumed", data!("messages" => orch.ctx.messages.len()));
+                        true
                     }
-                    Ok(false) => {}
+                    Ok(false) => false,
                     Err(e) => return json_resp(409, json!({"error": {"message": e.0, "type": "session_state_unreadable", "session_id": sid}})),
-                }
-                let c = Arc::new(Chat { control: orch.control.clone(), workdir: orch.workdir.clone(), workspace: Arc::new(ws), orch: Arc::new(tokio::sync::Mutex::new(orch)),
-                                        run: Mutex::new(None) });
+                };
+                // Source: hooks.md:1294-1300 - SessionStart: "startup" for a new chat, "resume" for one loaded from disk;
+                // its context goes with the first request
+                let mname = model_set.llm.model.clone();
+                orch.session_start_hook(if resumed { "resume" } else { "startup" }, &mname).await;
+                let c = Arc::new(Chat { control: orch.control.clone(), workdir: orch.workdir.clone(), workspace: Arc::new(ws), hooks: orch.cmd_hooks.clone(),
+                                        orch: Arc::new(tokio::sync::Mutex::new(orch)), run: Mutex::new(None), model: Mutex::new(model_id.clone()) });
                 self.chats.lock().unwrap().insert(sid.clone(), c.clone());
                 c
             }
         };
         self.session_user.lock().unwrap().insert(sid.clone(), user.clone());
+        // the model picker changed mid-chat (claude.ai: a new model takes the next message with the same history); a
+        // message queued into a running turn keeps the running model
+        if model_req.is_some() && *chat.model.lock().unwrap() != model_id {
+            if let Ok(mut o) = chat.orch.try_lock() {
+                let old_id = chat.model.lock().unwrap().clone();
+                let from = self.model_settings(Some(&old_id)).map(|(_, s)| s.llm.model.clone()).unwrap_or_default();
+                let to = model_set.llm.model.clone();
+                // Source: hooks.md:3633-3646 - from_model, to_model, requested_model, source ("picker")
+                let mut f = Map::new();
+                f.insert("from_model".into(), json!(from));
+                f.insert("to_model".into(), json!(to));
+                f.insert("requested_model".into(), json!(model_id));
+                f.insert("source".into(), json!("picker"));
+                let hooks = chat.hooks.clone();
+                let veto = if hooks.active("PreModelSwitch") {
+                    let r = hooks.run("PreModelSwitch", Some(&to), f.clone()).await;
+                    o.record_hook_runs(&r.runs);
+                    // Source: hooks.md:3671-3700 - exit 2, decision block or deny cancels; "ask" is a refusal outside an
+                    // interactive /model; a hook that times out blocks the switch
+                    (r.blocked || r.ask || r.timed_out).then(|| {
+                        let why = if r.blocked { r.reason.clone() } else if r.ask { r.ask_reason.clone() } else { String::new() };
+                        if why.is_empty() { "a PreModelSwitch hook blocked the switch".to_string() } else { why }
+                    })
+                } else {
+                    None
+                };
+                if let Some(why) = veto {
+                    o.traj.record("model_switch_blocked", json!({"old": old_id, "new": model_id, "reason": why}));
+                    bus().emit(&sid, "model_switch_blocked", data!("old" => old_id, "new" => model_id.clone(), "reason" => why));
+                } else {
+                    let old = std::mem::replace(&mut *chat.model.lock().unwrap(), model_id.clone());
+                    o.llm = LlmClient::new(model_set.clone());
+                    o.traj.record("model_changed", json!({"old": old, "new": model_id}));
+                    bus().emit(&sid, "model_changed", data!("old" => old, "new" => model_id.clone()));
+                    if hooks.active("PostModelSwitch") {
+                        // Source: hooks.md:3747-3751 - plain stdout or additionalContext goes with the next request
+                        let r = hooks.run("PostModelSwitch", Some(&to), f).await;
+                        o.record_hook_runs(&r.runs);
+                        let notes: Vec<String> = r.context.iter().map(|c| pyfmt(py("prompts.HOOK_NOTE"),
+                            &[("event", "PostModelSwitch".into()), ("text", c.clone().into())])).collect();
+                        o.hook_carry.extend(notes);
+                    }
+                }
+            }
+        }
         if !effort_req.is_empty() {
             if let Ok(mut o) = chat.orch.try_lock() {
                 if o.set_effort(Some(&effort_req)) {
@@ -665,6 +767,40 @@ impl App {
             Ok(Some(d)) if d.sensitive && !d.footer.is_empty() => Some(d.footer),
             Ok(_) => None,
         };
+        // UserPromptSubmit (hooks.md:1523-1607): after the safety screen passed, before the message reaches a run or a
+        // running run's queue. A block refuses the prompt with the reason shown to the user; context goes with it.
+        if chat.hooks.active("UserPromptSubmit") {
+            let raw = content_text(last_user.and_then(|m| m.get("content")));
+            let mut f = Map::new();
+            f.insert("prompt".into(), json!(raw));
+            let r = chat.hooks.run("UserPromptSubmit", None, f).await;
+            if let Ok(o) = chat.orch.try_lock() {
+                o.record_hook_runs(&r.runs);
+            }
+            if r.blocked || r.stop.is_some() {
+                let why = if r.blocked { r.reason.clone() } else { r.stop.clone().unwrap_or_default() };
+                let why = if why.trim().is_empty() { "no reason given".to_string() } else { why };
+                // Source: hooks.md:1605 - the block message ends with the prompt unless suppressOriginalPrompt is set
+                let mut reply = format!("This message was blocked by a UserPromptSubmit hook: {why}");
+                if !r.suppress_prompt {
+                    reply += &format!("\n\nOriginal prompt: {raw}");
+                }
+                bus().emit(&sid, "prompt_blocked", data!("reply" => reply.clone(), "event" => "UserPromptSubmit"));
+                if stream {
+                    let (tx, rx) = tokio::sync::mpsc::channel(4);
+                    let _ = tx.send(chunk(&cid, created, &model, json!({"content": reply}), None)).await;
+                    let _ = tx.send(chunk(&cid, created, &model, json!({}), Some("stop"))).await;
+                    let _ = tx.send("data: [DONE]\n\n".into()).await;
+                    return sse(rx);
+                }
+                let mut out = completion(&cid, created, &model, &reply, 0, 0, None);
+                out["arcnave"] = json!({"session_id": sid, "hook_blocked": true});
+                return json_resp(200, out);
+            }
+            for c in &r.context {
+                task += &format!("\n\n{}", pyfmt(py("prompts.HOOK_NOTE"), &[("event", "UserPromptSubmit".into()), ("text", c.clone().into())]));
+            }
+        }
         let busy = self.busy(&sid);
         if queue_only && !busy {
             let (w, s2) = (chat.workspace.clone(), sid.clone());
@@ -846,6 +982,8 @@ impl App {
             me.session_user.lock().unwrap().remove(&sid);
             let gone = me.chats.lock().unwrap().remove(&sid);
             if let Some(c) = gone {
+                // Source: hooks.md:3757-3775 - SessionEnd, reason "other"; output ignored
+                c.hooks.fire_and_forget("SessionEnd", Some("other"), data!("reason" => "other"));
                 me.gate.cancel_session(&sid);
                 let mut o = c.orch.lock().await;
                 o.save_state();
@@ -1167,7 +1305,8 @@ impl App {
     }
 
     async fn health(&self) -> Response<Body> {
-        let ok = LlmClient::new(self.settings.clone()).healthy().await;
+        let (mid, ms) = self.model_settings(None).unwrap_or_else(|_| (String::new(), self.settings.clone()));
+        let ok = LlmClient::new(ms.clone()).healthy().await;
         let stale = self.health_cache.lock().unwrap().as_ref().is_none_or(|(t, _)| now_s() - t > HEALTH_TTL_S);
         if stale {
             let mut sb = crate::sandbox::Sandbox::new(self.settings.clone(), &Path::new(&self.settings.paths.data_dir).join("_probe").display().to_string(), None, None);
@@ -1175,7 +1314,7 @@ impl App {
             *self.health_cache.lock().unwrap() = Some((now_s(), sb.reason.clone()));
         }
         let sb = self.health_cache.lock().unwrap().as_ref().map(|x| x.1.clone()).unwrap_or_else(|| "unknown".into());
-        json_resp(200, json!({"ok": ok, "llm": self.settings.llm.base_url, "model": self.settings.llm.model, "sandbox": sb,
+        json_resp(200, json!({"ok": ok, "llm": ms.llm.base_url, "model": ms.llm.model, "model_id": mid, "sandbox": sb,
                               "skills": self.skills.names(), "sessions": self.chats.lock().unwrap().len(), "offline_mode": self.settings.offline_mode}))
     }
 
@@ -1218,6 +1357,8 @@ impl App {
         }
         let gone = self.chats.lock().unwrap().remove(sid);
         if let Some(c) = gone {
+            // Source: hooks.md:3757-3775 - SessionEnd, reason "other"; output ignored
+            c.hooks.fire_and_forget("SessionEnd", Some("other"), data!("reason" => "other"));
             self.gate.cancel_session(sid);
             c.orch.lock().await.close();
         }

@@ -196,7 +196,11 @@ pub const MONITOR_MAX_S: f64 = 1800.0;
 
 fn run_monitor<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        let cmd = text_arg(&a, &["command", "cmd"]);
+        // Fix SA-M1: the same function approval uses, so the checked command is the one that runs
+        let cmd = match crate::approvals::monitor_command(&a) {
+            Ok(c) => c,
+            Err(e) => return Ok(e),
+        };
         if cmd.is_empty() {
             return Ok("[error] Monitor needs command: the command whose output to watch, e.g. 'tail -f build.log'.".into());
         }
@@ -330,12 +334,50 @@ async fn switch_folder(ctx: &ToolContext, folder: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The chat's command hooks, for the worktree events (configured hooks only; hooks.md:3347-3483).
+fn worktree_hooks(ctx: &ToolContext, root: &str) -> crate::hooks::CommandHooks {
+    let h = crate::hooks::CommandHooks::new(ctx.settings.hooks.clone(), &ctx.session_id, root, "", &ctx.settings.paths.data_dir);
+    if let Some(a) = &ctx.approvals {
+        let plan = ctx.state.lock().unwrap().plan_mode;
+        h.set_mode(crate::orchestrator::mode_name(a.mode, plan));
+    }
+    h
+}
+
 fn run_enter_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
         if ctx.state.lock().unwrap().worktree.is_some() {
             return Ok("[error] this chat is already in a worktree; call ExitWorktree first.".into());
         }
         let root = ctx.sandbox.read().await.workdir.clone();
+        let hooks = worktree_hooks(ctx, &root);
+        if arg_str(&a, "path").unwrap_or_default().is_empty() && hooks.active("WorktreeCreate") {
+            // Source: hooks.md:3366-3410 - a WorktreeCreate hook replaces git: it gets `name`, and returns the path (a
+            // command hook's last non-empty stdout line; an HTTP hook's hookSpecificOutput.worktreePath). A failure or
+            // no path fails the creation.
+            let raw = text_arg(&a, &["name"]);
+            let mut name: String = raw.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(40).collect();
+            if name.is_empty() {
+                name = format!("wt-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+            }
+            let mut f = Map::new();
+            f.insert("name".into(), json!(name));
+            let r = hooks.run("WorktreeCreate", None, f).await;
+            if r.failed || r.blocked {
+                let why = r.runs.iter().filter_map(|x| x.get("failed").and_then(Value::as_str)).next().unwrap_or("the hook failed").to_string();
+                return Ok(format!("[error] the WorktreeCreate hook failed ({why}); no worktree was made."));
+            }
+            let path = r.worktree_path.clone().or_else(|| r.stdout.iter().rev().find_map(|o| crate::hooks::worktree_path_of(o, &root)));
+            let Some(wt_s) = path.filter(|p| std::path::Path::new(p).is_dir()) else {
+                return Ok("[error] the WorktreeCreate hook returned no directory path; no worktree was made.".into());
+            };
+            if let Err(e) = switch_folder(ctx, &wt_s).await {
+                return Ok(format!("[error] could not switch into the worktree: {e}"));
+            }
+            ctx.state.lock().unwrap().worktree = Some((root, wt_s.clone()));
+            return Ok(format!("Now working in the worktree {wt_s} (made by the WorktreeCreate hook): /work, your file tools and bash point there, \
+                               and the original folder is untouched. ExitWorktree returns to the original folder."));
+        }
         if let Err(e) = git(ctx, "rev-parse --git-dir").await {
             return Ok(format!("[error] the folder is not a git repository, so it has no worktrees ({e})."));
         }
@@ -391,6 +433,23 @@ fn run_exit_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFut
         ctx.state.lock().unwrap().worktree = None;
         if action == "keep" {
             return Ok(format!("Back in the original folder. The worktree is kept at {wt}."));
+        }
+        let hooks = worktree_hooks(ctx, &root);
+        if hooks.active("WorktreeRemove") {
+            // Source: hooks.md:3440-3445, 3466-3483 - a WorktreeRemove hook gets worktree_path and replaces git; a
+            // non-zero exit fails the removal only if the directory is still there afterwards
+            let mut f = Map::new();
+            f.insert("worktree_path".into(), json!(wt));
+            let r = hooks.run("WorktreeRemove", None, f).await;
+            let still = std::path::Path::new(&wt).exists();
+            return Ok(if (r.failed || r.blocked) && still {
+                let why = r.runs.iter().filter_map(|x| x.get("failed").and_then(Value::as_str)).next().unwrap_or("the hook failed").to_string();
+                format!("Back in the original folder, but the WorktreeRemove hook failed ({why}) and the worktree is still at {wt}.")
+            } else if still {
+                format!("Back in the original folder. The WorktreeRemove hook ran; the folder {wt} is still on disk (the hook did not delete it).")
+            } else {
+                "Back in the original folder. The worktree was removed by the WorktreeRemove hook.".into()
+            });
         }
         let name: String = wt.replace('\\', "/").trim_end_matches('/').rsplit('/').next().unwrap_or("").chars()
             .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();

@@ -433,11 +433,53 @@ impl Hooks {
 pub const HOOK_OUTPUT_MAX: usize = 10_000;
 pub const HOOK_PREVIEW: usize = 2_000;
 const FAIL_OPEN_EVENTS: [&str; 2] = ["Stop", "SubagentStop"];
+/// Source: hooks.md:291 - the events whose matcher filters the tool name (and whose input carries tool_name)
+pub const TOOL_EVENTS: [&str; 5] = ["PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "PermissionDenied"];
+/// Source: hooks.md:310 - no matcher support: the hook fires on every occurrence
+const NO_MATCHER: [&str; 6] = ["UserPromptSubmit", "PostToolBatch", "Stop", "WorktreeCreate", "WorktreeRemove", "MessageDisplay"];
+/// Source: hooks.md:841-842 - plain-text stdout on exit 0 becomes context Claude sees
+const STDOUT_CONTEXT: [&str; 3] = ["UserPromptSubmit", "SessionStart", "PostModelSwitch"];
+/// Source: hooks.md:826, 3037, 3800 - output and exit code ignored
+const DISCARD_ALL: [&str; 2] = ["StopFailure", "SessionEnd"];
+/// Source: hooks.md:2735, 3375, 3434, 3496, 3523 - systemMessage and continue are discarded
+const DISCARD_SYS: [&str; 5] = ["Notification", "PreCompact", "PostCompact", "WorktreeCreate", "WorktreeRemove"];
+/// Source: hooks.md:1047-1080 - exit 2 blocks the action on these events
+const EXIT2_BLOCKS: [&str; 7] = ["PreToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "PostToolBatch", "PreCompact", "PreModelSwitch"];
+/// Source: hooks.md:1063-1064 - exit 2 shows stderr to Claude (the tool already ran)
+const EXIT2_TO_CLAUDE: [&str; 2] = ["PostToolUse", "PostToolUseFailure"];
+/// Source: hooks.md:1068-1075 - exit 2 shows stderr to the user only
+const EXIT2_TO_USER: [&str; 5] = ["SubagentStart", "SessionStart", "SessionEnd", "PostCompact", "PostModelSwitch"];
+/// Source: hooks.md:1213 - events that take a top-level `decision: "block"`
+const DECISION_BLOCK: [&str; 7] = ["UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "PostToolBatch", "Stop", "SubagentStop",
+                                   "PreCompact"];
+/// Source: hooks.md:1158-1164, 1217-1229, 3671 - events whose additionalContext does not reach Claude (no decision
+/// control, or no context field)
+const NO_CONTEXT: [&str; 10] = ["Notification", "SessionEnd", "StopFailure", "PreCompact", "PostCompact", "WorktreeCreate", "WorktreeRemove",
+                                "PermissionRequest", "PermissionDenied", "PreModelSwitch"];
+/// Source: hooks.md:4080-4096 - events that run `type: "prompt"` hooks
+const PROMPT_EVENTS: [&str; 9] = ["PermissionDenied", "PostToolBatch", "PostToolUse", "PostToolUseFailure", "PreToolUse", "Stop",
+                                  "SubagentStop", "UserPromptSubmit", "PermissionRequest"];
+/// Source: hooks.md:837 - fields of a JSON output object (a line that sets one makes multi-line JSON a parse failure)
+const OUTPUT_FIELDS: [&str; 9] = ["continue", "stopReason", "suppressOutput", "systemMessage", "terminalSequence", "decision", "reason",
+                                  "hookSpecificOutput", "additionalContext"];
+/// Source: hooks.md:403 - at most 12 prompt hooks run at once
+const PROMPT_PARALLEL: usize = 12;
+/// Async command hooks: the doc does not enforce `timeout` on them (hooks.md:4291); a stuck one is still ended after a day
+const ASYNC_CAP_S: f64 = 86_400.0;
 
 /// CLAUDE_CODE_STOP_HOOK_BLOCK_CAP raises the number of Stop-hook blocks in a row (default 8).
 pub fn stop_block_cap(default: i64) -> i64 {
     std::env::var("CLAUDE_CODE_STOP_HOOK_BLOCK_CAP").ok().and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|n| *n > 0).unwrap_or(default)
+}
+
+/// A PermissionRequest hook's `decision` object (hooks.md:2286-2292).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PermDecision {
+    pub behavior: String,
+    pub message: String,
+    pub interrupt: bool,
+    pub updated_input: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -448,6 +490,41 @@ pub struct HookResult {
     pub runs: Vec<Value>,
     pub ask: bool,
     pub ask_reason: String,
+    /// PreToolUse / PreModelSwitch: every decision was "allow" (no deny, defer or ask)
+    pub allow: bool,
+    /// PreToolUse hookSpecificOutput.updatedInput
+    pub updated_input: Option<Map<String, Value>>,
+    /// PostToolUse hookSpecificOutput.updatedToolOutput
+    pub updated_output: Option<Value>,
+    /// `continue: false`: Some(stopReason)
+    pub stop: Option<String>,
+    pub system_messages: Vec<String>,
+    /// plain-text stdout of the runs that succeeded (PreCompact instructions, the WorktreeCreate path)
+    pub stdout: Vec<String>,
+    pub permission: Option<PermDecision>,
+    /// UserPromptSubmit hookSpecificOutput.suppressOriginalPrompt
+    pub suppress_prompt: bool,
+    /// a prompt hook on Stop / SubagentStop judged the condition impossible
+    pub impossible: bool,
+    /// a handler was cancelled at its timeout
+    pub timed_out: bool,
+    /// any handler failed (non-zero exit, could not start, HTTP error, timeout)
+    pub failed: bool,
+    /// an HTTP WorktreeCreate hook's hookSpecificOutput.worktreePath
+    pub worktree_path: Option<String>,
+}
+
+/// One handler's raw outcome, before the event rules apply.
+#[derive(Debug, Default)]
+struct Raw {
+    code: i32,
+    out: String,
+    err: String,
+    /// a failure that is not an exit code (HTTP error, timeout, could not start)
+    failure: Option<String>,
+    timed_out: bool,
+    /// a prompt hook's verdict, translated to JSON output by the event rules
+    prompt: Option<(bool, String, bool)>,
 }
 
 pub struct CommandHooks {
@@ -456,12 +533,27 @@ pub struct CommandHooks {
     pub cwd: String,
     pub transcript_path: String,
     pub data_dir: String,
-    spill_n: usize,
+    spill_n: std::sync::atomic::AtomicUsize,
+    /// Source: hooks.md:163 - the permission mode sent as `permission_mode`
+    pub permission_mode: std::sync::Mutex<String>,
+    /// the model client prompt hooks ask (hooks.md:4123)
+    pub llm: std::sync::Mutex<Option<crate::llm::LlmClient>>,
+    /// Source: hooks.md:167-172 - (agent_id, agent_type) when the hooks fire inside a subagent
+    pub agent: std::sync::Mutex<Option<(String, String)>>,
+    /// (event, text) from async hooks that finished, for the next turn (hooks.md:4299)
+    async_out: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    prompt_slots: Arc<tokio::sync::Semaphore>,
 }
 
 /// Run `command` in the host shell with `stdin`; (exit code, stdout, stderr). -1 when it cannot start or times out;
 /// the whole tree is killed at the timeout.
 pub fn exec_hook(command: &str, stdin: &str, timeout: Duration) -> (i32, String, String) {
+    exec_hook_in(command, stdin, timeout, None)
+}
+
+/// exec_hook in `cwd`. Source: hooks.md:405 - handlers run in the session's current directory; hooks.md:547 - the
+/// project root is exported as CLAUDE_PROJECT_DIR.
+pub fn exec_hook_in(command: &str, stdin: &str, timeout: Duration, cwd: Option<&str>) -> (i32, String, String) {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     let mut c = if cfg!(windows) {
@@ -477,6 +569,9 @@ pub fn exec_hook(command: &str, stdin: &str, timeout: Duration) -> (i32, String,
         c.arg("-c").arg(command);
         c
     };
+    if let Some(d) = cwd.filter(|d| std::path::Path::new(d).is_dir()) {
+        c.current_dir(d).env("CLAUDE_PROJECT_DIR", d);
+    }
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match c.spawn() {
         Ok(ch) => ch,
@@ -524,60 +619,308 @@ pub fn exec_hook(command: &str, stdin: &str, timeout: Duration) -> (i32, String,
     }
 }
 
+/// What a hook printed on stdout (hooks.md:834-838).
+#[derive(Debug, PartialEq)]
+enum Stdout {
+    Empty,
+    Text(String),
+    Json(Map<String, Value>),
+    Bad,
+}
+
+/// Source: hooks.md:834-838 - stdout is JSON only when it is one object with nothing around it but whitespace; output
+/// that does not start with `{` and end with `}` is plain text; several lines that each parse are plain text unless one
+/// of them is an output object that sets a field; anything else starting with `{` and ending with `}` is a parse failure.
+fn classify(out: &str) -> Stdout {
+    let t = strip(out);
+    if t.is_empty() {
+        return Stdout::Empty;
+    }
+    if !t.starts_with('{') || !t.ends_with('}') {
+        return Stdout::Text(t.to_string());
+    }
+    match serde_json::from_str::<Value>(t) {
+        Ok(Value::Object(o)) => return Stdout::Json(o),
+        Ok(_) => return Stdout::Text(t.to_string()),
+        Err(_) => {}
+    }
+    let lines: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() >= 2 {
+        let parsed: Vec<Option<Value>> = lines.iter().map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+        if parsed.iter().all(Option::is_some) {
+            let sets_field = parsed.iter().flatten().any(|v| v.as_object().is_some_and(|o| o.keys().any(|k| OUTPUT_FIELDS.contains(&k.as_str()))));
+            return if sets_field { Stdout::Bad } else { Stdout::Text(t.to_string()) };
+        }
+    }
+    Stdout::Bad
+}
+
+/// Source: hooks.md:1171 - context that holds a `<system-reminder>` or `</system-reminder>` tag reaches Claude with
+/// that tag's `<` replaced by `&lt;`. The SA-H1 neutraliser (gates) still runs on what is left.
+pub fn escape_reminder_tags(text: &str) -> String {
+    let t = text.replace("</system-reminder>", "&lt;/system-reminder>").replace("<system-reminder>", "&lt;system-reminder>");
+    crate::gates::neutralise_reminders(&t)
+}
+
+/// Source: hooks.md:525-526 - `$VAR` / `${VAR}` in an HTTP hook header resolve only for names in allowedEnvVars; any
+/// other reference becomes an empty string.
+pub fn interpolate_header(v: &str, allowed: &[String]) -> String {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap());
+    rx.replace_all(v, |c: &regex::Captures| {
+        let name = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str()).unwrap_or("");
+        if allowed.iter().any(|a| a == name) { std::env::var(name).unwrap_or_default() } else { String::new() }
+    }).into_owned()
+}
+
+/// Source: hooks.md:282-286 - "*", "" or no matcher match all; a matcher of only letters, digits, `_`, `-`, spaces,
+/// `,` and `|` is an exact name or a list of them; anything else is an unanchored regular expression. StopFailure (and
+/// FileChanged) keep the narrower exact set: letters, digits, `_` and `|`. A broken expression matches only itself.
+fn matches(matcher: Option<&Value>, value: Option<&str>, event: &str) -> bool {
+    let m = match matcher {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => py_dumps(v),
+    };
+    let Some(t) = value else { return true };
+    if m.is_empty() || m == "*" {
+        return true;
+    }
+    let narrow = event == "StopFailure" || event == "FileChanged";
+    let exact = m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '|' || (!narrow && (c == '-' || c == ' ' || c == ',')));
+    if exact {
+        let seps: &[char] = if narrow { &['|'] } else { &['|', ','] };
+        return m.split(seps).map(str::trim).any(|x| x == t);
+    }
+    match Regex::new(&m) {
+        Ok(r) => r.is_match(t),
+        Err(_) => m == t,
+    }
+}
+
+fn s_of(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => py_dumps(v),
+    }
+}
+
+fn truthy(v: Option<&Value>) -> bool {
+    !crate::llm::is_falsy(v)
+}
+
+/// Source: hooks.md:420 - default timeouts: 600 s for command and http, 30 s for prompt; 30 s on UserPromptSubmit,
+/// PreModelSwitch and PostModelSwitch; SessionEnd hooks share 1.5 s, raised by a per-hook timeout up to 60 s
+/// (hooks.md:3790-3793, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS overrides it).
+pub fn handler_timeout(event: &str, h: &Map<String, Value>) -> f64 {
+    let ty = h.get("type").and_then(Value::as_str).unwrap_or("command");
+    let own = h.get("timeout").and_then(|t| t.as_f64().or_else(|| t.as_str().and_then(|s| s.trim().parse().ok()))).filter(|t| *t > 0.0);
+    if event == "SessionEnd" {
+        let env = std::env::var("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0).map(|v| v / 1000.0);
+        return own.map(|t| t.min(60.0)).or(env).unwrap_or(1.5);
+    }
+    if let Some(t) = own {
+        return t;
+    }
+    if ty == "prompt" {
+        return 30.0;
+    }
+    if ["UserPromptSubmit", "PreModelSwitch", "PostModelSwitch"].contains(&event) { 30.0 } else { 600.0 }
+}
+
+/// Source: hooks.md:4129-4170 - a prompt hook's text: `$ARGUMENTS` becomes the input JSON (`\$` stays a literal `$`);
+/// without the placeholder the JSON is appended.
+pub fn prompt_text(prompt: &str, input: &str) -> String {
+    const LIT: &str = "\u{0}DOLLAR\u{0}";
+    let p = prompt.replace("\\$", LIT);
+    let p = if p.contains("$ARGUMENTS") { p.replace("$ARGUMENTS", input) } else { format!("{p}\n\n{input}") };
+    p.replace(LIT, "$")
+}
+
+/// Source: hooks.md:4162-4176 - the model's answer {ok, reason, impossible}; None when it is not that JSON.
+pub fn parse_verdict(text: &str) -> Option<(bool, String, bool)> {
+    let (a, b) = (text.find('{')?, text.rfind('}')?);
+    let v: Value = serde_json::from_str(text.get(a..=b)?).ok()?;
+    let ok = v.get("ok")?.as_bool()?;
+    Some((ok, s_of(v.get("reason")), v.get("impossible").and_then(Value::as_bool).unwrap_or(false)))
+}
+
+const PROMPT_HOOK_SYSTEM: &str = "You check one condition for an agent harness. Read the hook input and the rule, then reply with only a JSON \
+object: {\"ok\": true} when the action may go ahead or the condition holds, or {\"ok\": false, \"reason\": \"why\"} when it may not. Add \
+\"impossible\": true with ok false only when the condition can never be met.";
+
+async fn run_prompt(llm: Option<crate::llm::LlmClient>, slots: Arc<tokio::sync::Semaphore>, text: String, timeout: Duration) -> Raw {
+    let Some(llm) = llm else {
+        return Raw { code: -1, failure: Some("no model is available for prompt hooks".into()), ..Default::default() };
+    };
+    let _permit = slots.acquire_owned().await;
+    let o = crate::llm::RequestOpts { enable_thinking: Some(false), max_tokens: Some(1024), reasoning_effort: Some("low".into()), ..Default::default() };
+    let msgs = [json!({"role": "system", "content": PROMPT_HOOK_SYSTEM}), json!({"role": "user", "content": text})];
+    match tokio::time::timeout(timeout, llm.chat(&msgs, &o)).await {
+        Err(_) => Raw { code: -1, failure: Some(format!("hook timed out after {:.0}s", timeout.as_secs_f64())), timed_out: true, ..Default::default() },
+        Ok(Err(e)) => Raw { code: -1, failure: Some(format!("prompt hook model call failed: {}", head_chars(&e.0, 200))), ..Default::default() },
+        Ok(Ok(r)) => match parse_verdict(&r.content) {
+            Some(v) => Raw { code: 0, prompt: Some(v), ..Default::default() },
+            None => Raw { code: -1, failure: Some("the prompt hook's model did not answer with {\"ok\": ...} JSON".into()), ..Default::default() },
+        },
+    }
+}
+
+fn head_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// Source: hooks.md:1075-1086 (HTTP response handling): 2xx empty = success with no output; 2xx JSON object = JSON
+/// output; any other 2xx body, a non-2xx status or a connection failure = non-blocking error; a timeout cancels it.
+async fn run_http(h: Map<String, Value>, body: String, timeout: Duration) -> Raw {
+    let url = s_of(h.get("url"));
+    if url.is_empty() {
+        return Raw { code: -1, failure: Some("http hook has no url".into()), ..Default::default() };
+    }
+    let mut b = reqwest::Client::builder().timeout(timeout);
+    if url.contains("://127.0.0.1") || url.contains("://localhost") || url.contains("://[::1]") {
+        b = b.no_proxy();
+    }
+    let client = match b.build() {
+        Ok(c) => c,
+        Err(e) => return Raw { code: -1, failure: Some(format!("http hook client: {e}")), ..Default::default() },
+    };
+    let allowed: Vec<String> = h.get("allowedEnvVars").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_str).map(String::from).collect();
+    let mut req = client.post(&url).header("Content-Type", "application/json").body(body);
+    for (k, v) in h.get("headers").and_then(Value::as_object).into_iter().flatten() {
+        req = req.header(k.as_str(), interpolate_header(&s_of(Some(v)), &allowed));
+    }
+    match req.send().await {
+        Err(e) if e.is_timeout() => Raw { code: -1, failure: Some(format!("hook timed out after {:.0}s", timeout.as_secs_f64())), timed_out: true, ..Default::default() },
+        Err(e) => Raw { code: -1, failure: Some(format!("http hook request failed: {}", head_chars(&e.to_string(), 200))), ..Default::default() },
+        Ok(resp) => {
+            let status = resp.status();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) if e.is_timeout() => return Raw { code: -1, failure: Some(format!("hook timed out after {:.0}s", timeout.as_secs_f64())), timed_out: true, ..Default::default() },
+                Err(e) => return Raw { code: -1, failure: Some(format!("http hook response failed: {}", head_chars(&e.to_string(), 200))), ..Default::default() },
+            };
+            if !status.is_success() {
+                return Raw { code: -1, failure: Some(format!("http hook returned status {}", status.as_u16())), ..Default::default() };
+            }
+            match classify(&text) {
+                Stdout::Empty => Raw { code: 0, ..Default::default() },
+                Stdout::Json(_) => Raw { code: 0, out: text, ..Default::default() },
+                _ => Raw { code: -1, failure: Some("http hook returned a body that is not a JSON object".into()), ..Default::default() },
+            }
+        }
+    }
+}
+
+/// Source: hooks.md:4174-4186 - what a prompt hook's `ok: false` does, per event, as the JSON output a command hook
+/// would print for the same effect.
+fn verdict_output(event: &str, ok: bool, reason: &str, continue_on_block: bool) -> Map<String, Value> {
+    if ok {
+        return Map::new();
+    }
+    let r = if reason.is_empty() { "a prompt hook did not allow this" } else { reason };
+    let v = match event {
+        "Stop" | "SubagentStop" | "UserPromptSubmit" => json!({"decision": "block", "reason": r}),
+        "PostToolBatch" => json!({"decision": "block", "reason": r}),
+        "PreToolUse" if continue_on_block => json!({"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": r}}),
+        "PreToolUse" => json!({"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": r}, "continue": false, "stopReason": r}),
+        "PostToolUse" if continue_on_block => json!({"decision": "block", "reason": r}),
+        "PostToolUse" => json!({"continue": false, "stopReason": r}),
+        "PostToolUseFailure" => json!({"hookSpecificOutput": {"additionalContext": r}}),
+        _ => json!({}), // PermissionRequest / PermissionDenied: ok false has no effect
+    };
+    v.as_object().cloned().unwrap_or_default()
+}
+
+/// Running fold of the decisions of an event's handlers.
+#[derive(Default)]
+struct Fold {
+    reasons: Vec<String>,
+    asks: Vec<String>,
+    decisions: Vec<String>,
+}
+
 impl CommandHooks {
     pub fn new(config: std::collections::BTreeMap<String, Vec<Value>>, session_id: &str, cwd: &str, transcript_path: &str,
                data_dir: &str) -> Self {
         Self { config, session_id: session_id.into(), cwd: cwd.into(), transcript_path: transcript_path.into(),
-               data_dir: data_dir.into(), spill_n: 0 }
+               data_dir: data_dir.into(), spill_n: Default::default(), permission_mode: std::sync::Mutex::new("default".into()),
+               llm: std::sync::Mutex::new(None), agent: std::sync::Mutex::new(None), async_out: Default::default(),
+               prompt_slots: Arc::new(tokio::sync::Semaphore::new(PROMPT_PARALLEL)) }
     }
 
     pub fn active(&self, event: &str) -> bool {
         self.config.get(event).is_some_and(|v| !v.is_empty())
     }
 
-    fn matches(matcher: Option<&Value>, tool_name: Option<&str>) -> bool {
-        let m = match matcher {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(s)) => s.clone(),
-            Some(v) => py_dumps(v),
-        };
-        let Some(t) = tool_name else { return true };
-        if m.is_empty() || m == "*" {
-            return true;
-        }
-        match Regex::new(&format!("^(?:{m})$")) {
-            Ok(r) => r.is_match(t),
-            Err(_) => m == t,
-        }
+    pub fn set_mode(&self, mode: &str) {
+        *self.permission_mode.lock().unwrap() = mode.into();
     }
 
-    pub fn commands(&self, event: &str, tool_name: Option<&str>) -> Vec<Map<String, Value>> {
-        let mut out = vec![];
+    /// Context and systemMessage text from async hooks that finished since the last call: (event, text).
+    pub fn take_async(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.async_out.lock().unwrap())
+    }
+
+    /// The handlers of `event` whose matcher fits `key` (the tool name, or the event's matcher field). Handler types
+    /// an event does not run are skipped with a warning (`agent` is experimental, `mcp_tool` needs MCP: hooks.md:409-410).
+    pub fn commands(&self, event: &str, key: Option<&str>) -> Vec<Map<String, Value>> {
+        self.select(event, key, None).0
+    }
+
+    fn select(&self, event: &str, key: Option<&str>, if_ok: Option<&(dyn Fn(&str) -> bool + Sync)>) -> (Vec<Map<String, Value>>, Vec<Value>) {
+        let (mut out, mut skipped) = (vec![], vec![]);
+        let key = if NO_MATCHER.contains(&event) { None } else { key };
         for entry in self.config.get(event).into_iter().flatten() {
             let Some(e) = entry.as_object() else { continue };
-            if !Self::matches(e.get("matcher"), tool_name) {
+            if !matches(e.get("matcher"), key, event) {
                 continue;
             }
             for h in e.get("hooks").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(h) = h.as_object() {
-                    let ty = h.get("type").and_then(Value::as_str).unwrap_or("command");
-                    if ty == "command" && !crate::llm::is_falsy(h.get("command")) {
-                        out.push(h.clone());
+                let Some(h) = h.as_object() else { continue };
+                let ty = h.get("type").and_then(Value::as_str).unwrap_or("command");
+                let ok_type = match ty {
+                    "command" => !crate::llm::is_falsy(h.get("command")),
+                    // Source: hooks.md:4118 - SessionStart runs only command (and mcp_tool) hooks
+                    "http" => event != "SessionStart" && truthy(h.get("url")),
+                    // Source: hooks.md:4080-4096
+                    "prompt" => PROMPT_EVENTS.contains(&event) && truthy(h.get("prompt")),
+                    _ => false,
+                };
+                if !ok_type {
+                    if matches!(ty, "agent" | "mcp_tool" | "prompt" | "http") {
+                        skipped.push(json!({"event": event, "type": ty, "skipped": format!("{ty} hooks are not run on {event} by this harness")}));
+                    }
+                    continue;
+                }
+                // Source: hooks.md:419 - `if` is evaluated only on tool events; elsewhere a hook with `if` does not run
+                if let Some(cond) = h.get("if").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) {
+                    if !TOOL_EVENTS.contains(&event) {
+                        continue;
+                    }
+                    if let Some(f) = if_ok {
+                        if !f(cond) {
+                            continue;
+                        }
                     }
                 }
+                out.push(h.clone());
             }
         }
-        out
+        (out, skipped)
     }
 
     /// Hook text over HOOK_OUTPUT_MAX characters goes to <data_dir>/spill/<session>/, the model gets a preview.
-    fn cap(&mut self, text: &str, event: &str) -> String {
+    fn cap(&self, text: &str, event: &str) -> String {
         let n = text.chars().count();
         if n <= HOOK_OUTPUT_MAX {
             return text.to_string();
         }
-        self.spill_n += 1;
-        let rel = format!("{}/hook-{:03}-{event}.txt", self.session_id, self.spill_n);
+        let k = self.spill_n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let rel = format!("{}/hook-{:03}-{event}.txt", self.session_id, k);
         let p = std::path::Path::new(&self.data_dir).join("spill").join(&rel);
         let where_ = match p.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&p, text)) {
             Ok(_) => format!("saved to /spill/{rel}; read it with read(path='/spill/{rel}', offset=..., limit=...)"),
@@ -587,108 +930,407 @@ impl CommandHooks {
                 text.chars().take(HOOK_PREVIEW).collect::<String>())
     }
 
-    pub async fn run(&mut self, event: &str, tool_name: Option<&str>, fields: Map<String, Value>) -> HookResult {
-        let mut res = HookResult::default();
-        let cmds = self.commands(event, tool_name);
-        if cmds.is_empty() {
-            return res;
-        }
+    /// The JSON every handler of `event` receives (hooks.md:152-202): the common fields, then the event's own.
+    pub fn payload(&self, event: &str, key: Option<&str>, fields: Map<String, Value>) -> Map<String, Value> {
         let mut payload = Map::new();
         payload.insert("session_id".into(), json!(self.session_id));
         payload.insert("transcript_path".into(), json!(self.transcript_path));
         payload.insert("cwd".into(), json!(self.cwd));
+        payload.insert("permission_mode".into(), json!(self.permission_mode.lock().unwrap().clone()));
         payload.insert("hook_event_name".into(), json!(event));
-        if let Some(t) = tool_name {
+        if let Some((id, ty)) = self.agent.lock().unwrap().clone() {
+            payload.insert("agent_id".into(), json!(id));
+            payload.insert("agent_type".into(), json!(ty));
+        }
+        if let Some(t) = key.filter(|_| TOOL_EVENTS.contains(&event)) {
             payload.insert("tool_name".into(), json!(t));
         }
         payload.extend(fields);
-        let stdin = py_dumps(&Value::Object(payload));
-        let (mut reasons, mut asks) = (vec![], vec![]);
-        for h in cmds {
-            let command = match &h["command"] {
-                Value::String(s) => s.clone(),
-                v => py_dumps(v),
-            };
-            // Python float(h.get("timeout") or 60) raised on a non-number; a bad value is 60 here
-            let timeout = h.get("timeout").and_then(|t| t.as_f64().or_else(|| t.as_str().and_then(|s| s.trim().parse().ok())))
-                .filter(|t| *t > 0.0).unwrap_or(60.0);
-            let (cmd2, stdin2) = (command.clone(), stdin.clone());
-            let (code, out, err) = tokio::task::spawn_blocking(move || exec_hook(&cmd2, &stdin2, Duration::from_secs_f64(timeout)))
-                .await.unwrap_or((-1, String::new(), "hook failed: worker panicked".into()));
-            let mut rec = Map::new();
-            rec.insert("event".into(), json!(event));
-            rec.insert("command".into(), json!(command.chars().take(200).collect::<String>()));
-            rec.insert("exit".into(), json!(code));
-            let mut failure = String::new();
-            if code == 2 {
-                res.blocked = true;
-                let e = strip(&err);
-                reasons.push(if e.is_empty() { "blocked by a hook (no reason given)".to_string() } else { e.to_string() });
-            } else if code == 0 {
-                let mut data: Option<Map<String, Value>> = None;
-                if strip(&out).starts_with('{') {
-                    match serde_json::from_str::<Value>(&out) {
-                        Ok(Value::Object(o)) => data = Some(o),
-                        _ => failure = "its output is not valid JSON".into(),
+        payload
+    }
+
+    pub async fn run(&self, event: &str, key: Option<&str>, fields: Map<String, Value>) -> HookResult {
+        self.run_if(event, key, fields, None).await
+    }
+
+    /// Run every matching handler of `event` in parallel (hooks.md:403) and fold their outputs by the event's rules.
+    /// `if_ok` answers a handler's `if` permission rule against the tool call (tool events only).
+    pub async fn run_if(&self, event: &str, key: Option<&str>, fields: Map<String, Value>,
+                        if_ok: Option<&(dyn Fn(&str) -> bool + Sync)>) -> HookResult {
+        let mut res = HookResult::default();
+        let (cmds, skipped) = self.select(event, key, if_ok);
+        res.runs.extend(skipped);
+        if cmds.is_empty() {
+            return res;
+        }
+        let stdin = py_dumps(&Value::Object(self.payload(event, key, fields)));
+        // start every handler first, then collect in configuration order
+        enum Job {
+            Sync(tokio::task::JoinHandle<Raw>),
+            Async,
+        }
+        let mut jobs = vec![];
+        for h in &cmds {
+            let ty = h.get("type").and_then(Value::as_str).unwrap_or("command").to_string();
+            let timeout = Duration::from_secs_f64(handler_timeout(event, h));
+            match ty.as_str() {
+                "http" => {
+                    let (h2, body) = (h.clone(), stdin.clone());
+                    jobs.push(Job::Sync(tokio::spawn(run_http(h2, body, timeout))));
+                }
+                "prompt" => {
+                    let text = prompt_text(&s_of(h.get("prompt")), &stdin);
+                    let llm = self.llm.lock().unwrap().clone();
+                    jobs.push(Job::Sync(tokio::spawn(run_prompt(llm, self.prompt_slots.clone(), text, timeout))));
+                }
+                _ => {
+                    let command = s_of(h.get("command"));
+                    if h.get("async").and_then(Value::as_bool) == Some(true) {
+                        // Source: hooks.md:4263, 4297-4299 - runs in the background; its additionalContext and
+                        // systemMessage reach Claude on the next turn; decision fields have no effect
+                        let (out, ev, si, cwd) = (self.async_out.clone(), event.to_string(), stdin.clone(), self.cwd.clone());
+                        tokio::task::spawn_blocking(move || {
+                            let (_, o, _) = exec_hook_in(&command, &si, Duration::from_secs_f64(ASYNC_CAP_S), Some(&cwd));
+                            let d = match classify(&o) {
+                                Stdout::Json(d) => Some(d),
+                                _ => o.lines().map(str::trim).filter(|l| l.starts_with('{') && l.ends_with('}'))
+                                    .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| v.as_object().cloned())),
+                            };
+                            if let Some(d) = d {
+                                let hso = d.get("hookSpecificOutput").and_then(Value::as_object).cloned().unwrap_or_default();
+                                let mut got = vec![];
+                                for c in [d.get("additionalContext"), hso.get("additionalContext"), d.get("systemMessage")] {
+                                    // Source: hooks.md:4301 - a field with the wrong type is dropped
+                                    if let Some(s) = c.and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                                        got.push((ev.clone(), escape_reminder_tags(s)));
+                                    }
+                                }
+                                out.lock().unwrap().extend(got);
+                            }
+                        });
+                        jobs.push(Job::Async);
+                    } else {
+                        let (si, cwd) = (stdin.clone(), self.cwd.clone());
+                        jobs.push(Job::Sync(tokio::task::spawn_blocking(move || {
+                            let (code, out, err) = exec_hook_in(&command, &si, timeout, Some(&cwd));
+                            let timed_out = code == -1 && err.starts_with("hook timed out");
+                            Raw { code, out, err, timed_out, ..Default::default() }
+                        })));
                     }
                 }
-                if let Some(d) = data {
-                    let hso = d.get("hookSpecificOutput").and_then(Value::as_object).cloned().unwrap_or_default();
-                    let s_of = |v: Option<&Value>| match v {
-                        None | Some(Value::Null) => String::new(),
-                        Some(Value::String(s)) => s.clone(),
-                        Some(v) => py_dumps(v),
-                    };
-                    let truthy = |v: Option<&Value>| !crate::llm::is_falsy(v);
-                    if d.get("decision").and_then(Value::as_str) == Some("block") || hso.get("permissionDecision").and_then(Value::as_str) == Some("deny") {
-                        res.blocked = true;
-                        let r = [d.get("reason"), hso.get("permissionDecisionReason")].into_iter().find(|v| truthy(*v)).flatten();
-                        reasons.push(r.map(|v| s_of(Some(v))).unwrap_or_else(|| "blocked by a hook (no reason given)".into()));
-                    } else if event == "PreToolUse" && hso.get("permissionDecision").and_then(Value::as_str) == Some("ask") {
-                        let r = [hso.get("permissionDecisionReason"), d.get("reason")].into_iter().find(|v| truthy(*v)).flatten();
-                        asks.push(r.map(|v| s_of(Some(v))).unwrap_or_default());
+            }
+        }
+        let mut fold = Fold::default();
+        for (h, job) in cmds.iter().zip(jobs) {
+            let ty = h.get("type").and_then(Value::as_str).unwrap_or("command");
+            let mut rec = Map::new();
+            rec.insert("event".into(), json!(event));
+            match ty {
+                "http" => rec.insert("url".into(), json!(head_chars(&s_of(h.get("url")), 200))),
+                "prompt" => rec.insert("prompt".into(), json!(head_chars(&s_of(h.get("prompt")), 200))),
+                _ => rec.insert("command".into(), json!(head_chars(&s_of(h.get("command")), 200))),
+            };
+            let raw = match job {
+                Job::Async => {
+                    rec.insert("async".into(), json!(true));
+                    res.runs.push(Value::Object(rec));
+                    continue;
+                }
+                Job::Sync(j) => j.await.unwrap_or_else(|_| Raw { code: -1, err: "hook failed: worker panicked".into(), ..Default::default() }),
+            };
+            self.fold_one(event, h, raw, &mut rec, &mut fold, &mut res);
+            res.runs.push(Value::Object(rec));
+        }
+        self.finish(event, fold, res)
+    }
+
+    fn fold_one(&self, event: &str, h: &Map<String, Value>, raw: Raw, rec: &mut Map<String, Value>, fold: &mut Fold, res: &mut HookResult) {
+        let ty = h.get("type").and_then(Value::as_str).unwrap_or("command");
+        let code = raw.code;
+        rec.insert("exit".into(), json!(code));
+        let block_on_fail = h.get("onFailure").and_then(Value::as_str).unwrap_or("continue").eq_ignore_ascii_case("block");
+        let mut failure = String::new();
+        if raw.timed_out {
+            res.timed_out = true;
+        }
+        if let Some((ok, reason, impossible)) = &raw.prompt {
+            // Source: hooks.md:4174 - on Stop / SubagentStop `impossible` lets the turn end
+            if !ok && *impossible && (event == "Stop" || event == "SubagentStop") {
+                res.impossible = true;
+            } else {
+                let cob = h.get("continueOnBlock").and_then(Value::as_bool).unwrap_or(false);
+                let d = verdict_output(event, *ok, reason, cob);
+                self.apply_json(event, &d, false, fold, res);
+            }
+            rec.insert("ok".into(), json!(ok));
+        } else if let Some(f) = raw.failure.clone() {
+            failure = f;
+        } else if code == 2 && !DISCARD_ALL.contains(&event) {
+            // Source: hooks.md:847-857, 1047-1080 - exit 2: blocking error; JSON on stdout is still read, and a JSON
+            // blocking decision's reason replaces stderr
+            let e = strip(&raw.err).to_string();
+            let data = match classify(&raw.out) { Stdout::Json(d) => Some(d), _ => None };
+            let n_before = fold.reasons.len();
+            if let Some(d) = &data {
+                if event != "PermissionRequest" {
+                    self.apply_json(event, d, true, fold, res);
+                }
+            }
+            let json_reason = fold.reasons.len() > n_before;
+            if EXIT2_BLOCKS.contains(&event) || EXIT2_TO_CLAUDE.contains(&event) {
+                res.blocked = true;
+                if !json_reason {
+                    fold.reasons.push(if e.is_empty() { "blocked by a hook (no reason given)".to_string() } else { e });
+                }
+                if event == "PreToolUse" || event == "PreModelSwitch" {
+                    fold.decisions.push("deny".into());
+                }
+            } else if EXIT2_TO_USER.contains(&event) && !e.is_empty() {
+                res.system_messages.push(format!("{event} hook error: {e}"));
+            } else if event.starts_with("Worktree") {
+                failure = format!("exit code {code}");
+            }
+        } else if code == 0 && event == "WorktreeCreate" && ty != "http" {
+            // Source: hooks.md:3406 - a command hook's stdout is the worktree path, never JSON
+            res.stdout.push(raw.out.clone());
+        } else if code == 0 {
+            match classify(&raw.out) {
+                Stdout::Json(d) => {
+                    if ty == "http" && event == "WorktreeCreate" {
+                        // Source: hooks.md:3410 - an HTTP hook returns hookSpecificOutput.worktreePath
+                        res.worktree_path = d.get("hookSpecificOutput").and_then(|o| o.get("worktreePath")).and_then(Value::as_str).map(String::from);
                     }
-                    for c in [d.get("additionalContext"), hso.get("additionalContext")] {
-                        if truthy(c) {
-                            res.context.push(s_of(c));
+                    if !DISCARD_ALL.contains(&event) {
+                        self.apply_json(event, &d, false, fold, res);
+                    }
+                }
+                Stdout::Bad => failure = "its output is not valid JSON".into(),
+                Stdout::Text(t) => {
+                    res.stdout.push(t.clone());
+                    if STDOUT_CONTEXT.contains(&event) {
+                        res.context.push(escape_reminder_tags(&t));
+                    }
+                }
+                Stdout::Empty => {}
+            }
+        } else {
+            // Source: hooks.md:816 - another exit code with valid JSON: the fields alone decide, unless the hook's
+            // failure blocks the action, when the run counts as a failure instead
+            let parsed = if code != -1 { classify(&raw.out) } else { Stdout::Empty };
+            match parsed {
+                Stdout::Json(d) if !block_on_fail && !DISCARD_ALL.contains(&event) => self.apply_json(event, &d, false, fold, res),
+                _ => {
+                    let e = strip(&raw.err);
+                    failure = if code == -1 {
+                        splitlines(e).first().map(|l| head_chars(l, 300)).unwrap_or_else(|| "no stderr".into())
+                    } else {
+                        format!("exit code {code}")
+                    };
+                    rec.insert("stderr".into(), json!(head_chars(e, 500)));
+                }
+            }
+            if event.starts_with("Worktree") && failure.is_empty() {
+                failure = format!("exit code {code}");
+            }
+        }
+        if !failure.is_empty() {
+            res.failed = true;
+            rec.insert("failed".into(), json!(failure));
+            // Source: hooks.md:982-996 - onFailure "block" makes a failure do what exit 2 does on the event (on
+            // PermissionRequest it denies); never on Stop / SubagentStop
+            if block_on_fail && !FAIL_OPEN_EVENTS.contains(&event) {
+                let name = head_chars(&s_of(h.get("command").or(h.get("url")).or(h.get("prompt"))), 80);
+                let why = if raw.timed_out {
+                    let t = handler_timeout(event, h);
+                    format!("Hook \"{name}\" timed out after {t:.0}s; blocking because onFailure is \"block\"")
+                } else {
+                    format!("Hook \"{name}\" failed; blocking because onFailure is \"block\": {failure}")
+                };
+                if event == "PermissionRequest" {
+                    res.permission = Some(PermDecision { behavior: "deny".into(), message: why, ..Default::default() });
+                } else {
+                    res.blocked = true;
+                    fold.reasons.push(why);
+                    if event == "PreToolUse" || event == "PreModelSwitch" {
+                        fold.decisions.push("deny".into());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply one JSON output object (hooks.md:1088-1285). `exit2`: the hook also exited 2.
+    fn apply_json(&self, event: &str, d: &Map<String, Value>, exit2: bool, fold: &mut Fold, res: &mut HookResult) {
+        let hso = d.get("hookSpecificOutput").and_then(Value::as_object).cloned().unwrap_or_default();
+        // Source: hooks.md:1129-1130 - continue: false stops Claude; stopReason is shown to the user
+        if d.get("continue") == Some(&Value::Bool(false)) && !DISCARD_SYS.contains(&event) {
+            res.stop = Some(s_of(d.get("stopReason")));
+        }
+        // Source: hooks.md:1132 - systemMessage: a warning shown to the user
+        if !DISCARD_SYS.contains(&event) {
+            if let Some(m) = d.get("systemMessage").and_then(Value::as_str).filter(|m| !m.trim().is_empty()) {
+                res.system_messages.push(m.to_string());
+            }
+        }
+        let legacy = d.get("decision").and_then(Value::as_str).unwrap_or("");
+        match event {
+            "PreToolUse" | "PreModelSwitch" => {
+                // Source: hooks.md:2091-2095, 2116 - permissionDecision; the deprecated "approve" / "block" map to
+                // allow / deny; PreModelSwitch also cancels on a top-level block (hooks.md:3671)
+                let pd = hso.get("permissionDecision").and_then(Value::as_str).map(String::from).or_else(|| match legacy {
+                    "approve" => Some("allow".into()),
+                    "block" => Some("deny".into()),
+                    _ => None,
+                });
+                let pd = pd.filter(|p| ["allow", "deny", "ask", "defer"].contains(&p.as_str()) && !(event == "PreModelSwitch" && p == "defer"));
+                if let Some(p) = pd {
+                    let first = [hso.get("permissionDecisionReason"), d.get("reason")];
+                    let r = first.into_iter().find(|v| truthy(*v)).map(s_of).unwrap_or_default();
+                    match p.as_str() {
+                        "deny" => {
+                            res.blocked = true;
+                            fold.reasons.push(if r.is_empty() { "blocked by a hook (no reason given)".into() } else { r });
+                        }
+                        "ask" | "defer" => fold.asks.push(r),
+                        _ => {}
+                    }
+                    fold.decisions.push(p.clone());
+                    // Source: hooks.md:2093 - updatedInput replaces the whole input; ignored for "defer"
+                    if event == "PreToolUse" && p != "defer" && !exit2 {
+                        if let Some(u) = hso.get("updatedInput").and_then(Value::as_object) {
+                            res.updated_input = Some(u.clone());
+                        }
+                    }
+                } else if event == "PreToolUse" && !exit2 {
+                    if let Some(u) = hso.get("updatedInput").and_then(Value::as_object) {
+                        res.updated_input = Some(u.clone());
+                    }
+                }
+            }
+            "PermissionRequest" => {
+                // Source: hooks.md:2286-2292 - decision.behavior allow / deny with updatedInput, message, interrupt
+                if let Some(dec) = hso.get("decision").and_then(Value::as_object) {
+                    let behavior = dec.get("behavior").and_then(Value::as_str).unwrap_or("");
+                    if behavior == "allow" || behavior == "deny" {
+                        let p = PermDecision {
+                            behavior: behavior.into(),
+                            message: s_of(dec.get("message")),
+                            interrupt: behavior == "deny" && dec.get("interrupt").and_then(Value::as_bool) == Some(true),
+                            updated_input: dec.get("updatedInput").and_then(Value::as_object).cloned().filter(|_| behavior == "allow"),
+                        };
+                        // a deny from any hook wins over an allow
+                        if res.permission.as_ref().is_none_or(|q| q.behavior != "deny") {
+                            res.permission = Some(p);
                         }
                     }
                 }
-            } else {
-                let e = strip(&err);
-                failure = if code == -1 {
-                    splitlines(e).first().map(|l| l.chars().take(300).collect()).unwrap_or_else(|| "no stderr".into())
-                } else {
-                    format!("exit code {code}")
-                };
-                rec.insert("stderr".into(), json!(e.chars().take(500).collect::<String>()));
             }
-            if !failure.is_empty() {
-                rec.insert("failed".into(), json!(failure));
-                let on_fail = h.get("onFailure").and_then(Value::as_str).unwrap_or("continue").to_lowercase();
-                if on_fail == "block" && !FAIL_OPEN_EVENTS.contains(&event) {
-                    let name: String = command.chars().take(80).collect();
+            _ => {
+                if legacy == "block" && DECISION_BLOCK.contains(&event) {
                     res.blocked = true;
-                    if code == -1 && err.starts_with("hook timed out") {
-                        reasons.push(format!("Hook \"{name}\" timed out after {timeout:.0}s; blocking because onFailure is \"block\""));
-                    } else {
-                        reasons.push(format!("Hook \"{name}\" failed; blocking because onFailure is \"block\": {failure}"));
+                    let r = s_of(d.get("reason"));
+                    fold.reasons.push(if r.is_empty() { "blocked by a hook (no reason given)".into() } else { r });
+                }
+                if event == "UserPromptSubmit" && hso.get("suppressOriginalPrompt").and_then(Value::as_bool) == Some(true) {
+                    res.suppress_prompt = true;
+                }
+                if event == "PostToolUse" {
+                    // Source: hooks.md:2410-2411 - updatedToolOutput (or updatedMCPToolOutput) replaces what Claude sees
+                    if let Some(u) = hso.get("updatedToolOutput").or(hso.get("updatedMCPToolOutput")).filter(|v| !v.is_null()) {
+                        res.updated_output = Some(u.clone());
                     }
                 }
             }
-            res.runs.push(Value::Object(rec));
         }
-        res.reason = self.cap(&reasons.join("\n"), event);
-        if !asks.is_empty() && !res.blocked {
+        // Source: hooks.md:2094 - additionalContext is ignored with "defer"; hooks.md:3671 PreModelSwitch has none
+        let deferred = hso.get("permissionDecision").and_then(Value::as_str) == Some("defer");
+        if !NO_CONTEXT.contains(&event) && !deferred {
+            for c in [d.get("additionalContext"), hso.get("additionalContext")] {
+                if truthy(c) {
+                    // Fix SA-H1 (security audit 2026-11-25) + Source: hooks.md:1171
+                    res.context.push(escape_reminder_tags(&s_of(c)));
+                }
+            }
+        }
+    }
+
+    fn finish(&self, event: &str, fold: Fold, mut res: HookResult) -> HookResult {
+        // Source: hooks.md:2097 (PreToolUse) and 3694 (PreModelSwitch) - deny > defer > ask > allow; this harness has a
+        // user to ask, so defer is treated as ask
+        let has = |x: &str| fold.decisions.iter().any(|d| d == x);
+        if !res.blocked && (has("ask") || has("defer")) {
             res.ask = true;
-            let a: Vec<String> = asks.into_iter().filter(|a| !a.is_empty()).collect();
+            let a: Vec<String> = fold.asks.into_iter().filter(|a| !a.is_empty()).collect();
             res.ask_reason = self.cap(&a.join("\n"), event);
         }
+        res.allow = !res.blocked && !res.ask && has("allow");
+        res.reason = self.cap(&fold.reasons.join("\n"), event);
         let ctx = std::mem::take(&mut res.context);
         res.context = ctx.iter().map(|c| self.cap(c, event)).collect();
+        res.system_messages = std::mem::take(&mut res.system_messages).iter().map(|c| self.cap(c, event)).collect();
+        for m in &res.system_messages {
+            // Source: hooks.md:150 - systemMessage surfaces a message to the user
+            crate::events::bus().emit(&self.session_id, "hook_message", crate::data!("event" => event, "text" => m.clone()));
+        }
         res
     }
+
+    /// A hook the caller does not wait for (Notification, SessionEnd, StopFailure: output ignored).
+    pub fn fire_and_forget(self: &Arc<Self>, event: &str, key: Option<&str>, fields: Map<String, Value>) {
+        if !self.active(event) {
+            return;
+        }
+        let (me, ev, k) = (self.clone(), event.to_string(), key.map(String::from));
+        tokio::spawn(async move {
+            let _ = me.run(&ev, k.as_deref(), fields).await;
+        });
+    }
+}
+
+/// Source: hooks.md:3040-3046 - StopFailure's `error` type, read from the error text.
+pub fn stop_failure_type(err: &str) -> &'static str {
+    let e = err.to_lowercase();
+    if e.contains("429") || e.contains("rate limit") || e.contains("rate_limit") {
+        "rate_limit"
+    } else if e.contains("401") || e.contains("403") || e.contains("unauthorized") || e.contains("api key") {
+        "authentication_failed"
+    } else if e.contains("max_tokens") || e.contains("max output") {
+        "max_output_tokens"
+    } else if e.contains("404") || e.contains("model not found") || e.contains("model_not_found") {
+        "model_not_found"
+    } else if e.contains("400") || e.contains("invalid request") {
+        "invalid_request"
+    } else if e.contains("500") || e.contains("502") || e.contains("503") || e.contains("529") || e.contains("overloaded") {
+        "server_error"
+    } else {
+        "unknown"
+    }
+}
+
+/// Source: hooks.md:3406-3408 - a WorktreeCreate command hook's path: the last non-empty stdout line, ANSI codes
+/// stripped; relative paths resolve against the directory the hook ran in.
+pub fn worktree_path_of(stdout: &str, cwd: &str) -> Option<String> {
+    static ANSI: OnceLock<Regex> = OnceLock::new();
+    let rx = ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)").unwrap());
+    let clean = rx.replace_all(stdout, "");
+    let line = clean.lines().map(str::trim).rfind(|l| !l.is_empty())?.to_string();
+    let p = std::path::Path::new(&line);
+    let full = if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(cwd).join(p) };
+    // collapse . and .. segments
+    let mut out = std::path::PathBuf::new();
+    for c in full.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_p2;

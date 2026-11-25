@@ -201,7 +201,7 @@ async fn command_hooks_match_python() {
     let tmp = std::env::temp_dir().join(format!("arc-hooks-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    let mut ch = CommandHooks::new(cfg, "s1", &tmp.display().to_string(), "t.jsonl", &tmp.join("data").display().to_string());
+    let ch = CommandHooks::new(cfg, "s1", &tmp.display().to_string(), "t.jsonl", &tmp.join("data").display().to_string());
     for (key, want) in g["command_hooks"]["runs"].as_object().unwrap() {
         let (ev, tool) = key.split_once(':').unwrap();
         let tool = (tool != "None").then_some(tool);

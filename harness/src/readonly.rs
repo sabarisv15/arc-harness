@@ -18,6 +18,9 @@ pub const SUBCOMMAND_PROGRAMS: [&str; 22] = ["git", "npm", "pnpm", "yarn", "npx"
 pub const NO_KEY_PROGRAMS: [&str; 19] = ["bash", "sh", "zsh", "dash", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh",
     "env", "xargs", "eval", "exec", "sudo", "nohup", "time", "timeout", "start", "wsl"];
 
+/// Claude Code's stripped wrappers and exec wrappers not already in NO_KEY_PROGRAMS (permissions, Wrappers).
+pub const NO_KEY_WRAPPERS: [&str; 9] = ["nice", "stdbuf", "command", "builtin", "noglob", "watch", "setsid", "ionice", "flock"];
+
 fn bad_short(w0: &str) -> &'static str {
     match w0 {
         "sort" | "tree" => "o",
@@ -147,6 +150,38 @@ pub fn expands(raw: &str) -> bool {
     false
 }
 
+/// Read-only programs that also have write-capable or exec-capable flags (the ones write_form checks).
+const GLOB_FLAG_PROGRAMS: [&str; 11] = ["find", "sort", "tree", "file", "less", "date", "grep", "egrep", "fgrep", "rg", "uniq"];
+
+/// True when the command has a glob character (* ? [) outside quotes, which the shell expands after this check.
+/// Fix SA-G1 (security audit 2026-11-25): Claude Code's read-only set "prompt[s] when an unquoted glob is present" for
+/// commands with write-capable or exec-capable flags (find, sort, sed, git), "because the glob could expand to a flag
+/// like -delete"; `ls *.ts` and `head src/*.py` still run without a prompt (permissions, Read-only commands).
+pub fn unquoted_glob(raw: &str) -> bool {
+    let cs: Vec<char> = raw.chars().collect();
+    let (mut q, mut i) = ('\0', 0);
+    while i < cs.len() {
+        let c = cs[i];
+        if q == '\'' {
+            if c == '\'' {
+                q = '\0';
+            }
+        } else if c == '\\' {
+            i += 1;
+        } else if q == '"' {
+            if c == '"' {
+                q = '\0';
+            }
+        } else if c == '\'' || c == '"' {
+            q = c;
+        } else if "*?[".contains(c) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn only_ops(w: &str) -> bool {
     w.trim_matches([';', '&', '|']).is_empty()
 }
@@ -175,6 +210,7 @@ pub fn read_only_command(cmd: &str, roots: &[String]) -> bool {
         return false;
     }
     let Some(segs) = segments(cmd) else { return false };
+    let glob = unquoted_glob(cmd);
     for words in segs {
         if words.iter().any(|w| !w.is_empty() && only_ops(w)) {
             return false;
@@ -212,6 +248,9 @@ pub fn read_only_command(cmd: &str, roots: &[String]) -> bool {
         }
         if !RO_WORDS.contains(&clean[0].as_str()) {
             return false;
+        }
+        if glob && GLOB_FLAG_PROGRAMS.contains(&clean[0].as_str()) {
+            return false; // Fix SA-G1: the glob could expand to a flag such as --compress-program=sh
         }
         if clean[1..].iter().any(|w| w.starts_with("//") || w.starts_with("\\\\")) {
             return false; // network (UNC) path: can send Windows credentials
@@ -258,10 +297,16 @@ pub fn command_keys(cmd: &str) -> Vec<String> {
         let words: Vec<&String> = words.iter().filter(|w| !assign.is_match(w)).collect();
         let Some(first) = words.first() else { continue };
         let mut k = first.to_string();
-        if NO_KEY_PROGRAMS.contains(&k.rsplit('/').next().unwrap_or("").to_lowercase().as_str()) {
+        // Fix SA-K1 (security audit 2026-11-25): `bash.exe`, `C:\...\env.exe` and wrappers such as nice/stdbuf got an
+        // "always" key that covered whatever they run. Claude Code permissions: wrappers (timeout, time, nice, nohup,
+        // stdbuf, command, builtin, noglob) run their argument as the command, and exec wrappers (watch, setsid,
+        // ionice, flock) can't be approved by a prefix rule. Compare the program name without its folder or .exe.
+        let base = k.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+        let base = base.strip_suffix(".exe").unwrap_or(&base).to_string();
+        if NO_KEY_PROGRAMS.contains(&base.as_str()) || NO_KEY_WRAPPERS.contains(&base.as_str()) {
             return vec![];
         }
-        if SUBCOMMAND_PROGRAMS.contains(&k.as_str()) {
+        if SUBCOMMAND_PROGRAMS.contains(&base.as_str()) {
             match words.get(1) {
                 Some(s) if sub.is_match(s) => k = format!("{k} {s}"),
                 _ => return vec![],
@@ -311,6 +356,18 @@ mod tests {
             assert_eq!(serde_json::json!(command_keys(cmd)), c["keys"], "keys {cmd:?}");
             assert_eq!(names_work(cmd), c["work"].as_bool().unwrap(), "work {cmd:?}");
             assert_eq!(serde_json::json!(net_command(cmd)), c["net"], "net {cmd:?}");
+        }
+    }
+
+    /// Fix SA-G1: an unquoted glob makes programs with write/exec flags ask (Claude Code permissions, Read-only commands).
+    #[test]
+    fn unquoted_glob_with_flag_programs_is_not_read_only() {
+        let roots = vec!["/d/f".to_string()];
+        for cmd in ["sort * /d/f/data.txt", "sort *", "rg x *", "find . -name *.log", "grep -r x ?", "tree [a-z]*"] {
+            assert!(!read_only_command(cmd, &roots), "{cmd}");
+        }
+        for cmd in ["ls *.ts", "head src/*.py", "cat *.md", "find . -name '*.py'", "sort \"*\"", "grep x 'a*b' notes.txt"] {
+            assert!(read_only_command(cmd, &roots), "{cmd}");
         }
     }
 }
