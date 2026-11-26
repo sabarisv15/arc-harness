@@ -41,6 +41,11 @@ pub struct LlmConfig {
     pub template: String,
     pub vision_temperature: Option<f64>,
     pub image_max_tokens: i64,
+    /// Long side (px) of the images this model is sent (read, attached uploads, PDF pages); 0 = the
+    /// ingest.agent_image_long_side_px default. Claude vision docs: resize to the model's limit before sending, since
+    /// larger images only add time to first token. 2026-11-26 measured on qwen3.8-flash (10 images, cached prompt):
+    /// 2000 px 16.1 s, 1568 px 10.5 s to the first chunk, because the provider re-reads every image on every request.
+    pub image_long_side_px: i64,
 }
 
 impl Default for LlmConfig {
@@ -66,6 +71,7 @@ impl Default for LlmConfig {
             template: "qwen".into(),
             vision_temperature: None,
             image_max_tokens: 0,
+            image_long_side_px: 0,
         }
     }
 }
@@ -1038,6 +1044,12 @@ pub fn load_settings(path: Option<&str>) -> Result<Loaded, ConfigError> {
 }
 
 impl Settings {
+    /// The long side images are sent at for this model: llm.image_long_side_px when set, else the ingest default.
+    pub fn agent_image_side(&self) -> u32 {
+        let px = if self.llm.image_long_side_px > 0 { self.llm.image_long_side_px } else { self.ingest.agent_image_long_side_px };
+        px.max(200) as u32
+    }
+
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         for p in [&self.paths.data_dir, &self.paths.workspaces_dir, &self.paths.trajectories_dir,
                   &self.paths.memory_dir, &self.paths.uploads_dir] {
@@ -1130,6 +1142,8 @@ mod tests {
         for k in ["mcp", "plugins_enabled", "disabled_plugins"] {
             mine.as_object_mut().unwrap().remove(k);
         }
+        // Rust-only key of 2026-11-26 (per-model image size)
+        mine["llm"].as_object_mut().unwrap().remove("image_long_side_px");
         assert_eq!(mine, golden["default_settings"]);
     }
 

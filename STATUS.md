@@ -20,6 +20,25 @@ closed from its window, exe copied to `tools\arc-harness` (hash = release build;
 not sent in the app after the install. A second arc-harness from 2026-11-25 19:56 still listens on :47911 (not the app's;
 left running). Committed and pushed (owner: "commit pannu push").
 
+**2026-11-26 follow-up first token ~12 s** (owner: "why follow up messages 12 sec edukuthu", then "claude proven fix
+thedi panu use web for claude docs"). Chat t_21631f0579 (qwen3.8-flash): bridge 0.9 s, harness 0.01 s, model first chunk
+5.1 / 9.8 / 10.7 s. Root cause (measured direct on Token Plan): Qwen re-processes every image in the history on every
+request even when the prompt cache hits (0 images 1.4 s, 2 images 3.6 s, 10 images 5.7 s; captured harness follow-up
+4.5 s as sent, 2.3 s with its 2 images removed; tools / reasoning_effort / explicit cache_control no effect; upload
+< 1 s). Image size matters too (10 images: 2000 px 16.1 s, 1568 px 10.5 s, 1000 px 9.2 s). Claude docs (fetched
+2026-11-26): vision = resize to the model's limit before sending (1,568 px standard; 2,576 px Claude 4.7+); Claude Code
+removes a batch of the oldest images only when a request would pass the API image limits or its size cap
+(code.claude.com prompt-caching "Accumulating many images"); context editing clears old tool results from 100K tokens.
+Done: new `llm.image_long_side_px` (per picker row; 0 = `ingest.agent_image_long_side_px` 2000), 1568 on the
+DeepSeek / Qwen 3.8 Flash / Qwen 4 Max rows; read, attached uploads and PDF pages use it. 220 tests pass (1 new);
+config backup `config.desktop.yaml.bak-20261126-imgside`. Replay of a two-turn qwen chat on the new build (:47922,
+`D:\Testing arcnaves\speed-replay-20261126\trace2`): follow-up first chunks still 10-20 s with ~15 small images, and
+the provider was slower at the time (2 images 4.7-6.0 s). So the resize helps big images only; image COUNT is the
+main cost and no Claude doc gives a count cap that low (Claude caches images); a lower image cap was not made (no
+documented number). **Installed 2026-11-26** (owner: "proven fix panu"): app closed from its window, exe copied (hash =
+release build; old one `arc-harness.exe.bak-20261126-imgside`), app started: harness /health ok, bridge /api/health
+200, UI :47861 200. The Qwen row with the new key ran on the same build on :47922 before the install. Committed and pushed (owner: "commit pannu push").
+
 **2026-11-25 night: UI/UX audit + premium pass, all 6 phases** (owner: "page break scroll pana, ella drop down um system
 default theme ah iruku, dark theme la words not visible ... plan for implementation", then "comple all phases").
 Audit, plan, what was built and how each item was checked: `apps\docs\ui-ux-audit-20261125.md`; sourced competitor

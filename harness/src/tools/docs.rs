@@ -494,7 +494,7 @@ pub async fn read_media(ctx: &ToolContext, path: &str, pages: &Value, region: &V
     let (p, mut note) = existing_path(ctx, path).await?;
     let Some(p) = p else { return Ok(note) };
     let cfg = ctx.settings.ingest.clone();
-    let l = cfg.agent_image_long_side_px.max(200) as u32;
+    let l = ctx.settings.agent_image_side();
     let cap = cfg.agent_image_max_pages.max(1) as usize;
     let max_bytes = cfg.agent_image_max_bytes;
     let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
@@ -615,7 +615,7 @@ pub async fn pdf_pages_for_message(ctx: &ToolContext, p: &Path, max_pages: usize
         return vec![];
     }
     let cfg = &ctx.settings.ingest;
-    let l = cfg.agent_image_long_side_px.max(200) as u32;
+    let l = ctx.settings.agent_image_side();
     let (docdir, man) = doc_of(p);
     let labels = man.get("page_labels").and_then(|l| l.as_array()).cloned().unwrap_or_default();
     let mut out = vec![];
@@ -783,7 +783,7 @@ fn schema(s: &crate::config::Settings, _: Option<&crate::skills::SkillRegistry>)
         return None;
     }
     Some((Some(format!("Look at pages of a PDF (or an image file) yourself: each page is rendered as an image ({} px on its long side, about 2,700 tokens a page) and attached to your context right after this result, and the result gives each page's text under its '## Page N' heading (the text layer, or the transcript made at upload, labelled; a scan with no text layer says so). Use it for scans, tables, statements, charts, handwriting, stamps and Tamil pages, and to check digits in the text against the page. A PDF of more than {} pages needs explicit pages, at most {} per call. For fine detail (small digits, one table cell, a faint stamp) look again with region=[x0, y0, x1, y1] as fractions of the page from the top left (e.g. [0, 0.5, 1, 1] is the bottom half) and zoom 2-4; keep the row and column headers inside the region so you can tell where you are.",
-        c.agent_image_long_side_px, WHOLE_PDF_MAX_PAGES, c.agent_image_max_pages)),
+        s.agent_image_side(), WHOLE_PDF_MAX_PAGES, c.agent_image_max_pages)),
           Some(json!({"type": "object", "properties": {
               "path": {"type": "string", "description": "PDF or image path under /work"},
               "pages": {"type": "array", "items": {"type": "integer"}, "description": format!("1-based page numbers (PDF only; needed over {WHOLE_PDF_MAX_PAGES} pages)")},

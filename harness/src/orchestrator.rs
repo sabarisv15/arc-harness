@@ -1734,7 +1734,7 @@ impl Orchestrator {
         if ing.attach_max_tokens > 0 {
             room = room.min(ing.attach_max_tokens);
         }
-        let side = ing.agent_image_long_side_px.max(200) as u32;
+        let side = self.settings.agent_image_side();
         let per_page = docs::image_tokens(side, (side as f64 / 1.414) as u32, self.settings.llm.image_max_tokens) + 800;
         for path in attached_paths(task) {
             let low = path.to_lowercase();

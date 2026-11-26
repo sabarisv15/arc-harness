@@ -262,21 +262,25 @@ models:
     llm: {base_url: "http://127.0.0.1:18100/v1", api_key_file: "", model: claude-haiku-5-5, template: qwen, temperature: 1.0, top_p: 0.95, top_k: 0, max_model_len: 1000000}
   # 2026-11-25 owner ("context shows 131K"): Token Plan SG refused a 1.1M-token prompt with "Range of input length should
   # be [1, 1048576]" and took 150k, so max_model_len = 1048576 (was 131072, no source recorded).
+  # 2026-11-26: image_long_side_px 1568 on the Model Studio rows = Claude vision docs' resize limit for standard models
+  # (resize before sending; bigger images only add time to first token). Measured: qwen3.8-flash re-reads every image
+  # in the history on every request (10 images, cached prompt: 2000 px 16.1 s, 1568 px 10.5 s to the first chunk).
+  # The Claude rows keep the 2,000 px default (under Claude 5.x's documented 2,576 px; Anthropic caches images).
   - id: deepseek-v4.1-flash-1017
     label: DeepSeek V4.1 Flash
     maker: DeepSeek
     note: Latest Flash (1017), quick and low cost, 1M context
-    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: deepseek-v4.1-flash-1017, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1048576}
+    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: deepseek-v4.1-flash-1017, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1048576, image_long_side_px: 1568}
   - id: qwen3.8-flash
     label: Qwen 3.8 Flash
     maker: Qwen
     note: Fast, long 1M context
-    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: qwen3.8-flash, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1000000}
+    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: qwen3.8-flash, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1000000, image_long_side_px: 1568}
   - id: qwen4-max
     label: Qwen 4 Max
     maker: Qwen
     note: Qwen's largest model
-    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: qwen4-max, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 20, max_model_len: 1000000}
+    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: qwen4-max, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 20, max_model_len: 1000000, image_long_side_px: 1568}
 
 efforts:
   light:    {reasoning_effort: low,    thinking_budget: 2048,  max_tokens: 64000, max_steps: 0, subagents_allowed: 0, plan_preview: false}

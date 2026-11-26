@@ -499,3 +499,15 @@ fn grounding_scoped_to_files_and_no_reconfirm_searches() {
     assert!(on.contains("not to re-confirm an answer you already worked out"));
     assert!(off.contains("- Every number and claim in the answer comes from a tool result"));
 }
+
+/// 2026-11-26: a picker row's llm.image_long_side_px sets the size images are sent at (Claude vision docs: resize to
+/// the model's limit before sending); 0 keeps ingest.agent_image_long_side_px.
+#[test]
+fn image_side_follows_the_model_row() {
+    let mut s = crate::config::Settings::default();
+    assert_eq!(s.agent_image_side(), s.ingest.agent_image_long_side_px as u32);
+    s.llm.image_long_side_px = 1568;
+    assert_eq!(s.agent_image_side(), 1568);
+    s.models = vec![crate::config::ModelChoice { id: "q".into(), llm: serde_json::from_value(json!({"image_long_side_px": 1000})).unwrap(), ..Default::default() }];
+    assert_eq!(s.for_model("q").unwrap().agent_image_side(), 1000);
+}
