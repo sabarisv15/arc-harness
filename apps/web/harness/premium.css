@@ -195,3 +195,145 @@ select option { background: var(--color-raised); color: var(--color-text); }
 :root[data-theme="dark"] .mm5-thumb { background: #f4f7f5; }
 
 :root[data-motion="reduced"] .model-menu.mm5, :root[data-motion="reduced"] .mm5 * { animation: none !important; transition: none !important; }
+
+/* ================================================================ 2026-11-26: task list docked on the composer
+   Owner: "task run aagrathu AI composer la uplift aana mari stick paniru, chat la kaata vendam, with different
+   animations". Claude Code pins its todo list just above the input box while it works; here the card is a tray that
+   rises out from behind the composer card (z-index 1), tucks 18 px under it, and sinks back when the work is done.
+   Motion follows the existing tokens; prefers-reduced-motion turns it off (WCAG 2.3.3). */
+.plan-dock { max-width: var(--col); margin: 0 auto; padding: 0 14px; position: relative; z-index: 0; }
+.plan-dock:empty { display: none; }
+.plan-card.is-docked, .activity > .plan-card.is-docked { position: relative; max-width: none; margin: 0 0 -18px; padding-bottom: 18px;
+  border: 1px solid var(--color-line); border-bottom: 0; border-radius: 16px 16px 0 0; background: var(--color-raised, var(--color-bg));
+  box-shadow: 0 -6px 18px -10px rgba(0, 0, 0, .14); overflow: hidden; transform-origin: 50% 100%;
+  animation: pd-rise 420ms cubic-bezier(.22, 1.2, .36, 1) both; }
+.plan-card.is-docked.leaving { animation: pd-sink 240ms cubic-bezier(.4, 0, 1, 1) both; }
+@keyframes pd-rise { from { opacity: 0; transform: translateY(70%) scaleX(.94); } to { opacity: 1; transform: none; } }
+@keyframes pd-sink { to { opacity: 0; transform: translateY(80%) scaleX(.96); } }
+
+/* the head: k/n, the step in hand (folded) or "Tasks", a chevron; a thin bar on top fills as steps finish */
+.plan-bar { position: absolute; left: 0; right: 0; top: 0; height: 2px; background: transparent; }
+.plan-bar-fill { display: block; height: 100%; width: 0; border-radius: 0 2px 2px 0; background: var(--color-brand);
+  transition: width 600ms cubic-bezier(.22, 1, .36, 1); }
+.plan-head { display: flex; align-items: center; gap: 10px; width: 100%; height: 38px; padding: 0 14px 0 16px; border: 0; background: none;
+  cursor: pointer; font: 500 13px/1 var(--font-ui); color: var(--color-text-2); text-align: left; }
+.plan-head:hover { color: var(--color-text); }
+.plan-head-n { flex: none; min-width: 30px; height: 20px; padding: 0 7px; border-radius: 999px; display: grid; place-items: center;
+  background: var(--color-hover); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--color-text); }
+.plan-head-t { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.plan-head-chev { flex: none; color: var(--color-muted); transition: transform 220ms var(--cm-ease, ease); }
+.plan-card.is-folded .plan-head-chev { transform: rotate(180deg); }
+.plan-card.is-docked .plan-list { padding: 0 16px 10px; gap: 2px; max-height: 30vh; overflow-y: auto;
+  transition: max-height 260ms var(--cm-ease, ease), opacity 200ms, padding 260ms; }
+.plan-card.is-docked.is-folded .plan-list { max-height: 0; opacity: 0; padding-bottom: 0; overflow: hidden; }
+.plan-card.is-docked .plan-item { padding: 4px 0; font-size: 14px; line-height: 21px; }
+
+/* a different motion for each change: a new row fades up, the step taken up slides in from the left with a soft
+   highlight, a finished step's tick pops and its words settle to muted */
+.plan-item.fx-new { animation: pd-new 320ms var(--cm-ease, ease) both; }
+.plan-item.fx-now { animation: pd-now 520ms cubic-bezier(.22, 1, .36, 1) both; border-radius: 8px; }
+.plan-item.fx-done .plan-mark { animation: pd-tick 420ms cubic-bezier(.34, 1.8, .64, 1) both; }
+.plan-item.fx-done .plan-text { animation: pd-settle 500ms ease both; }
+@keyframes pd-new { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes pd-now { 0% { opacity: .4; transform: translateX(-8px); background: color-mix(in srgb, var(--color-brand) 14%, transparent); }
+  60% { opacity: 1; transform: none; } 100% { background: transparent; } }
+@keyframes pd-tick { 0% { transform: scale(.3) rotate(-30deg); } 70% { transform: scale(1.18); } 100% { transform: none; } }
+@keyframes pd-settle { from { color: var(--color-text); } }
+:root[data-theme="dark"] .plan-card.is-docked { box-shadow: 0 -6px 18px -10px rgba(0, 0, 0, .5); }
+
+/* even rows in an opened step group: a thinking block had no vertical padding (cramped lines between 40 px tool rows);
+   it now gets the same row rhythm, and two thinking blocks side by side read as one note (no rule between them) */
+.tl-group .tl-item.tl-k-thinking { padding-top: 10px; padding-bottom: 10px; }
+.tl-group .tl-item.tl-k-thinking .tl-thinking { font-size: 13.5px; line-height: 21px; padding: 0; }
+.tl-group.open > .timeline > .tl-k-thinking + .tl-k-thinking { border-top: 0; padding-top: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .plan-card.is-docked, .plan-card.is-docked.leaving, .plan-item.fx-new, .plan-item.fx-now, .plan-item.fx-done .plan-mark,
+  .plan-item.fx-done .plan-text { animation: none; }
+  .plan-bar-fill, .plan-card.is-docked .plan-list { transition: none; }
+}
+
+/* ================================================================ 2026-11-26 (later): one tinted panel, one colour
+   Owner's Perplexity screenshot ("AI composer ye highlight aana mari ... oru color theme venum, scattered color ah
+   iruku"): while a task list is up, the tray and the composer share one softly tinted panel, as Perplexity's queued
+   follow-up panel wraps its input box.
+   2026-11-26 (night), same screenshot again: "task list um intha mari highlight aai irukanum AI composer la neat ah,
+   colors um athe mari paniru". The panel now takes that panel's colours instead of the brand green: a grey teal
+   (#20808d; 15% of it on the page gives the screenshot's #dbe9e9 panel), a teal hairline and a soft teal glow on the
+   white input box, grey-teal words. Neat like the reference: the head is a chevron, a label and a plain count (no
+   chip), the rows have no strike-through and no bar under them. One hue in the whole panel (--pd-cool); the rest of
+   the app keeps the brand green. */
+.dock-shell { --pd-cool: #20808d; --pd-mark: var(--pd-cool);
+  --pd-tint: color-mix(in srgb, var(--pd-cool) 15%, var(--color-bg));
+  --pd-edge: color-mix(in srgb, var(--pd-cool) 38%, transparent);
+  --pd-ink: color-mix(in srgb, var(--pd-cool) 26%, var(--color-text));      /* a row still to do */
+  --pd-soft: color-mix(in srgb, var(--pd-cool) 50%, var(--color-text-2));   /* the head, a finished row */
+  max-width: var(--col); margin: 0 auto; }
+:root[data-theme="dark"] .dock-shell { --pd-mark: #62bcc8;
+  --pd-tint: color-mix(in srgb, var(--pd-cool) 26%, var(--color-bg));
+  --pd-edge: color-mix(in srgb, var(--pd-mark) 40%, transparent);
+  --pd-ink: color-mix(in srgb, var(--pd-mark) 22%, var(--color-text));
+  --pd-soft: color-mix(in srgb, var(--pd-mark) 45%, var(--color-text-2)); }
+.dock-shell > .composer, .dock .dock-shell > .composer { max-width: none; margin: 0; }
+/* the panel wraps only the tray and the input box (not the line under it): the tray paints the tint over the top and
+   sides, and the input box carries the same tint as an 8 px ring round its sides and bottom; the tray ends where the
+   box starts, so the two read as one panel */
+.dock-shell .plan-dock { max-width: none; padding: 0; }
+/* 2026-11-26 (owner: "composer ku task kum ethuku gap and break?"): the tray ended at the top of the box, where the
+   box's own tint ring is still curving in round its 16 px corner, so each side had a notch between the two, and 18 px
+   of empty tint sat under the last row. The tray now runs 24 px down behind the box (the box is z-index 1 and opaque,
+   so it covers it), past the corner's curve: the panel's sides are one straight edge, and the rows end 8 px above the
+   box. */
+.dock-shell.has-plan .plan-dock { position: relative; z-index: 0; margin: 0 -8px -24px; padding: 0 8px 26px; background: var(--pd-tint);
+  border: 0; border-radius: 24px 24px 0 0; }
+/* the white box sits on the panel: a teal hairline, the 8 px tint ring that continues the panel, a soft glow under it */
+.dock-shell.has-plan .composer-card { border-color: var(--pd-edge);
+  box-shadow: 0 0 0 8px var(--pd-tint), 0 18px 30px -14px color-mix(in srgb, var(--pd-cool) 42%, transparent);
+  transition: box-shadow 320ms var(--c-ease-out), border-color 320ms var(--c-ease-out); }
+.dock-shell.has-plan .composer-card:focus-within { border-color: color-mix(in srgb, var(--pd-mark) 62%, transparent);
+  box-shadow: 0 0 0 8px var(--pd-tint), 0 18px 30px -14px color-mix(in srgb, var(--pd-cool) 50%, transparent); }
+/* the working edge that runs round the box while it answers: the panel's teal, not green and blue */
+.dock-shell.has-plan .composer.is-busy .composer-card::before {
+  background: conic-gradient(from var(--cm-spin), transparent 0 55%, var(--pd-mark) 72%, color-mix(in srgb, var(--pd-mark) 40%, #fff) 84%, transparent 95%); }
+.dock-shell.has-plan .composer { margin-top: 0; }
+.dock-shell.has-plan + *, .dock-shell.has-plan .composer-card + * { margin-top: 10px; }
+
+/* the tray is part of the panel, not a card of its own: no border, no tuck under the composer */
+.plan-card.is-docked, .activity > .plan-card.is-docked { position: relative; margin: 0; padding: 0; border: 0; border-radius: 0;
+  background: transparent; box-shadow: none; overflow: visible; transform-origin: 50% 100%; animation: pd-unfold 380ms var(--c-ease-snap) both; }
+.plan-card.is-docked.leaving { animation: pd-fold 240ms var(--c-ease-std) both; }
+@keyframes pd-unfold { from { opacity: 0; transform: translateY(14px); clip-path: inset(100% 0 0 0); } to { opacity: 1; transform: none; clip-path: inset(0); } }
+@keyframes pd-fold { to { opacity: 0; transform: translateY(12px); clip-path: inset(100% 0 0 0); } }
+
+/* the head, as the reference's "1 queued follow-up" line: chevron, label, and the count at the far end */
+.plan-card.is-docked .plan-head { height: 40px; padding: 0 14px 0 12px; gap: 8px; color: var(--pd-soft); font: 500 13px/1 var(--font-ui); }
+.plan-card.is-docked .plan-head:hover { color: var(--pd-ink); }
+.plan-card.is-docked .plan-head:focus-visible { outline: 2px solid var(--pd-mark); outline-offset: -3px; border-radius: 12px; }
+.plan-card.is-docked .plan-head-chev { order: -1; color: inherit; transform: rotate(0); }
+.plan-card.is-docked.is-folded .plan-head-chev { transform: rotate(-90deg); }
+.plan-card.is-docked .plan-head-n { order: 2; min-width: 0; height: auto; padding: 0; border-radius: 0; background: none; color: inherit;
+  font-size: 12.5px; font-weight: 500; }
+/* the label's moving light band, in the panel's own two tones */
+.plan-card.is-docked .plan-head-t.shimmer { background-image: linear-gradient(90deg, var(--pd-soft) 0%, var(--pd-soft) 40%, var(--pd-ink) 50%,
+  var(--pd-soft) 60%, var(--pd-soft) 100%); }
+.plan-card.is-docked .plan-bar { display: none; }
+
+.plan-card.is-docked .plan-list { padding: 0 14px 2px 12px; gap: 0; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--pd-cool) 30%, transparent) transparent; }
+.plan-card.is-docked.is-folded .plan-list { padding-bottom: 0; }
+.plan-card.is-docked .plan-item { gap: 10px; padding: 4px 0; font-size: 14px; line-height: 21px; color: var(--pd-ink); }
+.plan-card.is-docked .plan-item.now .plan-text { color: var(--color-text); font-weight: 500; }
+.plan-card.is-docked .plan-mark { width: 16px; height: 16px; margin: 2.5px 0 0; border: 1.5px solid color-mix(in srgb, var(--pd-mark) 45%, transparent); }
+.plan-card.is-docked .plan-item.now .plan-mark { border: 0; color: var(--pd-mark); }
+.plan-card.is-docked .plan-item.done .plan-mark { border: 0; background: color-mix(in srgb, var(--pd-mark) 22%, transparent); color: var(--pd-mark); }
+.plan-card.is-docked .plan-item.done .plan-mark svg { width: 10px; height: 10px; stroke-width: 3; }
+.plan-card.is-docked .plan-item.done .plan-text { color: var(--pd-soft); text-decoration: none; }
+.plan-card.is-docked .plan-item.fx-now { animation-name: pd-now-cool; }
+@keyframes pd-now-cool { 0% { opacity: .4; transform: translateX(-8px); background: color-mix(in srgb, var(--pd-cool) 16%, transparent); }
+  60% { opacity: 1; transform: none; } 100% { background: transparent; } }
+.plan-card.is-docked .plan-item.fx-done .plan-text { animation: pd-settle-cool 520ms ease both; }
+@keyframes pd-settle-cool { from { color: var(--color-text); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-shell.has-plan .composer-card { transition: none; }
+  .plan-card.is-docked, .plan-card.is-docked.leaving, .plan-card.is-docked .plan-item.fx-done .plan-text { animation: none; }
+}

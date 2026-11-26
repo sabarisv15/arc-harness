@@ -673,6 +673,9 @@ export class RunView {
       }
       this.renderItem(item, it, key);
     }
+    // an earlier task-list update dropped from the group (segments) leaves the open list too, so rows stay one per item
+    const keep = new Set(sg.items.map((it) => it.type + ':' + it.key));
+    for (const c of [...list.children]) if (!keep.has(c.dataset.key)) c.remove();
   }
 
   renderItem(node, it, key) {
@@ -1005,31 +1008,71 @@ export class RunView {
     const sig = todos.map((t) => t.status + t.content).join('|') + '|' + r.status + '|' + this.planOpen;
     if (this.todoEl.dataset.sig === sig) return;
     this.todoEl.dataset.sig = sig;
-    this.todoEl.textContent = '';
     // Claude's task list is a working aid: it goes away once every item is done or the turn ends (owner 2026-11-18:
     // "plan mudinja atha plan ah chat la kaamika vendam"); the finished plan stays in Details > Plan
     const allDone = todos.length && todos.every((t) => t.status === 'completed');
-    this.todoEl.hidden = !todos.length || !running || allDone;
-    if (this.todoEl.hidden) return;
-    const finished = !running;
-    const done = todos.filter((t) => t.status === 'completed' || finished).length;
-    // open while it works; folded to one line once the answer is in (the user can open it again)
-    const open = this.planOpen ?? running;
-    // Claude's task list (owner's screenshot 2026-11-18, "antha mari crisp ah panu"): only the rows, no title bar;
-    // a filled tick when done, a spinner on the one in hand, an empty ring for the rest
-    void open; void done;
+    const hide = !todos.length || !running || allDone;
+    // 2026-11-26: while the turn works the card is docked on the composer (Claude Code keeps its todo list pinned just
+    // above the input), not in the chat; it sinks back into the composer when the work is done
+    const slot = this.ctx.planDock && this.ctx.planDock();
+    const shell = slot && slot.parentNode;
+    if (hide) {
+      if (shell && this.todoEl.parentNode === slot) shell.classList.remove('has-plan');
+      if (slot && this.todoEl.parentNode === slot && !this.todoEl.hidden) {
+        this.todoEl.classList.add('leaving');
+        setTimeout(() => { if (this.todoEl.classList.contains('leaving')) { this.todoEl.hidden = true; this.todoEl.remove(); this.todoEl.classList.remove('leaving'); } }, 260);
+      } else this.todoEl.hidden = true;
+      return;
+    }
+    this.todoEl.classList.remove('leaving');
+    if (slot) {
+      this.todoEl._owner = this.el;
+      this.todoEl.classList.add('is-docked');
+      if (this.todoEl.parentNode !== slot) slot.replaceChildren(this.todoEl);
+      if (shell) shell.classList.add('has-plan');
+    }
+    this.todoEl.hidden = false;
+    const done = todos.filter((t) => t.status === 'completed').length;
+    const nowIdx = todos.findIndex((t) => t.status === 'in_progress');
+    // the docked card is short: a head line (step k of n, a progress bar) that folds the rows away on click
+    const open = this.planOpen ?? true;
+    const prev = new Map([...this.todoEl.querySelectorAll('.plan-item')].map((li) => [li.dataset.text, li.dataset.st]));
+    this.todoEl.textContent = '';
+    this.todoEl.classList.toggle('is-folded', !open);
+    if (slot) {
+      const head = el('button', 'plan-head'); head.type = 'button';
+      head.setAttribute('aria-expanded', String(open));
+      const step = nowIdx >= 0 ? nowIdx + 1 : Math.min(done + 1, todos.length);
+      const cur = todos[nowIdx >= 0 ? nowIdx : Math.min(done, todos.length - 1)];
+      head.append(el('span', 'plan-head-n', `${step}/${todos.length}`),
+        el('span', 'plan-head-t shimmer', open ? 'Tasks' : cur.content.replace(/\*\*|__|`/g, '')));
+      const ch = icon('chevronDown', { size: 15 }); ch.classList.add('plan-head-chev'); head.appendChild(ch);
+      head.addEventListener('click', () => { this.planOpen = !open; this.renderTodos(); });
+      const bar = el('span', 'plan-bar'), fill = el('span', 'plan-bar-fill');
+      fill.style.width = `${Math.round(100 * done / todos.length)}%`;
+      bar.appendChild(fill);
+      this.todoEl.append(bar, head);
+    }
     const ol = el('ol', 'plan-list');
     ol.setAttribute('aria-label', `Task list, ${done} of ${todos.length} done`);
     for (const t of todos) {
-      const st = t.status === 'completed' || finished ? 'done' : t.status === 'in_progress' ? 'now' : 'todo';
-      const li = el('li', 'plan-item ' + st);
+      const st = t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'now' : 'todo';
+      const text = t.content.replace(/\*\*|__|`/g, '');
+      const was = prev.get(text);
+      // each change gets its own motion: a tick pops in, the new step in hand slides in, a new row fades up
+      const fx = was == null ? (prev.size ? ' fx-new' : '') : was !== st ? (st === 'done' ? ' fx-done' : st === 'now' ? ' fx-now' : '') : '';
+      const li = el('li', 'plan-item ' + st + fx);
+      li.dataset.text = text; li.dataset.st = st;
       const mark = el('span', 'plan-mark');
       if (st === 'done') mark.appendChild(icon('check', { size: 13 }));
       else if (st === 'now') mark.appendChild(spinner(14));
-      li.append(mark, el('span', 'plan-text', t.content.replace(/\*\*|__|`/g, '')));
+      li.append(mark, el('span', 'plan-text', text));
       ol.appendChild(li);
     }
     this.todoEl.appendChild(ol);
+    // a long list scrolls inside the panel; keep the step in hand in view (Claude Code's list follows its current item)
+    const nowLi = slot && ol.querySelector('.plan-item.now');
+    if (nowLi) requestAnimationFrame(() => { ol.scrollTop = Math.max(0, nowLi.offsetTop - ol.offsetTop - ol.clientHeight / 2 + nowLi.offsetHeight / 2); });
   }
 
   /* ---------------- files the agent made */

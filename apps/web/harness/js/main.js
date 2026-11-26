@@ -284,9 +284,13 @@ function startApp(me) {
   const jumpLabel = () => {
     const live = !jump.hidden && thread.querySelector('.turn-ai.live');
     let t = '';
+    // a docked card whose turn left the page (another chat opened) goes with it
+    for (const c of [...planDock.children]) if (!c._owner || !c._owner.isConnected) c.remove();
+    dockShell.classList.toggle('has-plan', !!planDock.querySelector('.plan-card:not([hidden]):not(.leaving)'));
     if (live) {
-      const items = live.querySelectorAll('.plan-item'), now = live.querySelector('.plan-item.now .plan-text');
-      const done = live.querySelectorAll('.plan-item.done').length;
+      const pl = planDock.firstElementChild ? planDock : live;
+      const items = pl.querySelectorAll('.plan-item'), now = pl.querySelector('.plan-item.now .plan-text');
+      const done = pl.querySelectorAll('.plan-item.done').length;
       const act = live.querySelector('.act-label');
       t = items.length && now ? `Step ${Math.min(done + 1, items.length)} of ${items.length} · ${now.textContent.trim()}`
         : (act && act.textContent.trim()) || 'Working…';
@@ -301,7 +305,13 @@ function startApp(me) {
     onSubmit: (m) => send(m), onStop: () => stop(),
     onFolder: (p) => { S.folder = p; ui.sidebar.setActive(null, p); if (!S.tid) ui.landing.querySelector('.hero-title').textContent = heroText(); },
   });
-  dock.append(jump, composer.el);
+  // the running task list, docked on the composer (RunView.renderTodos moves its card here while the turn works)
+  const planDock = el('div', 'plan-dock');
+  // 2026-11-26 (owner's Perplexity screenshot, "AI composer ye highlight aana mari"): the tray and the composer sit in
+  // one shell that turns into a tinted panel while a task list is up (Perplexity's queued follow-up panel)
+  const dockShell = el('div', 'dock-shell');
+  dockShell.append(planDock, composer.el);
+  dock.append(jump, dockShell);
   composer.loadModels();            // the model picker's rows (harness `models`)
   const drop = el('div', 'drop');
   const dropCard = el('div', 'drop-card');
@@ -317,7 +327,7 @@ function startApp(me) {
   shell.append(sidebar.el, scrim, main, panelScrim, panel.el);
   $root.appendChild(shell);
   sidebar.setRail(shell.dataset.sb === 'closed' && innerWidth >= 900);
-  ui = { shell, sidebar, pages, main, top, backBtn, moreBtn, crumb, titleBtn, panelBtn, srcBtn, filesBtn, tbGroup, banner, scroller, column, landing, thread, aside, jump, dock, composer, panel, drop };
+  ui = { shell, sidebar, pages, main, top, backBtn, moreBtn, crumb, titleBtn, panelBtn, srcBtn, filesBtn, tbGroup, banner, scroller, column, landing, thread, aside, jump, dock, dockShell, planDock, composer, panel, drop };
   // Agent mode (Perplexity: Computer): the home question changes and the glyphs gather into the logo
   composer.onKind = (k) => {
     main.classList.toggle('is-agent', k === 'agent');
@@ -518,7 +528,7 @@ function showThread() {
   ui.main.classList.remove('is-landing');
   ui.landing.hidden = true;
   ui.thread.hidden = false;
-  ui.dock.appendChild(ui.composer.el);
+  ui.dockShell.appendChild(ui.composer.el);
   ui.composer.setPlaceholder('thread');
   if (first && first.width) {
     const last = card.getBoundingClientRect();
@@ -883,6 +893,9 @@ function aiCtx(live, showThinking) {
     onFeedback: (view, rating, btn) => feedback(view, rating, btn),
     openMemory: () => openMemory(),
     onGrow: () => { if (S.stick) scrollToEnd(); },
+    // 2026-11-26 (owner: "task run aagrathu AI composer la uplift aana mari stick paniru, chat la kaata vendam"): the
+    // live task list docks on top of the composer, as Claude Code keeps its todo list pinned above the input box
+    planDock: () => (live && ui && ui.planDock) || null,
   };
 }
 

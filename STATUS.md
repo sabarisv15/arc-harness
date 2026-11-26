@@ -2,6 +2,19 @@
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
 
+**2026-11-26 task list on the composer, Perplexity panel colours** (owner's Perplexity "queued follow-up" screenshot:
+"task list um intha mari highlight aai irukanum AI composer la neat ah, colors um athe mari paniru", then "composer ku
+task kum ethuku gap and break?"). While a turn works, its task list sits on top of the input box in one tinted panel
+(`js\main.js` `.dock-shell` / `.plan-dock`, `js\runview.js` `renderTodos`), not in the chat. Panel colours in
+`apps\web\harness\premium.css` (last section): grey teal `--pd-cool: #20808d` (15% on the page), teal hairline + glow on
+the box; head = chevron, "Tasks", plain `3/5`; no strike-through, no bar; the tray runs 24 px behind the box so the
+panel's sides are one edge (the notch and the 18 px gap are gone). Rest of the app stays brand green; old green panel =
+`premium.css.bak-20261126-teal`. Checked on a mock server (scripted `todos` run): light, dark, folded, contrast 5.8+.
+**Installed 2026-11-26 10:57** (owner: "Build pannu"): `npm run dist` (old installer
+`apps\desktop\dist\Arcnave-Setup-0.1.0.before-teal-20261126.exe`), app closed from its window, `/S` exit 0, restarted:
+installed `resources\web` = repo `apps\web`, UI :47861 serves the new premium.css, harness :47900 and bridge :47866 up.
+Not yet seen in a real model run.
+
 **2026-11-26 speed: 4 min vs Claude 19 s** (owner: "same question same prompt same model same effort ... root cause",
 then "ela proven fix um panu"). Chat t_6358c8a213 (two images + "answer", Opus 5.5 at max, Web on): 253 s = 11 model
 calls, 22.8k output tokens (~95% thinking), 26 s tools; adapter speed normal (~110 tok/s, TTFT ~4 s). Fixes in
