@@ -284,6 +284,14 @@ fn run_exit_plan<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<
         ctx.state.lock().unwrap().approvals.push(json!({"action": "plan", "approved": ok}));
         if ok {
             ctx.state.lock().unwrap().plan_mode = false;
+            // R3: a chat put in plan mode by the picker leaves it on approval (permission-modes.md:317: approving a plan
+            // exits plan mode and switches the session's permission mode); the client is told so its picker follows
+            if gate.session_mode(&ctx.session_id) == Some(crate::approvals::Mode::Plan) {
+                gate.set_session_mode(&ctx.session_id, Some(crate::approvals::Mode::Default));
+                if let Some(ev) = &ctx.events {
+                    ev.emit(&ctx.session_id, "permission_mode", crate::data!("mode" => "ask", "by" => "plan_approved"));
+                }
+            }
             Ok("[approved] The user approved the plan. Plan mode is off: carry it out now.".into())
         } else {
             Ok("[denied] The user did not approve the plan. You are still in plan mode: ask what to change, or revise the plan and show it again.".into())

@@ -332,6 +332,10 @@ efforts:
   # standard) and Max for max (was xhigh): Claude API effort levels low / medium / high / max; DeepSeek / Qwen tables
   # in llm.rs map them to what each model takes
   high:     {reasoning_effort: high,   thinking_budget: 8000, max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
+  # 2026-11-28 R1: Claude's Extra high (xhigh) level between High and Max (Claude Help Center ha-8664678.txt:17-19:
+  # "deeper reasoning than high without the full token cost of max"): reasoning_effort xhigh, thinking budget between
+  # high's and ultra's; the llm.rs tables map xhigh for each template (DeepSeek max, Qwen 4 xhigh, Inkling xhigh)
+  xhigh:    {reasoning_effort: xhigh,  thinking_budget: 16000, max_tokens: 64000, max_steps: 0, subagents_allowed: 20, plan_preview: false}
   # ultra max_tokens 81,920: Qwen3.6 card, "highly complex problems such as math and programming competitions"
   ultra:    {reasoning_effort: max,    thinking_budget: 24000, max_tokens: 81920, max_steps: 0, subagents_allowed: 20, plan_preview: false}
 ingest:
@@ -382,6 +386,9 @@ fixes:
   # render_animation, wide_research and confirm_action are not offered (read shows PDF pages and images; the
   # webapp-testing skill tests pages; ask_user asks before a risky action). false brings them back, together with
   # prompt_visual_explain / picture_job above and the Stop hook at the end of this file.
+  # 2026-11-28 owner (R11): inline visuals re-enabled without leaving the Claude tool set: prompt_visual_explain and
+  # picture_job are on again and make_picture joins the chat's tools (api.rs agent_tools); the picture Stop hook at
+  # the end of this file stays commented out.
   claude_tools_only: true
   todo_reminder: true    # 2026-11-18 Claude Code's stale task-list reminder (after 6 calls without todo_write)
   progress_reminder: true  # 2026-11-28 P1: a progress line asked for after 5 silent tool steps (W045-13, BUILD-36-32)
@@ -414,9 +421,9 @@ fixes:
   stream_retry: true              # P  LOG-01-431
   prompt_reflect: false            # Q  BUILD-34-32  (owner 2026-10-31: off, invited re-checks)
   prompt_output_limit: true       # R  BUILD-36-15
-  prompt_visual_explain: false   # 2026-11-22 owner: Arcnave-only tools removed (was true) |    # owner 2026-11-05: picture rule in the system prompt (no study-visual skill); 2026-11-06 interactive: Lab or widget:html step player
+  prompt_visual_explain: true   # 2026-11-28 owner: inline visuals back on (R11, Claude inline visuals ha-13979539.txt:1-5) | 2026-11-22: off with the Arcnave-only tools |    # owner 2026-11-05: picture rule in the system prompt (no study-visual skill); 2026-11-06 interactive: Lab or widget:html step player
   prompt_student_safety: true    # 2026-11-07 audit item 20: wellbeing, child dosing, a decline stands (Claude system prompt)
-  picture_job: false   # 2026-11-22 owner: make_picture removed with the Arcnave-only tools (was true) |            # 2026-11-07 owner: explanation first, the picture drawn + browser-checked in the background (tools/picture.py)
+  picture_job: true   # 2026-11-28 owner: make_picture back (api.rs agent_tools adds it to the Claude tool set while this and prompt_visual_explain are on) | 2026-11-22: off |            # 2026-11-07 owner: explanation first, the picture drawn + browser-checked in the background (tools/picture.py)
   prompt_claim_check: false        # S  BUILD-37-03  (owner 2026-10-31: off, invited re-checks)
   # Y off (owner 2026-11-02): blocking a rewrite made the model delete the file (rm, an approval) and write it again
   patch_in_place: false           # Y  owner 2026-10-31: a file written in this message is patched with edit, not rewritten whole

@@ -12,16 +12,25 @@
 //   default                  the VM bridge through the tunnel, http://127.0.0.1:8766/harness/ (VM switch on)
 // The window only loads the backend's own origin or the bundled start page (CLAUDE.md "Stay offline").
 'use strict';
-const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme, Menu, powerSaveBlocker, powerMonitor, protocol, net, globalShortcut } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme, Menu, powerSaveBlocker, powerMonitor, protocol, net, globalShortcut,
+  session, Tray, Notification, nativeImage } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { Vm, ping, waitFor } = require('./vm.cjs');
 const { serve } = require('./serve.cjs');
 const { Local } = require('./local.cjs');
+const { Pane, Broker, Settings } = require('./browser.cjs');
+const { Workflows } = require('./workflows.cjs');
+const { captureRect, copyImage } = require('./capture.cjs');
 
 const REPO = path.resolve(__dirname, '..');
 const MOCK = process.argv.includes('--mock') && !app.isPackaged;
+// dev runs next to the installed app (test/browser.test.cjs): their own profile folder, UI port and broker port, so
+// they never take the installed app's single-instance lock, :47861 or its files. Ignored in the installed app.
+const DEV = app.isPackaged ? {} : { userData: process.env.ARCNAVE_DEV_USERDATA, uiPort: Number(process.env.ARCNAVE_DEV_UI_PORT) || 0,
+  brokerPort: process.env.ARCNAVE_DEV_BROKER_PORT, hidden: !!process.env.ARCNAVE_DEV_HIDDEN };
+if (DEV.userData) app.setPath('userData', path.resolve(DEV.userData));
 const BAR_H = 48;                                     // = the window-control row above the sheet (web/harness/harness.css)
 const COLORS = {                                      // web/brand/tokens.css: --color-bg / --color-text-2, light + dark
   // 2026-11-26 (owner: "maximize, minimize, close separate ah highlight aaguthu"): these were still the colours of
@@ -46,12 +55,21 @@ let win = null;
 let child = null;
 let vm = null;
 let localHarness = null;                              // local.cjs: harness + bridge on this computer
+let pane = null;                                      // browser.cjs: the built-in browser (tabs in a WebContentsView)
+let broker = null;                                    // browser.cjs: the agent's HTTP door to the pane and to Chrome
+let browserSettings = null;
+let workflows = null;                                 // workflows.cjs: recorded workflows (userData/workflows.json)
+let quitting = false;                                 // set by Quit / before-quit: the window may close for real
+let tray = null;
+let uiBusy = false;                                   // the page's own "a run is going" (preload setBusy)
 let local = '';                                       // the app's origin: the local UI server (serve.cjs), or the harness (new app)
 let appPath = '/harness/';                            // the old UI's page; '/' for the new app
 const WEB = app.isPackaged ? path.join(process.resourcesPath, 'web') : path.join(REPO, 'web');
 const appUrl = () => local + appPath;
 const userFile = (n) => path.join(app.getPath('userData'), n);
 const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
+// dev runs only (DEV.hidden): what the tray and notices would show goes to userData/dev-trace.log instead of the screen
+const trace = (...a) => { if (DEV.hidden) { try { fs.appendFileSync(userFile('dev-trace.log'), JSON.stringify(a) + '\n'); } catch { /* no folder */ } } };
 const writeJson = (f, v) => { try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(v, null, 2)); } catch { /* best effort */ } };
 
 function config() { return { ...readJson(path.join(__dirname, 'config.json'), {}), ...readJson(userFile('config.json'), {}) }; }
@@ -108,6 +126,9 @@ ipcMain.handle('folder:reveal', async (_e, p) => {
 // in app.on('web-contents-created'); item 15: no shell.openExternal for untrusted content, so a child's links are not
 // opened in the system browser.
 app.on('web-contents-created', (_e, contents) => {
+  // the built-in browser's tabs (browser.cjs) are web pages in their own session with their own limits (http/https
+  // only, new windows become tabs); this app-page policy would stop every link in them
+  if (pane && pane.isPane(contents)) return;
   const isMain = () => !!win && contents === win.webContents;
   const sameOrigin = (url) => { try { return /^https?:/.test(url) && new URL(url).origin === local; } catch { return false; } };
   contents.on('will-navigate', (e, url) => {
@@ -118,6 +139,11 @@ app.on('web-contents-created', (_e, contents) => {
     if (isMain() || e.isMainFrame) return;                       // main frame: will-navigate above
     const u = e.url || '';
     if (u === 'about:srcdoc' || u === 'about:blank') return;
+    // 2026-11-28 audit: a PDF opened in a child window ("Open in a new tab") needs the frames of Chromium's built-in PDF
+    // viewer too; same allowance as the main window's guard (reproduced there: PDFs black without it), only when the
+    // viewer extension itself starts the navigation
+    const PDF_EXT = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai';
+    if (u.startsWith(PDF_EXT + '/') && e.initiator && e.initiator.origin === PDF_EXT) return;
     e.preventDefault();
   });
   // children open no further windows; createWindow replaces this handler on the main window right after
@@ -160,6 +186,33 @@ ipcMain.on('win:attention', (e) => {
   if (win && e.sender === win.webContents && !win.isFocused()) win.flashFrame(true);
 });
 
+// E7: the page says when one of its answers is running (used when the bridge cannot be asked)
+ipcMain.on('app:busy', (e, on) => { if (win && e.sender === win.webContents) uiBusy = !!on; });
+
+// 2026-11-28 (owner: "arcnave computer use pana computer use panuthunu kaatanum"): what Claude Code does while it
+// controls the screen (computer-use docs, "Stop at any time" and "Safety"): the first action of a turn shows "Claude is
+// using your computer · press Esc to stop"; Esc anywhere aborts and the key press is consumed; a second notice when it
+// is done; its own window is excluded from screenshots. Here: a Windows notification, a global Esc while it runs that
+// tells the page to stop the answer, and setContentProtection (Electron: SetWindowDisplayAffinity
+// WDA_EXCLUDEFROMCAPTURE on Windows) so the agent's screenshots do not show Arcnave's own window.
+let computerActive = false;
+function computerUseActive(on) {
+  if (on === computerActive || !win || win.isDestroyed()) return;
+  computerActive = on;
+  try { win.setContentProtection(on); } catch { /* older Windows */ }
+  if (on) {
+    try {
+      globalShortcut.register('Escape', () => { if (win && !win.isDestroyed()) win.webContents.send('computer:stop'); computerUseActive(false); });
+    } catch { /* taken by another app: the in-app Stop still works */ }
+    notify('Arcnave is using your computer', 'Press Esc to stop.');
+  } else {
+    try { globalShortcut.unregister('Escape'); } catch { /* not registered */ }
+    notify('Arcnave is done using your computer', 'You have the screen back.');
+  }
+  trace('computer', on);
+}
+ipcMain.on('computer:active', (e, on) => { if (win && e.sender === win.webContents) computerUseActive(!!on); });
+
 // Settings > General > Keep computer awake: the system does not sleep while the app is open (the screen may)
 let awake = -1;
 let lastTheme = '';
@@ -197,6 +250,189 @@ ipcMain.handle('vm:stop', async (_e, mode) => {
   }
   return vm.stop(mode === 'vm' ? 'vm' : 'tunnel');
 });
+
+/* ------------------------------------------------------------------ built-in browser (browser.cjs)
+   E1/E2: the page reserves a right-side panel and sends its rect; the tabs are WebContentsViews on top of it.
+   Only the main window may drive it (Electron security checklist 17, as auth:local). */
+const mainOnly = (fn) => (e, ...a) => (win && e.sender === win.webContents && pane ? fn(...a) : null);
+ipcMain.handle('browser:show', mainOnly((b) => pane.show(b)));
+ipcMain.handle('browser:hide', mainOnly(() => pane.hide()));
+ipcMain.handle('browser:navigate', mainOnly((u) => pane.navigate(u)));
+ipcMain.handle('browser:back', mainOnly(() => pane.back()));
+ipcMain.handle('browser:forward', mainOnly(() => pane.forward()));
+ipcMain.handle('browser:reload', mainOnly(() => pane.reload()));
+ipcMain.handle('browser:state', mainOnly(() => pane.state()));
+ipcMain.handle('browser:new-tab', mainOnly((u) => pane.openTab(u)));
+ipcMain.handle('browser:select-tab', mainOnly((id) => pane.userSelect(Number(id))));
+ipcMain.handle('browser:close-tab', mainOnly((id) => pane.close(Number(id))));
+// Take over: the user stops the agent in the browser (ha-16607400:33 "stop the task if something looks off")
+ipcMain.handle('browser:take-over', mainOnly((on) => { pane.takenOver = !!on; pane.emit(); return pane.takenOver; }));
+ipcMain.handle('browser:clear-data', mainOnly(() => pane.clearData()));
+// settings: Open links in (E5), Preferred browser (ha-16607400:21-27), approved sites (ha-12902446:37-41)
+ipcMain.handle('browser:get-settings', mainOnly(() => browserSettings.public()));
+ipcMain.handle('browser:set-settings', mainOnly((p) => browserSettings.set(p)));
+ipcMain.handle('browser:sites', mainOnly(() => browserSettings.list()));
+ipcMain.handle('browser:revoke-site', mainOnly((site) => { browserSettings.revoke(String(site || '')); return browserSettings.list(); }));
+// E6: what the Chrome extension's popup needs to pair (the extension's own token, not the agent's)
+ipcMain.handle('browser:pairing', mainOnly(() => (broker ? broker.pairing() : null)));
+// W2 record a workflow (Claude in Chrome, ha-12012173:85-91: Record, do the steps, Stop, save; shortcuts can be
+// renamed or deleted :107-112). The recording lives in browser.cjs Pane, the saved ones in workflows.cjs.
+ipcMain.handle('browser:record-start', mainOnly(() => pane.recordStart()));
+ipcMain.handle('browser:record-stop', mainOnly(() => pane.recordStop()));
+ipcMain.handle('browser:record-save', mainOnly((name) => pane.recordSave(String(name || ''))));
+ipcMain.handle('browser:record-discard', mainOnly(() => pane.recordDiscard()));
+ipcMain.handle('browser:workflows', mainOnly(() => (workflows ? workflows.list() : [])));
+ipcMain.handle('browser:workflow', mainOnly((id) => (workflows ? workflows.get(String(id || '')) : null)));
+ipcMain.handle('browser:workflow-delete', mainOnly((id) => (workflows ? workflows.remove(String(id || '')) : false)));
+ipcMain.handle('browser:workflow-rename', mainOnly((id, name) => (workflows ? workflows.rename(String(id || ''), String(name || '')) : null)));
+
+/* ------------------------------------------------------------------ W1 copy a visual as an image (capture.cjs)
+   Only the main window's own page (its top frame, on the app's origin) may photograph the window: a sandboxed visual
+   has no preload, and a frame of another origin is refused here too (Electron security checklist 17, validate the
+   sender of every IPC message). */
+function ownPage(e) {
+  if (!win || win.isDestroyed() || e.sender !== win.webContents) return false;
+  const f = e.senderFrame, m = win.webContents.mainFrame;
+  if (!f || !m || f.routingId !== m.routingId || f.processId !== m.processId) return false;
+  try { return !!local && new URL(f.url).origin === local; } catch { return false; }
+}
+const capRect = (r) => (r && typeof r === 'object' ? { x: +r.x, y: +r.y, width: +r.width, height: +r.height } : null);
+ipcMain.handle('capture:clipboard', async (e, rect) => {
+  if (!ownPage(e)) return { ok: false, error: 'not allowed' };
+  try {
+    const c = await captureRect(win, capRect(rect));
+    await copyImage(c.image);
+    return { ok: true, width: c.width, height: c.height };
+  } catch (err) { return { ok: false, error: String(err.message || err) }; }
+});
+ipcMain.handle('capture:png', async (e, rect) => {
+  if (!ownPage(e)) return { ok: false, error: 'not allowed' };
+  try {
+    const c = await captureRect(win, capRect(rect));
+    return { ok: true, dataUrl: c.image.toDataURL(), width: c.width, height: c.height };
+  } catch (err) { return { ok: false, error: String(err.message || err) }; }
+});
+
+/** E5: a web link the user clicked in the app opens in the pane or in the system browser (Settings: Open links in). */
+function openLink(url) {
+  if (browserSettings && browserSettings.v.openLinksIn === 'pane' && pane) {
+    pane.reveal().then(() => pane.newTab(url, true));
+    return;
+  }
+  shell.openExternal(url);
+}
+
+function startBrowser(b) {
+  browserSettings = new Settings(userFile('browser.json'));
+  // the page hears about a workflow the Chrome extension saved (or a rename / delete) at once
+  workflows = new Workflows(userFile('workflows.json'), (list) => { if (win && !win.isDestroyed()) { try { win.webContents.send('browser:workflows', list); } catch { /* page gone */ } } });
+  pane = new Pane({ getWin: () => win, barH: BAR_H, settings: browserSettings, workflows });
+  // the broker file sits in the harness's data folder (ARCNAVE_DATA_DIR), where the harness looks for it; without the
+  // local harness, in the app's own folder
+  const file = b.local ? path.join(Local.dataDir(b.local), 'harness', 'browser-broker.json') : userFile('browser-broker.json');
+  broker = new Broker({ pane, settings: browserSettings, file, getWin: () => win, workflows,
+    port: DEV.brokerPort !== undefined ? Number(DEV.brokerPort) : undefined });
+  return broker.start().catch(() => null);
+}
+
+/* ------------------------------------------------------------------ keep working in the background (E7)
+   Closing the window while an answer is still running hides it to the tray instead of quitting, and a notice says
+   so; when the run ends, a second notice. Nothing running: the window closes as before. Sources: Claude "Step away
+   while Claude works ... tasks that use files or apps on your computer need Claude Desktop open" (ha-16761823:10,
+   ha-13345190:17); the done / needs-input notice (ha-13345190:28). Electron Tray + Notification (main process). */
+async function runningNow() {
+  if (!win || win.isDestroyed()) return false;
+  // the bridge knows (GET /api/threads, "running"); the page's session cookie is in this window's session and the
+  // app's UI server proxies /api to the bridge, so the same request works for the local bridge and the VM bridge
+  if (local && !(localHarness && localHarness.ui === 'new')) {
+    try {
+      const [c] = await win.webContents.session.cookies.get({ url: local, name: 'arc_session' });
+      if (c) {
+        // Node's http, not net.fetch: Chromium's fetch drops a hand-set Cookie header (a forbidden header name)
+        const rows = await new Promise((resolve) => {
+          const rq = require('node:http').get(local + '/api/threads', { headers: { Cookie: 'arc_session=' + c.value }, timeout: 3000 }, (r) => {
+            let t = ''; r.on('data', (d) => { t += d; });
+            r.on('end', () => { try { resolve(r.statusCode === 200 ? JSON.parse(t).threads || [] : null); } catch { resolve(null); } });
+          });
+          rq.on('timeout', () => rq.destroy());
+          rq.on('error', () => resolve(null));
+        });
+        if (rows) return rows.some((t) => t.running) || uiBusy;
+      }
+    } catch { /* bridge not answering: the page's word */ }
+  }
+  return uiBusy;
+}
+
+function trayIcon() {
+  for (const f of [path.join(__dirname, 'build', 'icon.png'), path.join(__dirname, 'assets', 'icon.png')]) {
+    const i = nativeImage.createFromPath(f);
+    if (!i.isEmpty()) return i.resize({ width: 16, height: 16, quality: 'best' });
+  }
+  return nativeImage.createEmpty();
+}
+
+function openFromTray() {
+  if (!win || win.isDestroyed()) return;
+  win.show(); if (win.isMinimized()) win.restore(); win.focus();
+  if (tray) { tray.destroy(); tray = null; }
+}
+
+function notify(title, body) {
+  trace('notify', title);
+  if (DEV.hidden || !Notification.isSupported()) return;
+  const n = new Notification({ title, body });
+  n.on('click', openFromTray);
+  n.show();
+}
+
+function toTray() {
+  win.hide();
+  trace('tray');
+  if (!tray && !DEV.hidden) {
+    const icon = trayIcon();
+    tray = new Tray(icon);
+    // no PNG next to the app (the installer may leave build/ out): the exe's own icon
+    if (icon.isEmpty()) app.getFileIcon(process.execPath, { size: 'small' }).then((i) => { if (tray) tray.setImage(i); }, () => {});
+    tray.setToolTip('Arcnave is still working');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Open Arcnave', click: openFromTray },
+      { type: 'separator' },
+      { label: 'Quit', click: () => { quitting = true; app.quit(); } },
+    ]));
+    tray.on('click', openFromTray);
+  }
+  notify('Arcnave is still working', 'It will notify you when done.');
+  const t = setInterval(async () => {
+    if (!win || win.isDestroyed() || quitting) return clearInterval(t);
+    if (win.isVisible()) return clearInterval(t);                 // the user opened it again: the page shows the end
+    if (await runningNow()) return;
+    clearInterval(t);
+    if (tray) tray.setToolTip('Arcnave: done');
+    notify('Arcnave finished', 'Your task is done. Click to open it.');
+  }, 4000);
+}
+
+/* ------------------------------------------------------------------ permissions of the app's own page (E8)
+   Microphone (voice dictation) for the main window's own page only; notifications and copy as before; full screen
+   and pointer lock for the main window's frames; everything else is refused. Electron security checklist 5 and
+   session.setPermissionRequestHandler / setPermissionCheckHandler docs (the check handler drives
+   Notification.permission and enumerateDevices, so it must agree with the request handler). */
+function appPermission(wc, perm, url, media, mainFrame) {
+  const own = (() => { try { return !!local && new URL(url).origin === local; } catch { return false; } })();
+  const mainWin = !!win && !win.isDestroyed() && wc === win.webContents;
+  if (perm === 'media') return mainWin && own && mainFrame !== false && media.length > 0 && media.every((m) => m === 'audio' || m === 'unknown');
+  if (['notifications', 'clipboard-sanitized-write', 'clipboard-read', 'persistent-storage'].includes(perm)) return own;
+  if (perm === 'fullscreen' || perm === 'pointerLock') return mainWin;
+  return false;
+}
+function appPermissions() {
+  const s = session.defaultSession;
+  s.setPermissionRequestHandler((wc, perm, cb, d) => cb(appPermission(wc, perm, (d && (d.requestingUrl || d.securityOrigin)) || (wc && wc.getURL()) || '',
+    (d && d.mediaTypes) || [], d ? d.isMainFrame : true)));
+  s.setPermissionCheckHandler((wc, perm, origin, d) => appPermission(wc, perm, (d && d.requestingUrl) || origin || '',
+    perm === 'media' ? [(d && d.mediaType) || 'unknown'] : [], d ? d.isMainFrame : true));
+}
 
 function onVmState(s) {
   if (!win || win.isDestroyed()) return;
@@ -242,7 +478,8 @@ img{animation:b 1.6s cubic-bezier(.4,0,.2,1) infinite}@keyframes b{0%,100%{opaci
 async function createWindow() {
   const b = backend();
   if (b.vm) vm = new Vm(b.vm, onVmState);
-  local = (await serve(WEB, new URL(b.url).origin)).origin;
+  local = (await serve(WEB, new URL(b.url).origin, DEV.uiPort || undefined)).origin;
+  await startBrowser(b);                              // before the harness starts, so its broker file is there
   // 2026-11-26 (owner: "open panum pothe full window la open aagala"): the window's size was saved only while it was
   // not maximized and the maximized state was never saved, so every start came back as a small window. Now the state
   // is kept with the size and restored (the electron-window-state pattern: save bounds + isMaximized, maximize before
@@ -271,7 +508,10 @@ async function createWindow() {
       backgroundThrottling: false },
   });
   // BrowserWindow.maximize() also shows the window, so the first frame the user sees is already full size
-  win.once('ready-to-show', () => { if (startMaximized) win.maximize(); win.show(); });
+  win.once('ready-to-show', () => {
+    if (DEV.hidden) { trace('hwnd', win.getNativeWindowHandle().readBigUInt64LE(0).toString()); return; }   // test runs stay off screen
+    if (startMaximized) win.maximize(); win.show();
+  });
   // the blank page shown while the harness starts (and the start page) must not stay in the window's history: Back at
   // the first chat went to it and left a blank, dead window (owner 2026-11-01)
   win.webContents.on('did-finish-load', () => {
@@ -286,6 +526,19 @@ async function createWindow() {
     writeJson(userFile('window.json'), { ...win.getNormalBounds(), maximized: win.isMaximized() });
   };
   win.on('resize', save); win.on('move', save); win.on('maximize', save); win.on('unmaximize', save);
+  // E7: closing while an answer runs hides to the tray (see toTray). The check is async, so the close is held first.
+  let closeOk = false;
+  win.on('close', (e) => {
+    trace('close', { quitting, closeOk });
+    if (quitting || closeOk) return;
+    e.preventDefault();
+    runningNow().then((busy) => {
+      if (!win || win.isDestroyed()) return;
+      if (busy && !quitting) { toTray(); return; }
+      closeOk = true; win.close();
+    }, () => { closeOk = true; win.close(); });
+  });
+  win.on('session-end', () => { quitting = true; });          // Windows sign-out / shutdown: never hold it
 
   // `local` is read when a navigation happens, not now: the new app moves it to the harness's origin (useNewApp)
   const allowed = (url) => url.startsWith('file:') || url.startsWith('data:') || new URL(url).origin === local;
@@ -293,7 +546,7 @@ async function createWindow() {
   win.webContents.on('will-navigate', (e, url) => {
     if (allowed(url)) return;
     e.preventDefault();
-    if (/^https?:/.test(url)) shell.openExternal(url);
+    if (/^https?:/.test(url)) openLink(url);                     // E5: pane or system browser
   });
   // ARCNAVE 2026-11-04: subframes. will-navigate covers only the main frame, so a model-written interactive picture
   // (web/js/sandbox.js, sandboxed srcdoc iframe) could load any website into itself (reproduced: location.href to
@@ -303,15 +556,24 @@ async function createWindow() {
     if (e.isMainFrame) return;                                    // will-navigate above handles the main frame
     const u = e.url || '';
     if (u === 'about:srcdoc' || u === 'about:blank') return;
+    // 2026-11-28: the PDF preview went black (toolbar only). Chromium's built-in PDF viewer, which Electron ships as the
+    // component extension mhjfbmdgcfjbbpaeojofohoefgiehjai, loads each PDF into frames of its own; this guard blocked
+    // them (reproduced in Electron 44 with this handler: 3/3 PDFs black, all 3 shown without it). Allowed only when
+    // the PDF viewer itself starts that navigation; a page still cannot send a frame to any other address.
+    const PDF_EXT = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai';
+    if (u.startsWith(PDF_EXT + '/') && e.initiator && e.initiator.origin === PDF_EXT) return;
     const opaque = (e.frame && e.frame.origin === 'null') || (e.initiator && e.initiator.origin === 'null');
     let same = false;
-    try { same = /^https?:/.test(u) && new URL(u).origin === local; } catch { /* bad URL: blocked */ }
+    // 2026-11-28 audit: the Office "As it looks" preview is a blob: PDF the app page made; a blob URL's origin is the
+    // origin of the page that created it (URL standard / MDN URL.origin: blob:http://x/... -> http://x), so an app-made
+    // blob counts as same-origin, and one made by an opaque sandboxed frame (origin "null") does not
+    try { same = (/^https?:/.test(u) || u.startsWith('blob:')) && new URL(u).origin === local; } catch { /* bad URL: blocked */ }
     if (same && !opaque) return;
     e.preventDefault();
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/.test(url) && new URL(url).origin === local) return { action: 'allow' };   // file previews from the backend
-    if (/^https?:/.test(url)) shell.openExternal(url);
+    if (/^https?:/.test(url)) openLink(url);                     // E5: pane or system browser
     return { action: 'deny' };
   });
 
@@ -364,7 +626,7 @@ app.setName('Arcnave');
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   for (const p of readJson(path.join(app.getPath('userData'), 'folders.json'), [])) picked.add(p);
-  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); if (tray) { tray.destroy(); tray = null; } } });
   app.whenReady().then(() => {
     // Windows shows a toast from the renderer's Notification API only for an app with an AppUserModelID (Electron
     // notifications docs); it must match the installer's appId (package.json "in.arcnave.desktop")
@@ -372,10 +634,11 @@ else {
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     powerMonitor.on('resume', () => { if (vm) vm.wake(); });   // after sleep the tunnel is usually dead
     vendorThree();
+    appPermissions();
     createWindow();
   });
   // closing the app closes the tunnel only; the VM keeps running (it is shared)
-  const quit = () => { try { globalShortcut.unregisterAll(); } catch (e) {} stopBackend(); if (localHarness) localHarness.stop(); if (vm) vm.dispose(); };
+  const quit = () => { try { globalShortcut.unregisterAll(); } catch (e) {} if (broker) broker.stop(); stopBackend(); if (localHarness) localHarness.stop(); if (vm) vm.dispose(); };
   app.on('window-all-closed', () => { quit(); app.quit(); });
-  app.on('before-quit', quit);
+  app.on('before-quit', () => { quitting = true; quit(); });
 }

@@ -234,6 +234,7 @@ fn effort_level(name: &str) -> &'static str {
     match name {
         "light" => "low",
         "high" => "high",
+        "xhigh" => "xhigh", // R1 (ha-8664678.txt:19)
         "ultra" => "max",
         _ => "medium",
     }
@@ -535,7 +536,8 @@ fn run_tool_search<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutur
             None if !q.trim().is_empty() && !q.trim().contains(char::is_whitespace) => vec![q.trim().to_string()],
             None => vec![],
         };
-        let mcp_names: Vec<String> = ctx.mcp_tools.lock().unwrap().iter().map(|t| t.name.clone()).collect();
+        // M3: an app-only MCP tool is not in the model's list
+        let mcp_names: Vec<String> = ctx.mcp_tools.lock().unwrap().iter().filter(|t| t.model_visible()).map(|t| t.name.clone()).collect();
         let new = found;
         let mut already: Vec<String> = vec![];
         for a in &asked {

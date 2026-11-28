@@ -114,7 +114,10 @@ export function reduce(run, ev) {
     case 'approval.resolved': {
       const a = run.approvals[ev.request_id];
       if (a) {
-        a.status = a.kind === 'question' ? 'answered' : (ev.approved ? 'approved' : 'denied');
+        // 2026-11-28 audit: the bridge sends {answer} instead of {approved} when the harness gave an answer, so "always"/
+        // "yes"/true also count as allowed (bug in code: they showed as denied; Claude Code "Yes, and don't ask again")
+        const yes = ev.approved === true || ev.answer === true || /^(always|yes|allow|approved?)$/i.test(String(ev.answer ?? ''));
+        a.status = a.kind === 'question' ? 'answered' : (yes ? 'approved' : 'denied');
         a.answer = ev.answer ?? null; a.auto = !!ev.auto; a.comment = ev.comment || '';
       }
       break;
@@ -149,6 +152,13 @@ export function reduce(run, ev) {
       run.notices.push({ kind: ev.kind, name: ev.name, text: ev.text || '' });
       addItem(run, 'notice', String(run.notices.length - 1));
       break;
+    // 2026-11-28 parity: past chats the model searched (links back, ha-11817273:96-97) and web image results
+    case 'past_chats':
+      run.notices.push({ kind: 'past_chats', name: 'past_chats', text: '', chats: ev.chats || [] });
+      addItem(run, 'notice', String(run.notices.length - 1));
+      break;
+    case 'mcp_app': run.apps = [...(run.apps || []).filter((a) => a.call_id !== ev.call_id), ev].slice(-6); break;
+    case 'images': run.images = [...(run.images || []), ...(ev.images || [])].slice(0, 16); break;
     case 'memory.updated':
       run.memory.push({ action: ev.action, id: ev.id, text: ev.text || '' });
       addItem(run, 'memory', String(run.memory.length - 1));
@@ -163,6 +173,7 @@ export function reduce(run, ev) {
     }
     case 'run.completed':
       run.status = 'done'; run.endedAt = ts; run.receipt = ev.receipt || null; run.answerMsgId = ev.answer_msg_id || null;
+      run.stoppedBy = ev.stopped_by || '';
       if (ev.usage) run.usage = ev.usage;
       closeRunning(run, ts);
       break;

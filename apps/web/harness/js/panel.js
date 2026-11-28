@@ -6,6 +6,11 @@ import { icon } from './icons.js';
 import { renderTextInto } from '../../js/markdown.js';
 import { highlight } from './answer.js';
 import { officePreview } from './ooxml.js';
+import { renderMermaid, jsxSrcdoc, withErrorHook, withHooks, watchFrameErrors, versionsButton, canEdit, openEditor, selectionEdit,
+  attachArtifactApi, isDeck, deckSrcdoc, deckControls, officeRendered } from './artifacts2.js';
+import { confirmDialog } from './dialogs.js';
+import { API_SHIM as API_SHIM_TAG } from './artifacts2.js';
+import { api } from './api.js';
 
 export class Panel {
   constructor({ onClose, webOn = () => false, overview = null, onView = null }) {
@@ -52,12 +57,24 @@ export class Panel {
 
   get isOpen() { return !this.el.hidden; }
 
-  setSources(list) { this.sources = list || []; if (this.isOpen) this.render(); }
+  // 2026-11-28 audit: live events call these about once a second; render() emptied the panel and rebuilt an open file
+  // (its frame reloaded, unsaved deck edits and the editor box were lost; bug confirmed in code). While a file is open
+  // only the stored lists and that file's record change (React's rule: an unchanged view keeps its DOM, as render()).
+  get fileOpen() { return !!(this.detail && this.detail.type === 'file'); }
+  setSources(list) { this.sources = list || []; if (this.isOpen && !this.fileOpen) this.render(); }
   setFiles(threadId, list) {
     // another chat: the open file or source belonged to the last one (2026-11-10: the panel kept showing another chat's
     // picture, broken, after switching chats)
     if (threadId !== this.threadId) this.detail = null;
-    this.threadId = threadId; this.files = list || []; if (this.isOpen) this.render();
+    this.threadId = threadId; this.files = list || [];
+    if (this.fileOpen) {
+      const was = this.detail.f, cur = this.files.find((x) => x.path === was.path);
+      if (cur) this.detail.f = cur;
+      // a file opened before the list arrived (show() made a stand-in record) is drawn once more with its real record
+      if (cur && was.size == null && !was.mime && (cur.upload || cur.mime) && this.isOpen) this.render();
+      return;
+    }
+    if (this.isOpen) this.render();
   }
 
   show({ tab, source, file, focus = true } = {}) {
@@ -103,6 +120,10 @@ export class Panel {
       return;
     }
     this.lastView = view;
+    // 2026-11-28 audit: listeners a file view adds on window / document (selection button, frame messages, full screen)
+    // piled up on every render; one AbortController per render removes them (DOM AbortSignal, MDN addEventListener)
+    if (this.viewAbort) this.viewAbort.abort();
+    this.viewAbort = new AbortController();
     this.body.classList.remove('is-refresh');
     this.body.textContent = '';
     this.body.scrollTop = 0;
@@ -209,12 +230,25 @@ export class Panel {
     // full screen (owner 2026-11-18 "full screen option ila preview la"): the preview box fills the screen, Esc returns
     // (Fullscreen API on the box; Claude's artifact panel has the same button)
     const full = iconBtn('maximize', 'Full screen', { size: 16 });
+    // 2026-11-28 parity: edit in place and versions (Claude artifacts, ha-17153992:60,68-70)
+    const editable = !f.upload && canEdit(f.path) && this.threadId;
+    const editBtn = iconBtn('pencil', 'Edit', { size: 16 }); editBtn.hidden = !editable;
     acts.append(copy, dl, full, ext);
+    if (editable) {
+      acts.prepend(editBtn);
+      versionsButton(this.threadId, f.path, () => this.render()).then((vb) => acts.prepend(vb));
+    }
     head.append(fileTile(f.path, f.mime, 36), meta, acts);
     this.body.appendChild(head);
     const view = el('div', 'pn-preview');
     full.addEventListener('click', () => { if (document.fullscreenElement) document.exitFullscreen(); else view.requestFullscreen().catch(() => {}); });
     this.body.appendChild(view);
+    editBtn.addEventListener('click', () => {
+      this.body.querySelector('.pn-seg')?.remove();
+      openEditor(view, { threadId: this.threadId, path: f.path, url, onSaved: () => this.render() });
+    });
+    const signal = this.viewAbort && this.viewAbort.signal;
+    if (!f.upload) selectionEdit(view, f.path, { signal });
     const textual = ['code', 'doc', 'sheet'].includes(k.kind) && k.ext !== 'docx' && k.ext !== 'xlsx';
     copy.hidden = !textual;
     if (k.kind === 'image') { const img = el('img', 'pn-img'); img.src = url; img.alt = f.path; view.appendChild(img); return; }
@@ -236,8 +270,27 @@ export class Panel {
         const fr = el('iframe', 'pn-htmlpage');
         fr.setAttribute('sandbox', 'allow-scripts');            // no same-origin, popups, forms or top navigation
         fr.setAttribute('referrerpolicy', 'no-referrer');
-        fr.title = f.path; fr.srcdoc = pageSrcdoc(html, web);
+        // a page whose script throws shows the error and "Try fixing" (Claude artifacts, ha-17153992:83)
+        // a page of this chat may also call the model and keep data (ha-17153992:218-236); an attached file may not
+        const own = !f.upload && this.threadId;
+        let doc = withHooks(pageSrcdoc(html, web), { api: !!own });
+        // a slide deck (slides = elements with class "slide") gets the deck editor and Present (ha-17153992:84-200)
+        if (own && isDeck(html)) {
+          doc = deckSrcdoc(doc);
+          // 2026-11-28 audit: a deck with its own scripts is not saved from the live page (artifacts2.js deckControls)
+          view.appendChild(deckControls(fr, { signal, scripted: /<script\b/i.test(html), onSave: async (text) => {
+            try {
+              await api(`/api/threads/${encodeURIComponent(this.threadId)}/files/${f.path.split('/').map(encodeURIComponent).join('/')}`,
+                { method: 'PUT', raw: true, body: text, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+              toast('Deck saved as a new version'); return true;
+            } catch (er) { toast('Could not save: ' + er.message); return false; }
+          } }));
+          fr.classList.add('deck-frame');
+        }
+        fr.title = f.path; fr.srcdoc = doc;
         view.appendChild(fr);
+        watchFrameErrors(fr, f.path, { signal });
+        if (own) attachArtifactApi(fr, { threadId: this.threadId, path: f.path, signal, confirm: (title, text) => confirmDialog({ title, text, confirm: 'Allow', danger: false }) });
       };
       bPrev.addEventListener('click', showPage);
       bCode.addEventListener('click', () => {
@@ -248,6 +301,75 @@ export class Panel {
         try { const r = await fetch(url, { credentials: 'same-origin' }); if (r.ok && await copyText(await r.text())) toast('Copied'); } catch (e) { /* not copied */ }
       };
       showPage();
+      return;
+    }
+    // 2026-11-28 parity: React components and Mermaid diagrams render (ha-12111783:137), the source one click away
+    if (['jsx', 'tsx', 'mmd'].includes(k.ext) || /\.(jsx|tsx|mmd)$/i.test(f.path)) {
+      const isMmd = /\.mmd$/i.test(f.path);
+      const tabs = el('div', 'pn-seg');
+      const bPrev = el('button', 'pn-seg-b', 'Preview'), bCode = el('button', 'pn-seg-b', 'Code');
+      bPrev.type = bCode.type = 'button';
+      tabs.append(bPrev, bCode);
+      this.body.insertBefore(tabs, view);
+      const showPrev = async () => {
+        bPrev.setAttribute('aria-pressed', 'true'); bCode.setAttribute('aria-pressed', 'false');
+        view.textContent = '';
+        let src = '';
+        try { const r = await fetch(url, { credentials: 'same-origin' }); if (!r.ok) throw new Error(r.status); src = await r.text(); }
+        catch (e) { view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
+        if (isMmd) { const box = el('div', 'mmd-view pn-mmd'); view.appendChild(box); renderMermaid(box, src); return; }
+        const fr = el('iframe', 'pn-htmlpage');
+        fr.setAttribute('sandbox', 'allow-scripts'); fr.setAttribute('referrerpolicy', 'no-referrer'); fr.title = f.path;
+        view.appendChild(fr);
+        watchFrameErrors(fr, f.path, { signal });
+        if (!f.upload && this.threadId) attachArtifactApi(fr, { threadId: this.threadId, path: f.path, signal, confirm: (title, text) => confirmDialog({ title, text, confirm: 'Allow', danger: false }) });
+        try { const d = await jsxSrcdoc(src, this.webOn()); fr.srcdoc = (!f.upload && this.threadId) ? d.replace('<div id="root">', API_SHIM_TAG + '<div id="root">') : d; }
+        catch (e) {
+          fr.remove();
+          const bar = el('div', 'pn-fixbar');
+          bar.append(icon('circleAlert', { size: 15 }), el('span', '', 'This component does not compile: ' + String(e.message || e).split('\n')[0].slice(0, 240)));
+          const fix = el('button', 'an-btn an-btn--primary an-btn--sm', 'Try fixing'); fix.type = 'button';
+          fix.addEventListener('click', () => window.dispatchEvent(new CustomEvent('arcnave:ask', { detail: `${f.path} does not compile: "${String(e.message || e).split('\n')[0].slice(0, 300)}". Please fix it.` })));
+          bar.appendChild(fix);
+          view.appendChild(bar);
+        }
+      };
+      bPrev.addEventListener('click', showPrev);
+      bCode.addEventListener('click', () => { bPrev.setAttribute('aria-pressed', 'false'); bCode.setAttribute('aria-pressed', 'true'); this.showText(view, url, { ...k, kind: 'code', ext: isMmd ? 'text' : 'js' }, copy); });
+      copy.hidden = false;
+      showPrev();
+      return;
+    }
+    // 2026-11-28 parity: Office and OpenDocument files show as they look (LibreOffice renders a PDF; Claude's file
+    // previews, ha-15520349:59), with the text view one click away; a deck can be presented full screen
+    const RENDER = ['docx', 'doc', 'pptx', 'ppt', 'xlsx', 'xls', 'odt', 'odp', 'ods', 'rtf'];
+    const ext2 = (f.path.split('.').pop() || '').toLowerCase();
+    if (RENDER.includes(ext2)) {
+      const rurl = f.upload ? `/api/uploads/${encodeURIComponent(f.upload)}/render`
+        : `/api/threads/${encodeURIComponent(this.threadId)}/render/${f.path.split('/').map(encodeURIComponent).join('/')}`;
+      const tabs = el('div', 'pn-seg');
+      const bLook = el('button', 'pn-seg-b', 'As it looks'), bText = el('button', 'pn-seg-b', 'Text');
+      bLook.type = bText.type = 'button';
+      tabs.append(bLook, bText);
+      if (['pptx', 'ppt', 'odp'].includes(ext2)) {
+        const pres = el('button', 'an-btn an-btn--primary an-btn--sm deck-present'); pres.type = 'button';
+        pres.append(icon('presentation', { size: 14 }), el('span', '', 'Present'));
+        pres.addEventListener('click', () => { const fr = view.querySelector('iframe.pn-pdf'); if (fr) fr.requestFullscreen().catch(() => {}); });
+        tabs.appendChild(pres);
+      }
+      this.body.insertBefore(tabs, view);
+      const look = async () => {
+        bLook.setAttribute('aria-pressed', 'true'); bText.setAttribute('aria-pressed', 'false'); view.textContent = '';
+        try { await officeRendered(view, rurl); }
+        catch (e) { view.textContent = ''; view.appendChild(empty('fileWarning', 'Could not render this file', String(e.message || e) + ' The text view still works.')); }
+      };
+      const text = async () => {
+        bLook.setAttribute('aria-pressed', 'false'); bText.setAttribute('aria-pressed', 'true'); view.textContent = '';
+        try { if (await officePreview(view, url, k.ext)) return; } catch { /* below */ }
+        view.appendChild(empty('file', 'No text view for this file', 'Use “As it looks”, or download it.'));
+      };
+      bLook.addEventListener('click', look); bText.addEventListener('click', text);
+      look();
       return;
     }
     // 2026-11-18: Word, Excel and PowerPoint files show their text, tables and sheets (js/ooxml.js)

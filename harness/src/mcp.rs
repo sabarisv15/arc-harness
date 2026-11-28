@@ -20,6 +20,12 @@
 //! McpConfig). 2026-11-28: the idle timeout with progress notifications (CC2-10-39), resource and resource_link blocks
 //! and structuredContent (SDK-15-46/50/55), first-connect and discovery retries (CC2-10-29/31).
 //!
+//! 2026-11-28 M1 / M3: OAuth sign-in for remote servers (mcp_oauth.rs; a server that answers 401 has status
+//! "needs_auth") and MCP Apps (the "io.modelcontextprotocol/ui" extension, ext-apps spec 2026-01-26 / SEP-1865): a tool
+//! whose `_meta.ui.resourceUri` names a `ui://` resource gets that resource read after its call and sent to the UI as an
+//! `mcp_app` event; tools whose `_meta.ui.visibility` leaves out "model" are kept for the app and not offered to the
+//! model.
+//!
 //! Network: the server is a local process run with the user's rights. Its environment is cleaned like a sandboxed
 //! command's (the sandbox.credentials `deny` variables are removed), but the server itself may reach the network: it
 //! is not sandboxed in v1.
@@ -75,9 +81,12 @@ fn transient(e: &str) -> bool {
     e.starts_with("HTTP 5") || ((e.starts_with("POST ") || e.starts_with("GET ")) && e.contains(" failed: "))
 }
 
-/// W047-15: a failed server's error says whether the connection or the credentials failed.
+/// W047-15: a failed server's error says whether the connection or the credentials failed. M1: "needs sign-in" stays
+/// as it is.
 fn failure_note(e: &str) -> String {
-    if e.contains("HTTP 401") || e.contains("HTTP 403") {
+    if crate::mcp_oauth::is_needs_auth(e) {
+        e.to_string()
+    } else if e.contains("HTTP 401") || e.contains("HTTP 403") {
         format!("authentication failed (the server refused the credentials): {e}")
     } else {
         format!("connection failed: {e}")
@@ -376,6 +385,25 @@ pub fn parse_entry_with(name: &str, v: &Value, scope: Scope, prefix: &str, look:
                       transport: "stdio".into(), url: String::new(), headers: BTreeMap::new(), raw: v.clone() })
 }
 
+/// Whether a remote URL may be reached: in offline mode only this computer (project rule "Stay offline"); W047-16 with
+/// Web off for the app (sandbox.network false) only this computer, and a host in sandbox.denied_domains never. Used
+/// for the server itself and every OAuth request (M1).
+pub fn reach_check(s: &Settings, url: &str, what: &str) -> Result<(), String> {
+    let local = crate::mcp_http::is_local(url);
+    let shown = url_origin(url);
+    if s.offline_mode && !local {
+        return Err(format!("{shown} is not on this computer and the app is offline: remote MCP servers are not reached ({what})"));
+    }
+    if !s.sandbox.network && !local {
+        return Err(format!("{shown} is not on this computer and Web is off (sandbox.network): remote MCP servers are not reached ({what})"));
+    }
+    let (host, port) = crate::mcp_http::url_host_port(url);
+    if s.sandbox.denied_domains.iter().any(|d| crate::netproxy::entry_matches(d, &host, port)) {
+        return Err(format!("{host} is in sandbox.denied_domains: {what} is not reached"));
+    }
+    Ok(())
+}
+
 /// The `mcpServers` map of a config document, in file order (a plugin's file may also be the bare map).
 pub fn server_map(v: &Value, bare_ok: bool) -> Vec<(String, Value)> {
     match v.get("mcpServers") {
@@ -560,6 +588,7 @@ fn row(cfg: &ServerConfig, status: &str, tools: &[String], error: &str) -> Value
     if cfg.transport != "stdio" {
         r["url"] = json!(raw_str("url").unwrap_or_else(|| url_origin(&cfg.url)));
         r["header_keys"] = json!(cfg.headers.keys().collect::<Vec<_>>());
+        r["type"] = json!(cfg.transport);
     }
     r
 }
@@ -569,6 +598,157 @@ pub fn listing(s: &Settings, folder: Option<&Path>) -> Value {
     let c = configured(s, folder);
     let rows: Vec<Value> = c.servers.iter().map(|cfg| row(cfg, status_of(s, cfg, folder, &c.disabled), &[], "")).collect();
     json!({"servers": rows, "warnings": c.warnings})
+}
+
+// ------------------------------------------------------------------ R7: the app's connector settings
+// Claude apps: add a custom connector (local command or remote URL with headers), remove it, switch it on or off,
+// and per-tool "Always allow / Needs approval / Never" (Claude Help Center ha-11176164.txt:56-60, 79-91;
+// ha-11725091.txt:7-11). Written into the user file (`mcpServers`, `disabledMcpServers`, mcp.md:847-918), so
+// connect_folder starts them like any user server.
+
+/// A server name the app may write: letters, digits, '-', '_', at most 64 (the name becomes part of mcp__<name>__tool).
+pub fn server_name_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn write_user(s: &Settings, v: &Value) -> Result<(), String> {
+    let p = user_file(s);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap_or_default()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+}
+
+fn read_user(s: &Settings) -> Result<Map<String, Value>, String> {
+    let mut w = vec![];
+    let v = read_json(&user_file(s), &mut w);
+    if let Some(e) = w.first() {
+        return Err(format!("the MCP user file is not valid JSON, so it was not changed: {e}"));
+    }
+    Ok(v.as_object().cloned().unwrap_or_default())
+}
+
+/// The entry the app sends ({"command", "args", "env"} or {"url", "headers", "type"?}), checked and normalised.
+pub fn app_entry(name: &str, b: &Map<String, Value>) -> Result<Value, String> {
+    if !server_name_ok(name) {
+        return Err(format!("server name {name:?}: use letters, digits, '-' or '_' (at most 64)"));
+    }
+    let strs = |k: &str| -> Result<Map<String, Value>, String> {
+        match b.get(k) {
+            None | Some(Value::Null) => Ok(Map::new()),
+            Some(Value::Object(o)) if o.values().all(Value::is_string) => Ok(o.clone()),
+            _ => Err(format!("{k} must be an object of text values")),
+        }
+    };
+    let entry = if let Some(url) = b.get("url").and_then(Value::as_str).filter(|u| !u.trim().is_empty()) {
+        let u = url.trim();
+        if !(u.starts_with("https://") || u.starts_with("http://")) {
+            return Err("url must start with https:// or http://".into());
+        }
+        let ty = b.get("type").and_then(Value::as_str).unwrap_or("http");
+        if ty != "http" && ty != "sse" {
+            return Err("type must be http or sse for a url".into());
+        }
+        json!({"type": ty, "url": u, "headers": strs("headers")?})
+    } else if let Some(cmd) = b.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) {
+        let args = match b.get("args") {
+            None | Some(Value::Null) => vec![],
+            Some(Value::Array(a)) if a.iter().all(Value::is_string) => a.clone(),
+            _ => return Err("args must be a list of text values".into()),
+        };
+        json!({"command": cmd.trim(), "args": args, "env": strs("env")?})
+    } else {
+        return Err("give command (a local server) or url (a remote server)".into());
+    };
+    // the same parser the harness starts servers with: what it refuses is refused here
+    parse_entry(name, &entry, Scope::User, name, &|k| std::env::var(k).ok())?;
+    Ok(entry)
+}
+
+/// Add or replace a user server.
+pub fn put_user_server(s: &Settings, name: &str, entry: Value) -> Result<(), String> {
+    let mut u = read_user(s)?;
+    let servers = u.entry("mcpServers").or_insert_with(|| json!({}));
+    if !servers.is_object() {
+        *servers = json!({});
+    }
+    // 2026-11-28 audit: the Connectors page edits a server with the fields it shows; the listing never returns header
+    // or env values (CC2-10-69), so an edit used to drop them, and type / oauth too. When the server stays the same
+    // kind (url or command), keys the new entry leaves out keep their saved values; a key it sends replaces it.
+    let mut entry = entry;
+    let old = servers.get(name).and_then(Value::as_object).cloned();
+    if let (Some(old), Some(new)) = (old, entry.as_object_mut()) {
+        if old.contains_key("url") == new.contains_key("url") {
+            for k in ["headers", "env", "type", "transport", "oauth"] {
+                if !new.contains_key(k) {
+                    if let Some(v) = old.get(k) {
+                        new.insert(k.into(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    servers.as_object_mut().unwrap().insert(name.into(), entry);
+    write_user(s, &Value::Object(u))
+}
+
+/// Remove a user server (and its disabled mark). False when there was none.
+pub fn delete_user_server(s: &Settings, name: &str) -> Result<bool, String> {
+    let mut u = read_user(s)?;
+    let had = u.get_mut("mcpServers").and_then(Value::as_object_mut).and_then(|m| m.remove(name)).is_some();
+    if let Some(Value::Array(d)) = u.get_mut("disabledMcpServers") {
+        d.retain(|x| x.as_str() != Some(name));
+    }
+    if had {
+        write_user(s, &Value::Object(u))?;
+    }
+    Ok(had)
+}
+
+/// Switch a server off (top-level disabledMcpServers, mcp.md:335) or on again.
+pub fn set_server_enabled(s: &Settings, name: &str, enabled: bool) -> Result<(), String> {
+    let mut u = read_user(s)?;
+    let d = u.entry("disabledMcpServers").or_insert_with(|| json!([]));
+    if !d.is_array() {
+        *d = json!([]);
+    }
+    let a = d.as_array_mut().unwrap();
+    a.retain(|x| x.as_str() != Some(name));
+    if !enabled {
+        a.push(json!(name));
+    }
+    write_user(s, &Value::Object(u))
+}
+
+fn tool_perms_file(s: &Settings) -> PathBuf {
+    Path::new(&s.paths.data_dir).join("mcp_tool_permissions.json")
+}
+
+/// Per-tool choices: full tool name (mcp__server__tool) -> "allow" | "ask" | "never".
+pub fn tool_permissions(s: &Settings) -> Map<String, Value> {
+    std::fs::read_to_string(tool_perms_file(s)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned()).unwrap_or_default()
+}
+
+pub fn set_tool_permission(s: &Settings, tool: &str, perm: Option<&str>) -> Result<(), String> {
+    let ok_name = tool.strip_prefix("mcp__").and_then(|r| r.split_once("__"))
+        .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && tool.len() <= MAX_NAME);
+    if !ok_name {
+        return Err(format!("{tool:?} is not an MCP tool name (mcp__<server>__<tool>)"));
+    }
+    let mut m = tool_permissions(s);
+    match perm {
+        Some(p @ ("allow" | "ask" | "never")) => { m.insert(tool.into(), json!(p)); }
+        None => { m.remove(tool); }
+        Some(p) => return Err(format!("permission must be allow, ask or never, not {p:?}")),
+    }
+    std::fs::create_dir_all(&s.paths.data_dir).map_err(|e| e.to_string())?;
+    let p = tool_perms_file(s);
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
 }
 
 // ------------------------------------------------------------------ the client
@@ -590,6 +770,8 @@ pub struct McpClient {
     pub server_info: Mutex<Value>,
     /// P0-D: a remote server's connection (stdio fields unused then)
     http: Option<Arc<crate::mcp_http::HttpConn>>,
+    /// M3: UI resources read on this connection (ext-apps: the host "MAY prefetch and cache UI resource content")
+    app_cache: Mutex<HashMap<String, Value>>,
 }
 
 /// One MCP tool as the registry offers it.
@@ -610,9 +792,23 @@ pub struct McpTool {
     /// W001-15, SDK-15-21: `annotations.destructiveHint` is JSON true (auto-allow modes still ask)
     pub destructive: bool,
     pub client: Arc<McpClient>,
+    /// M3: the `ui://` resource the tool declares (`_meta.ui.resourceUri`, or the older `_meta["ui/resourceUri"]`)
+    pub ui_resource: Option<String>,
+    /// M3: `_meta.ui.visibility` ("model", "app"; both when absent)
+    pub visibility: Vec<String>,
 }
 
 impl McpTool {
+    /// ext-apps: "Hosts MUST NOT list model-invisible tools to the agent"
+    pub fn model_visible(&self) -> bool {
+        self.visibility.iter().any(|v| v == "model")
+    }
+
+    /// ext-apps: an app may call only tools with "app" in their visibility
+    pub fn app_visible(&self) -> bool {
+        self.visibility.iter().any(|v| v == "app")
+    }
+
     pub fn schema(&self) -> Value {
         json!({"type": "function", "function": {"name": self.name, "description": self.description, "parameters": self.parameters}})
     }
@@ -753,30 +949,53 @@ impl McpClient {
         }
         let client = Arc::new(McpClient { server: cfg.name.clone(), timeout_ms: cfg.timeout_ms, stdin, child: Mutex::new(Some(child)),
                                           job: Mutex::new(job), pending, next: AtomicI64::new(1), alive, stderr,
-                                          server_info: Mutex::new(Value::Null), http: None });
+                                          server_info: Mutex::new(Value::Null), http: None, app_cache: Mutex::new(HashMap::new()) });
         Self::handshake(client, cfg, s).await
     }
 
     /// P0-D: a remote server (mcp_http.rs). In offline mode only a loopback URL is reached.
     async fn start_http(cfg: &ServerConfig, s: &Settings) -> Result<Started, String> {
-        let local = crate::mcp_http::is_local(&cfg.url);
-        if s.offline_mode && !local {
-            return Err(format!("{} is not on this computer and the app is offline: remote MCP servers are not reached", cfg.url));
+        reach_check(s, &cfg.url, &cfg.name)?;
+        // M1: a server without an Authorization header of its own signs in with OAuth (mcp.md:1055-1085)
+        let oauth = crate::mcp_oauth::oauth_capable(cfg);
+        let token = if oauth { crate::mcp_oauth::access_token(s, &cfg.url, &cfg.headers).await } else { None };
+        let had_token = token.is_some();
+        let has_refresh = token.as_ref().is_some_and(|t| t.1);
+        let r = Self::start_http_with(cfg, s, oauth, token.map(|t| t.0)).await;
+        let r = match r {
+            // mcp.md:1080-1083: a rejected token and no refresh token -> one try without the token; if the server
+            // answers, its tools work signed out and the rejected token is deleted
+            Err(e) if oauth && had_token && !has_refresh && crate::mcp_oauth::is_needs_auth(&e) => {
+                crate::mcp_oauth::drop_tokens(s, &cfg.url);
+                Self::start_http_with(cfg, s, oauth, None).await
+            }
+            other => other,
+        };
+        match r {
+            Ok(st) => {
+                if oauth {
+                    crate::mcp_oauth::mark_needs_auth(s, &cfg.url, None);
+                }
+                Ok(st)
+            }
+            // an SSE GET or a header-less 401 that did not pass the connection's own check
+            Err(e) if oauth && !crate::mcp_oauth::is_needs_auth(&e) && (e.starts_with("HTTP 401") || e.starts_with("HTTP 403")) => {
+                let st = if e.starts_with("HTTP 401") { 401 } else { 403 };
+                let txt = format!("{} (the server answered HTTP {st})", crate::mcp_oauth::needs_auth_text(&cfg.name));
+                crate::mcp_oauth::mark_needs_auth(s, &cfg.url, Some(&txt));
+                Err(txt)
+            }
+            Err(e) => Err(e),
         }
-        // W047-16: with limited networking a server whose host is not allowed is refused at start. Web off for the app
-        // (sandbox.network false) allows only this computer; a host in sandbox.denied_domains is never reached.
-        if !s.sandbox.network && !local {
-            return Err(format!("{} is not on this computer and Web is off (sandbox.network): remote MCP servers are not reached", cfg.url));
-        }
-        let (host, port) = crate::mcp_http::url_host_port(&cfg.url);
-        if s.sandbox.denied_domains.iter().any(|d| crate::netproxy::entry_matches(d, &host, port)) {
-            return Err(format!("{host} is in sandbox.denied_domains: the MCP server {} is not reached", cfg.name));
-        }
-        let conn = crate::mcp_http::HttpConn::new(&cfg.url, cfg.headers.clone(), cfg.transport == "sse");
+    }
+
+    async fn start_http_with(cfg: &ServerConfig, s: &Settings, oauth: bool, token: Option<String>) -> Result<Started, String> {
+        let link = oauth.then(|| crate::mcp_http::OAuthLink { settings: Arc::new(s.clone()), server: cfg.name.clone() });
+        let conn = crate::mcp_http::HttpConn::with_oauth(&cfg.url, cfg.headers.clone(), cfg.transport == "sse", link, token);
         let client = Arc::new(McpClient { server: cfg.name.clone(), timeout_ms: cfg.timeout_ms, stdin: Arc::new(Mutex::new(None)),
                                           child: Mutex::new(None), job: Mutex::new(None), pending: Arc::new(Mutex::new(HashMap::new())),
                                           next: AtomicI64::new(1), alive: conn.alive.clone(), stderr: Arc::new(Mutex::new(String::new())),
-                                          server_info: Mutex::new(Value::Null), http: Some(conn) });
+                                          server_info: Mutex::new(Value::Null), http: Some(conn), app_cache: Mutex::new(HashMap::new()) });
         Self::handshake(client, cfg, s).await
     }
 
@@ -784,7 +1003,11 @@ impl McpClient {
         let startup = Duration::from_millis(s.mcp.startup_timeout_ms.max(100));
         let hand = async {
             // CC2-10-9: a stdio server can ask for the roots (the chat's folder)
-            let caps = if client.http.is_none() { json!({"roots": {}}) } else { json!({}) };
+            let mut caps = if client.http.is_none() { json!({"roots": {}}) } else { json!({}) };
+            // M3, ext-apps 2026-01-26 "Client advertisement": MCP Apps support under capabilities.extensions
+            if s.mcp.apps {
+                caps["extensions"] = json!({"io.modelcontextprotocol/ui": {"mimeTypes": [MCP_APP_MIME]}});
+            }
             let params = json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": caps,
                 "clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}});
             let init = match &client.http {
@@ -873,9 +1096,14 @@ impl McpClient {
             let read_only = t.pointer("/annotations/readOnlyHint") == Some(&Value::Bool(true));
             let requires_interaction = t.get("_meta").and_then(|m| m.get("anthropic/requiresUserInteraction")) == Some(&Value::Bool(true));
             let destructive = t.pointer("/annotations/destructiveHint") == Some(&Value::Bool(true));
+            let (ui_resource, visibility) = if s.mcp.apps { ui_meta(t.get("_meta")) } else { (None, vec!["model".into(), "app".into()]) };
+            if visibility.is_empty() {
+                warnings.push(format!("MCP tool {name} left out: its _meta.ui.visibility lists neither \"model\" nor \"app\""));
+                continue;
+            }
             tools.retain(|x: &McpTool| x.name != name);
             tools.push(McpTool { name, remote: remote.to_string(), server: cfg.name.clone(), description, parameters, read_only,
-                                 requires_interaction, destructive, client: client.clone() });
+                                 requires_interaction, destructive, client: client.clone(), ui_resource, visibility });
         }
         Ok(Started { client, tools, warnings })
     }
@@ -1041,10 +1269,15 @@ pub async fn connect_folder(s: &Settings, folder: &Path) -> Connected {
                     out.tools.push(t);
                 }
             }
-            Err(e) => out.rows.push(row(cfg, "failed", &[], &e)),
+            Err(e) => out.rows.push(row(cfg, error_status(&e), &[], &e)),
         }
     }
     out
+}
+
+/// A user or plugin server by its configured name (no folder: the servers the Settings page lists).
+pub fn user_server(s: &Settings, name: &str) -> Option<ServerConfig> {
+    configured(s, None).servers.into_iter().find(|c| c.name == name)
 }
 
 /// Start one server of `folder` by name (after the owner approved it).
@@ -1165,6 +1398,159 @@ pub fn excluded_note(rows: &[Value]) -> Option<String> {
     (!lines.is_empty()).then(|| format!("Some MCP tools are not in your tool list because their definitions were rejected:\n{}", lines.join("\n")))
 }
 
+// ------------------------------------------------------------------ M1 / M4: sign-in status of a chat's servers
+
+/// The row status for a server that failed to start: "needs_auth" for a sign-in error (M1), else "failed".
+pub fn error_status(e: &str) -> &'static str {
+    if crate::mcp_oauth::is_needs_auth(e) { "needs_auth" } else { "failed" }
+}
+
+/// M4, mcp.md:1080: the model is told which servers' tools are unavailable until the user signs in, and the words to
+/// tell the user. None when every server is signed in.
+pub fn needs_auth_note(rows: &[Value]) -> Option<String> {
+    let names: Vec<String> = rows.iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("needs_auth"))
+        .filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_string)).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = names.iter().map(|n| format!("- {}", crate::mcp_oauth::needs_auth_text(n))).collect();
+    Some(format!("These MCP servers need the user to sign in, so their tools are not available in this chat until they do. When a \
+                  request needs one, say so in these words:\n{}", lines.join("\n")))
+}
+
+// ------------------------------------------------------------------ M3: MCP Apps (ext-apps spec 2026-01-26, SEP-1865)
+
+/// ext-apps "UI resource": the media type of an MCP App page.
+pub const MCP_APP_MIME: &str = "text/html;profile=mcp-app";
+/// The largest UI resource passed to the UI (2 MB; the spec sets no limit).
+pub const MAX_APP_HTML: usize = 2 * 1024 * 1024;
+/// SDK typescript.txt:5226-5232: `ui` and `ui/resourceUri` are kept only up to 4,096 characters of JSON.
+const UI_META_MAX: usize = 4096;
+
+/// A tool's UI resource and visibility from its `_meta`, with the checks of the Agent SDK docs (typescript.txt:5222-5234):
+/// `ui` is used when its resourceUri is absent or a `ui://` string, its visibility lists only "model" / "app", and its
+/// JSON is at most 4,096 characters; otherwise only the listed "model" / "app" visibility is kept. The older top-level
+/// `ui/resourceUri` counts when it is a `ui://` string of at most 4,096 characters. Visibility defaults to both
+/// (ext-apps: `["model", "app"]`).
+pub fn ui_meta(meta: Option<&Value>) -> (Option<String>, Vec<String>) {
+    let both = vec!["model".to_string(), "app".to_string()];
+    let Some(m) = meta.and_then(Value::as_object) else { return (None, both) };
+    let ui_uri = |v: Option<&Value>| v.and_then(Value::as_str).filter(|u| u.starts_with("ui://") && u.chars().count() <= UI_META_MAX).map(str::to_string);
+    let mut uri = None;
+    let mut vis = both.clone();
+    if let Some(ui) = m.get("ui").and_then(Value::as_object) {
+        let listed: Option<Vec<String>> = ui.get("visibility").and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+        let vis_ok = ui.get("visibility").is_none_or(|v| v.as_array().is_some_and(|a| a.iter().all(|x| x == "model" || x == "app")));
+        let uri_ok = ui.get("resourceUri").is_none_or(|u| u.as_str().is_some_and(|s| s.starts_with("ui://")));
+        let small = serde_json::to_string(ui).map(|j| j.chars().count() <= UI_META_MAX).unwrap_or(false);
+        if let Some(l) = listed {
+            vis = l.into_iter().filter(|x| x == "model" || x == "app").collect();
+            vis.dedup();
+        }
+        if vis_ok && uri_ok && small {
+            uri = ui_uri(ui.get("resourceUri"));
+        }
+    }
+    if uri.is_none() {
+        uri = ui_uri(m.get("ui/resourceUri"));
+    }
+    (uri, vis)
+}
+
+/// ext-apps `_meta.ui.csp`: the domain lists a UI resource declares. Entries with characters that could end a CSP
+/// source (space, `;`, `,`, quotes) or over 255 characters are dropped, so the host's policy cannot be widened by text.
+fn app_csp(ui: Option<&Value>) -> Value {
+    let mut out = Map::new();
+    for k in ["connectDomains", "resourceDomains", "frameDomains", "baseUriDomains"] {
+        let list: Vec<Value> = ui.and_then(|u| u.pointer(&format!("/csp/{k}"))).and_then(Value::as_array).into_iter().flatten()
+            .filter_map(Value::as_str)
+            .filter(|d| !d.is_empty() && d.len() <= 255 && !d.chars().any(|c| c.is_whitespace() || matches!(c, ';' | ',' | '\'' | '"')))
+            .map(|d| json!(d)).collect();
+        out.insert(k.into(), Value::Array(list));
+    }
+    Value::Object(out)
+}
+
+impl McpClient {
+    /// M3: read a UI resource (`resources/read`, ext-apps "Host MUST use resources/read"), checked: media type
+    /// text/html;profile=mcp-app, at most 2 MB, HTML from `text` or base64 `blob`. Kept for the connection.
+    pub async fn read_ui_resource(&self, uri: &str, timeout: Option<Duration>) -> Result<Value, String> {
+        if let Some(v) = self.app_cache.lock().unwrap().get(uri) {
+            return Ok(v.clone());
+        }
+        let r = self.request("resources/read", json!({"uri": uri}), timeout.or(Some(Duration::from_secs(30)))).await?;
+        let contents = r.get("contents").and_then(Value::as_array).cloned().unwrap_or_default();
+        let c = contents.iter().find(|c| c.get("uri").and_then(Value::as_str) == Some(uri)).or_else(|| contents.first())
+            .ok_or("the server's resources/read answer has no contents")?;
+        let mime: String = c.get("mimeType").and_then(Value::as_str).unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+        if mime != MCP_APP_MIME {
+            return Err(format!("the UI resource has the media type {mime:?}, not {MCP_APP_MIME} (ext-apps \"UI resource\")"));
+        }
+        let html = if let Some(t) = c.get("text").and_then(Value::as_str) {
+            if t.len() > MAX_APP_HTML {
+                return Err(format!("the UI resource is {} bytes, over the {MAX_APP_HTML}-byte limit", t.len()));
+            }
+            t.to_string()
+        } else if let Some(b) = c.get("blob").and_then(Value::as_str) {
+            if b.len() / 4 * 3 > MAX_APP_HTML + 3 {
+                return Err(format!("the UI resource is over the {MAX_APP_HTML}-byte limit"));
+            }
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b.trim()).map_err(|e| format!("the UI resource's blob is not base64: {e}"))?;
+            if bytes.len() > MAX_APP_HTML {
+                return Err(format!("the UI resource is {} bytes, over the {MAX_APP_HTML}-byte limit", bytes.len()));
+            }
+            String::from_utf8(bytes).map_err(|_| "the UI resource's HTML is not UTF-8".to_string())?
+        } else {
+            return Err("the UI resource has neither text nor blob".into());
+        };
+        // ext-apps: `_meta.ui` (csp, permissions, domain, prefersBorder) sits on the resources/read content item
+        let ui = c.pointer("/_meta/ui");
+        let perms: Vec<Value> = ui.and_then(|u| u.get("permissions")).map(|p| match p {
+            Value::Object(o) => o.iter().filter(|(_, v)| !v.is_null() && **v != Value::Bool(false)).map(|(k, _)| json!(k)).collect(),
+            Value::Array(a) => a.iter().filter(|x| x.is_string()).cloned().collect(),
+            _ => vec![],
+        }).unwrap_or_default();
+        let v = json!({"uri": uri, "mime_type": MCP_APP_MIME, "html": html, "csp": app_csp(ui), "permissions": perms,
+                       "prefers_border": ui.and_then(|u| u.get("prefersBorder")).cloned().filter(Value::is_boolean).unwrap_or(Value::Null),
+                       "domain": ui.and_then(|u| u.get("domain")).and_then(Value::as_str).map(|d| d.chars().take(255).collect::<String>())});
+        self.app_cache.lock().unwrap().insert(uri.to_string(), v.clone());
+        Ok(v)
+    }
+}
+
+/// M3: after a call of a tool with a UI resource, the UI gets an `mcp_app` event (or `mcp_app_error`) with what the
+/// host needs for ui/initialize, ui/notifications/tool-input and ui/notifications/tool-result.
+async fn emit_app(t: &McpTool, ctx: &ToolContext, args: &Map<String, Value>, result: &Value, text: &str, timeout: Option<Duration>) {
+    let (Some(uri), Some(ev)) = (&t.ui_resource, &ctx.events) else { return };
+    let call_id = crate::tools::current_call_id();
+    let mut d = Map::new();
+    d.insert("server".into(), json!(t.server));
+    d.insert("tool".into(), json!(t.name));
+    d.insert("tool_remote".into(), json!(t.remote));
+    d.insert("call_id".into(), json!(call_id));
+    d.insert("uri".into(), json!(uri));
+    match t.client.read_ui_resource(uri, timeout).await {
+        Ok(res) => {
+            for k in ["html", "mime_type", "csp", "permissions", "prefers_border", "domain"] {
+                d.insert(k.into(), res.get(k).cloned().unwrap_or(Value::Null));
+            }
+            d.insert("tool_input".into(), Value::Object(args.clone()));
+            d.insert("tool_result_text".into(), json!(text));
+            // the CallToolResult for ui/notifications/tool-result, when it fits next to the page
+            let raw = serde_json::to_string(result).map(|j| j.len()).unwrap_or(usize::MAX);
+            d.insert("tool_result".into(), if raw <= MAX_APP_HTML { result.clone() } else { Value::Null });
+            d.insert("is_error".into(), json!(result.get("isError") == Some(&Value::Bool(true))));
+            ev.emit(&ctx.session_id, "mcp_app", d);
+        }
+        Err(e) => {
+            d.insert("error".into(), json!(crate::gates::redact_tokens(&e).0));
+            ev.emit(&ctx.session_id, "mcp_app_error", d);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ one tool call
 
 /// One content block as text. SDK-15-46: a resource_link is one line with its name, URI and description; SDK-15-50: a
@@ -1263,6 +1649,8 @@ pub async fn run_tool(t: &McpTool, ctx: &ToolContext, args: Map<String, Value>) 
     let timeout = call_timeout(t.client.timeout_ms, &ctx.settings, deadline);
     // CC2-10-39, W003-43: an idle window when the server sets no timeout of its own
     let idle = idle_timeout(t.client.is_http(), t.client.timeout_ms);
+    let app_args = t.ui_resource.as_ref().map(|_| args.clone());
+    // M4: a server that needs sign-in fails the call with "<server> needs you to sign in: Settings > Connectors"
     let r = match t.client.request_idle("tools/call", json!({"name": t.remote, "arguments": Value::Object(args)}), timeout, idle).await {
         Ok(r) => r,
         Err(e) => return format!("[error] {} failed: {}", t.name, crate::gates::redact_tokens(&e).0),
@@ -1272,6 +1660,10 @@ pub async fn run_tool(t: &McpTool, ctx: &ToolContext, args: Map<String, Value>) 
     let text = crate::gates::redact_tokens(&text).0;
     // the result comes from outside the user's turn: cleaned like a fetched page or a project file
     let text = crate::gates::clean_untrusted(&text, &format!("MCP tool {}", t.name), ctx.settings.gates.injection_scan_enabled);
+    if let Some(a) = &app_args {
+        // M3: ext-apps "the host MUST send tool-result when the tool completes": the view gets errors too
+        emit_app(t, ctx, a, &r, &text, timeout).await;
+    }
     if is_error {
         return format!("[error] {} returned an error: {}", t.name, cut_error(&text));
     }
@@ -1309,7 +1701,11 @@ fn short_args(args: &Map<String, Value>) -> String {
 /// before it runs; mcp.md:1741 - `readOnlyHint` marks an MCP tool read-only. An allow rule, a PreToolUse allow or the
 /// permission mode then decides as for any other tool (permrules.rs).
 pub fn needs_approval(reg: &crate::tools::ToolRegistry, name: &str, args: &Map<String, Value>) -> Option<String> {
-    let t = reg.mcp_tool(name)?;
+    approval_reason(reg.mcp_tool(name)?, args)
+}
+
+/// needs_approval for one tool (also POST /mcp/call, M3).
+pub fn approval_reason(t: &McpTool, args: &Map<String, Value>) -> Option<String> {
     if t.destructive {
         // W001-15, SDK-15-21: destructiveHint true - approvals::is_always_ask sees the prefix, so no auto-allow mode,
         // allow rule or hook allow approves it without asking
@@ -1331,4 +1727,26 @@ pub fn roots_of(folder: &Path) -> Value {
     let uri = if p.starts_with('/') { format!("file://{p}") } else { format!("file:///{p}") };
     let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     json!([{"uri": uri, "name": name}])
+}
+
+#[cfg(test)]
+mod tests_apps {
+    use super::*;
+
+    /// M3: the `_meta` checks of the Agent SDK docs (typescript.txt:5222-5234) and the ext-apps visibility default.
+    #[test]
+    fn ui_meta_follows_the_sdk_checks() {
+        let both = vec!["model".to_string(), "app".to_string()];
+        assert_eq!(ui_meta(None), (None, both.clone()));
+        assert_eq!(ui_meta(Some(&json!({"ui": {"resourceUri": "ui://a/b"}}))), (Some("ui://a/b".into()), both.clone()));
+        assert_eq!(ui_meta(Some(&json!({"ui/resourceUri": "ui://old"}))), (Some("ui://old".into()), both.clone()), "the older spelling");
+        assert_eq!(ui_meta(Some(&json!({"ui": {"resourceUri": "https://x/y"}}))), (None, both.clone()), "not a ui:// URI");
+        assert_eq!(ui_meta(Some(&json!({"ui": {"resourceUri": "ui://a", "visibility": ["app"]}}))), (Some("ui://a".into()), vec!["app".to_string()]));
+        // a visibility with another value fails the check: only the listed model / app entries are kept, no URI
+        assert_eq!(ui_meta(Some(&json!({"ui": {"resourceUri": "ui://a", "visibility": ["app", "x"]}}))), (None, vec!["app".to_string()]));
+        let big = "y".repeat(5000);
+        assert_eq!(ui_meta(Some(&json!({"ui": {"resourceUri": "ui://a", "note": big}}))).0, None, "over 4,096 characters");
+        let csp = app_csp(Some(&json!({"csp": {"connectDomains": ["https://a.example", "x; script-src *", "'self'"], "frameDomains": "bad"}})));
+        assert_eq!(csp, json!({"connectDomains": ["https://a.example"], "resourceDomains": [], "frameDomains": [], "baseUriDomains": []}));
+    }
 }

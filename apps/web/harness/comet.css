@@ -1139,13 +1139,49 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .att-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; text-align: left; }
 .att-body .att-tname { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; line-height: 17px; font-weight: 550; -webkit-line-clamp: unset; }
 .att-body .att-tsub { font-size: 11.5px; line-height: 15px; }
-.c-atts .att-tile:not(.has-thumb) .c-att-x { top: -6px; right: -6px; }
-.c-atts .att-tile:not(.has-thumb) .c-att-retry { right: 20px; }
-.c-atts .att-tile:not(.has-thumb) .c-att-bar { left: 56px; right: 14px; bottom: 5px; }
-.c-atts .att-tile.has-thumb { width: 64px; height: 64px; border-radius: 14px; box-shadow: 0 0 0 1px var(--color-line); }
-.c-atts .att-tile.has-thumb .att-foot { padding: 14px 5px 4px; }
-.c-atts .att-tile.has-thumb .att-tsub { font-size: 10px; }
-.c-atts .att-tile.has-thumb .c-att-x { top: 4px; right: 4px; width: 20px; height: 20px; }
+/* 2026-11-28 owner (screenshot of the Claude desktop app's message box, "intha mari irukanum"; before that "oru neat
+   card ila ... looks like pure beta"): an attached file in the message box is a square tile as Claude shows it — the
+   name wrapped over up to four lines, a small grey type badge at the bottom left, no coloured icon; a picture fills the
+   same square. The remove button sits inside the tile (it sat at -6px outside a tile that clips, a cut black blob) and
+   shows on hover; a failed file keeps it shown, says why in red under the name and marks the badge with a lock. */
+.c-atts .att-tile.sq { width: 120px; height: 120px; min-width: 0; max-width: none; flex-direction: column; align-items: stretch;
+  justify-content: space-between; gap: 6px; padding: 10px 10px 9px; border-radius: 12px; background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line); }
+.c-atts .att-tile.sq:hover { transform: none; box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-text) 22%, var(--color-line)); }
+.c-atts .att-tile.sq .att-ico { display: none; }
+.c-atts .att-tile.sq .att-body { gap: 3px; min-height: 0; overflow: hidden; padding-right: 18px; }
+.c-atts .att-tile.sq .att-tname { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4; font-size: 12.5px; line-height: 16px; font-weight: 500; color: var(--color-text); }
+.c-atts .att-tile.sq .att-tsub { font-size: 11px; line-height: 14px; }
+.att-pill { flex: none; align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px;
+  border-radius: 6px; background: color-mix(in srgb, var(--color-text) 6%, transparent); color: var(--color-muted);
+  font-size: 10.5px; font-weight: 600; letter-spacing: .03em; }
+.att-pill.is-err { background: var(--color-err-bg); color: var(--color-err); }
+.c-atts .att-tile.sq .c-att-bar { left: 10px; right: 10px; bottom: 4px; }
+.c-atts .att-tile.sq.is-error { background: color-mix(in srgb, var(--color-err) 4%, var(--color-raised));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-err) 40%, var(--color-line)); }
+.c-atts .att-tile.sq.is-error .att-tname { -webkit-line-clamp: 2; }
+.c-atts .att-tile.sq.is-error .att-tsub { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.c-atts .att-tile.has-thumb { width: 120px; height: 120px; border-radius: 12px; box-shadow: 0 0 0 1px var(--color-line); }
+.c-atts .att-tile.has-thumb .att-foot { padding: 22px 8px 7px; background: linear-gradient(transparent, rgb(0 0 0 / .7)); }
+/* the progress words over a picture stay white (the brand green on a photo could not be read: owner's screenshot) */
+.c-atts .att-tile.has-thumb.is-reading .att-tsub, .c-atts .att-tile.has-thumb .att-tsub { color: #fff; font-weight: 500; }
+.c-atts .att-tile.has-thumb .att-tsub { font-size: 10.5px; }
+/* 2026-11-28 owner ("cross symbol placement thapu", screenshots): the remove button was a bare x over the photo and a
+   red x beside the name of a failed file, each in its own place. Now one button for every tile: a small white circle
+   with a hairline ring inside the tile's top-right corner, level with the first line of the name; shown on hover or
+   keyboard focus only, failed files too (owner: "Ulla, hover-la mattum" — half outside the corner crossed the tile's
+   border, and the red tile already says what is wrong); always shown on touch screens, which have no hover. */
+.c-atts .att-tile.c-att { overflow: visible; }
+.c-atts .att-tile.has-thumb .att-thumb { border-radius: inherit; }
+.c-atts .att-tile.has-thumb .att-foot { border-radius: 0 0 12px 12px; }
+.c-atts .att-tile .c-att-x { top: 7px; right: 7px; width: 20px; height: 20px; margin: 0; border-radius: 50%; corner-shape: round;
+  background: var(--color-raised); color: var(--color-text); box-shadow: 0 0 0 1px var(--color-line), 0 1px 3px rgb(0 0 0 / .18);
+  z-index: 2; }
+.c-atts .att-tile .c-att-x:hover { background: color-mix(in srgb, var(--color-text) 8%, var(--color-raised)); }
+.c-atts .att-tile .c-att-x svg { width: 12px; height: 12px; }
+.c-atts .att-tile .c-att-retry { right: 31px; }
+@media (hover: none) { .c-atts .att-tile .c-att-x { opacity: 1; } }
 
 /* full view */
 .lightbox { position: fixed; inset: 0; z-index: 9000; display: grid; place-items: center; padding: 48px 24px 56px;
@@ -1272,3 +1308,74 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 :root[data-motion="reduced"] .model-menu, :root[data-motion="reduced"] .c-model > svg { transition: none; transform: none; }
 /* the model that wrote an answer, quiet at the end of its action row */
 .ai-model { flex: none; margin-right: 4px; font-size: 12px; font-weight: 500; color: var(--color-muted); white-space: nowrap; cursor: default; }
+
+/* 2026-11-28 owner (screenshots of Claude's answer row): the answer's time sits after the buttons, quiet, only while
+   the pointer is over the answer; its tip holds the full date and time */
+.ai-time { margin-left: 6px; font-size: 13px; color: var(--color-text-2); font-variant-numeric: tabular-nums; opacity: 0;
+  transition: opacity .15s; cursor: default; }
+.turn-ai:hover .ai-time, .turn-ai:focus-within .ai-time { opacity: 1; }
+@media (hover: none) { .ai-time { opacity: 1; } }
+/* the closed thinking line is one sentence now (thinkSummary): it stays on one line and ends with … when long */
+.tl-glabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- 2026-11-28 Details panel, modern pass (owner: "right side bar romba old school ah iruku, trendy and modern ah
+   maathu"): stat tiles on top, one rounded card for the chat's lists with tinted icon chips, environment as chips. */
+.panel .pn-body:has(> .ov-stats) { padding: 6px 14px 18px; }
+.ov-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 2px 0 6px; }
+.ov-stat { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 11px 12px 10px; text-align: left; font: inherit;
+  color: var(--color-text); border: 1px solid var(--color-line); border-radius: 14px;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--color-brand) 5%, var(--color-surface)), var(--color-surface)); }
+.ov-stat.is-link { cursor: pointer; transition: border-color 160ms var(--cm-ease), transform 160ms var(--cm-ease), box-shadow 160ms var(--cm-ease); }
+.ov-stat.is-link:hover { border-color: color-mix(in srgb, var(--color-brand) 40%, var(--color-line)); box-shadow: 0 2px 10px color-mix(in srgb, var(--color-text) 6%, transparent); }
+.ov-stat.is-link:active { transform: scale(.98); }
+.ov-stat.open { border-color: color-mix(in srgb, var(--color-brand) 55%, var(--color-line)); }
+.ov-stat-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 18px; }
+.ov-stat-label { font-size: 11.5px; font-weight: 500; letter-spacing: .02em; color: var(--color-muted); }
+.ov-stat-value { font-size: 19px; font-weight: 650; line-height: 1.15; letter-spacing: -.01em; font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-stat-sub { font-size: 11.5px; color: var(--color-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-stat.is-link .ov-stat-sub { color: var(--color-brand); }
+.ov-stat.is-empty .ov-stat-value { color: var(--color-muted); }
+.ov-stat.is-live .ov-stat-value { color: var(--color-brand); }
+.ov-ring--lg { width: 18px; height: 18px; }
+.panel .ov-split { margin: 0 0 6px; padding: 8px 12px; border-radius: 12px; background: color-mix(in srgb, var(--color-text) 4%, transparent); }
+.panel .ov-group { padding: 12px 0 0; border-bottom: 0; }
+.panel .ov-title { padding: 0 4px 7px; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--color-muted); }
+.ov-card { border: 1px solid var(--color-line); border-radius: 14px; background: var(--color-surface); padding: 4px; overflow: hidden; }
+.ov-card .ov-row { min-height: 42px; padding: 0 10px 0 6px; border-radius: 10px; gap: 10px; }
+.ov-card .ov-row + .ov-row, .ov-card .ov-plan + .ov-row, .ov-card .ov-agents + .ov-row { box-shadow: 0 -1px 0 color-mix(in srgb, var(--color-line) 70%, transparent); }
+.ov-card .ov-row.is-link:hover, .ov-card .ov-row.is-link:hover + .ov-row { box-shadow: none; }
+.ov-ic { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px;
+  color: var(--color-brand); background: color-mix(in srgb, var(--color-brand) 11%, transparent); }
+.ov-row.is-empty .ov-ic { color: var(--color-muted); background: color-mix(in srgb, var(--color-text) 6%, transparent); opacity: 1; }
+.ov-card .ov-value { color: var(--color-text-2); font-weight: 550; }
+.ov-card .ov-row.is-empty .ov-value { color: var(--color-muted); font-weight: 400; }
+.ov-bar { flex: none; width: 44px; height: 5px; border-radius: 99px; overflow: hidden;
+  background: linear-gradient(90deg, var(--color-brand) calc(var(--p, 0) * 1%), color-mix(in srgb, var(--color-text) 10%, transparent) 0); }
+.ov-card .ov-plan { padding: 2px 10px 10px 44px; }
+.ov-card .ov-agents { padding: 0 4px 6px 40px; }
+.ov-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.ov-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 28px; padding: 0 11px; font: inherit; font-size: 12.5px;
+  color: var(--color-muted); border: 1px solid var(--color-line); border-radius: 99px; background: transparent; white-space: nowrap; }
+.ov-chip > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.ov-chip.is-on { color: var(--color-text-2); border-color: color-mix(in srgb, var(--color-brand) 30%, var(--color-line));
+  background: color-mix(in srgb, var(--color-brand) 8%, transparent); }
+.ov-chip.is-on > svg { color: var(--color-brand); }
+button.ov-chip { cursor: pointer; }
+button.ov-chip:hover { background: var(--color-hover); }
+@media (max-width: 380px) { .ov-stats { grid-template-columns: 1fr 1fr; } }
+
+/* ---- 2026-11-28 computer use bar (Claude Code computer use: "using your computer · press Esc to stop") */
+.cu-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 8px;
+  max-width: min(640px, calc(100vw - 32px)); padding: 6px 6px 6px 14px; border-radius: 99px; font-size: 13px; color: #fff;
+  background: color-mix(in srgb, #b42318 88%, #000); box-shadow: 0 6px 24px rgba(0,0,0,.18); animation: cm-rise 220ms var(--cm-ease) both; }
+.cu-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #fff; animation: cu-pulse 1.4s ease-in-out infinite; }
+@keyframes cu-pulse { 50% { opacity: .35; } }
+.cu-text { font-weight: 600; white-space: nowrap; }
+.cu-act { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
+.cu-hint { flex: none; opacity: .75; white-space: nowrap; }
+.cu-hint:empty { display: none; }
+.cu-stop { flex: none; height: 26px; padding: 0 12px; border: 0; border-radius: 99px; font: inherit; font-weight: 600; cursor: pointer;
+  color: #b42318; background: #fff; }
+.cu-stop:hover { background: #ffe9e7; }
+:root[data-motion="reduced"] .cu-dot { animation: none; }

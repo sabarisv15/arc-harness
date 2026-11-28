@@ -59,6 +59,73 @@ impl Memory {
                   scan: settings.gates.injection_scan_enabled })
     }
 
+    /// R10: a project's own memory folder, apart from the account memory (Claude projects: "Each project has its own
+    /// memory", ha-9519177.txt:54; ha-14116274.txt:25). It lives beside the account memory folder, in
+    /// `<memory_dir>_projects/<user>/<project id>`, so the account's memory tool (/memories) never reaches it.
+    pub fn for_project(settings: &Settings, user: &str, project: &str) -> Result<Self, String> {
+        if !project_id_ok(project) {
+            return Err(format!("not a project id: {}", repr(project)));
+        }
+        let base = PathBuf::from(format!("{}_projects", settings.paths.memory_dir.trim_end_matches(['/', '\\'])));
+        let root = base.join(safe_name(user)).join(project);
+        std::fs::create_dir_all(root.join("sessions")).map_err(|e| e.to_string())?;
+        let (rb, rr) = (base.canonicalize().map_err(|e| e.to_string())?, root.canonicalize().map_err(|e| e.to_string())?);
+        if rr == rb || !rr.starts_with(&rb) {
+            return Err(format!("project memory of user {} is outside the memory folder", repr(user)));
+        }
+        let file = root.join("MEMORY.md");
+        if !file.exists() {
+            std::fs::write(&file, "# Memory\n").map_err(|e| e.to_string())?;
+        }
+        Ok(Self { user: user.into(), root, file, pii: settings.gates.pii_enabled, scan: settings.gates.injection_scan_enabled })
+    }
+
+    /// R10 "Reset memory" (ha-11817273.txt:43: permanently deletes the memories): every memory file of this folder is
+    /// removed and an empty index is written. The user's Settings instructions (INSTRUCTIONS.md) are not memory and
+    /// stay. Returns how many files were removed.
+    pub fn reset(&self) -> Result<usize, String> {
+        let mut n = 0;
+        for e in std::fs::read_dir(&self.root).map_err(|e| e.to_string())?.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name == "INSTRUCTIONS.md" {
+                continue;
+            }
+            let ft = e.file_type().map_err(|e| e.to_string())?;
+            if ft.is_dir() && !ft.is_symlink() {
+                n += walk_count(&p);
+                std::fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::remove_file(&p).map_err(|e| e.to_string())?;
+                n += 1;
+            }
+        }
+        std::fs::create_dir_all(self.root.join("sessions")).map_err(|e| e.to_string())?;
+        std::fs::write(&self.file, "# Memory\n").map_err(|e| e.to_string())?;
+        Ok(n)
+    }
+
+    /// R10: one topic file of this memory folder in full (Claude: "Select any topic to read it", ha-11817273.txt:94).
+    /// Only a plain .md file directly in the folder or one level below; no path outside it.
+    pub fn topic(&self, file: &str) -> Result<String, String> {
+        let f = file.trim().trim_start_matches("/memories/").trim_start_matches('/');
+        let parts: Vec<&str> = f.split(['/', '\\']).collect();
+        if f.is_empty() || parts.len() > 2 || parts.iter().any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(':'))
+            || !f.to_lowercase().ends_with(".md") {
+            return Err(format!("not a memory topic file: {}", repr(file)));
+        }
+        let p = self.root.join(parts.join(std::path::MAIN_SEPARATOR_STR));
+        let meta = std::fs::symlink_metadata(&p).map_err(|_| format!("no such memory topic: {f}"))?;
+        if !meta.is_file() {
+            return Err(format!("not a memory topic file: {}", repr(file)));
+        }
+        let (rr, pp) = (self.root.canonicalize().map_err(|e| e.to_string())?, p.canonicalize().map_err(|e| e.to_string())?);
+        if !pp.starts_with(&rr) {
+            return Err(format!("not a memory topic file: {}", repr(file)));
+        }
+        Ok(read(&p))
+    }
+
     pub fn inject_text(&self) -> String {
         let t = newest_within(&read(&self.file), MAX_INJECT);
         // MEMORY.md reloads at every session start, so a planted line would too: scan it like other untrusted text
@@ -179,6 +246,18 @@ impl Memory {
 }
 
 /// (lines, bytes) of an index text, the two figures its read limit is measured in.
+/// R10: a project id from body memory_scope "project:<id>": [A-Za-z0-9_-]{1,40}.
+pub fn project_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 40 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn walk_count(p: &Path) -> usize {
+    std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| {
+        let ft = e.file_type().ok();
+        if ft.is_some_and(|f| f.is_dir() && !f.is_symlink()) { walk_count(&e.path()) } else { 1 }
+    }).sum()
+}
+
 pub fn index_limits(text: &str) -> (usize, usize) {
     (text.lines().count(), text.len())
 }

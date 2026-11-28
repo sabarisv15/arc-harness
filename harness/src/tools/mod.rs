@@ -7,11 +7,13 @@
 //! `available` check was false, e.g. check_page with no browser set up).
 
 pub mod claude;
+pub mod desktop;
 pub mod docs;
 pub mod external;
 pub mod fs;
 pub mod memory;
 pub mod misc;
+pub mod pastchats;
 pub mod search;
 pub mod shell;
 pub mod web;
@@ -41,6 +43,8 @@ pub const ARG_ALIASES: [(&str, &str); 6] = [("file_path", "path"), ("file_text",
 pub struct CallScope {
     pub images: Vec<docs::AttachedImage>,
     pub traceback: Option<String>,
+    /// M3: the model's tool call id (the `mcp_app` event names the call it belongs to)
+    pub call_id: String,
 }
 
 tokio::task_local! {
@@ -49,10 +53,21 @@ tokio::task_local! {
 
 /// Run `f` in a fresh call scope; returns its output with what the call attached.
 pub async fn in_call_scope<F: Future<Output = String>>(f: F) -> (String, CallScope) {
-    CALL_SCOPE.scope(std::cell::RefCell::new(CallScope::default()), async move {
+    in_call_scope_for("", f).await
+}
+
+/// in_call_scope for the model's tool call `id`.
+pub async fn in_call_scope_for<F: Future<Output = String>>(id: &str, f: F) -> (String, CallScope) {
+    let sc = CallScope { call_id: id.to_string(), ..Default::default() };
+    CALL_SCOPE.scope(std::cell::RefCell::new(sc), async move {
         let out = f.await;
         (out, CALL_SCOPE.with(|s| std::mem::take(&mut *s.borrow_mut())))
     }).await
+}
+
+/// M3: the tool call id of the running call ("" outside a call scope).
+pub fn current_call_id() -> String {
+    CALL_SCOPE.try_with(|s| s.borrow().call_id.clone()).unwrap_or_default()
 }
 
 /// The token budget a chat shares with its subagents (Agent SDK: the budget cap covers subagents): weighted tokens spent
@@ -142,6 +157,16 @@ pub struct ToolState {
     /// fixes.memory_tool: the user's memory folder, which the `memory` tool serves as /memories. None = memory is off for
     /// this chat, or this is a subagent (the main chat's memory is not loaded into subagents, memory.md:560)
     pub memory_dir: Option<PathBuf>,
+    /// R2: who may search which earlier chats (conversation_search / recent_chats); None = past-chat search is off
+    pub past_chats: Option<pastchats::PastChatScope>,
+    /// R14: the desktop browser the `browser` tool drives ("pane" | "chrome"); None = not offered
+    pub browser_target: Option<String>,
+    /// R13: the message turned computer use on
+    pub computer_use: bool,
+    /// R13: the user allowed this chat to control the computer (asked once per chat)
+    pub computer_ok: bool,
+    /// R5 / R7 / R12: tool names the chat's switches hide, so its subagents do not get them either
+    pub hidden_tools: BTreeSet<String>,
 }
 
 impl ToolContext {
@@ -252,7 +277,8 @@ impl ToolRegistry {
     }
 
     pub fn names(&self) -> Vec<&str> {
-        self.tools.iter().map(|t| t.name).chain(self.mcp.iter().map(|m| m.name.as_str())).collect()
+        // M3: an app-only MCP tool is not one of the model's tools
+        self.tools.iter().map(|t| t.name).chain(self.mcp.iter().filter(|m| m.model_visible()).map(|m| m.name.as_str())).collect()
     }
 
     pub fn schemas(&self, s: &Settings, skills: Option<&SkillRegistry>, allow: Option<&[&str]>) -> Vec<Value> {
@@ -263,7 +289,8 @@ impl ToolRegistry {
                                  && !crate::permrules::tool_removed(&rules, t.name))
             .map(|t| t.schema(s, skills))
             // P5: MCP tools load upfront (no tool-search deferral in v1); a deny rule removes them the same way
-            .chain(self.mcp.iter().filter(|m| !crate::permrules::tool_removed(&rules, &m.name)).map(|m| m.schema()))
+            // M3, ext-apps: "Hosts MUST NOT list model-invisible tools to the agent"
+            .chain(self.mcp.iter().filter(|m| m.model_visible() && !crate::permrules::tool_removed(&rules, &m.name)).map(|m| m.schema()))
             .collect()
     }
 
@@ -289,8 +316,9 @@ impl ToolRegistry {
         &self.mcp
     }
 
+    /// An MCP tool the model may call (M3: not an app-only one; those are reached through mcp_tools()).
     pub fn mcp_tool(&self, name: &str) -> Option<&crate::mcp::McpTool> {
-        self.mcp.iter().find(|m| m.name == name)
+        self.mcp.iter().find(|m| m.name == name && m.model_visible())
     }
 
     /// A built-in tool marked read-only, or an MCP tool with `readOnlyHint` (mcp.md:1741: its calls run in parallel
@@ -315,7 +343,7 @@ impl ToolRegistry {
 
     pub async fn call(&self, name: &str, ctx: &ToolContext, args: Value) -> String {
         let s = ctx.settings.clone();
-        if let Some(m) = self.mcp_tool(name) {
+        if let Some(m) = self.mcp_tool(name).filter(|m| m.model_visible()) {
             // P5: an MCP server's tool (mcp.rs): the same argument checks, then the common output cap
             let args = match args { Value::Object(m) => m, _ => Map::new() };
             if invalid_json_args(&args) {
@@ -332,7 +360,7 @@ impl ToolRegistry {
             Some(t) if t.is_available(&s) => t,
             _ => {
                 let avail: Vec<&str> = self.tools.iter().filter(|t| t.is_available(&s)).map(|t| t.name)
-                    .chain(self.mcp.iter().map(|m| m.name.as_str())).collect();
+                    .chain(self.mcp.iter().filter(|m| m.model_visible()).map(|m| m.name.as_str())).collect();
                 return format!("[error] unknown tool: {name}. Available: {}", avail.join(", "));
             }
         };
@@ -799,7 +827,7 @@ pub const ORDER: [&str; 17] = ["read", "write", "edit", "grep", "glob", "bash", 
 /// Every ported tool, in the Python registration order.
 pub fn default_registry() -> ToolRegistry {
     let mut all: Vec<Tool> = fs::tools().into_iter().chain(shell::tools()).chain(docs::tools()).chain(misc::tools())
-        .chain(external::tools()).chain(web::tools()).chain(search::tools()).chain(claude::tools()).chain([fs::notebook_tool()]).chain(memory::tools()).collect();
+        .chain(external::tools()).chain(web::tools()).chain(search::tools()).chain(claude::tools()).chain([fs::notebook_tool()]).chain(memory::tools()).chain(pastchats::tools()).chain(desktop::tools()).collect();
     all.sort_by_key(|t| ORDER.iter().position(|n| *n == t.name).unwrap_or(ORDER.len()));
     let mut r = ToolRegistry::default();
     for t in all {

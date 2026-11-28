@@ -487,6 +487,8 @@ pub fn effort_name(s: &crate::config::Settings, want: &str) -> Option<String> {
         "low" => "light",
         "medium" => "standard",
         "high" => "high",
+        // R1: the xhigh profile when the config has one (ha-8664678.txt:19), else ultra as before
+        "xhigh" if s.efforts.contains_key("xhigh") => "xhigh",
         "xhigh" | "max" => "ultra",
         other => other,
     };
@@ -681,6 +683,10 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
     let mut o = OrchOpts::new(child_settings.clone().unwrap_or_else(|| ctx.settings.clone()), &ctx.workdir);
     o.effort = eff;
     o.llm = if child_settings.is_some() { None } else { ctx.llm.clone() };
+    // R5 / R12: what the chat's switches hide (file tools off, sandbox down, MCP off) stays hidden in its subagents
+    let hidden = ctx.state.lock().unwrap().hidden_tools.clone();
+    let sub_tools: Vec<&str> = sub_tools.iter().copied().filter(|t| !hidden.contains(*t)).collect();
+    let sub_mcp: Vec<_> = sub_mcp.into_iter().filter(|m| !hidden.contains(&m.name)).collect();
     o.tools = Some(Arc::new(default_registry().subset(&sub_tools).with_mcp(sub_mcp)));
     o.skills = ctx.skills.clone();
     o.system_prompt = Some(if def.builtin { prompt_for(kind, fixes) } else {
@@ -721,6 +727,15 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
     // user messages, not the task the parent model wrote (the orchestrator does not add a subagent's task, depth > 0).
     let parent_texts = ctx.state.lock().unwrap().user_texts.clone();
     orch.tctx.state.lock().unwrap().user_texts = parent_texts;
+    // 2026-11-28: web_fetch's allowed hosts (search results, fetched links, earlier approvals) are the chat's, not one
+    // agent's: a research subagent asked for www.perplexity.ai although the lead's search had returned it (22 prompts
+    // in t_53b9ca48bc). The child starts with the parent's sets; what it finds goes back when it ends (below).
+    {
+        let (hosts, allowed) = { let p = ctx.state.lock().unwrap(); (p.web_search_hosts.clone(), p.web_hosts_allowed.clone()) };
+        let mut c = orch.tctx.state.lock().unwrap();
+        c.web_search_hosts.extend(hosts);
+        c.web_hosts_allowed.extend(allowed);
+    }
     // P3 sub-agents.md:644-660: the definition's skills, full text, at the start (the first 32; never a
     // disable-model-invocation skill)
     let task = if resumed { task.to_string() } else { preload_skills(&orch.tctx, &def, task).await };
@@ -748,6 +763,13 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
     };
     release(ctx, reserved, fixes.then_some(orch.own_spent));
     live.tokens = Some(orch.own_spent);
+    {
+        // the child's web finds go back to the chat (see where the child started)
+        let (hosts, allowed) = { let c = orch.tctx.state.lock().unwrap(); (c.web_search_hosts.clone(), c.web_hosts_allowed.clone()) };
+        let mut p = ctx.state.lock().unwrap();
+        p.web_search_hosts.extend(hosts);
+        p.web_hosts_allowed.extend(allowed);
+    }
     if stopped {
         orch.save_state();
         end_sub(&orch, &sid);

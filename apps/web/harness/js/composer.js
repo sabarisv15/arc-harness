@@ -14,12 +14,16 @@ export const MODES = {
 // 2026-11-25 owner: "agent ku bathila models and efforts vei" -> the Agent badge became a model + effort picker (Claude
 // desktop / claude.ai: the model menu beside Send, with its effort levels). The values sent stay the old mode names
 // (bridge EFFORT: quick / think / deep / max -> the harness's light / standard / high / ultra), so old chats still load.
+// 2026-11-28 parity (Claude Help "Choosing a model and effort", ha-8664678.txt:9-20): five levels Low / Medium / High /
+// Extra high / Max, with the recommended one marked "Default". 'xhigh' goes to the harness's xhigh profile.
 export const EFFORTS = [
   ['quick', 'Low', 'Quick replies, light thinking'],
   ['think', 'Medium', 'Balanced, best for most work'],
   ['deep', 'High', 'Thinks longer and checks its work'],
+  ['xhigh', 'Extra high', 'Even longer thinking for hard problems'],
   ['max', 'Max', 'Deepest thinking, for the hardest tasks'],
 ];
+export const DEFAULT_EFFORT = 'think';
 // 2026-11-26 owner: "official logo download pannu" -> the makers' own marks from lobe-icons
 // (@lobehub/icons-static-svg 1.106.0, MIT, (c) 2023 LobeHub; licence in apps/web/vendor/lobe-icons-LICENSE.txt):
 // claude-color, qwen-color, deepseek-color, path data copied as published. Logos are their makers' trademarks, shown only
@@ -70,8 +74,10 @@ const shortName = (m) => (m ? m.label.replace(/^Claude\s+/, '') : '');
 const MODEL_ROWS = new Map();
 export const modelLabel = (id) => (MODEL_ROWS.get(id) || {}).label || id || '';
 export const effortLabel = (mode) => (EFFORTS.find((e) => e[0] === mode) || [null, ''])[1];
-const MAX_FILES = 20, MAX_MB = 25;
-const ACCEPT = '.pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.pptx,.xlsx,.txt,.md,.csv,.json,.jsonl,.py,image/*,application/pdf';
+// 2026-11-28 parity (Claude Help "Uploading files", ha-8241126.txt:3-33): 30 MB per file in chat, and ODT / RTF / EPUB /
+// HTML documents too (the harness ingests them since the same pass)
+const MAX_FILES = 20, MAX_MB = 30;
+const ACCEPT = '.pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.pptx,.xlsx,.odt,.rtf,.epub,.html,.htm,.txt,.md,.csv,.json,.jsonl,.py,.js,.ts,.jsx,.tsx,.mmd,image/*,application/pdf';
 
 export class Composer {
   constructor({ onSubmit, onStop, onFolder }) {
@@ -80,7 +86,17 @@ export class Composer {
     this.mode = EFFORTS.some((e) => e[0] === store.get('effortMode')) ? store.get('effortMode') : 'think';
     this.models = []; this.defaultModel = '';
     this.model = store.get('model', '');           // the last model picked; a chat opened later shows its own
-    this.web = true;                                  // owner 2026-11-01: Web always on (no toggle)
+    // 2026-11-28 owner: the Web switch comes back (Claude: web search on/off in the message box, ha-10684626:17-23;
+    // CLAUDE.md "the cloud only while the user has Web on"). Default on, remembered.
+    this.web = store.get('web', true) !== false;
+    // extended thinking on/off (ha-8664678:27-34), remembered like Claude's toggle
+    this.thinking = store.get('thinking', true) !== false;
+    // per-chat switches from the + menu, reset for each new chat (Claude: memory off and research are chosen before
+    // the first message, ha-11817273:44-61, ha-11088861)
+    this.chatOpts = { research: false, memory: true };
+    this.perm = store.get('permMode', 'ask');
+    this.tools = { computer: null, browser: '' };
+    this.mcpOff = new Set();
     this.atts = [];
     this.busy = false;
 
@@ -135,12 +151,19 @@ export class Composer {
     // in a chat the folder shows as a grey pill in the box (Perplexity: the project pill next to Computer)
     this.folderPill = el('span', 'c-folder-pill'); this.folderPill.hidden = true;
     this.modeSeg.hidden = true;
-    left.append(this.attachBtn, this.modeSeg, this.folderPill);
+    // chips for this message's switches (Research, memory off, computer use, the browser): each has an ×
+    this.chips = el('div', 'c-chips');
+    left.append(this.attachBtn, this.modeSeg, this.folderPill, this.chips);
 
     const right = el('div', 'c-right');
     this.hint = el('span', 'c-hint');
-    this.webBtn = el('button', 'ib c-tool c-web'); this.webBtn.type = 'button'; this.webBtn.hidden = true;
-    this.webBtn.addEventListener('click', () => { this.web = !this.web; store.set('web', this.web); this.renderWeb(); this.focus(); });
+    this.webBtn = el('button', 'ib c-tool c-web'); this.webBtn.type = 'button';
+    this.webBtn.addEventListener('click', () => {
+      this.web = !this.web; store.set('web', this.web); this.renderWeb();
+      // Claude: "You must have web search turned on for research to function" (ha-11088861:4)
+      if (!this.web && this.chatOpts.research) { this.chatOpts.research = false; this.renderChips(); toast('Research needs Web, so it is off too.'); }
+      this.focus();
+    });
     this.file = el('input'); this.file.type = 'file'; this.file.multiple = true; this.file.accept = ACCEPT; this.file.hidden = true;
     this.attachBtn.addEventListener('click', () => this.togglePlus());
     this.file.addEventListener('change', () => { this.addFiles([...this.file.files]); this.file.value = ''; });
@@ -152,7 +175,16 @@ export class Composer {
     const sq = el('span', 'c-stop-sq'); this.stop.appendChild(sq);
     this.stop.hidden = true;
     this.stop.addEventListener('click', () => this.onStop());
-    right.append(this.hint, this.effortBtn, this.webBtn, this.file, this.send, this.stop);
+    // voice dictation (Claude desktop: the microphone beside Send). Recorded here, turned into text by the local
+    // Whisper model through the bridge (/api/transcribe); nothing leaves the computer.
+    this.micBtn = iconBtn('mic', 'Dictate', { size: 18, cls: 'ib c-tool c-mic' });
+    this.micBtn.dataset.tip = 'Dictate (speak, then click again)';
+    this.micBtn.addEventListener('click', () => this.toggleDictation());
+    // voice mode: talk and hear the answer (Claude's voice button beside the message box)
+    this.voiceBtn = iconBtn('volume', 'Voice mode', { size: 18, cls: 'ib c-tool c-voice' });
+    this.voiceBtn.dataset.tip = 'Voice mode: talk, and hear the answer';
+    this.voiceBtn.addEventListener('click', () => this.onVoice && this.onVoice());
+    right.append(this.hint, this.effortBtn, this.webBtn, this.micBtn, this.voiceBtn, this.file, this.send, this.stop);
     bar.append(left, right);
 
     // the + list opens inside the box, under the controls (Perplexity), and the + turns into ×
@@ -171,14 +203,32 @@ export class Composer {
     this.below.append(this.belowLeft, this.note, this.belowRight);
     this.el.append(this.card, this.below);
 
-    this.input.addEventListener('input', () => { this.grow(); this.sync(); });
+    this.input.addEventListener('input', () => { this.grow(); this.sync(); if (this.input.value.startsWith('/') || this.slash) this.openSlash(); });
+    this.input.addEventListener('blur', () => setTimeout(() => this.closeSlash(), 120));
     // ARCNAVE: tap-to-ask from an interactive picture (js/sandbox.js): the question goes in the box, the user sends it.
     window.addEventListener('arcnave:ask', (e) => {
       if (!this.input.isConnected || this.input.offsetParent === null) return;
-      this.input.value = String(e.detail || '');
+      // 2026-11-28 audit: what is typed already stays; the request is added after it (Claude: edit requests are added
+      // to the next message, ha-17153992:71)
+      const add = String(e.detail || ''), cur = this.input.value.trim();
+      this.input.value = cur && !cur.includes(add) ? `${cur}
+
+${add}` : add;
       this.grow(); this.sync(); this.input.focus();
     });
+    // a click inside an interactive visual sends its question (Claude's sendPrompt, ha-13979539:14); at most one every
+    // 4 s and never while an answer is coming in, so a visual cannot flood the chat
+    window.addEventListener('arcnave:send', (e) => {
+      if (!this.input.isConnected || this.busy || Date.now() - (this.lastAutoSend || 0) < 4000) return;
+      // 2026-11-28 audit: only a real click sends (ha-13979539:14 "clicking inside a visual"); a click in the frame gives
+      // this page transient activation too (HTML user activation, MDN navigator.userActivation)
+      if (navigator.userActivation && !navigator.userActivation.isActive) return;
+      if (this.input.value.trim() !== String(e.detail || '').trim()) return;
+      this.lastAutoSend = Date.now();
+      this.submit();
+    });
     this.input.addEventListener('keydown', (e) => {
+      if (this.slashKey(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         if (matchMedia('(pointer: coarse)').matches && !e.ctrlKey && !e.metaKey) return;   // phones: Enter = new line
         // while it answers (Claude desktop): Enter sends into the running task, Ctrl+Enter queues it for later
@@ -202,8 +252,12 @@ export class Composer {
     this.renderMode();
     this.renderWeb();
     this.renderFolder();
+    this.renderPerm();
+    this.renderChips();
     this.setPlaceholder('landing');
     this.sync();
+    this.loadConnectors();
+    this.loadDesigns();
   }
 
   setPlaceholder(where) {
@@ -243,6 +297,7 @@ export class Composer {
   // ARCNAVE-DESKTOP 2026-11-02: an unsent draft (text and files) stays with its chat, as in the Claude apps; main.js
   // takes it when leaving a chat (or the new-chat page) and puts it back on return
   takeDraft() {
+    if (this.rec) this.stopDictation(); else if (this.recStarting) this.recCancel = true;
     const d = { text: this.input.value, atts: this.atts };
     this.input.value = ''; this.atts = []; this.renderAtts(); this.grow(); this.sync();
     return d;
@@ -309,16 +364,20 @@ export class Composer {
     const p = PRESETS.find((x) => x[0] === k);
     if (!p) return;
     const id = this.modelRow(p[3]) ? p[3] : this.defaultModel;
+    const changed = !!id && id !== this.model;
     if (id) { this.model = id; store.set('model', id); }
+    if (changed) document.dispatchEvent(new CustomEvent('arcnave:model', { detail: { id } }));
     this.setMode(p[4]);
   }
 
   /** A chat opened from the list shows the model it last ran on (claude.ai keeps a chat's model). */
   setModel(id, { remember = true } = {}) {
     if (!id || (this.models.length && !this.modelRow(id))) return;
+    const changed = id !== this.model;
     this.model = id;
     if (remember) store.set('model', id);
     this.renderMode();
+    if (changed) document.dispatchEvent(new CustomEvent('arcnave:model', { detail: { id } }));
   }
 
   // 2026-11-25 owner: "perp" = match Perplexity's Effort Mode card exactly. Measured on perplexity.ai/computer (the live
@@ -380,7 +439,14 @@ export class Composer {
     };
     const [modelRowBtn, modelVal] = subRow('Model', 'model');
     const [thinkRowBtn, thinkVal] = subRow('Reasoning', 'think');
-    cbody.append(el('div', 'mm5-sep'), modelRowBtn, thinkRowBtn);
+    // Extended thinking on/off (Claude's model menu, ha-8664678:27-34)
+    const thinkSw = el('button', 'mm5-item mm5-switch'); thinkSw.type = 'button'; thinkSw.setAttribute('role', 'switch');
+    const swKnob = el('span', 'mm5-sw');
+    thinkSw.append(el('span', 'mm5-item-label', 'Extended thinking'), swKnob);
+    const swSync = () => { thinkSw.setAttribute('aria-checked', String(this.thinking)); thinkSw.classList.toggle('on', this.thinking); };
+    thinkSw.addEventListener('click', () => { this.thinking = !this.thinking; store.set('thinking', this.thinking); swSync(); this.renderMode(); });
+    swSync();
+    cbody.append(el('div', 'mm5-sep'), modelRowBtn, thinkRowBtn, thinkSw);
     customs.appendChild(cbody);
     inner.append(presets, sep, customRow, customs);
     p.appendChild(inner);
@@ -413,13 +479,15 @@ export class Composer {
         : EFFORTS.map(([k, label, hint]) => {
           const b = el('button', 'mm5-item mm5-opt'); b.type = 'button'; b.setAttribute('role', 'menuitemradio');
           const on = k === this.mode; b.setAttribute('aria-checked', String(on)); b.classList.toggle('on', on);
-          const t = el('span', 'mm5-opt-text'); t.append(el('span', 'mm5-opt-label', label), el('span', 'mm5-opt-note', hint));
+          const lab = el('span', 'mm5-opt-label', label);
+          if (k === DEFAULT_EFFORT) lab.appendChild(el('span', 'mm5-default', 'Default'));
+          const t = el('span', 'mm5-opt-text'); t.append(lab, el('span', 'mm5-opt-note', hint));
           const c = icon('check', { size: 15 }); c.classList.add('mm5-check');
           b.append(t, c);
           b.addEventListener('click', () => { this.setMode(k); sync(); closeSub(true); });
           return b;
         });
-      if (!items.length) list.appendChild(el('div', 'mm5-empty', 'No models listed. Check that the harness is running.'));
+      if (!items.length) list.appendChild(el('div', 'mm5-empty', 'No models listed. Restart Arcnave if this stays empty.'));
       list.append(...items);
       m.appendChild(list);
       document.body.appendChild(m);
@@ -570,7 +638,7 @@ export class Composer {
           else if (e.key === 'ArrowUp') { e.preventDefault(); sub.items[(i - 1 + sub.items.length) % sub.items.length]?.focus(); }
           return;
         }
-        const rows = [...p.querySelectorAll(onCustom ? '.mm5-custom, .mm5-subrow' : '.mm5-bar, .mm5-custom')], i = rows.indexOf(document.activeElement);
+        const rows = [...p.querySelectorAll(onCustom ? '.mm5-custom, .mm5-subrow, .mm5-switch' : '.mm5-bar, .mm5-custom')], i = rows.indexOf(document.activeElement);
         if (e.key === 'Escape') { e.preventDefault(); this.closePicker(); this.effortBtn.focus(); }
         else if (e.key === 'ArrowDown' && document.activeElement !== bar) { e.preventDefault(); rows[(i + 1) % rows.length]?.focus(); }
         else if (e.key === 'ArrowUp' && document.activeElement !== bar) { e.preventDefault(); rows[(i - 1 + rows.length) % rows.length]?.focus(); }
@@ -593,14 +661,277 @@ export class Composer {
     p.classList.remove('in'); p.classList.add('out'); setTimeout(() => p.remove(), 150);
   }
 
-  /** + : a small menu beside the button (Claude: add files, and here the working folder), not a list across the box. */
+  /** + : Claude's "+" menu in the message box: add files, the folder, Research, skills, templates, connectors, and the
+   *  switches that hold for this chat (memory off before the first message, ha-11817273:44-61; computer use,
+   *  ha-14128542; the browser, ha-16607400). Each switch that is on shows as a chip in the box. */
   togglePlus(force) {
     if (force === false) { closeMenu(); return; }
-    menu(this.attachBtn, [
+    if (!this.plusLoadedAt || Date.now() - this.plusLoadedAt > 30000) { this.plusLoadedAt = Date.now(); this.loadConnectors(); }
+    const fresh = this.where === 'landing';
+    const memAcct = this.memoryAccount !== false;
+    const items = [
       { label: 'Add files or photos', icon: 'paperclip', onClick: () => this.file.click() },
       ...(desktop && !this.folderLocked ? [{ label: this.folder ? `Folder: ${folderName(this.folder)}` : 'Work in a folder…', icon: 'folder',
         onClick: () => this.openFolders() }] : []),
-    ], { cls: 'menu-plus' });
+      '-',
+      { label: 'Research', icon: 'telescope', hint: 'Searches many sources, writes a cited report', checked: this.chatOpts.research,
+        onClick: () => {
+          this.chatOpts.research = !this.chatOpts.research;
+          if (this.chatOpts.research && !this.web) { this.web = true; store.set('web', true); this.renderWeb(); }
+          this.renderChips(); this.focus();
+        } },
+      { label: 'Use a skill', icon: 'slash', hint: 'Or type / in the box', onClick: () => {
+        if (!this.input.value.startsWith('/')) { this.slashRest = this.input.value; this.setText('/'); this.input.setSelectionRange(1, 1); }
+        this.openSlash();
+      } },
+      { label: 'Output', icon: 'layoutTemplate', hint: this.output ? this.outputLabel : 'Start a document, deck, sheet or page', sub: TEMPLATES.map(([k, label, ic, hint]) => ({ label, icon: ic, hint, onClick: () => this.useTemplate(k) })) },
+      { label: 'Connectors', icon: 'plug', sub: this.connectorItems() },
+      { label: 'Design system', icon: 'layoutTemplate', hint: this.design ? (this.designName || 'On') : 'Colours and fonts for pages and decks', sub: this.designItems() },
+      '-',
+      ...(memAcct && !this.incognito ? [{ label: 'Memory', icon: 'brain', checked: this.chatOpts.memory,
+        hint: fresh ? (this.chatOpts.memory ? 'On for this chat' : 'Off: nothing used or saved') : 'Set when the chat starts',
+        onClick: () => {
+          if (!fresh) { toast('Memory is set when a chat starts. Start a new chat to change it.'); return; }
+          this.chatOpts.memory = !this.chatOpts.memory; this.renderChips(); this.focus();
+        } }] : []),
+      ...(desktop ? [
+        { label: 'Use this computer', icon: 'monitor', hint: 'Sees the screen, uses mouse and keys (asks first)', checked: this.computerOn(),
+          onClick: () => { this.tools.computer = !this.computerOn(); if (this.tools.computer === this.computerDefault()) this.tools.computer = null; this.renderChips(); this.focus(); } },
+        { label: 'Use a browser', icon: 'globe', sub: [
+          { label: 'Arcnave browser', hint: 'A browser pane inside the app', checked: this.tools.browser === 'pane',
+            onClick: () => { this.tools.browser = this.tools.browser === 'pane' ? '' : 'pane'; this.renderChips(); this.focus(); } },
+          { label: 'Your Chrome', hint: 'Through the Arcnave Chrome extension', checked: this.tools.browser === 'chrome',
+            onClick: () => { this.tools.browser = this.tools.browser === 'chrome' ? '' : 'chrome'; this.renderChips(); this.focus(); } },
+          { label: "Don't use a browser", hint: 'For this chat', checked: this.browserValue() === '',
+            onClick: () => { this.tools.browser = this.browserValue() === '' ? '' : 'off'; this.renderChips(); this.focus(); } },
+        ] }] : []),
+    ];
+    menu(this.attachBtn, items, { cls: 'menu-plus' });
+  }
+
+  /** Per-chat connector switches (Claude: connectors can be turned off for one chat from the "+" menu, ha-11176164:64-68). */
+  connectorItems() {
+    const rows = (this.connectors || []).filter((c) => c.enabled !== false);
+    const out = rows.map((c) => ({ label: c.name, icon: 'plug', hint: c.error ? 'Not connected' : `${c.tool_count ?? c.tools ?? 0} tools`,
+      checked: !this.mcpOff.has(c.name),
+      onClick: () => { if (this.mcpOff.has(c.name)) this.mcpOff.delete(c.name); else this.mcpOff.add(c.name); this.renderChips(); } }));
+    if (!out.length) out.push({ label: 'No connectors yet', icon: 'info', onClick: () => { location.hash = '#/connectors'; } });
+    out.push('-', { label: 'Manage connectors', icon: 'settings', onClick: () => { location.hash = '#/connectors'; } });
+    return out;
+  }
+
+  /** Design systems (ha-17153992.txt:61): the chosen one goes with each message while it is on. */
+  designItems() {
+    const out = (this.designs || []).map((d) => ({ label: d.name, icon: 'layoutTemplate', checked: this.design === d.id, hint: d.default ? 'Default' : '',
+      onClick: () => { this.design = this.design === d.id ? '' : d.id; this.designName = d.name; this.renderChips(); } }));
+    if (!out.length) out.push({ label: 'No design systems yet', icon: 'info', onClick: () => { location.hash = '#/customize'; } });
+    out.push('-', { label: 'Manage design systems', icon: 'settings', onClick: () => { location.hash = '#/customize'; } });
+    return out;
+  }
+
+  async loadDesigns() {
+    try { const d = await api('/api/design-systems'); this.designs = d.design_systems || []; this.defaultDesign = d.default || ''; } catch { this.designs = []; }
+  }
+
+  async loadConnectors() {
+    try { const d = await api('/api/connectors'); this.connectors = d.servers || []; } catch { this.connectors = []; }
+  }
+
+  /** Templates (Claude's template gallery for Docs / Slides / Design, ha-17153992:53-108): the box gets a starting
+   *  request that names the skill that makes that kind of file. */
+  useTemplate(k) {
+    const t = TEMPLATES.find((x) => x[0] === k);
+    if (!t) return;
+    // 2026-11-28 (owner's screenshot: the box got "/frontend-design Make an HTML slide deck ... <section class=...>"):
+    // the box keeps what the user typed; the output is a chip and the placeholder asks the next question
+    if (this.basePlaceholder === undefined) this.basePlaceholder = this.input.placeholder;
+    this.output = k; this.outputLabel = t[1];
+    this.input.placeholder = t[4];
+    this.renderChips(); this.focus();
+    if (['page', 'dash', 'deck'].includes(k) && !this.design && this.defaultDesign) {
+      const d = (this.designs || []).find((x) => x.id === this.defaultDesign);
+      if (d) { this.design = d.id; this.designName = d.name; this.renderChips(); }
+    }
+  }
+
+  /** The permission mode chip (Claude Code desktop's mode picker; Cowork's Ask / Auto, ha-13345190:65-89). */
+  renderPerm() {
+    if (!this.permBtn) {
+      this.permBtn = el('button', 'c-perm'); this.permBtn.type = 'button'; this.permBtn.setAttribute('aria-haspopup', 'menu');
+      this.permBtn.addEventListener('click', () => menu(this.permBtn, PERM_MODES.map(([k, label, ic, hint]) => ({
+        label, icon: ic, hint, checked: this.perm === k,
+        // 2026-11-28: a change while an answer runs reaches that run too (main.js onPermChange; permission-modes.md:166-235)
+        onClick: () => { this.perm = k; store.set('permMode', k); this.renderPerm(); this.focus(); if (this.onPermChange) this.onPermChange(k); },
+      })), { align: 'end' }));
+      this.belowRight.prepend(this.permBtn);
+    }
+    const m = PERM_MODES.find((x) => x[0] === this.perm) || PERM_MODES[0];
+    this.permBtn.textContent = '';
+    this.permBtn.append(icon(m[2], { size: 14 }), el('span', '', m[1]), icon('chevronDown', { size: 12 }));
+    this.permBtn.classList.toggle('is-auto', this.perm === 'auto');
+    this.permBtn.setAttribute('aria-label', `Permissions: ${m[1]}. Change`);
+    this.permBtn.dataset.tip = `${m[1]}: ${m[3]}`;
+  }
+
+  renderChips() {
+    this.chips.textContent = '';
+    const chip = (ic, label, off, tip) => {
+      const c = el('span', 'c-chip'); c.dataset.tip = tip || label;
+      const x = iconBtn('x', `Turn off ${label}`, { size: 12, cls: 'ib c-chip-x' });
+      x.addEventListener('click', () => { off(); this.renderChips(); this.focus(); });
+      c.append(icon(ic, { size: 14 }), el('span', '', label), x);
+      this.chips.appendChild(c);
+    };
+    if (this.output) {
+      const t = TEMPLATES.find((x) => x[0] === this.output);
+      chip(t ? t[2] : 'layoutTemplate', this.outputLabel || 'Output', () => this.clearOutput(), 'The answer is made as this kind of file');
+    }
+    if (this.chatOpts.research) chip('telescope', 'Research', () => { this.chatOpts.research = false; }, 'Research: searches many sources and writes a cited report');
+    if (!this.chatOpts.memory) chip('eyeOff', 'Memory off', () => {
+      if (this.where === 'landing') this.chatOpts.memory = true; else toast('Memory is set when a chat starts.');
+    }, 'Memory is off for this chat: nothing is used or saved');
+    if (this.tools.computer === true) chip('monitor', 'Computer', () => { this.tools.computer = null; }, 'Arcnave may use this computer (it asks first)');
+    if (this.tools.computer === false && this.computerDefault()) chip('monitor', 'No computer', () => { this.tools.computer = null; }, 'Computer use is off for this chat');
+    if (this.tools.browser === 'pane' || this.tools.browser === 'chrome') chip('globe', this.tools.browser === 'chrome' ? 'Chrome' : 'Arcnave browser', () => { this.tools.browser = ''; });
+    if (this.tools.browser === 'off') chip('globe', 'No browser', () => { this.tools.browser = ''; }, 'The browser is off for this chat');
+    if (this.design) chip('layoutTemplate', this.designName || 'Design system', () => { this.design = ''; }, 'Pages and decks use this design system');
+    if (this.mcpOff.size) chip('plug', `${this.mcpOff.size} connector${this.mcpOff.size === 1 ? '' : 's'} off`, () => { this.mcpOff.clear(); });
+    this.chips.hidden = !this.chips.childElementCount;
+  }
+
+  /** A new chat starts with the per-chat switches back at their defaults; an old chat shows what it was started with. */
+  resetChatOpts({ memory = true } = {}) {
+    this.chatOpts = { research: false, memory };
+    this.tools = { computer: null, browser: '' };     // null / '' = what Settings > Capabilities says
+    this.mcpOff = new Set();
+    this.design = ''; this.designName = '';
+    this.clearOutput(false);
+    this.renderChips();
+  }
+
+  // ---- "/" skills picker (Claude: type "/" in the box to pick a skill, ha-12512180:70; Claude Code slash commands)
+  async slashRows() {
+    if (!this.skillRows || Date.now() - (this.skillAt || 0) > 60000) {
+      try {
+        const d = await api('/api/skills');
+        this.skillRows = (d.skills || []).filter((x) => x.enabled !== false && x.user_invocable !== false);
+        this.skillAt = Date.now();
+      } catch { this.skillRows = this.skillRows || []; }
+    }
+    return this.skillRows;
+  }
+
+  async openSlash() {
+    const m = /^\/([a-z0-9-]*)$/i.exec(this.input.value.slice(0, this.input.selectionStart ?? this.input.value.length));
+    if (!m) { this.closeSlash(); return; }
+    const q = m[1].toLowerCase();
+    const rows = (await this.slashRows())
+      .filter((x) => !q || x.name.toLowerCase().includes(q) || (x.description || '').toLowerCase().includes(q)).slice(0, 8);
+    if (!this.slash) {
+      this.slash = el('div', 'c-slash'); this.slash.setAttribute('role', 'listbox'); this.slash.setAttribute('aria-label', 'Skills');
+      this.card.appendChild(this.slash);
+    }
+    this.slash.textContent = '';
+    this.slashItems = rows;
+    this.slashAt = 0;
+    if (!rows.length) { this.slash.appendChild(el('div', 'c-slash-empty', q ? `No skill called “${q}”` : 'No skills')); return; }
+    rows.forEach((r, i) => {
+      const b = el('button', 'c-slash-item' + (i === 0 ? ' on' : '')); b.type = 'button'; b.setAttribute('role', 'option');
+      b.append(el('span', 'c-slash-name', '/' + r.name), el('span', 'c-slash-desc', (r.description || '').slice(0, 110)));
+      b.addEventListener('pointerdown', (e) => { e.preventDefault(); this.pickSlash(i); });
+      this.slash.appendChild(b);
+    });
+  }
+
+  pickSlash(i) {
+    const r = this.slashItems && this.slashItems[i];
+    if (!r) return;
+    this.input.value = `/${r.name} ` + this.input.value.replace(/^\/[a-z0-9-]*\s*/i, '') + (this.slashRest || '');
+    this.slashRest = '';
+    this.closeSlash(); this.grow(); this.sync(); this.focus();
+  }
+
+  closeSlash() { if (this.slash && this.slashRest && this.input.value === '/') { this.setText(this.slashRest); } this.slashRest = ''; if (this.slash) { this.slash.remove(); this.slash = null; this.slashItems = null; } }
+
+  slashKey(e) {
+    if (!this.slash || !this.slashItems || !this.slashItems.length) {
+      if (this.slash && e.key === 'Escape') { e.preventDefault(); this.closeSlash(); return true; }
+      return false;
+    }
+    const items = [...this.slash.querySelectorAll('.c-slash-item')];
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      this.slashAt = (this.slashAt + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      items.forEach((b, j) => b.classList.toggle('on', j === this.slashAt));
+      return true;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); this.pickSlash(this.slashAt); return true; }
+    if (e.key === 'Escape') { e.preventDefault(); this.closeSlash(); return true; }
+    return false;
+  }
+
+  // ---- dictation: microphone -> 16 kHz mono WAV -> /api/transcribe (local whisper.cpp, nothing leaves the computer)
+  async toggleDictation() {
+    if (this.rec) { this.stopDictation(); return; }
+    if (this.recStarting) return;                      // a second click while the microphone opens
+    this.recStarting = true;
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+    catch (e) { this.recStarting = false; toast('Could not use the microphone: ' + (e.message || e.name)); return; }
+    this.recStarting = false;
+    if (this.recCancel) { this.recCancel = false; stream.getTracks().forEach((t) => t.stop()); return; }
+    const ac = new AudioContext();
+    const src = ac.createMediaStreamSource(stream);
+    const proc = ac.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    // 2026-11-28 (owner: "mike enable aagalanu nenaikren"): the button shows the live input level, and the loudest
+    // moment is kept, so a take with no speech is not sent to Whisper (Whisper writes "you" for silence)
+    const level = { max: 0 };
+    proc.onaudioprocess = (ev) => {
+      const d = ev.inputBuffer.getChannelData(0);
+      chunks.push(new Float32Array(d));
+      let e = 0; for (let k = 0; k < d.length; k += 2) e += d[k] * d[k];
+      const rms = Math.sqrt(e / (d.length / 2));
+      if (rms > level.max) level.max = rms;
+      this.micBtn.style.setProperty('--lvl', Math.min(1, rms * 14).toFixed(2));
+    };
+    src.connect(proc); proc.connect(ac.destination);
+    const t0 = Date.now();
+    const dev = (stream.getAudioTracks()[0] || {}).label || 'microphone';
+    this.rec = { stream, ac, proc, src, chunks, rate: ac.sampleRate, level, dev,
+      timer: setInterval(() => { this.hint.textContent = `Listening… ${Math.round((Date.now() - t0) / 1000)}s`; }, 500) };
+    this.hint.textContent = 'Listening…';
+    this.hint.title = `Microphone: ${dev}`;
+    this.micBtn.classList.add('is-rec'); this.micBtn.setAttribute('aria-pressed', 'true'); this.micBtn.dataset.tip = 'Stop and turn into text';
+    this.recLimit = setTimeout(() => this.stopDictation(), 120000);   // two minutes at most per take
+  }
+
+  async stopDictation() {
+    const r = this.rec; if (!r) return;
+    this.rec = null; clearTimeout(this.recLimit); clearInterval(r.timer);
+    r.proc.disconnect(); r.src.disconnect(); r.stream.getTracks().forEach((t) => t.stop()); r.ac.close();
+    this.micBtn.classList.remove('is-rec'); this.micBtn.setAttribute('aria-pressed', 'false'); this.micBtn.dataset.tip = 'Dictate (speak, then click again)';
+    this.micBtn.style.removeProperty('--lvl');
+    const wav = toWav16k(r.chunks, r.rate);
+    if (wav.byteLength < 16000) { this.hint.textContent = ''; return; }       // under half a second: nothing said
+    if (r.level.max < 0.012) {
+      this.hint.textContent = '';
+      toast(`I could not hear you. The microphone in use is “${r.dev}”: check it is the right one and not muted (Windows Settings > Sound > Input).`, { ms: 7000 });
+      return;
+    }
+    this.hint.textContent = 'Turning speech into text…';
+    this.micBtn.disabled = true;
+    try {
+      const d = await api('/api/transcribe', { method: 'POST', raw: true, body: wav, headers: { 'Content-Type': 'audio/wav' } });
+      const text = (d && d.text || '').trim();
+      if (text) {
+        const v = this.input.value, at = this.input.selectionStart ?? v.length;
+        const pre = v.slice(0, at), post = v.slice(at);
+        this.input.value = pre + (pre && !/\s$/.test(pre) ? ' ' : '') + text + post;
+        this.grow(); this.sync(); this.focus();
+      } else toast('No speech was heard.');
+    } catch (e) { toast('Dictation failed: ' + e.message); }
+    finally { this.micBtn.disabled = false; this.hint.textContent = ''; this.sync(); }
   }
 
   togglePlusOld(force) {
@@ -652,7 +983,7 @@ export class Composer {
     // a preset shows its name ("Standard"), a custom choice the model and effort ("Qwen 3.8 Flash · High")
     const pk = m ? this.presetKey() : 'custom', pre = PRESETS.find((x) => x[0] === pk);
     if (pre) this.effortBtn.append(el('span', 'cm-name', pre[1]), el('span', 'cm-effort', shortName(m)), icon('chevronDown', { size: 14 }));
-    else this.effortBtn.append(el('span', 'cm-name', shortName(m)), el('span', 'cm-effort', eff), icon('chevronDown', { size: 14 }));
+    else this.effortBtn.append(el('span', 'cm-name', shortName(m)), el('span', 'cm-effort', this.thinking ? eff : 'No thinking'), icon('chevronDown', { size: 14 }));
     this.effortBtn.setAttribute('aria-label', `${pre ? pre[1] + ' mode: ' : ''}model ${m ? m.label : 'not chosen'}, effort ${eff}. Change`);
     this.effortBtn.dataset.tip = 'Model and effort';
     if (this.where) this.setPlaceholder(this.where);
@@ -727,7 +1058,13 @@ export class Composer {
     a.status = 'uploading'; a.progress = 0;
     upload(a.file, (p) => { a.progress = p; this.renderAtt(a); })
       .then((d) => { a.status = 'ready'; a.hash = d.hash; a.pages = d.pages; this.renderAtt(a); this.sync(); })
-      .catch((e) => { a.status = 'error'; a.error = e.message; this.renderAtt(a); this.sync(); });
+      .catch((e) => {
+        a.status = 'error'; a.error = e.message;
+        // a refused file (password-protected, unsupported) gets no "try again": only a dropped connection or a server
+        // error can go better on a second try
+        a.retryable = !!e.retryable || e.code === 'NETWORK' || (e.status || 0) >= 500;
+        this.renderAtt(a); this.sync();
+      });
   }
 
   renderAtts() {
@@ -743,14 +1080,38 @@ export class Composer {
     if (!a.thumb && a.file && /^image\//.test(a.mime || '')) a.thumb = URL.createObjectURL(a.file);
     // after the last byte the harness still reads the file (a 300-page book: ~15 s), so 100% must not look stuck
     const reading = a.status === 'uploading' && a.progress >= 0.999;
+    const err = a.status === 'error' ? attError(a) : null;
     const sub = reading ? 'Reading the pages…' : a.status === 'uploading' ? `Uploading ${Math.round(a.progress * 100)}%`
-      : a.status === 'error' ? (a.error || 'Upload failed') : '';
+      : err ? err.short : '';
     const card = attCard(a, { sub, thumb: a.thumb });
     card.classList.add('c-att');
     card.dataset.id = a.id; card.dataset.status = a.status;
     if (reading) card.classList.add('is-reading');
     if (a.status === 'uploading') { const bar = el('span', 'c-att-bar'); const f = el('span'); f.style.width = Math.round(a.progress * 100) + '%'; bar.appendChild(f); card.appendChild(bar); }
-    if (a.status === 'error') {
+    if (!a.thumb) {
+      // 2026-11-28 owner (screenshot of the Claude desktop app's message box: "intha mari irukanum"): a square tile with
+      // the file name wrapped over a few lines (a long name keeps its end, "Noti…ce Draft.pdf") and a small type badge
+      // at the bottom, no coloured icon. The line under the name is used only for progress or an error.
+      card.classList.add('sq');
+      const nm = card.querySelector('.att-tname');
+      if (nm) nm.textContent = midTrim(a.name || 'File', 64);
+      const tsub = card.querySelector('.att-tsub');
+      if (tsub && !sub) tsub.remove();
+      const ext = (a.name || '').includes('.') ? a.name.split('.').pop() : '';
+      const pill = el('span', 'att-pill' + (err ? ' is-err' : ''));
+      if (err) pill.appendChild(icon(err.locked ? 'lock' : 'fileWarning', { size: 11 }));
+      pill.appendChild(el('span', '', ext && ext.length <= 5 ? ext.toUpperCase() : 'FILE'));
+      card.appendChild(pill);
+    }
+    if (err) {
+      // 2026-11-28 owner ("oru neat card ila ... looks like pure beta"): the reason in words under the name, the whole
+      // reason on hover, the remove button always shown and never over the text
+      card.classList.add('is-error');
+      card.title = `${a.name}\n${err.full}`;
+      card.setAttribute('role', 'group');
+      card.setAttribute('aria-label', `${a.name}: ${err.full}`);
+    }
+    if (err && a.retryable) {
       const r = iconBtn('refresh', 'Try the upload again', { size: 14, cls: 'ib c-att-x c-att-retry' });
       r.addEventListener('click', () => { this.start(a); this.renderAtt(a); this.sync(); });
       card.appendChild(r);
@@ -765,16 +1126,108 @@ export class Composer {
     if (old) old.replaceWith(card); else this.attRow.appendChild(card);
   }
 
+  /** The options a message goes with (the box's switches). Voice mode sends through this too (audit 2026-11-28: it lost
+   *  the folder, memory and the other switches). */
+  messageOpts(text) {
+    return {
+      text, mode: this.mode, web: this.web, folder: this.folder,
+      thinking: this.thinking, research: this.chatOpts.research, memory: this.chatOpts.memory, permission_mode: this.perm,
+      // like Claude, the browser is there without a per-message switch (built-in browser by default, ha-16607400:1-8)
+      // and computer use follows the Settings toggle (ha-14128542:58-59); the + menu can change both for the chat
+      computer_use: this.computerOn(), browser: this.browserValue(),
+      mcp_off: [...this.mcpOff], design: this.design || '', output: this.output || '',
+    };
+  }
+  computerDefault() { return !!desktop && store.get('computerUse', false) === true; }
+  computerOn() { return this.tools.computer === null || this.tools.computer === undefined ? this.computerDefault() : !!this.tools.computer && !!desktop; }
+  browserValue() {
+    const b = this.tools.browser;
+    if (b === 'off' || !desktop) return '';
+    if (b === 'pane' || b === 'chrome') return b;
+    return store.get('browserUse', true) !== false ? 'auto' : '';
+  }
+  clearOutput(render = true) {
+    this.output = ''; this.outputLabel = '';
+    if (this.input && this.basePlaceholder !== undefined) this.input.placeholder = this.basePlaceholder;
+    if (render) this.renderChips();
+  }
+
   submit({ later = false } = {}) {
     if (this.send.disabled) return;
     const ready = this.atts.filter((a) => a.status === 'ready');
     let text = this.input.value.trim();
     if (!text && ready.length) text = ready.length === 1 ? 'Please look at the attached file.' : 'Please look at the attached files.';
-    const ok = this.onSubmit({
-      text, mode: this.mode, web: this.web, folder: this.folder, later,
-      attachments: ready.map((a) => ({ hash: a.hash, name: a.name, size: a.size, mime: a.mime })),
-    });
+    const ok = this.onSubmit({ ...this.messageOpts(text), later, attachments: ready.map((a) => ({ hash: a.hash, name: a.name, size: a.size, mime: a.mime })) });
     if (ok === false) return;
     this.input.value = ''; this.atts = []; this.renderAtts(); this.grow(); this.sync();
+    // Research stays on until its chip is turned off ("Click the indicator again to disable research", ha-11088861:5);
+    // an Output applies to the message it was picked for
+    this.clearOutput();
   }
+}
+
+/** [key, label, icon, hint, placeholder]: Claude's "Output" in the message box (ha-17153992:54-60): picking one is a
+ *  starting point shown as a chip; the user's words stay as they are. How each output is made (which skill, which file)
+ *  is the harness's per-message note (harness api/manage.rs OUTPUT_NOTES), never text in the box. */
+export const TEMPLATES = [
+  ['doc', 'Document', 'fileText', 'A Word document', 'What should the document be about?'],
+  ['deck', 'Slides', 'presentation', 'Edit any slide, present in the app', 'What is the deck about?'],
+  ['slides', 'PowerPoint', 'presentation', 'A .pptx file', 'What is the PowerPoint about?'],
+  ['sheet', 'Spreadsheet', 'sheet', 'An Excel workbook', 'What should the spreadsheet do?'],
+  ['pdf', 'PDF', 'fileText', 'A PDF file', 'What should the PDF contain?'],
+  ['page', 'Web page', 'layoutTemplate', 'One HTML page, opens in Preview', 'What is the page for?'],
+  ['dash', 'Dashboard', 'gauge', 'An HTML dashboard from your data', 'What should the dashboard show?'],
+  ['diagram', 'Diagram', 'gitBranch', 'A Mermaid diagram', 'What should the diagram show?'],
+  ['react', 'React app', 'code', 'A .jsx component, runs in Preview', 'What should the app do?'],
+];
+
+/** [mode, label, icon, hint]: Claude Code's permission modes in Cowork's words (ha-13345190:65-89). */
+export const PERM_MODES = [
+  ['ask', 'Ask permissions', 'shield', 'asks before each action that changes something'],
+  ['accept_edits', 'Auto-accept edits', 'pencil', 'edits files in the folder without asking; still asks for commands'],
+  ['plan', 'Plan mode', 'listChecks', 'only reads and plans; changes nothing'],
+  ['auto', 'Auto', 'zap', 'does not stop to ask; deny rules, deletes outside the folder and sending still ask'],
+];
+
+/** Float32 chunks at `rate` Hz -> 16 kHz mono 16-bit PCM WAV (the input whisper.cpp reads). */
+export function toWav16k(chunks, rate) {
+  let n = 0; for (const c of chunks) n += c.length;
+  const all = new Float32Array(n); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; }
+  const ratio = rate / 16000, len = Math.floor(n / ratio);
+  const buf = new ArrayBuffer(44 + len * 2), v = new DataView(buf);
+  const w = (off, str) => { for (let i = 0; i < str.length; i++) v.setUint8(off + i, str.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + len * 2, true); w(8, 'WAVE'); w(12, 'fmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, len * 2, true);
+  for (let i = 0; i < len; i++) {
+    // the mean of the source samples in this output sample: a simple low-pass before dropping the rate
+    const a = Math.floor(i * ratio), b = Math.min(n, Math.floor((i + 1) * ratio)); let sum = 0;
+    for (let j = a; j < b; j++) sum += all[j];
+    const x = Math.max(-1, Math.min(1, sum / Math.max(1, b - a)));
+    v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+  }
+  return buf;
+}
+
+/** What a failed upload card says: a short reason for the card (no file name, it is the line above) and the whole
+ *  reason for the hover text. The harness says "<name> is password-protected, so it cannot be read. Upload a copy ..."
+ *  (ingest.rs pdf_open_error); the card line showed only the name again, cut off (owner's screenshot 2026-11-28). */
+function attError(a) {
+  let full = String(a.error || 'Upload failed').trim();
+  if (a.name && full.startsWith(a.name)) full = full.slice(a.name.length).trim();
+  const locked = /password/i.test(full);
+  let short;
+  if (locked) short = 'Password-protected';
+  else if (/^has no pages/i.test(full)) short = 'Could not be opened';
+  else if (a.retryable) short = 'Upload failed';
+  else short = full.replace(/^(is|has)\s/i, '').replace(/^./, (c) => c.toUpperCase());
+  const whole = a.name && /^(is|has)\s/i.test(full) ? `This file ${full}` : full;
+  return { short, full: whole, locked };
+}
+
+/** A long name keeps its start and its end ("Section 138 Noti…ce Draft.pdf"), as Claude's attachment tiles show it. */
+function midTrim(s, max) {
+  if (s.length <= max) return s;
+  const tail = Math.min(14, Math.floor(max / 3));
+  return s.slice(0, max - tail - 1) + '…' + s.slice(-tail);
 }

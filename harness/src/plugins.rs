@@ -21,7 +21,7 @@
 //! substituted in the hook's command and args, plugins-reference.md:563).
 
 use crate::config::Settings;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -273,15 +273,82 @@ pub fn load(s: &Settings) -> (Vec<Plugin>, Vec<String>) {
         .unwrap_or_default();
     dirs.sort();
     let (mut out, mut warnings): (Vec<Plugin>, Vec<String>) = (vec![], vec![]);
+    let off = user_disabled(s); // R8: switched off from the app (POST /plugins/{name}/enabled)
     for d in dirs {
         match load_dir(&d, &data_root) {
-            Ok(p) if s.disabled_plugins.iter().any(|x| x == &p.name) => {}
+            Ok(p) if s.disabled_plugins.iter().any(|x| x == &p.name) || off.iter().any(|x| x == &p.name) => {}
             Ok(p) if out.iter().any(|x| x.name == p.name) => warnings.push(format!("plugin {} in {} skipped: the name is taken", p.name, d.display())),
             Ok(p) => out.push(p),
             Err(e) => warnings.push(e),
         }
     }
     (out, warnings)
+}
+
+// ------------------------------------------------------------------ R8: the app's plugin list and switch
+// Claude apps: plugins are listed with what they add and can be turned on or off (ha-16761823.txt:34; Claude Code
+// plugins.md "enable / disable" and plugins-reference.md:153-160 for the parts a plugin brings).
+
+fn state_file(s: &Settings) -> PathBuf {
+    Path::new(&s.paths.data_dir).join("plugins_state.json")
+}
+
+/// The plugins the user switched off in the app (kept apart from the config's `disabled_plugins`).
+pub fn user_disabled(s: &Settings) -> Vec<String> {
+    std::fs::read_to_string(state_file(s)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("disabled").and_then(Value::as_array).cloned()).unwrap_or_default()
+        .into_iter().filter_map(|x| x.as_str().map(String::from)).collect()
+}
+
+/// Every plugin folder with its name, description, version, whether it is on, and what it adds. A folder that does
+/// not load is listed with its error.
+pub fn listing(s: &Settings) -> Vec<Value> {
+    let root = plugins_dir(s);
+    let data_root = Path::new(&s.paths.data_dir).join("plugin-data");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&root).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+        .unwrap_or_default();
+    dirs.sort();
+    let off = user_disabled(s);
+    let mut out = vec![];
+    for d in dirs {
+        let mf = d.join(".claude-plugin").join("plugin.json");
+        let manifest = if mf.is_file() { read_json(&mf).unwrap_or(Value::Null) } else { Value::Null };
+        let g = |k: &str| manifest.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        match load_dir(&d, &data_root) {
+            Ok(p) => {
+                let skills: usize = p.skill_dirs.iter().map(|sd| if sd.join("SKILL.md").is_file() { 1 } else {
+                    std::fs::read_dir(sd).map(|rd| rd.flatten().filter(|e| e.path().join("SKILL.md").is_file()).count()).unwrap_or(0) }).sum();
+                let config_off = s.disabled_plugins.iter().any(|x| x == &p.name);
+                out.push(json!({"name": p.name, "description": g("description"), "version": g("version"),
+                    "enabled": s.plugins_enabled && !config_off && !off.iter().any(|x| x == &p.name),
+                    "locked_off": config_off || !s.plugins_enabled,
+                    "adds": {"skills": skills, "agents": p.agent_files.len(), "hooks": p.hooks.keys().collect::<Vec<_>>(),
+                             "mcp_servers": p.mcp.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()},
+                    "warnings": p.warnings}));
+            }
+            Err(e) => out.push(json!({"name": d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                                      "description": g("description"), "enabled": false, "error": e})),
+        }
+    }
+    out
+}
+
+/// R8: switch a plugin on or off for the app. Skills, agents and MCP servers follow at the next chat; hooks are read
+/// when the harness starts, so a hook change needs a restart (the caller says so).
+pub fn set_enabled(s: &Settings, name: &str, enabled: bool) -> Result<(), String> {
+    if !listing(s).iter().any(|p| p["name"] == json!(name)) {
+        return Err(format!("no plugin called {name}"));
+    }
+    let mut d = user_disabled(s);
+    d.retain(|x| x != name);
+    if !enabled {
+        d.push(name.to_string());
+    }
+    std::fs::create_dir_all(&s.paths.data_dir).map_err(|e| e.to_string())?;
+    let p = state_file(s);
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&json!({"disabled": d})).unwrap_or_default()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
 }
 
 /// The MCP servers of every enabled plugin (mcp.rs reads these at the lowest precedence, mcp.md:921-927).

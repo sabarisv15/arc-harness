@@ -26,6 +26,9 @@ class Local {
       && (fs.existsSync(path.join(root, 'tools', 'arc-harness', 'arc-harness.exe')) || fs.existsSync(path.join(root, 'harness', 'harness', 'api.py')));
   }
 
+  /** The data folder (config "local": {"dataDir"}, default <root>\data); the harness's own is <dataDir>\harness. */
+  static dataDir(cfg = {}) { return (cfg && cfg.dataDir) || path.join((cfg && cfg.root) || DEFAULTS.root, 'data'); }
+
   get origin() { return `http://127.0.0.1:${this.c.bridgePort}`; }
 
   /** Where the new app is served (the harness itself), once start() has set ui = 'new'. */
@@ -54,7 +57,7 @@ class Local {
     // most of the time the window stayed blank), so it runs only when one of the ports is actually taken
     if (await open(this.c.harnessPort) || await open(this.c.bridgePort)) await freeOwn(this.c);
     const r = this.c.root, py = path.join(r, '.venv', 'Scripts', 'python.exe');
-    const data = this.c.dataDir || path.join(r, 'data');
+    const data = Local.dataDir(this.c);
     fs.mkdirSync(path.join(data, 'harness'), { recursive: true });
     fs.mkdirSync(path.join(data, 'web'), { recursive: true });   // the bridge serves a UI folder; the app ships its own (serve.cjs)
     const token = crypto.randomBytes(24).toString('hex');
@@ -84,7 +87,10 @@ class Local {
     const henv = { ARCNAVE_CONFIG: path.join(r, 'harness', 'config.desktop.yaml'), ARCNAVE_DATA_DIR: path.join(data, 'harness'),
       ARCNAVE_API_TOKEN: token, ARCNAVE_PORT: String(this.c.harnessPort), ARCNAVE_HOST: '127.0.0.1',
       ARCNAVE_LLM_BASE_URL: modelUrl,   // the model tunnel (vm.cjs model mode) or the HTTPS link
-      ARCNAVE_ROOT: path.join(r, 'harness') };
+      ARCNAVE_ROOT: path.join(r, 'harness'),
+      // 2026-11-28: the app's browser broker (browser.cjs) writes {port, token, pid} here; the harness's browser tool
+      // reads it for each call (the file is gone when the app is closed)
+      ARCNAVE_BROWSER_BROKER: path.join(data, 'harness', 'browser-broker.json') };
     const hopts = () => ({ cwd: path.join(r, 'harness'), windowsHide: true, stdio: ['ignore', log('harness.log'), log('harness.log')], env: this.env(henv) });
     // 2026-11-16 owner: "desktop app ku switch panu" -> the Rust port of the harness (same routes, same data folder;
     // source in <root>\harness since 2026-11-22, built exe copied to <root>\tools\arc-harness\arc-harness.exe). config.json

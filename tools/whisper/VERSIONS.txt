@@ -1,0 +1,5 @@
+whisper.cpp build b5454 (2026-10-06), whisper-bin-x64.zip from github.com/ggml-org/whisper.cpp releases, MIT (LICENSE),
+  sha256 6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb. Owner OK 2026-11-28 (asked for v1.7.4; that
+  release has no Windows asset any more, so the same project's build b5454 was used).
+ggml-base.bin (multilingual base model) from huggingface.co/ggerganov/whisper.cpp, MIT,
+  sha256 60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe

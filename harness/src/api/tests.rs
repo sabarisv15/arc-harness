@@ -37,6 +37,9 @@ fn helpers_match_python() {
     assert_eq!((parts[1].filename.as_deref(), parts[1].data.as_slice()), (Some("a b.txt"), b"line1\r\nline2".as_slice()));
 }
 
+/// Every request the stub models received (tests_parity.rs checks what a switch sent).
+pub(super) static STUB_BODIES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// A model that answers every chat call with "Answer: <n>" (streamed or not).
 async fn model_stub() -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -64,6 +67,7 @@ async fn model_stub() -> String {
                     }
                 }
                 let t = String::from_utf8_lossy(&buf).into_owned();
+                STUB_BODIES.lock().unwrap().push(t.clone());
                 let resp = if t.starts_with("GET") {
                     let b = json!({"data": [{"id": "m", "max_model_len": 128000}]}).to_string();
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
@@ -84,14 +88,14 @@ async fn model_stub() -> String {
     base
 }
 
-struct Srv {
-    url: String,
-    c: reqwest::Client,
-    app: Arc<App>,
+pub(super) struct Srv {
+    pub(super) url: String,
+    pub(super) c: reqwest::Client,
+    pub(super) app: Arc<App>,
 }
 
 impl Srv {
-    async fn req(&self, m: reqwest::Method, path: &str, user: &str, body: Option<Value>) -> (u16, Value) {
+    pub(super) async fn req(&self, m: reqwest::Method, path: &str, user: &str, body: Option<Value>) -> (u16, Value) {
         let mut r = self.c.request(m, format!("{}{path}", self.url)).header("X-User", user);
         if let Some(b) = body {
             r = r.json(&b);
@@ -107,7 +111,7 @@ async fn server() -> Srv {
     server_with(|_| {}).await
 }
 
-async fn server_with(edit: impl FnOnce(&mut Settings)) -> Srv {
+pub(super) async fn server_with(edit: impl FnOnce(&mut Settings)) -> Srv {
     std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
     let base = std::env::temp_dir().join(format!("arc-api-{}-{}", std::process::id(), hex(4)));
     let _ = std::fs::remove_dir_all(&base);

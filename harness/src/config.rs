@@ -343,6 +343,8 @@ pub fn default_efforts() -> BTreeMap<String, EffortProfile> {
     m.insert("light".into(), EffortProfile::new("low", 2048, 8192, 40, 0, false));
     m.insert("standard".into(), EffortProfile::new("medium", 6000, 32768, 40, 2, true));
     m.insert("high".into(), EffortProfile::new("medium", 12000, 32768, 60, 4, true));
+    // R1 2026-11-28: Claude's fourth level, Extra high (xhigh), between High and Max (ha-8664678.txt:17-19)
+    m.insert("xhigh".into(), EffortProfile::new("xhigh", 16000, 65536, 70, 6, true));
     m.insert("ultra".into(), EffortProfile::new("xhigh", 24000, 65536, 80, 8, true));
     m
 }
@@ -733,11 +735,14 @@ pub struct McpConfig {
     pub max_output_tokens: i64,
     /// disabledMcpServers (mcp.md:333-336): servers not to connect, by configured name
     pub disabled_servers: Vec<String>,
+    /// M3 2026-11-28: MCP Apps (ext-apps 2026-01-26): advertise the io.modelcontextprotocol/ui extension, read a tool's
+    /// ui:// resource after its call and send it to the UI (`mcp_app` event); false = text-only tools
+    pub apps: bool,
 }
 
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { enabled: true, startup_timeout_ms: 30_000, tool_timeout_ms: 0, max_output_tokens: 25_000, disabled_servers: vec![] }
+        Self { enabled: true, startup_timeout_ms: 30_000, tool_timeout_ms: 0, max_output_tokens: 25_000, disabled_servers: vec![], apps: true }
     }
 }
 
@@ -1243,6 +1248,8 @@ mod tests {
         mine["llm"].as_object_mut().unwrap().remove("fallback_models");
         mine["llm"].as_object_mut().unwrap().remove("max_effort");
         mine["budget"].as_object_mut().unwrap().remove("token_countdown");
+        // Rust-only effort of 2026-11-28 R1 (Claude's Extra high, ha-8664678.txt:19)
+        mine["efforts"].as_object_mut().unwrap().remove("xhigh");
         assert_eq!(mine, golden["default_settings"]);
     }
 

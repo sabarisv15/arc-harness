@@ -22,7 +22,9 @@ pub const INGEST_VERSION: i64 = 3;
 pub const ROTATE_METHOD: i64 = 2;
 pub const ROTATE_LONG_SIDE: u32 = 768;
 pub const XLSX_MAX_ROWS: usize = 2000;
-pub const READABLE_EXTS: [&str; 9] = [".pdf", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg", ".webp", ".gif"];
+// R9 2026-11-28: ODT, RTF, EPUB and HTML too (ha-8241126.txt:3-15; formats.rs)
+pub const READABLE_EXTS: [&str; 14] = [".pdf", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".odt", ".rtf", ".epub", ".html", ".htm"];
 const W: &str = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}";
 const SS: &str = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}";
 const REL: &str = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}";
@@ -71,6 +73,23 @@ pub fn read_plain_text(path: &Path) -> Result<String, UnsupportedFormat> {
     let name = name_of(path);
     Err(UnsupportedFormat(format!("{name}: unsupported file type '{}'; ingest reads PDF, DOCX, PPTX, XLSX, PNG/JPG/GIF/WEBP images and plain \
                                    text files, not this binary format.{hint}", if ext.is_empty() { "none" } else { &ext })))
+}
+
+/// Why a PDF cannot be ingested at all, or None. The Claude API takes only standard PDFs, "no passwords/encryption"
+/// (build-with-claude/pdf-support, "Check PDF requirements"; docs/reference/anthropic-raw/inv/raw/WEB-20261127/pages/
+/// pf__build-with-claude__pdf-support.md:65), and turns the others away with an error. Here poppler opened a locked
+/// bank statement as 0 pages, ingest said "done" with nothing in it, the chat dropped the attachment without a word
+/// and the model told the user only one PDF was attached (chat t_ad2287d011, 2026-11-28).
+pub fn pdf_open_error(pdf: &Path, display: &str) -> Option<String> {
+    if docs::pdf_page_count(pdf) > 0 {
+        return None;
+    }
+    Some(if docs::pdf_is_encrypted(pdf) {
+        format!("{display} is password-protected, so it cannot be read. Upload a copy without the password (open it and save or \
+                 print it again as a PDF).")
+    } else {
+        format!("{display} has no pages that can be opened; it may be damaged or not a real PDF.")
+    })
 }
 
 /// The first 16 hex digits of the file's SHA-256.
@@ -382,6 +401,10 @@ pub fn cache_ok(m: &Value, cfg: &IngestConfig) -> bool {
     if cfg.layout_text && srcname.ends_with(".pdf") && crate::llm::is_falsy(m.get("layout_text")) {
         return false;
     }
+    // a PDF that ingested as 0 pages before pdf_open_error is not a result: ingest it again so the upload gets the reason
+    if srcname.ends_with(".pdf") && m.get("pages").and_then(Value::as_u64).unwrap_or(0) == 0 {
+        return false;
+    }
     !route.contains(&"vlm") || m.get("ingest_version").and_then(Value::as_i64).unwrap_or(1) >= INGEST_VERSION
 }
 
@@ -468,6 +491,12 @@ impl Ingestor {
                 Ok(t) => plain = t,
                 Err(e) if office_hint(&ext).is_some() => return Err(format!("UnsupportedFormat: {}", e.0)),
                 Err(e) => return self.keep_binary(src, &out, &display, &h, &e.0),
+            }
+        }
+        if ext == ".pdf" {
+            let (s2, d2) = (src.to_path_buf(), display.clone());
+            if let Some(e) = tokio::task::spawn_blocking(move || pdf_open_error(&s2, &d2)).await.map_err(|e| e.to_string())? {
+                return Err(format!("UnsupportedFormat: {e}"));
             }
         }
         std::fs::create_dir_all(out.join("pages")).map_err(|e| format!("OSError: {e}"))?;
@@ -612,6 +641,15 @@ impl Ingestor {
             pdf_copy = office_pdf_copy(&self.settings, src, &out);
         } else if ext == ".xlsx" {
             pages = extract_xlsx(src)?;
+            route = vec!["text".into(); pages.len()];
+        } else if matches!(ext.as_str(), ".odt" | ".rtf" | ".epub" | ".html" | ".htm") {
+            // R9 (formats.rs)
+            pages = match ext.as_str() {
+                ".odt" => formats::extract_odt(src)?,
+                ".rtf" => formats::extract_rtf(src)?,
+                ".epub" => formats::extract_epub(src)?,
+                _ => formats::extract_html(src)?,
+            };
             route = vec!["text".into(); pages.len()];
         } else {
             pages = vec![plain];
@@ -960,6 +998,8 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub mod formats;
 
 #[cfg(test)]
 mod tests;

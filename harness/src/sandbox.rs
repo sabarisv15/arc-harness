@@ -1635,5 +1635,24 @@ pub async fn make_sandbox(settings: Arc<Settings>, workdir: &str) -> Result<Sand
     Ok(sb)
 }
 
+/// R12 (Claude Help Center ha-14479288.txt:40: file and web tools keep working when the VM is down): the sandbox after
+/// its self-test, and the reason when the test failed. A failed sandbox stays fail-closed for code: prepare() refuses
+/// every command (ok false, tested true), so only path work (host_path) and the harness's own file and web tools run.
+pub async fn make_sandbox_or_down(settings: Arc<Settings>, workdir: &str) -> (Sandbox, Option<String>) {
+    let mut sb = Sandbox::new(settings.clone(), workdir, None, None);
+    sb.self_test().await;
+    if !sb.ok {
+        if !sb.tested {
+            sb.tested = true;
+        }
+        if sb.reason.is_empty() {
+            sb.reason = "sandbox self-test failed".into();
+        }
+        let why = sb.reason.clone();
+        return (sb, Some(why));
+    }
+    (sb, None)
+}
+
 #[cfg(test)]
 mod tests;

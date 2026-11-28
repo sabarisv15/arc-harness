@@ -1142,6 +1142,15 @@
    ]
   },
   {
+   "name": "browser-use",
+   "description": "Read this before the first `browser` tool call, and whenever the user asks you to open, use or sign in to a website, check something on a live page, fill a form, or \"use the browser\". Covers which browser you drive, how sign-ins work (the user signs in, never you), site approvals, reading pages as text, and when to use web_fetch instead.",
+   "depends": [],
+   "paths": [],
+   "scripts": [],
+   "references": [],
+   "resources": []
+  },
+  {
    "name": "canvas-design",
    "description": "Create beautiful visual art in .png and .pdf documents using design philosophy. You should use this skill when the user asks to create a poster, piece of art, design, or other static piece. Create original visual designs, never copying existing artists' work to avoid copyright violations.",
    "depends": [],
@@ -1152,6 +1161,24 @@
     "LICENSE.txt",
     "canvas-fonts/ (81 files)"
    ]
+  },
+  {
+   "name": "computer-use",
+   "description": "Read this before the first `computer` tool call, and whenever the user asks you to do something in a desktop app on this computer, look at their screen, or \"use the computer\". Covers when screen control is the right tool, the permission flow, how to act and check, and what never to do on screen.",
+   "depends": [],
+   "paths": [],
+   "scripts": [],
+   "references": [],
+   "resources": []
+  },
+  {
+   "name": "deep-research",
+   "description": "Use this skill when the user asks for research, deep research, a literature or paper review, a comparison of options, products, methods or companies, market or trend analysis, or fact-checking a claim across several sources, and the answer should be a cited, synthesized report rather than a quick reply. Also use it whenever the user turned Research on. Skip it for a single fact, a definition, or a question about one attached file.",
+   "depends": [],
+   "paths": [],
+   "scripts": [],
+   "references": [],
+   "resources": []
   },
   {
    "name": "discernment-nudge",

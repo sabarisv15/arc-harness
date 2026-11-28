@@ -7,7 +7,8 @@
 //   forms, downloads or top navigation.
 // - CSP meta first in the document: default-src 'none', so nothing can be loaded or sent (offline, no exfiltration).
 // - The only messages taken from the frame: its height, and arcnaveAsk(text), which puts a short question in the
-//   message box for the student to send (never sent automatically). Both are checked against the frame's window.
+//   message box for the student to send (never sent automatically; the desktop UI sends it only right after a click
+//   inside that frame, Claude's sendPrompt). Both are checked against the frame's window.
 // - Anything over the size cap shows a visible note instead.
 
 import { kitCss, KIT_JS } from './widgetkit.js';   // pre-styled controls, colour classes, video-style player
@@ -52,7 +53,15 @@ window.addEventListener('message', (e) => {
   }
   if (typeof d.arcnaveAsk === 'string') {
     const text = d.arcnaveAsk.replace(/[\u0000-\u001f]+/g, ' ').trim().slice(0, ASK_MAX);
-    if (text) window.dispatchEvent(new CustomEvent('arcnave:ask', { detail: text }));
+    // 2026-11-28 parity: a click in a visual sends its follow-up (Claude's sendPrompt, ha-13979539:14). 'arcnave:ask' fills
+    // the box (the student app stops there); the desktop harness UI also listens for 'arcnave:send' and sends it.
+    // 2026-11-28 audit: a visual could post this on a timer, with no click. Sending needs a click in THIS frame: the page
+    // has transient activation (MDN navigator.userActivation.isActive; a click in a child frame activates its
+    // ancestors) and the focus is in this frame (MDN document.activeElement is the iframe while focus is inside it).
+    // Without both, the question only goes in the box for the user to send.
+    const ua = navigator.userActivation;
+    const clicked = !!(ua && ua.isActive) && document.activeElement === frame;
+    if (text) { window.dispatchEvent(new CustomEvent('arcnave:ask', { detail: text })); if (clicked) window.dispatchEvent(new CustomEvent('arcnave:send', { detail: text })); }
   }
 });
 

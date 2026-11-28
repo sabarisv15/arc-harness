@@ -22,6 +22,8 @@ pub enum SkillSource {
     Command,
     /// P5: a skill of one of the owner's plugins, named `<plugin>:<skill>` (plugins.md:37)
     Plugin,
+    /// R6: a skill the user uploaded as a ZIP (skillmgr.rs; Claude "Upload a skill", ha-12512180.txt:87-96)
+    User,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -478,9 +480,45 @@ impl SkillRegistry {
             // LOG2E-W36-03, LOG-01-B131: what this skill's listing line costs in context on every turn
             "listing_tokens": if s.disable_model_invocation { 0 } else {
                 crate::llm::estimate_tokens(&crate::prompts::skills_index_block_within(&[s], usize::MAX)) },
-            "source": match s.source { SkillSource::Bundled => "bundled", SkillSource::Folder => "folder", SkillSource::Command => "command",
-                                       SkillSource::Plugin => "plugin" }}))
+            // R6: "builtin" (the harness's own skills folder) | "user" (uploaded) | folder | command | plugin
+            "source": match s.source { SkillSource::Bundled => "builtin", SkillSource::Folder => "folder", SkillSource::Command => "command",
+                                       SkillSource::Plugin => "plugin", SkillSource::User => "user" },
+            "enabled": true}))
             .collect())
+    }
+
+    /// R6: the rows with `enabled` false for the names in `disabled` (Claude's skill toggle, ha-12512180.txt:11-30).
+    pub fn ui_rows_with(&self, disabled: &[String]) -> Value {
+        let mut v = self.ui_rows();
+        for r in v.as_array_mut().into_iter().flatten() {
+            let off = r["name"].as_str().is_some_and(|n| disabled.iter().any(|d| d == n));
+            r["enabled"] = Value::Bool(!off);
+        }
+        v
+    }
+
+    /// R6: this registry plus the user's uploaded skills (`<dir>/<name>/SKILL.md`), loaded like the built-in ones. A
+    /// name the registry already has keeps its built-in skill (an upload cannot replace one).
+    pub fn with_user_dir(&self, dir: &Path) -> SkillRegistry {
+        let mut r = self.clone();
+        if !dir.is_dir() {
+            return r;
+        }
+        for mut sk in SkillRegistry::new(dir).skills {
+            if r.skills.iter().any(|x| x.name == sk.name) {
+                continue;
+            }
+            sk.source = SkillSource::User;
+            r.skills.push(sk);
+        }
+        r
+    }
+
+    /// R6: this registry without the skills the user switched off (they are not loaded into new chats).
+    pub fn without(&self, disabled: &[String]) -> SkillRegistry {
+        let mut r = self.clone();
+        r.skills.retain(|s| !disabled.iter().any(|d| d == &s.name));
+        r
     }
 
     /// P5: this registry plus the plugins' skills, named `<plugin>:<skill>` (plugins.md:37). Each skill folder is

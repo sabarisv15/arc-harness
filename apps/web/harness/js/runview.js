@@ -7,6 +7,7 @@ import { AnswerView } from './answer.js';
 import { renderTextInto } from '../../js/markdown.js';
 import { currentStep, pendingApproval, pendingApprovals } from './reducer.js';
 import { modelLabel, effortLabel } from './composer.js';
+import { renderMcpApp } from './mcpapp.js';   // interactive connectors (ha-13454812)
 
 /* ------------------------------------------------------------------ user turn */
 export class UserTurn {
@@ -41,8 +42,8 @@ export class UserTurn {
       this.el.appendChild(media);
     }
     if (docs.length) {
-      const row = el('div', 'u-atts');
-      for (const a of docs) row.appendChild(attCard(a));
+      const row = el('div', 'u-atts u-tiles');
+      for (const a of docs) row.appendChild(sentTile(a));
       this.el.appendChild(row);
     }
     // Perplexity desktop: a grey bubble on the right; time, copy and edit beside it on hover; long text folds behind
@@ -52,13 +53,28 @@ export class UserTurn {
     const when = this.msg.created_at ? new Date(this.msg.created_at * 1000) : new Date();
     // date line above a follow-up question (Perplexity: "Sun, Aug 30 10:33 PM"); CSS hides it on the first question
     if (this.showDate) this.el.prepend(el('div', 'u-date', when.toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })));
-    acts.appendChild(el('span', 'u-time', when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })));
+    // Claude (owner's screenshots 2026-11-28): "just now" on hover, the full date and time in its tip, then edit, copy
+    acts.appendChild(timeTag('u-time', when.getTime() / 1000, this.el));
     const copy = iconBtn('copy', 'Copy', { size: 15 });
     copy.addEventListener('click', async () => { if (await copyText(this.msg.text)) flash(copy); });
     const edit = iconBtn('pencil', 'Edit', { size: 15 });
     edit.addEventListener('click', () => this.edit());
     edit.disabled = !this.msg.id;
-    acts.append(copy, edit);
+    const again = iconBtn('refreshCcw', 'Retry', { size: 15 });
+    again.addEventListener('click', () => this.ctx.onRetry && this.ctx.onRetry(this));
+    again.disabled = !this.msg.id;
+    acts.append(again, edit, copy);
+    // an edited question keeps its earlier versions (Claude: < 2/2 > under an edited message, ha-16761823:56)
+    const br = this.msg.branch;
+    if (br && br.count > 1) {
+      const nav = el('span', 'ver-nav u-ver');
+      const prev = iconBtn('chevronLeft', 'Earlier version', { size: 14 }), next = iconBtn('chevronRight', 'Later version', { size: 14 });
+      prev.disabled = br.index <= 0; next.disabled = br.index >= br.count - 1;
+      prev.addEventListener('click', () => this.ctx.onBranch(this, br.index - 1));
+      next.addEventListener('click', () => this.ctx.onBranch(this, br.index + 1));
+      nav.append(prev, el('span', 'ver-label', `${br.index + 1} / ${br.count}`), next);
+      acts.prepend(nav);
+    }
     const b = el('div', 'bubble');
     const text = el('div', 'bubble-text');
     text.textContent = this.msg.text;
@@ -109,7 +125,7 @@ export class UserTurn {
     const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 360) + 'px'; };
     ta.addEventListener('input', grow);
     const bar = el('div', 'u-edit-bar');
-    bar.appendChild(el('span', 'u-edit-note', 'Sending replaces this message and everything after it.'));
+    bar.appendChild(el('span', 'u-edit-note', 'Sending makes a new version; the old one stays (use < > to switch).'));
     const cancel = el('button', 'an-btn an-btn--secondary an-btn--sm', 'Cancel'); cancel.type = 'button';
     const send = el('button', 'an-btn an-btn--primary an-btn--sm', 'Send'); send.type = 'button';
     bar.append(cancel, send);
@@ -130,6 +146,19 @@ export class UserTurn {
     });
     requestAnimationFrame(() => { grow(); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); });
   }
+}
+
+/** A sent file as Claude's square tile: the name over a few lines and a type badge; a click opens or downloads it. */
+function sentTile(a) {
+  const t = el('a', 'att-card sq u-tile');
+  if (a.hash) { t.href = uploadUrl(a.hash) + '?download=1'; t.setAttribute('download', a.name || 'file'); }
+  t.title = `${a.name || 'File'}${a.size ? ' · ' + fmtBytes(a.size) : ''}`;
+  const nm = a.name || 'File';
+  t.appendChild(el('span', 'att-tname', nm.length > 64 ? nm.slice(0, 49) + '…' + nm.slice(-14) : nm));
+  const ext = nm.includes('.') ? nm.split('.').pop() : '';
+  const pill = el('span', 'att-pill'); pill.appendChild(el('span', '', ext && ext.length <= 5 ? ext.toUpperCase() : 'FILE'));
+  t.appendChild(pill);
+  return t;
 }
 
 function flash(btn) {
@@ -179,7 +208,7 @@ function groupLabel(r, items, live) {
   const parts = GROUP_WORDS.filter(([k]) => n[k]).map(([k, one, many]) => (n[k] === 1 ? one : many.replace('#', n[k])));
   if (!parts.length) {
     if (!thought) return live ? 'Working' : 'Steps';
-    return live ? 'Thinking' : `Thought for ${fmtDuration(Math.max(1, (r.thinkingEnd || 0) - (r.thinkingStart || 0)))}`;
+    return live ? 'Thinking' : thinkSummary(r);
   }
   // 2026-11-25 (UI audit B3): a group that also holds thinking says so, so the text inside is not a surprise
   const s = (thought && !live ? ['thought'] : []).concat(parts).join(', ');
@@ -427,7 +456,19 @@ export class RunView {
 
   setConn(state) { this.conn = state; this.update(); }
 
-  destroy() { clearInterval(this.timer); clearInterval(this.sixT); cancelAnimationFrame(this.raf); this.mark.destroy(); }
+  destroy() {
+    clearInterval(this.timer); clearInterval(this.sixT); cancelAnimationFrame(this.raf); this.mark.destroy();
+    // 2026-11-28 audit: each connector app is torn down with its answer (MCP Apps spec ui/resource-teardown; MDN
+    // MutationObserver.disconnect)
+    for (const d of this.appDisposers || []) { try { d(); } catch { /* gone */ } }
+    this.appDisposers = [];
+  }
+
+  /** The answer text on screen: the version picked with < k/N >, else the newest. */
+  shownText() {
+    const vers = this.versions || [];
+    return vers.length && this.verIdx != null && this.verIdx < vers.length ? (vers[this.verIdx].text || '') : this.run.answer;
+  }
 
   /** One frame of the 3D six: ease each dot toward the current solid, turn it the way this kind of work turns, and
    *  project it (perspective: nearer dots larger and brighter, drawn on top). Braille dots not raised stay faint. */
@@ -686,7 +727,7 @@ export class RunView {
     if (it.type === 'thinking') {
       ic = 'brain';
       const live = r.status === 'running' && !r.answer && !Object.keys(r.steps).length && !r.plan;
-      title = live ? 'Thinking' : `Thought for ${fmtDuration(Math.max(1, (r.thinkingEnd || 0) - (r.thinkingStart || 0)))}`;
+      title = live ? 'Thinking' : thinkSummary(r, it.key);
       state = live ? 'running' : 'done';
       expandable = true;
       body = () => { const p = el('div', 'tl-thinking'); p.textContent = thinkText(r, it.key); return p; };
@@ -747,8 +788,21 @@ export class RunView {
       if (!done && f.total) body = () => { const bar = el('div', 'tl-progress'); const fill = el('span'); fill.style.width = Math.round(100 * f.done / f.total) + '%'; bar.appendChild(fill); return bar; };
     } else if (it.type === 'notice') {
       const n = r.notices[Number(it.key)];
-      ic = n.kind === 'compaction' ? 'list' : n.kind === 'narration' ? 'messageSquare' : 'info';
+      ic = n.kind === 'compaction' ? 'list' : n.kind === 'narration' ? 'messageSquare' : n.kind === 'past_chats' ? 'history' : 'info';
       title = n.text; state = 'note';
+      if (n.kind === 'past_chats') {
+        title = `Looked at ${n.chats.length} earlier chat${n.chats.length === 1 ? '' : 's'}`;
+        body = () => {
+          const ul = el('ul', 'past-chats');
+          for (const c of n.chats) {
+            const a = el('a', '', c.title || 'Chat'); a.href = '#/c/' + c.id;
+            const li = el('li'); li.append(icon('messageSquare', { size: 13 }), a);
+            if (c.date) li.appendChild(el('span', 'past-date', new Date(c.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })));
+            ul.appendChild(li);
+          }
+          return ul;
+        };
+      }
     } else if (it.type === 'approval') {
       const a = r.approvals[it.key];
       ic = a.kind === 'question' ? 'messageSquare' : 'shieldCheck';
@@ -1045,6 +1099,30 @@ export class RunView {
   renderAnswer() {
     const r = this.run;
     if (r.status === 'blocked') { this.answerEl.hidden = true; return; }
+    // interactive connector apps, as inline cards above the answer (ha-13454812: inline cards and full screen)
+    if (r.apps && r.apps.length && this.ctx.threadId && this.ctx.threadId()) {
+      if (!this.appsEl) { this.appsEl = el('div', 'mcp-apps'); this.answerEl.before(this.appsEl); this.appsDone = new Set(); }
+      for (const a of r.apps) {
+        if (this.appsDone.has(a.call_id)) continue;
+        this.appsDone.add(a.call_id);
+        (this.appDisposers ||= []).push(renderMcpApp(this.appsEl, a, { threadId: this.ctx.threadId(), onMessage: (t) => this.ctx.onAppMessage && this.ctx.onAppMessage(t) }));
+      }
+    }
+    // web image results above the answer (Claude shows image results from web search, ha-10684626:37-44)
+    // 2026-11-28 audit: the count drawn is kept apart from the cards left, so a failed image (removed by onerror) no
+    // longer rebuilds the strip on every frame (bug in code)
+    if (r.images && r.images.length && (!this.imgEl || this.imgDrawn !== r.images.length)) {
+      if (!this.imgEl) { this.imgEl = el('div', 'img-strip'); this.answerEl.before(this.imgEl); }
+      this.imgDrawn = r.images.length;
+      this.imgEl.textContent = '';
+      for (const im of r.images) {
+        const a = el('a', 'img-card'); a.href = im.page || im.src; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = im.title || '';
+        const img = el('img'); img.loading = 'lazy'; img.referrerPolicy = 'no-referrer'; img.alt = im.title || ''; img.src = im.src;
+        img.onerror = () => a.remove();
+        a.appendChild(img);
+        this.imgEl.appendChild(a);
+      }
+    }
     // an earlier version picked with the < k/N > arrows (renderActions) is shown whole, read-only
     const old = this.versions && this.verIdx != null && this.verIdx < this.versions.length ? this.versions[this.verIdx] : null;
     if (old) {
@@ -1223,7 +1301,7 @@ export class RunView {
   /* ---------------- end notes: blocked, stopped, error, reconnecting */
   renderNote() {
     const r = this.run;
-    const sig = [r.status, r.error && r.error.code, this.conn, r.status === 'done' ? receiptLine(r) + '|' + (r.answer ? 'a' : '') : ''].join('|');
+    const sig = [r.status, r.stoppedBy || '', r.error && r.error.code, this.conn, r.status === 'done' ? receiptLine(r) + '|' + (r.answer ? 'a' : '') : ''].join('|');
     if (this.noteEl.dataset.sig === sig) return;
     this.noteEl.dataset.sig = sig;
     this.noteEl.textContent = '';
@@ -1233,6 +1311,21 @@ export class RunView {
       if (!r.answer && !r.artifacts.length) {
         const p = el('p', 'stopped');
         p.append(icon('circleAlert', { size: 12 }), el('span', '', 'The agent finished without writing an answer. Open the steps above to see what it did, then try again or ask differently.'));
+        this.noteEl.appendChild(p);
+      }
+      // the chat's context is full (Claude: "start a new chat to continue", ha-11647753:15-21,33)
+      if (/context/i.test(r.stoppedBy || '')) {
+        const p = el('div', 'an-banner run-error ctx-full');
+        p.appendChild(icon('info', { size: 18 }));
+        const t = el('div', 'run-error-text');
+        // 2026-11-28 audit: the words say what New chat does (it puts the last three questions in the box; nothing from
+        // an incognito chat), not a "summary" (ha-11647753:33)
+        t.append(el('strong', '', 'This chat is full'), el('span', '', 'There is no more room in this chat. Start a new chat to go on; your last questions from this one are put in its message box.'));
+        const acts = el('div', 'run-error-acts');
+        const nb = el('button', 'an-btn an-btn--primary an-btn--sm', 'New chat'); nb.type = 'button';
+        nb.addEventListener('click', () => this.ctx.onNewChat && this.ctx.onNewChat(r));
+        acts.appendChild(nb);
+        p.append(t, acts);
         this.noteEl.appendChild(p);
       }
       // no "9 steps · 1 file made · 55s" line under the answer (owner 2026-11-18: "ethuku?"); Claude ends a turn with
@@ -1258,6 +1351,13 @@ export class RunView {
       const retry = el('button', 'an-btn an-btn--secondary an-btn--sm', 'Try again'); retry.type = 'button';
       retry.addEventListener('click', () => this.ctx.onRetry(this));
       acts.appendChild(retry);
+      // 2026-11-28 audit: a run that failed because the context is full also offers New chat (Claude: "start a new chat
+      // to continue", ha-11647753:15-21,33)
+      if (/context/i.test(r.error.code || '') || /context (window|length|is full)|prompt is too long/i.test(r.error.message || '')) {
+        const nb = el('button', 'an-btn an-btn--primary an-btn--sm', 'New chat'); nb.type = 'button';
+        nb.addEventListener('click', () => this.ctx.onNewChat && this.ctx.onNewChat(r));
+        acts.appendChild(nb);
+      }
       const chip = /^MODEL_/.test(r.error.code || '') && document.querySelector('.composer .c-model');
       if (chip) {
         const sw = el('button', 'an-btn an-btn--primary an-btn--sm', 'Switch model'); sw.type = 'button';
@@ -1297,16 +1397,18 @@ export class RunView {
       nav.append(prev, lab, next);
       this.actionsEl.appendChild(nav);
     }
-    const shownText = vers.length && this.verIdx != null && this.verIdx < vers.length ? (vers[this.verIdx].text || '') : r.answer;
+    const shownText = this.shownText();
     if (shownText) {
       const copy = iconBtn('copy', 'Copy', { size: 15 });
       copy.addEventListener('click', async () => { if (await copyText(shownText)) flash(copy); else toast('Could not copy'); });
       this.actionsEl.appendChild(copy);
     }
-    if (last) {
-      const regen = iconBtn('refreshCcw', 'Regenerate', { size: 15 });
-      regen.addEventListener('click', () => this.ctx.onRegenerate(this));
-      this.actionsEl.appendChild(regen);
+    // Claude's answer row (owner's screenshots 2026-11-28): copy, read aloud, thumbs, retry, and the time on hover.
+    // Read aloud uses the system's own voices (speechSynthesis), nothing leaves the machine.
+    if (shownText && 'speechSynthesis' in window) {
+      const say = iconBtn('volume', 'Read aloud', { size: 15 });
+      say.addEventListener('click', () => readAloud(shownText));
+      this.actionsEl.appendChild(say);
     }
     if (r.status !== 'blocked') {
       const up = iconBtn('thumbsUp', 'Good answer', { size: 15 });
@@ -1319,6 +1421,12 @@ export class RunView {
       down.addEventListener('click', () => this.ctx.onFeedback(this, this.rating === 'down' ? null : 'down', down));
       this.actionsEl.append(up, down);
     }
+    if (last) {
+      const regen = iconBtn('refreshCcw', 'Regenerate', { size: 15 });
+      regen.addEventListener('click', () => this.ctx.onRegenerate(this));
+      this.actionsEl.appendChild(regen);
+    }
+    if (r.endedAt || r.startedAt) this.actionsEl.appendChild(timeTag('ai-time', r.endedAt || r.startedAt, this.el));
     // Perplexity: "N sources" with the source icons, then "…" at the far right
     if (r.sources.length) {
       const chip = el('button', 'src-chip'); chip.type = 'button';
@@ -1345,13 +1453,14 @@ export class RunView {
       menu(more, [
         { info: { title: 'This answer', rows } },
         '-',
-        ...(r.answer ? [{ label: 'Copy', icon: 'copy', onClick: async () => { if (!(await copyText(r.answer))) toast('Could not copy'); } }] : []),
+        // 2026-11-28 audit: Copy / Read aloud / Save act on the version shown with < k/N >, not always the newest (bug in code)
+        ...(shownText ? [{ label: 'Copy', icon: 'copy', onClick: async () => { if (!(await copyText(shownText))) toast('Could not copy'); } }] : []),
         ...(last ? [{ label: 'Regenerate', icon: 'refreshCcw', onClick: () => this.ctx.onRegenerate(this) }] : []),
         { label: 'Steps', icon: 'listChecks', onClick: () => { this.userOpen = true; this.renderNow(); this.actEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } },
         // 2026-11-25 premium phase 3: read aloud (Claude's action row), export one answer (Perplexity: export a thread
         // as PDF / Markdown). Read aloud uses the system's own voices (speechSynthesis), nothing leaves the machine.
-        ...(r.answer && 'speechSynthesis' in window ? [{ label: speechSynthesis.speaking ? 'Stop reading' : 'Read aloud', icon: 'eye', onClick: () => readAloud(r.answer) }] : []),
-        ...(r.answer && this.ctx.onExport ? [{ label: 'Save as Markdown', icon: 'download', onClick: () => this.ctx.onExport('md', this) },
+        ...(shownText && 'speechSynthesis' in window ? [{ label: speechSynthesis.speaking && reading === shownText ? 'Stop reading' : 'Read aloud', icon: 'eye', onClick: () => readAloud(shownText) }] : []),
+        ...(shownText && this.ctx.onExport ? [{ label: 'Save as Markdown', icon: 'download', onClick: () => this.ctx.onExport('md', this) },
           { label: 'Save as PDF', icon: 'fileText', onClick: () => this.ctx.onExport('pdf', this) }] : []),
       ], { align: 'end' });
     });
@@ -1362,14 +1471,52 @@ export class RunView {
 const isTodoStep = (r, it) => it.type === 'step' && r.steps[it.key] && /^(todo_write|TaskCreate|TaskUpdate)$/.test(r.steps[it.key].tool || '');
 
 /** The text of one thinking block (reducer thinkBlocks); runs saved before 2026-11-25 have only run.thinking. */
+/** The closed thinking line, as Claude shows it (owner 2026-11-28: "thoughts theria vendam", Claude's "Greeting
+ *  received; checking Tanglish preference."): one short line about what the model thought, not "Thought for 1s" and
+ *  never the whole text, which opens only on a click. Claude writes that line with a summary model; here it is the
+ *  first sentence of the thinking, cut at about 90 characters. No thinking text: "Thought for Ns". */
+function thinkSummary(r, key) {
+  const dur = `Thought for ${fmtDuration(Math.max(1, (r.thinkingEnd || 0) - (r.thinkingStart || 0)))}`;
+  const t = (key ? thinkText(r, key) : (r.thinking || '')).replace(/[*_`#>]+/g, '').replace(/\s+/g, ' ').trim();
+  if (!t) return dur;
+  let first = (t.match(/^.+?[.!?](?=\s|$)/) || [t])[0].trim();
+  if (first.length > 90) first = first.slice(0, 88).replace(/\s+\S*$/, '') + '…';
+  return first;
+}
+
+/** "just now", "5m ago", then the time of day, then the date; the full date and time in the hover tip (Claude:
+ *  "Nov 28, 2026, 8:02 PM"). The words are worked out again each time the pointer comes over the turn. */
+function timeTag(cls, ts, turnEl) {
+  const t = el('span', cls);
+  const d = new Date(ts * 1000);
+  const words = () => {
+    const s = Math.max(0, Date.now() / 1000 - ts);
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.round(s / 60) + 'm ago';
+    if (new Date().toDateString() === d.toDateString()) return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  };
+  t.textContent = words();
+  t.dataset.tip = d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  if (turnEl) turnEl.addEventListener('pointerenter', () => { t.textContent = words(); });
+  return t;
+}
+
 function thinkText(r, key) {
   return r.thinkBlocks && r.thinkBlocks[key] != null ? r.thinkBlocks[key] : key === 'thinking' ? r.thinking : '';
 }
 
 /** Reads an answer with the system voices; a second call stops. Markdown marks, code and links are left out, and the
  *  voice follows the text (Tamil script -> a Tamil voice when Windows has one). */
+// 2026-11-28 audit: the text being read, so a click on another answer stops this one and starts that one (bug in code;
+// MDN SpeechSynthesis.cancel/speak)
+let reading = null;
 function readAloud(md) {
-  if (speechSynthesis.speaking) { speechSynthesis.cancel(); return; }
+  const same = speechSynthesis.speaking && reading === md;
+  speechSynthesis.cancel();
+  reading = null;
+  if (same) return;
+  reading = md;
   const text = md.replace(/```[\s\S]*?```/g, ' ').replace(/`([^`]*)`/g, '$1').replace(/!\[[^\]]*\]\([^)]*\)/g, '')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/\[\d+\]/g, '').replace(/[#*_>|~-]{1,3}/g, ' ').replace(/\s+/g, ' ').trim();
   const tamil = /[஀-௿]/.test(text);

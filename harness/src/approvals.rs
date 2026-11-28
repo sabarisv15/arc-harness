@@ -347,6 +347,35 @@ pub struct ApprovalGate {
     session_rules: Mutex<HashMap<String, Vec<String>>>,
     /// ENG2-12-15: chats (root sessions) whose shell is not isolated; bypassPermissions runs as default there
     unisolated: Mutex<HashSet<String>>,
+    /// R3: a chat's own permission mode from the message box picker (body `permission_mode`), over `mode`
+    session_mode: Mutex<HashMap<String, Mode>>,
+}
+
+/// R3: the message box's permission picker values (body `permission_mode`) as gate modes. Source: Claude Code
+/// permission-modes.md:17-23 (default = Manual "ask", acceptEdits, plan, auto) and the Claude apps' Manual / Auto
+/// picker (ha-16761823.txt:36-39, ha-13345190.txt:65-89). This harness has no auto-mode classifier
+/// (permission-modes.md:9), so "auto" runs as bypassPermissions, which keeps what no mode auto-approves (:33-46):
+/// deny and ask rules, gates.always_ask actions (deletes outside the sandboxed workspace, send), critical-path
+/// removals, and the fall-back to asking when the shell is not isolated (ENG2-12-15). None = not a picker value.
+pub fn picker_mode(v: &str) -> Option<Mode> {
+    match v.trim() {
+        "ask" | "default" | "manual" => Some(Mode::Default),
+        "accept_edits" | "acceptEdits" => Some(Mode::AcceptEdits),
+        "auto" => Some(Mode::BypassPermissions),
+        "plan" => Some(Mode::Plan),
+        _ => None,
+    }
+}
+
+/// The picker name of a gate mode (the inverse of picker_mode, for events).
+pub fn picker_name(m: Mode) -> &'static str {
+    match m {
+        Mode::Default => "ask",
+        Mode::AcceptEdits => "accept_edits",
+        Mode::BypassPermissions => "auto",
+        Mode::Plan => "plan",
+        Mode::DontAsk => "dont_ask",
+    }
 }
 
 fn rid() -> String {
@@ -359,7 +388,8 @@ impl ApprovalGate {
                                   else { Mode::Default });
         Self { mode, timeout, gates, bus, pending: Mutex::new(HashMap::new()), parent: Mutex::new(HashMap::new()),
                always: Mutex::new(HashSet::new()),
-               session_rules: Mutex::new(HashMap::new()), unisolated: Mutex::new(HashSet::new()) }
+               session_rules: Mutex::new(HashMap::new()), unisolated: Mutex::new(HashSet::new()),
+               session_mode: Mutex::new(HashMap::new()) }
     }
 
     pub fn needs_approval(&self, tool: &str, args: &Map<String, Value>) -> Option<String> {
@@ -375,15 +405,36 @@ impl ApprovalGate {
             u.remove(&root);
             return None;
         }
-        (self.mode == Mode::BypassPermissions && u.insert(root)).then_some(BYPASS_NOT_ISOLATED)
+        // recorded in every mode, so a chat switched to "auto" later (R3) also falls back
+        (u.insert(root) && self.mode == Mode::BypassPermissions).then_some(BYPASS_NOT_ISOLATED)
     }
 
-    /// The mode that applies to this chat: bypassPermissions becomes default where the shell is not isolated.
+    /// The mode that applies to this chat: its own picker mode (R3) or the gate's; bypassPermissions becomes default
+    /// where the shell is not isolated.
     pub fn mode_for(&self, session: &str) -> Mode {
-        if self.mode == Mode::BypassPermissions && self.unisolated.lock().unwrap().contains(&self.root(session)) {
+        let root = self.root(session);
+        let m = self.session_mode.lock().unwrap().get(&root).copied().unwrap_or(self.mode);
+        if m == Mode::BypassPermissions && self.unisolated.lock().unwrap().contains(&root) {
             return Mode::Default;
         }
-        self.mode
+        m
+    }
+
+    /// R3: set (Some) or clear (None) this chat's own mode. Returns the mode before and whether the chat's shell is
+    /// not isolated (then "auto" runs as Manual and the caller tells the user, ENG2-12-15).
+    pub fn set_session_mode(&self, session: &str, m: Option<Mode>) -> (Mode, bool) {
+        let root = self.root(session);
+        let before = self.mode_for(&root);
+        match m {
+            Some(m) => { self.session_mode.lock().unwrap().insert(root.clone(), m); }
+            None => { self.session_mode.lock().unwrap().remove(&root); }
+        }
+        (before, self.unisolated.lock().unwrap().contains(&root))
+    }
+
+    /// R3: this chat's own mode, if the picker set one.
+    pub fn session_mode(&self, session: &str) -> Option<Mode> {
+        self.session_mode.lock().unwrap().get(&self.root(session)).copied()
     }
 
     /// A subagent's approval events are also emitted on the session the user is watching.

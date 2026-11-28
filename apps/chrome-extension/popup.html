@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Arcnave</title>
+<style>
+  :root { color-scheme: light dark; --bg: #ffffff; --fg: #141615; --muted: #6a706d; --line: rgba(0, 0, 0, .12); --brand: #2f7d6b; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1b1b1b; --fg: #f2f2f1; --muted: #9da3a0; --line: rgba(255, 255, 255, .14); --brand: #5cbfa6; } }
+  body { margin: 0; width: 320px; padding: 14px; background: var(--bg); color: var(--fg); font: 13px/1.45 system-ui, "Segoe UI", sans-serif; }
+  h1 { margin: 0 0 4px; font-size: 15px; }
+  p { margin: 0 0 10px; color: var(--muted); }
+  label { display: block; margin: 8px 0 3px; font-weight: 600; }
+  input { box-sizing: border-box; width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; font: inherit; }
+  .row { display: flex; gap: 6px; margin-top: 12px; }
+  button { flex: 1; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+  button.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
+  #status { margin-top: 12px; padding: 8px; border-radius: 8px; border: 1px solid var(--line); }
+  #status b { color: var(--brand); }
+  h2 { margin: 16px 0 4px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13px; }
+  #rec.on { background: #b3261e; border-color: #b3261e; color: #fff; }
+  #recinfo { margin-top: 8px; color: var(--muted); }
+  #recinfo.err { color: #b3261e; }
+  @media (prefers-color-scheme: dark) { #recinfo.err { color: #f2b8b5; } }
+</style>
+</head>
+<body>
+<h1>Arcnave in Chrome</h1>
+<p>Pair with the Arcnave app on this computer. In the app, open the browser settings and copy the address and the pairing code.</p>
+<label for="url">Arcnave address</label>
+<input id="url" placeholder="http://127.0.0.1:47910" spellcheck="false">
+<label for="token">Pairing code</label>
+<input id="token" type="password" placeholder="64 characters" spellcheck="false" autocomplete="off">
+<div class="row">
+  <button id="pair" class="primary" type="button">Pair</button>
+  <button id="unpair" type="button">Disconnect</button>
+</div>
+<div class="row"><button id="resume" type="button" hidden>Let Arcnave use Chrome again</button></div>
+<div id="status">Not paired</div>
+<h2>Record a workflow</h2>
+<p>Show Arcnave a task once: press Record, do the steps in this tab, then Stop and name it. Arcnave can repeat it later. Passwords, card numbers and one-time codes are never recorded.</p>
+<div class="row"><button id="rec" type="button">Record</button></div>
+<form id="saveform" hidden>
+  <label for="recname">Name</label>
+  <input id="recname" maxlength="100" spellcheck="false" autocomplete="off" placeholder="Name this workflow">
+  <div class="row"><button id="save" class="primary" type="submit">Save</button><button id="discard" type="button">Discard</button></div>
+</form>
+<div id="recinfo"></div>
+<script src="popup.js" type="module"></script>
+</body>
+</html>

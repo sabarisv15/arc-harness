@@ -16,7 +16,10 @@
 //! expecting an SSE stream whose first event is `endpoint`; from then on POST every message to that URI and read the
 //! server's messages as SSE `message` events. Claude Code: "tries the HTTP transport first and switches to SSE when the
 //! server doesn't accept it" (mcp.md:97); `type: "sse"` goes to the old transport directly.
-//! Not done here: the optional GET stream for server-initiated messages, Last-Event-ID resumption, OAuth, WebSocket.
+//! Not done here: the optional GET stream for server-initiated messages, Last-Event-ID resumption, WebSocket.
+//! 2026-11-28 M1: OAuth (mcp_oauth.rs): `Authorization: Bearer` on every request (MCP authorization, "Token
+//! Requirements"); a 401 is refreshed and retried once, else the server needs sign-in; a 403 insufficient_scope names
+//! the scope (mcp.md:1076-1085, 1257); a 401 / 403 to the POSTed initialize is not the old-transport switch.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -35,7 +38,7 @@ fn too_big() -> String {
 }
 
 /// The body of a JSON answer, failing past MAX_MESSAGE (CC2-10-104).
-async fn read_capped(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_capped(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
     use futures_util::StreamExt;
     if resp.content_length().is_some_and(|n| n as usize > cap) {
         return Err(too_big());
@@ -52,7 +55,7 @@ async fn read_capped(resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
-fn client() -> &'static reqwest::Client {
+pub(crate) fn client() -> &'static reqwest::Client {
     static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     // W016-23, W006-31: a redirect is not followed, so headers that hold secrets never go to another host (the 3xx is
     // reported as the server's answer)
@@ -123,6 +126,18 @@ pub struct HttpConn {
     pub alive: Arc<AtomicBool>,
     reader: Mutex<Option<tokio::task::JoinHandle<()>>>,
     init_params: Mutex<Value>,
+    /// M1: the OAuth access token sent as `Authorization: Bearer` (never logged)
+    auth: Mutex<Option<String>>,
+    /// M1: set for a server that signs in with OAuth (no Authorization header of its own)
+    oauth: Option<OAuthLink>,
+    /// M1: the WWW-Authenticate value of the last 401 / 403
+    challenge: Mutex<Option<String>>,
+}
+
+/// M1: what a connection needs to refresh its token and flag "needs sign-in".
+pub struct OAuthLink {
+    pub settings: Arc<crate::config::Settings>,
+    pub server: String,
 }
 
 /// The host (lowercase, no brackets) and port of a URL; the port defaults to 80 / 443 by scheme.
@@ -166,18 +181,76 @@ fn resolve(base: &str, endpoint: &str) -> String {
 
 impl HttpConn {
     pub fn new(url: &str, headers: BTreeMap<String, String>, legacy_only: bool) -> Arc<Self> {
+        Self::with_oauth(url, headers, legacy_only, None, None)
+    }
+
+    /// M1: a connection that sends `token` and refreshes it through `oauth`.
+    pub fn with_oauth(url: &str, headers: BTreeMap<String, String>, legacy_only: bool, oauth: Option<OAuthLink>, token: Option<String>) -> Arc<Self> {
         Arc::new(Self { url: url.to_string(), headers, session: Mutex::new(None), protocol: Mutex::new(None),
                         mode: Mutex::new(if legacy_only { Mode::Legacy(String::new()) } else { Mode::Streamable }),
                         pending: Arc::new(Mutex::new(HashMap::new())), next: AtomicI64::new(1),
-                        alive: Arc::new(AtomicBool::new(true)), reader: Mutex::new(None), init_params: Mutex::new(Value::Null) })
+                        alive: Arc::new(AtomicBool::new(true)), reader: Mutex::new(None), init_params: Mutex::new(Value::Null),
+                        auth: Mutex::new(token), oauth, challenge: Mutex::new(None) })
     }
 
-    fn post_req(&self, to: &str, body: &Value) -> reqwest::RequestBuilder {
-        let mut r = client().post(to).header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream").body(body.to_string());
+    /// M1: whether a token is being sent.
+    pub fn has_token(&self) -> bool {
+        self.auth.lock().unwrap().is_some()
+    }
+
+    /// The configured headers plus the OAuth Bearer token ("authorization MUST be included in every HTTP request").
+    fn with_auth(&self, mut r: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         for (k, v) in &self.headers {
             r = r.header(k, v);
         }
+        if let Some(t) = self.auth.lock().unwrap().clone() {
+            r = r.header("Authorization", format!("Bearer {t}"));
+        }
+        r
+    }
+
+    /// M1: a 401 / 403 of an OAuth server: refreshed, retry once (Some(Ok)), or the "needs sign-in" error (Some(Err)).
+    async fn auth_failure(&self, e: &str, refreshed: &mut bool) -> Option<Result<(), String>> {
+        let link = self.oauth.as_ref()?;
+        let ch = self.challenge.lock().unwrap().clone().unwrap_or_default();
+        let c = crate::mcp_oauth::parse_challenge(&ch);
+        if e.starts_with("HTTP 403") {
+            // mcp.md:1257: 403 insufficient_scope fails the call with the scope the server asks for; mcp.md:1059: a
+            // 403 to a server not signed in to flags it too
+            if c.get("error").map(String::as_str) != Some("insufficient_scope") && self.has_token() {
+                return None;
+            }
+            let txt = if self.has_token() { crate::mcp_oauth::needs_scope_text(&link.server, c.get("scope").map(String::as_str).unwrap_or("")) }
+                      else { format!("{} (the server answered HTTP 403)", crate::mcp_oauth::needs_auth_text(&link.server)) };
+            crate::mcp_oauth::mark_needs_auth(&link.settings, &self.url, Some(&txt));
+            return Some(Err(txt));
+        }
+        if !e.starts_with("HTTP 401") {
+            return None;
+        }
+        let seen = self.auth.lock().unwrap().clone();
+        if !*refreshed && seen.is_some() {
+            *refreshed = true;
+            // mcp.md:1078: a stored login with a refresh token is refreshed and the request retried once
+            if let Ok(t) = crate::mcp_oauth::refresh(&link.settings, &self.url, &self.headers, seen.as_deref()).await {
+                *self.auth.lock().unwrap() = Some(t);
+                return Some(Ok(()));
+            }
+        }
+        let txt = format!("{} (the server answered HTTP 401)", crate::mcp_oauth::needs_auth_text(&link.server));
+        crate::mcp_oauth::mark_needs_auth(&link.settings, &self.url, Some(&txt));
+        Some(Err(txt))
+    }
+
+    fn note_challenge(&self, resp: &reqwest::Response) {
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            *self.challenge.lock().unwrap() = resp.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).map(str::to_string);
+        }
+    }
+
+    fn post_req(&self, to: &str, body: &Value) -> reqwest::RequestBuilder {
+        let mut r = self.with_auth(client().post(to).header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream").body(body.to_string()));
         if let Some(sid) = self.session.lock().unwrap().clone() {
             r = r.header("Mcp-Session-Id", sid);
         }
@@ -201,7 +274,9 @@ impl HttpConn {
             self.open_legacy(timeout).await?;
         }
         let r = match self.request("initialize", params.clone(), Some(timeout)).await {
-            Err(e) if e.starts_with("HTTP 4") && self.legacy_endpoint().is_none() => {
+            // M1: 401 / 403 is a sign-in matter (MCP authorization), not the old transport
+            Err(e) if e.starts_with("HTTP 4") && !e.starts_with("HTTP 401") && !e.starts_with("HTTP 403")
+                && !crate::mcp_oauth::is_needs_auth(&e) && self.legacy_endpoint().is_none() => {
                 // 2025-06-18 "Backwards Compatibility": a 4xx to the POSTed InitializeRequest -> try the old transport
                 *self.mode.lock().unwrap() = Mode::Legacy(String::new());
                 self.open_legacy(timeout).await.map_err(|e2| format!("{e}; the old HTTP+SSE transport failed too: {e2}"))?;
@@ -219,13 +294,11 @@ impl HttpConn {
 
     /// GET the SSE stream, wait for its `endpoint` event, then keep reading `message` events in the background.
     async fn open_legacy(self: &Arc<Self>, timeout: Duration) -> Result<(), String> {
-        let mut req = client().get(&self.url).header("Accept", "text/event-stream");
-        for (k, v) in &self.headers {
-            req = req.header(k, v);
-        }
+        let req = self.with_auth(client().get(&self.url).header("Accept", "text/event-stream"));
         let resp = tokio::time::timeout(timeout, req.send()).await.map_err(|_| "GET timed out".to_string())?
             .map_err(|e| format!("GET {} failed: {}", origin(&self.url), e.without_url()))?; // CC2-10-18
         if resp.status().as_u16() >= 400 {
+            self.note_challenge(&resp);
             return Err(format!("HTTP {} to GET {}", resp.status().as_u16(), origin(&self.url)));
         }
         let mut stream = resp.bytes_stream();
@@ -302,6 +375,7 @@ impl HttpConn {
     pub async fn request_idle(self: &Arc<Self>, method: &str, params: Value, timeout: Option<Duration>, idle: Option<Duration>,
                               token: Option<&str>) -> Result<Value, String> {
         let mut renewed = false;
+        let mut refreshed = false;
         loop {
             let id = self.next.fetch_add(1, Ordering::SeqCst);
             let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params.clone()});
@@ -323,6 +397,11 @@ impl HttpConn {
                     let p = self.init_params.lock().unwrap().clone();
                     Box::pin(self.initialize(p, timeout.unwrap_or(Duration::from_secs(30)))).await?;
                 }
+                Err(e) if e.starts_with("HTTP 401") || e.starts_with("HTTP 403") => match self.auth_failure(&e, &mut refreshed).await {
+                    Some(Ok(())) => continue,
+                    Some(Err(t)) => return Err(t),
+                    None => return Err(e),
+                },
                 Err(e) => return Err(e),
                 Ok(v) => {
                     if let Some(e) = v.get("error") {
@@ -351,6 +430,7 @@ impl HttpConn {
         let resp = self.post_req(&self.url, msg).send().await.map_err(|e| format!("POST {} failed: {}", origin(&self.url), e.without_url()))?; // CC2-10-18
         let st = resp.status().as_u16();
         if st >= 400 {
+            self.note_challenge(&resp);
             let t: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
             return Err(format!("HTTP {st} from {}: {}", origin(&self.url), crate::gates::redact_tokens(&t).0));
         }
@@ -397,10 +477,7 @@ impl HttpConn {
         }
         let sid = self.session.lock().unwrap().take();
         if let (Some(sid), Ok(rt)) = (sid, tokio::runtime::Handle::try_current()) {
-            let mut req = client().delete(&self.url).header("Mcp-Session-Id", sid);
-            for (k, v) in &self.headers {
-                req = req.header(k, v);
-            }
+            let req = self.with_auth(client().delete(&self.url).header("Mcp-Session-Id", sid));
             rt.spawn(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(5), req.send()).await;
             });
@@ -681,9 +758,21 @@ mod tests {
             }
             Reply::Full(resp("401 Unauthorized", "text/plain", "", "no"))
         }).await;
-        let e = crate::mcp::McpClient::start(&http_cfg(&url, "http"), std::path::Path::new("."), &s).await.err().unwrap();
-        assert!(e.starts_with("authentication failed") && e.contains("HTTP 401"), "{e}");
+        // M1, mcp.md:1059: a server with no Authorization header of its own that answers 401 needs sign-in; with a
+        // configured Authorization header the same 401 is a failed connection (mcp.md:1074)
+        let mut s2 = crate::config::Settings::default();
+        let tmp = std::env::temp_dir().join(format!("arc-http-{}", uuid::Uuid::new_v4().simple()));
+        s2.paths.data_dir = tmp.display().to_string();
+        let e = crate::mcp::McpClient::start(&http_cfg(&url, "http"), std::path::Path::new("."), &s2).await.err().unwrap();
+        assert!(e.starts_with("remote needs you to sign in: Settings > Connectors") && e.contains("HTTP 401"), "{e}");
         assert_eq!(*count.lock().unwrap(), 1, "a 401 is not retried");
+        assert_eq!(crate::mcp_oauth::status(&s2, &url)["needs_auth"], true);
+        let mut with_header = http_cfg(&url, "http");
+        with_header.headers.insert("Authorization".into(), "Bearer k".into());
+        let e = crate::mcp::McpClient::start(&with_header, std::path::Path::new("."), &s2).await.err().unwrap();
+        assert!(e.starts_with("authentication failed") && e.contains("HTTP 401"), "{e}");
+        assert_eq!(*count.lock().unwrap(), 2, "a 401 is not retried");
+        let _ = std::fs::remove_dir_all(&tmp);
         let dead = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}/mcp", l.local_addr().unwrap())

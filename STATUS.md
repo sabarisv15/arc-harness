@@ -2,6 +2,241 @@
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
 
+**2026-11-28 23:50: approvals, computer-use indicator, research report, Output menu and a 4-area audit of the parity
+features — tested and installed 23:55, not committed** (owner, then "Aama, install pannu": "even in auto allow kekuthu", "computer use
+pana ... kaatanum", "report produce panave ila root cause paaru", "ipa add pana ela futures um paaru").
+- **Why Auto still asked** (research chat t_53b9ca48bc: 22 web_fetch prompts): the picker change during a run never
+  reached the harness; subagents did not get the parent's search hosts; web_fetch asked for any host not named.
+  Now: picker changes apply to the running chat (harness `POST /sessions/{sid}/permission_mode`, bridge
+  `/api/runs/{rid}/permission_mode`; permission-modes.md:166-235; plan still waits for the next message); web_fetch
+  never asks: user-named hosts, search results, links in fetched pages and earlier approvals are fetched, anything
+  else is refused with "search first" (Claude: "limited to search results and URLs you've shared", ha-13364135:66);
+  subagents share and return those hosts; in Auto the browser broker skips its site prompt (ha-12902446:5-21).
+- **Computer use shows**: red "Arcnave is using your computer · Esc to stop" bar with Stop; desktop: Windows
+  notification on start and end, global Esc stops the answer, Arcnave's window excluded from the agent's screenshots
+  (setContentProtection) — Claude Code computer use docs ("Stop at any time", "Safety").
+- **Research report root cause**: the run did research (skill, plan, 3 subagents, 10.8k-char cited answer) but saved no
+  report file, wrote notes to the temp scratchpad (Files 0), and searched "Jolt AI" alone (6 of 7 engines blocked) so
+  it researched the wrong Jolt. deep-research skill: always write `outputs/<topic>-report.md`, notes in the chat
+  folder, search the user's words together and check past chats first.
+- **Output menu** (was "Start from a template" pasting "/frontend-design ... <section class=...>" into the box):
+  Claude's "Output" (ha-17153992:54) — a chip + placeholder, the user's text untouched; how to make it is a harness
+  note (`output_note` in api/manage.rs).
+- **Audit** (4 read-only agents, ~57 findings; 3 fixer agents + me, each finding confirmed in code first): message
+  box (design system was never sent, Use a skill broke typed text, Research/Web rules, voice lost folder/memory, mic
+  leaks, computer/browser defaults could not be turned off), chat (Retry on an earlier question deleted later turns —
+  now kept as a branch in UI and bridge; "Always allow" shown as denied; image strip rebuild loop; chat-full banner;
+  More > Copy used the wrong version; read aloud; MCP app cleanup; counters past 10; new page jumping over an open
+  file), artifacts (Office "As it looks" blob frames blocked; PDF viewer in child windows; panel rebuilt open files
+  during runs; visuals sending without a click; deck Save only on the user's click; decks with scripts view-only;
+  hidden-slide CSS; skipped slides in Present; model-call prompt spam; listener leaks), bridge/pages (shares deleted
+  with the chat, LAN bind only, bind errors reported, link sanitizer; scheduler per-task errors and overlap; uploads
+  never overwrite; plugin connector names; restore during a run; render cap and timeout; export completeness; skills
+  heading; archived projects; connector edit kept header/env/type — harness mcp.rs merge). Hidden: "Include sensitive
+  topics" and "Show Beta labels" (stored, never used). Backups `*.bak-20261128-audit*`.
+- Tests: harness 342 pass; desktop browser tests 73/73; every UI module syntax-checked, 180 named imports resolve; on
+  a scratch bridge the Output chip keeps typed text and shows "What is the deck about?". NOT checked in the real app.
+- Installed: `npm run dist` (old installer `...before-audit-20261128.exe`; packaged UI 180 imports resolve), normal close,
+  harness exe copied (424f9e8d; old kept as `arc-harness.old-20261128-audit.exe`, f10712ee), `/S /allusers` exit 0,
+  Start menu: harness /health lists the three new skills, bridge 200, :47861 serves the new composer / main / panel /
+  artifacts2 / pages / comet.css. Tess on the VM still down (pick another model). Real window not checked.
+
+**2026-11-28 23:20: research skill, browser by default, PDF preview, Details panel — tested and installed, not
+committed** (owner, then "Aama, install pannu": research chat "Jolt+ Perplexity Deep Research" had no research guide; "use browser"
+got "not possible"; the PDF at the chat's end showed a black screen; right bar "old school"; browser + Details crowded).
+- **PDF preview black** (bug reproduced): `apps\desktop\main.cjs` will-frame-navigate guard blocked the frames of
+  Chromium's built-in PDF viewer (`chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai`). Repro in Electron 44 with
+  the same handler: 3/3 PDFs black (toolbar only); with the fix 3/3 shown. Allowed only when that viewer starts the
+  navigation (Electron security checklist "Limit navigation" allow-list).
+- **Research**: new skill `harness\skills\deep-research` (our words, from Anthropic's research lead / subagent prompts in
+  the Claude cookbook, the multi-agent research post, the "Deep researcher" template, ha-11088861): query type, saved
+  plan, parallel `run_subagent` research briefs with output files, primary-source check, report with confidence and
+  gaps. The Research note now says to load it. Not yet tried on a live research run.
+- **Browser and computer**: the `browser` tool was hidden unless "+ > Use a browser" was picked for that message, so the
+  model said it had no browser. Now the desktop UI sends `browser: "auto"` (the broker picks the preferred browser) on
+  every message unless Settings > Capabilities > Browser use is off (Claude: built-in browser by default, ha-16607400,
+  ha-15520349:99); Computer use has a Settings toggle, off by default (ha-14128542:58-59). Harness and bridge accept
+  "auto". New skills `browser-use` (sign-in: open the page, the user signs in; never passwords) and `computer-use`.
+- **Details panel**: three stat tiles (context ring, tokens with split, time), "This chat" in one rounded card with
+  icon chips and a task bar, environment as chips (`js\main.js` renderOverview, `comet.css` end). Design is mine on the
+  owner's request (no outside source). Checked light and dark on a scratch bridge :47958.
+- **One side panel**: opening the browser puts Details away and opening Details closes the browser (ha-16607400:6
+  "side panel"). Also fixed: main.js listened on window for `arcnave:browserpane`, which is dispatched on document
+  without bubbling, so the Browser button never lit (checked: window 0, document 1).
+- Harness tests 342 pass (fixture lists the 3 new skills). Desktop main-integration test fails "no window" with or
+  without these changes while the installed app runs (6 Arcnave processes); rerun after closing the app.
+- Installed: `npm run dist` (old installer `...before-skills-20261128.exe`; packaged UI: 180 named imports resolve, no
+  empty file), normal window close, harness exe copied (f10712ee; old kept as `arc-harness.old-20261128-skills.exe`,
+  3bd21098), `/S /allusers` exit 0, Start menu: harness /health lists browser-use, computer-use and deep-research
+  (Tess on the VM still down, as before); :47861 serves the new main.js / comet.css / composer.js / dialogs.js; the
+  installed app.asar has the PDF viewer allow. NOT checked in the real window (screen access was declined).
+
+**2026-11-28 late night: Claude parity pass — every gap of `apps\docs\claude-parity-audit-20261128.md` built, tested
+on a test stack and installed 22:26, not committed** (owner: "parity audit irukum irukra ella gaps um fix
+panu claude mariyye", then for the rest "paniru"; owner chose: Web switch, inline visuals back on, voice, share link,
+every big build now; downloads OK'd: mermaid 11.4.1, react/react-dom 18.3.1 + @babel/standalone 7.26.4 in
+`apps\web\vendor`, whisper.cpp build b5454 + ggml-base.bin in `tools\whisper` — v1.7.4 has no Windows asset any more).
+Each change names its source (Claude Help ha-*.txt line, Claude Code docs, or the MCP Apps spec). Tested on a test harness
+:47955 (release build) + test bridge :47956 with scratch data, Qwen 3.8 Flash. Harness tests 342 pass (+1 ignored).
+Desktop worker tests: browser 73/73, main integration 32/32, Chrome extension 30/30.
+- **Message box**: Web globe (default on); mic dictation with local Whisper (2.5 s); voice mode (talk, hear the answer,
+  listens again; mic only in the desktop app); "+" menu: Research, Use a skill, templates (Document, Slides = editable HTML
+  deck, PowerPoint, Sheet, PDF, Web page, Dashboard, Diagram, React), Connectors per chat, Design system, Memory off
+  before the first message, Use this computer, Use a browser (pane / Chrome); "/" skills list; permission chip Ask /
+  Auto-accept edits / Plan / Auto; model menu Extra high, "Default", Extended thinking switch; incognito chat.
+- **Chat**: Retry on the question; edits kept as branches `< k/N >`; sent files as tiles; thumbs-down "Tell us more";
+  chat-full banner with New chat; past-chat search with links (older branches searched too); web image strip; Share
+  link (snapshot on :47870, LAN only with Settings > Data > "Share on my network"); interactive connector apps (MCP Apps)
+  as inline cards with full screen, their tools/call checked by the harness's rules.
+- **Artifacts**: files appear as each tool ends; versions; edit in the panel; "Edit with Arcnave" on a selection; "Try
+  fixing" on page errors; .jsx/.tsx and Mermaid render; HTML slide decks: slide list, Edit, Duplicate / Add after / Move /
+  Skip / Delete, Save, Present (arrows, Space, Home/End, 1-9, F, Esc); pages can call the model (`window.claude.complete`,
+  asks first, screened) and keep data (`window.storage`, 20 MB); Office / OpenDocument files "As it looks" (LibreOffice in
+  the WSL distro renders a PDF, cached), pptx Present; visuals: full screen, copy as image, download, save as artifact.
+- **Workspace**: project page `#/p/<id>`, project files and text, description, star, archive, account memory switch,
+  move chats; Scheduled page (bridge scheduler, each run a chat); Connectors page: directory of 12 servers named in the
+  docs, add, OAuth Sign in / Sign out (tested: Notion's real discovery + registration gave an authorize URL; no sign-in
+  done), on/off, remove; plugins; Customize: design systems (colours, fonts, radius, rules, default), skills on/off /
+  upload / delete / files, recorded browser workflows (Run, rename, delete); Settings: Capabilities, Connectors + Browser,
+  Data (export ZIP, share on network), Beta, Folders, sensitive topics; Memory: Reset, Import, Export, full topics.
+- **Harness** (`harness\src`): xhigh, thinking off, permission modes, research, file tools off, conversation_search /
+  recent_chats, incognito, project memory, memory reset, ODT/RTF/EPUB/HTML, 30 MB, skills / MCP / plugins management,
+  MCP OAuth (`mcp_oauth.rs`, PKCE, DCR, refresh, revoke, tokens in an owner-only folder), `/mcp/directory`, MCP Apps
+  (`mcp_app` event, `/mcp/call`), context-full reason, visuals + make_picture on, file + web tools when the sandbox is
+  down, `computer` tool (asks first), `browser` tool, `image_search`.
+- **Desktop** (`apps\desktop`, `apps\chrome-extension`): browser pane with tabs, site approvals, take over; broker
+  `data\harness\browser-broker.json`; Chrome extension (load unpacked, pairing, needs `webNavigation`); workflow recording
+  in the pane and the extension (secrets never stored); capture to clipboard; tray while a run works; microphone.
+- NOT checked in the real app window: the browser pane, computer use clicks/typing, voice mode, copy as image, tray,
+  OAuth sign-in end to end. Owner decisions open: "Auto" = bypass with deny/ask rules kept (no classifier); a connector
+  added in the UI starts without a prompt; browser in the tray can only open/read; "Allow once" lasts until quit;
+  connector sign-ins are per machine, not per user; visuals keep no `allow-popups` (a script could open sites unasked).
+- Installed (owner: "Aama, install pannu"): `npm run dist` (old installer `...before-parity-20261128.exe`), normal window
+  close, harness exe copied (sha1 3bd21098; old kept as `arc-harness.old-20261128-parity.exe`, 6d5d1fbd), `/S /allusers`
+  exit 0, Start menu: :47861 serves mcpapp.js / voice.js / artifacts2.js / parity.css / browserpane.css, vendor mermaid +
+  react shipped, bridge restarted 22:26, browser broker file written, harness /health ok for Qwen 3.8 Flash (Tess on the VM
+  is down, as before). That first install stayed on the boot logo (owner: "app inu open aagla"): a line-ending clean-up script of mine opened `js/artifacts2.js` for writing before reading it, so the file was empty and main.js failed to load ("does not provide an export named 'upgradeMermaidBlocks'"). File rebuilt from this session's code, every import checked, test UI loads; installer rebuilt (bad one kept as `...broken-emptyjs-20261128.exe`), reinstalled 22:40, the window opens on the home page (seen by screenshot). Mic (owner: "mike enable aagalanu nenaikren"): the app's microphone permission works (it records), but the button did not turn red and Whisper writes "you" for silence; fixed (red button with a live level ring, a take with no sound is refused with the device name, `-sns`, a lone "you" / "Thank you." dropped), reinstalled 22:55. Then voice mode said "I could not hear you": the Windows default microphone (Microphone Array, Realtek) is MUTED in Windows (volume 87%, mute on) — a Windows setting, not the app; unmuted on the owner's OK ("Aama, unmute pannu", Core Audio SetMute, now muted=False, volume 87%). Other features NOT checked in the real window yet. Backups `*.bak-20261128-parity`.
+
+**2026-11-28 night: answer and question rows like Claude's, thinking as one closed line — tested and installed 20:10,
+not committed** (owner's screenshots of Arcnave vs Claude for "hai": "reply arcnave la incomplete and thoughts theria
+vendam"; then "Aama, install pannu"). Installed: `npm run dist` (old installer `...before-rows-20261128.exe`), normal
+close, `/S /allusers` exit 0, Start menu: :47861 serves the new runview.js (thinkSummary, timeTag), icons.js (volume)
+and comet.css (.ai-time); harness exe unchanged. NOT checked in the real window. `js/runview.js`: the closed thinking line is the thinking's first sentence (≤ ~90 chars; Claude writes that
+line with a summary model) instead of "Thought for 1s", the full text still only on a click; the question's row is
+"just now" (full date in the tip) · Edit · Copy; the answer's row is Copy · Read aloud (new speaker button, Lucide
+volume-2 in `icons.js`) · thumbs · Regenerate · time on hover (full date in the tip) · model · More. `comet.css`:
+hover-only answer time. Checked on a test UI with Qwen 3.8 Flash: "The user just said "hai" — that's a greeting." closed,
+rows as above, tip "Nov 28, 2026, 8:07 PM". Not changed: the reply's language. Claude answered in Tanglish because its
+memory says every reply in Tanglish; Arcnave's memory (`data\harness\memory\owner\MEMORY.md`, which does reach the
+model as a system block) only says the owner "often asks for Tamil/Tanglish", so "hai" got English. That is the
+owner's data, not changed without asking.
+
+**2026-11-28 night: the attachment × sits inside the tile and shows on hover only — tested and installed 20:00, not
+committed** (owner: "x symbol cross ah aligned ah iruku and always kaatuthu, reasoning panu", then "Ulla, hover-la
+mattum", then "Aama, install pannu"). Installed: `npm run dist` (old installer `...before-xinside-20261128.exe`),
+normal close, `/S /allusers` exit 0, Start menu: :47861 serves the new comet.css; harness exe unchanged. NOT checked
+in the real window. The half-outside corner (from ChatGPT's message box, no written source) crossed the tile border, and showing
+it always on a failed tile was my own choice with no source. Now: inside the top-right corner (7 px), centred on the
+name's first line (measured 256 / 257 px), the name ends before it (165 / 166 px), a true circle; hover or keyboard
+focus only for every tile, failed ones too; always on touch screens. `comet.css`. Checked on a test UI.
+
+**2026-11-28 night: one remove button for every attachment tile, and no toast for a refused file — tested and
+installed 19:52, not committed** (owner's screenshots: "cross symbol placement thapu and cursor move pana wrong
+alignment, ethuku keela oru card? password protected pdf ku?"; then "Aama, install pannu"). Installed: `npm run dist`
+(old installer `...before-xbtn-20261128.exe`), normal close, `/S /allusers` exit 0, Start menu: :47861 serves the new
+comet.css (corner ×) and composer.js (no toast); harness exe unchanged (6d5d1fbd), Qwen 3.8 Flash health ok. NOT
+checked in the real window. The × was a bare x over a photo and a red x beside a failed
+file's name; now a 20 px white circle with a hairline ring on each tile's top-right corner, half outside (as ChatGPT's
+message box shows attached files), on hover/focus, always on a failed file and on touch screens; the tile no longer
+clips, the picture keeps its own rounded corners. The toast under the box for a password-protected PDF is gone (the
+tile says "Password-protected", the full reason is on hover). `comet.css`, `js/composer.js`. Checked on a test UI: the
+× sits on the corner of the text, picture and failed tiles alike, is not cut by the message box and is clickable at its
+top edge; no toast.
+
+**2026-11-28 night: the "model is not answering" banner follows the model picked in the message box — fixed, tested
+and installed 19:45, not committed** (owner's screenshot: Qwen 3.8 Flash picked, banner still up: "model not
+answering nu varuthu even na api key moolama connect panalum"; then "Aama, install pannu"). Installed: `npm run dist`
+(old installer `...before-healthmodel-20261128.exe`), normal close, harness exe copied (running sha1 6d5d1fbd; old
+kept as `arc-harness.old-20261128-healthmodel.exe`, b6a6c345), `/S /allusers` exit 0, Start menu: installed harness
+/health → Tess ok=false, `?model=qwen3.8-flash` ok=true; :47861 serves the new main.js / composer.js; the bridge
+started with the new `/api/health`. NOT checked in the real window. Cause: harness `/health` probed only the default row
+(Tess on the VM, :18000 down); Qwen 3.8 Flash itself answered (GET /models 200, a chat "ok" in 1.1 s). Fix:
+`harness/src/api.rs` `/health?model=<row id>` (unknown id → default row); bridge `/api/health?model=`; `main.js` sends
+the composer's model, names it in the banner ("Tess 4.5 26B A3B (VM) is not answering. Pick another model, or try again
+when it is back.") and checks again at once when the model changes (`composer.js` fires `arcnave:model`). Tests
+318/318; on a test harness + bridge: health default/Tess down 2.1 s, qwen3.8-flash up 0.6 s; in the test UI the banner
+named Tess, went away as soon as Qwen 3.8 Flash was picked, and a message got "ok" from Qwen.
+
+**2026-11-28 night: a picture no longer sits on "Reading the pages…" while the model is down — fixed, tested and
+installed 19:35, not committed** (owner's screenshot: "uploading la ye kaatuthu", model VM down; then "Aama, install
+pannu"). Installed: `npm run dist` (old installer `...before-imgfast-20261128.exe`), normal close, harness exe copied
+(running sha1 b6a6c345; old kept as `arc-harness.old-20261128-imgfast.exe`, c5d3d4f0), `/S /allusers` exit 0, Start
+menu: :47861 serves the new comet.css, bridge up; harness /health `ok: false` only because the model link
+127.0.0.1:18000 is down. NOT checked in the real window: a picture upload there. Upload 1025fc0f551ec058
+had an empty `pages/`: the upload's only model call (the upright check, `ingest.rs` auto_rotate → `upright_rotation`)
+ran with `llm.max_retries: 10` (backoff to 32 s), so the upload waited minutes (same symptom as the 2026-11-25 391 s
+bug). `harness/src/api.rs` `ingest_llm`: with `scan_route: image` (Claude's PDF design, nothing transcribed at upload)
+the ingest client gets one try and at most 60 s; on failure the picture is kept as uploaded; chats keep their own
+retries. Measured with the model down: new release build 2.1 s for a JPEG, the installed exe still waiting at 30 s.
+Tests 318/318. Also `comet.css`: the progress words over a picture tile are white on a darker band (the green could
+not be read). Ships with the exe copy + `npm run dist` + reinstall.
+
+**2026-11-28 night: attached files in the message box are Claude's square tiles — tested on a test UI and installed
+19:23, not committed** (owner's screenshot of a broken error chip, "oru neat card ila ... looks like pure beta", then a
+screenshot of the Claude desktop app: "intha mari irukanum", then "Aama, install pannu"). Installed: `npm run dist`
+(old installer `...before-tiles-20261128.exe`), normal window close, `/S /allusers` exit 0, Start menu: :47861 serves
+the new composer.js / comet.css (and main.js with the preview auto-open), bridge up. At that start the harness /health
+said `ok: false`: the model link 127.0.0.1:18000 did not answer (the VM or its tunnel was down; it was already down
+during the UI test). NOT checked in the real window. Source: the Claude desktop app's message box. 120 px
+tile, name over up to 4 lines (long names keep their end: "…annexures.csv"), grey type badge (PDF / TXT / CSV) at the
+bottom, no coloured icon; a picture fills the same square; × inside the tile on hover. A refused file (password-
+protected, damaged) stays as a red tile ("Password-protected", lock in the badge, × always shown, no retry), the full
+reason on hover and once in a toast; retry only for a network or server error. `js/composer.js` (renderAtt, attError,
+midTrim), `comet.css` (the attachment block). Sent-message attachments keep the 11-18 row card. Checked light and dark
+at 800x560 with a locked PDF, a .txt, a long .csv name and a picture. Backups `composer.js.bak-20261128-errchip`,
+`comet.css.bak-20261128-errchip`.
+
+**2026-11-28 night: an HTML/SVG file the model makes opens in the right bar's Preview by itself, like Claude — tested
+and installed 19:10, not committed** (owner: "ipa model entha file create panalum en widget artifacts la kaata
+maatinguthu?", "claude mari venum", then "Aama, install pannu"). Installed: `npm run dist` (old installer
+`apps\desktop\dist\Arcnave-Setup-0.1.0.before-artopen-20261128.exe`), app closed with a normal window close, `/S
+/allusers` exit 0, started from the Start menu: harness /health ok (new exe c5d3d4f0, Tess-4.5), bridge :47866 up,
+:47861 serves the new main.js (`openFileQuiet`). NOT checked in the real window (needs the owner's login): a live run
+opening the preview there. Source: Claude Help Center "An artifact opens in its own window beside the
+chat" (ledger APP-21-13). `apps\web\harness\js\main.js`: on a live run's `artifact` event for `.html`/`.htm`/`.svg`,
+the file list is fetched and the panel opens on that file (focus stays in the message box); old chats do not
+auto-open. Checked on a test harness :47955 + bridge :47956 (Tess 4.5 on the VM, 1400x900): "make pendulum.html"
+→ the Preview opened on its own, focus on "Message Arcnave", reopening the chat showed Details, not the preview, no
+console errors besides the pre-sign-in 401. Data side was already fine: the Faraday file was in `/api/artifacts`.
+Backup `main.js.bak-20261128-artopen`. Note: `arc-harness.old-20261128-lockedpdf.exe` was overwritten once by mistake
+during this install and restored from git HEAD (aa0d1da), sha1 a40a63bc again.
+
+**2026-11-28 night: password-protected PDFs no longer vanish — fixed, tested and installed, not committed** (owner:
+"model kita 2 pdf attach panen onu tha panenu soluthu", "proven fix ah iruntha panu", then "Aama, install pannu").
+Installed: app closed with a normal window close (app, harness, bridge all exited), old exe kept as
+`tools\arc-harness\arc-harness.old-20261128-lockedpdf.exe` (sha1 a40a63bc), new release build copied (sha1 c5d3d4f0),
+app started from the Start menu: harness /health 200 (Tess-4.5-26B-A3B, memory_tool true), bridge 200, the running
+arc-harness.exe is the new one; the bridge restarted with the new upload code. No `npm run dist` needed (exe + bridge
+only). NOT checked in the real window: attaching the locked statement there and seeing the reason on the chip. Chat
+t_ad2287d011: the second PDF (a bank statement) was password-protected; poppler opened it as 0 pages, ingest said
+"done" with nothing in it, the bridge showed it "ready" (`pages or 1`), the harness's attach loop dropped it without a
+word (nothing indexed = not "mine"), and the model said only one PDF was attached. Source: Claude API PDF support,
+"Standard PDF (no passwords/encryption)" (`docs/reference/anthropic-raw/inv/raw/WEB-20261127/pages/pf__build-with-claude__pdf-support.md:65`), plus the bug reproduced from that chat's logs.
+- `harness/src/ingest.rs`: `pdf_open_error` refuses a PDF of 0 pages before ingest — "<name> is password-protected,
+  so it cannot be read. Upload a copy without the password ..." or "has no pages that can be opened" (HTTP 415);
+  `cache_ok` no longer serves an old 0-page PDF manifest.
+- `bridge/harness_bridge.py` upload: a 413/415 from the harness goes to the UI as its own reason (code `UNSUPPORTED_FILE`)
+  instead of "INTERNAL"; the composer shows it on the attachment chip.
+- `harness/src/api.rs`: an attachment whose manifest has 0 pages (uploaded before this fix) gives the model
+  "[Attachment failed] <name>: no page of it could be read ..." instead of a silent skip.
+- Tests: `build.sh test` 318/318 (new `ingest::tests::locked_pdf_is_refused_with_the_reason`, fixture
+  `harness/tests/fixtures/ingest/locked.pdf` = two.pdf locked with pypdf). Release build ok. On a test harness :47935
+  + test bridge :47936 with scratch data: the real locked statement -> 415 with the password message (harness and
+  bridge), two.pdf -> 2 pages, 200; a chat with an old 0-page manifest + two.pdf -> the task text has the
+  "[Attachment failed]" note and the model told the user that file did not attach.
+- The model still cannot read a locked PDF (no password is asked for in chat by design); the user saves a copy
+  without the password and attaches that.
+
 **2026-11-28 evening UI audit round 2: Settings and the running state — 3 fixes, committed (07f6fbc, not pushed) and
 installed 18:20** (`npm run dist`, old installer `...before-audit2-20261128.exe`, `/S /allusers` exit 0, started from
 the Start menu: harness ok, bridge 200, :47861 serves the new dialogs.js and main.js; harness exe unchanged) (owner: "UI audit continue panu, settings and running state paaru"). Test bridge
@@ -569,7 +804,7 @@ badge is now a model + effort chip ("Sonnet 5.5 · Medium") opening one panel: 6
   `Settings::for_model`); a chat sends `arc_model`, can switch between messages (`model_changed` event); `GET /models`,
   `POST /complete` (chat titles on the chat's own model, thinking off); /health probes the default row. Efforts: high
   now asks `high` (was medium), ultra asks `max` (was xhigh). Test `models_override_only_their_llm_fields`.
-- Adapter (`tools\model-adapterdapter.py`): Opus 5.5 row, effort `max`, a no-think call = adaptive at effort low
+- Adapter (`tools\model-adapter\adapter.py`): Opus 5.5 row, effort `max`, a no-think call = adaptive at effort low
   (Opus/Sonnet 5.5 refuse thinking disabled). The desktop app now starts it itself (`local.cjs`, desktop key).
 - Bridge: thread keeps `model`; Max = `ultra`; provider 401/429/5xx shown in words (MODEL_KEY / MODEL_BUSY).
 - UI: answers name their model on the action row; the More menu shows Model + Effort (was "Mode: think").
@@ -578,7 +813,7 @@ badge is now a model + effort chip ("Sonnet 5.5 · Medium") opening one panel: 6
   **The 3 Qwen Cloud rows (DeepSeek, Qwen 3.8 Flash, Qwen 4 Max) get 401 "Invalid API-key" on every Model Studio
   endpoint**: `~/.arcnave/qwencloud_api_key` (worked 2026-11-22) needs renewing. **Installed 2026-11-25 17:03** (owner: "Yes, install it"): new installer
   (old one kept as `apps\desktop\dist\Arcnave-Setup-0.1.0.before-20261125.exe`), exe copied (old
-  `toolsrc-harnessrc-harness.old-20261125-models.exe`, new sha1 8f971f36), reinstalled `/S /allusers`, started
+  `tools\arc-harness\arc-harness.old-20261125-models.exe`, new sha1 8f971f36), reinstalled `/S /allusers`, started
   through Explorer: picker shows the 6 models; "hi, 1 line la reply pannu" answered on Sonnet 5.5 Medium in 4 s.
   That start reused the test adapter already on :18100; the next app start launches its own.
 

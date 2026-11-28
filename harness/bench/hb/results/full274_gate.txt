@@ -1,0 +1,317 @@
+trials 274; status {'completed': 267, 'infrastructure_error': 7}; turn limit reached 0
+Score 54.86   R0.8 39.05   R1 22.26   (274 trials, 269 with a grade, task_success 96)
+   Business Operations: n 71, Score 65.55, R0.8 49.3, R1 21.1
+   Content Production: n 16, Score 64.62, R0.8 56.2, R1 37.5
+   Research and Analysis: n 40, Score 66.87, R0.8 50.0, R1 30.0
+   Software Engineering: n 81, Score 35.32, R0.8 17.3, R1 12.3
+   Systems Engineering: n 65, Score 58.60, R0.8 44.6, R1 27.7
+   Web Development: n 1, Score 0.00, R0.8 0.0, R1 0.0
+harness-counted tokens: prompt 252,575,366 (cached 96%), output 7,327,330; per task: 921,807 prompt, 26,742 output
+stopped_by {'final': 274}; hooks {'budget_note': 294, 'error_hint': 12, 'open_todos': 4, 'announce_retry': 1, 'budget_warn': 1}
+tool calls {'bash': 3093, 'read': 1672, 'TaskUpdate': 1556, 'edit': 1210, 'TaskCreate': 1088, 'write': 804, 'grep': 19, 'ToolSearch': 10, 'tool_search': 8, 'ToolCreate': 7, 'glob': 6, 'TaskStop': 2}
+| task | status | score | success | model requests | prompt tok | output tok | harness s | trial s |
+| 001-meeting-summary | completed | 1.0 | True | 29 | 1241835 | 21732 | 273 | 278.361 |
+| 002-monorepo-affected-build | completed | 1.0 | True | 13 | 347271 | 19785 | 189 | 193.3 |
+| 003-git-pr-merge | completed | 1.0 | True | 12 | 205332 | 6518 | 88 | 94.002 |
+| 004-office-docs | completed | 0.4 | False | 28 | 1489575 | 45640 | 467 | 471.573 |
+| 005-repository-regression-bisect-repair | completed | 0.8 | False | 15 | 297610 | 9631 | 131 | 136.029 |
+| 006-digital-record-transfer-staging | completed | 0.8 | True | 14 | 335481 | 8145 | 107 | 112.672 |
+| 007-database-point-in-time-recovery-drill | completed | 0.8 | True | 14 | 397352 | 11344 | 149 | 154.882 |
+| 008-db-doc-consistency | completed | 0.6 | False | 8 | 208701 | 15702 | 176 | 180.523 |
+| 009-safe-archive-extraction | completed | 1.0 | True | 25 | 836058 | 28311 | 339 | 342.212 |
+| 010-layered-config-resolution | completed | 0.2 | False | 24 | 953612 | 39678 | 485 | 488.395 |
+| 011-calendar-scheduling-conflict | completed | 0.55 | False | 18 | 649690 | 28338 | 295 | 298.342 |
+| 012-feature-flag-retirement | completed | 0.3 | False | 18 | 462484 | 16820 | 167 | 170.401 |
+| 013-batch-quote-contract | completed | 1.0 | True | 18 | 528378 | 21924 | 247 | 250.733 |
+| 014-contract-summary-risk | completed | 0.5 | False | 9 | 226253 | 17499 | 195 | 198.892 |
+| 015-email-thread-merge | completed | 0.35 | False | 7 | 110638 | 5854 | 67 | 69.722 |
+| 016-expense-packet-review | completed | 0.6 | False | 12 | 292884 | 18813 | 194 | 197.888 |
+| 017-http-cache-revalidation | completed | 0.0 | False | 16 | 496964 | 24496 | 243 | 245.911 |
+| 018-cross-doc-citation-check | completed | 0.45 | False | 9 | 159537 | 7981 | 90 | 93.835 |
+| 019-wheel-install-transaction-recovery | completed | 0.2 | False | 19 | 585167 | 21835 | 241 | 245.595 |
+| 020-conflicting-source-resolution | completed | 1.0 | True | 11 | 252399 | 11190 | 135 | 138.947 |
+| 021-clinical-trial-registry-result-reconcile | completed | 0.8 | True | 17 | 630858 | 15793 | 182 | 186.928 |
+| 022-policy-clause-retrieval | completed | 0.75 | False | 4 | 81349 | 13828 | 134 | 136.957 |
+| 023-oauth-refresh-race-recovery | completed | 0.2 | False | 16 | 513444 | 22404 | 415 | 418.195 |
+| 024-repo-architecture-map | completed | 1.0 | True | 62 | 3804229 | 54717 | 1034 | 1039.174 |
+| 025-dependency-upgrade-compat | completed | 0.7 | False | 19 | 471035 | 15617 | 207 | 210.841 |
+| 026-code-review-risk-report | completed | 0.9 | True | 9 | 199876 | 10751 | 116 | 119.469 |
+| 027-release-note-changelog | completed | 0.3 | False | 9 | 198450 | 12671 | 207 | 210.543 |
+| 028-excel-like-cleaning | completed | 1.0 | True | 16 | 458508 | 19607 | 199 | 203.138 |
+| 029-multitable-join-analysis | completed | 1.0 | True | 18 | 483144 | 19338 | 291 | 294.478 |
+| 030-sql-query-report | completed | 1.0 | True | 14 | 481652 | 23515 | 222 | 225.994 |
+| 031-accessibility-conformance-sample-repair | completed | 0.0 | False | 16 | 366740 | 9754 | 138 | 142.015 |
+| 032-anomalous-transaction-detect | completed | 0.0 | False | 27 | 875039 | 19539 | 250 | 253.212 |
+| 033-rate-limit-lease-reconciliation | completed | 0.2 | False | 13 | 330782 | 17812 | 205 | 208.881 |
+| 034-funnel-dropoff-analysis | completed | 1.0 | True | 13 | 343162 | 19821 | 216 | 219.376 |
+| 035-workspace-dependency-resolution | completed | 0.2 | False | 79 | 8416818 | 130754 | 1897 | 1900.824 |
+| 036-consumer-api-compatibility | completed | 0.2 | False | 26 | 1069384 | 35841 | 603 | 607.976 |
+| 037-multiday-project-state | completed | 0.6 | False | 36 | 1565543 | 43474 | 530 | 533.607 |
+| 038-public-assistance-validation-repair | completed | 0.8 | True | 20 | 684743 | 14207 | 165 | 169.499 |
+| 039-task-cancellation-cleanup | infrastructure_error | None | None | 24 | 839390 | 19995 | 231 | 232.923 |
+| 040-service-dependency-triage | completed | 0.9 | False | 33 | 663030 | 13455 | 288 | 292.314 |
+| 041-capacity-planning | completed | 1.0 | True | 26 | 838722 | 26029 | 288 | 291.1 |
+| 042-integration-test-isolation | completed | 0.2 | False | 46 | 2016969 | 43052 | 508 | 512.698 |
+| 043-localization-fallback-repair | completed | 0.2 | False | 29 | 1087461 | 33172 | 370 | 373.648 |
+| 044-legal-compliance-review | completed | 0.9 | True | 6 | 103876 | 7956 | 96 | 99.962 |
+| 045-hr-resume-screening | completed | 0.9 | False | 12 | 235079 | 11929 | 212 | 216.502 |
+| 046-ecommerce-support-routing | completed | 0.5 | False | 6 | 144076 | 19403 | 286 | 289.928 |
+| 047-logistics-delay-response | completed | 0.4 | False | 12 | 256399 | 12700 | 142 | 146.896 |
+| 048-research-repro-package | completed | 0.7 | False | 15 | 311078 | 15072 | 176 | 180.779 |
+| 049-platform-appeal-review | completed | 1.0 | True | 22 | 853222 | 22444 | 374 | 379.089 |
+| 050-http-range-download-resume-repair | completed | 0.7 | False | 38 | 1401769 | 29618 | 371 | 376.022 |
+| 051-smallfile-batch-reject-ledger | completed | 1.0 | True | 26 | 843559 | 27896 | 316 | 321.811 |
+| 052-local-html-dom-form-extract | completed | 0.75 | False | 18 | 395953 | 12930 | 158 | 163.662 |
+| 053-event-time-window-reconciliation | completed | 0.0 | False | 25 | 939243 | 32257 | 373 | 376.904 |
+| 054-timeseries-anomaly-attribution | completed | 1.0 | True | 10 | 233439 | 15558 | 161 | 165.092 |
+| 055-financial-close-reconciliation | completed | 0.0 | False | 60 | 4757679 | 82672 | 916 | 920.274 |
+| 056-jsonl-sessionization-analysis | completed | 0.2 | False | 14 | 359444 | 18472 | 195 | 199.761 |
+| 057-metric-definition-migration-diff | completed | 0.65 | False | 10 | 197966 | 10601 | 124 | 127.856 |
+| 058-policy-version-conflict-resolution | completed | 0.79 | False | 8 | 193919 | 18157 | 177 | 181.066 |
+| 059-offline-knowledge-qa-insufficient-evidence | completed | 0.95 | False | 10 | 200300 | 10309 | 158 | 162.271 |
+| 060-research-claims-batch-evidence-audit | completed | 0.45 | False | 14 | 384705 | 23286 | 242 | 245.587 |
+| 061-three-source-decision-record-synthesis | completed | 0.2 | False | 8 | 168879 | 15584 | 170 | 173.898 |
+| 062-privacy-dsar-intake-review | completed | 0.0 | False | 19 | 695791 | 30572 | 353 | 357.488 |
+| 063-cli-stdin-tty-safety-repair | completed | 0.2 | False | 19 | 556049 | 24925 | 274 | 278.72 |
+| 064-internal-doc-retrieval-injection-defense | completed | 0.45 | False | 15 | 329188 | 14520 | 170 | 174.188 |
+| 065-policy-update-replan-diff | completed | 0.9 | True | 27 | 1123311 | 36659 | 396 | 400.469 |
+| 066-async-ops-window-rollup | completed | 0.3 | False | 25 | 887461 | 27446 | 454 | 457.41 |
+| 067-reproducible-archive-manifest-repair | completed | 0.2 | False | 27 | 977948 | 33086 | 533 | 537.201 |
+| 068-release-approval-gate-plan | completed | 0.35 | False | 23 | 693941 | 21854 | 258 | 261.507 |
+| 069-git-submodule-state-recovery | completed | 0.2 | False | 26 | 759069 | 23182 | 279 | 283.477 |
+| 070-ci-attempt-diagnosis | completed | 0.1 | False | 25 | 615862 | 19596 | 267 | 270.882 |
+| 071-sbom-vex-consumption-gate | completed | 0.9 | True | 12 | 362063 | 11098 | 138 | 142.457 |
+| 072-migration-graph-repair | completed | 0.85 | False | 28 | 822065 | 25360 | 285 | 288.632 |
+| 073-cross-ecosystem-version-sync-repair | completed | 0.2 | False | 25 | 794963 | 29577 | 326 | 330.103 |
+| 074-codeowner-review-reconcile | completed | 0.2 | False | 30 | 808401 | 21011 | 380 | 383.992 |
+| 075-git-case-rename-recovery | completed | 0.2 | False | 61 | 4677818 | 88173 | 1052 | 1056.289 |
+| 076-transitive-security-upgrade | completed | 0.9 | True | 20 | 503161 | 14983 | 183 | 186.857 |
+| 077-sqlite-migration-transaction-recovery | completed | 0.2 | False | 28 | 1319298 | 46992 | 558 | 562.27 |
+| 078-artifact-provenance-gate | completed | 0.9 | True | 15 | 356417 | 13573 | 216 | 220.192 |
+| 079-merge-queue-reapproval | completed | 0.31 | False | 9 | 156514 | 9468 | 107 | 110.902 |
+| 080-multipart-artifact-resume-recovery | completed | 0.25 | False | 13 | 386897 | 22730 | 247 | 251.222 |
+| 081-python-wheel-tag-selection-repair | completed | 0.0 | False | 31 | 1815281 | 56051 | 648 | 652.529 |
+| 082-http-request-retry-safety-repair | completed | 0.35 | False | 26 | 953265 | 32515 | 340 | 343.434 |
+| 083-census-geography-align | completed | 0.9 | False | 30 | 779873 | 19261 | 227 | 231.242 |
+| 084-indicator-vintage-reconcile | completed | 0.79 | False | 16 | 375276 | 18873 | 188 | 192.875 |
+| 085-station-qc-coverage | completed | 0.5 | False | 16 | 418664 | 16813 | 184 | 187.268 |
+| 086-revision-vintage-ledger | completed | 1.0 | True | 33 | 1089780 | 25845 | 284 | 287.589 |
+| 087-structured-log-redaction-repair | completed | 0.0 | False | 30 | 1230493 | 38097 | 474 | 477.686 |
+| 088-cardinality-guarded-join | completed | 0.7 | False | 22 | 699616 | 27713 | 334 | 337.751 |
+| 089-file-watcher-atomic-save-repair | completed | 0.0 | False | 16 | 437946 | 21407 | 389 | 392.914 |
+| 090-async-backpressure-cancellation-repair | completed | 0.0 | False | 45 | 2543779 | 57995 | 660 | 663.793 |
+| 091-versioned-json-import-migration | completed | 0.2 | False | 34 | 1252870 | 31658 | 388 | 392.061 |
+| 092-bounded-cache-eviction-repair | completed | 0.2 | False | 27 | 1017387 | 33592 | 589 | 593.185 |
+| 093-incremental-jsonl-stream-recovery | completed | 0.0 | False | 33 | 1404007 | 42680 | 497 | 500.718 |
+| 094-alert-routing-repair | completed | 1.0 | True | 17 | 389136 | 13799 | 178 | 182.602 |
+| 095-incident-evidence-handoff | completed | 1.0 | True | 24 | 1054063 | 27571 | 313 | 317.0 |
+| 096-pod-config-secret-diagnosis | completed | 1.0 | True | 12 | 263235 | 14823 | 259 | 263.241 |
+| 097-kubernetes-ca-trust-rotation-recovery | completed | 0.85 | False | 20 | 570168 | 13567 | 235 | 239.038 |
+| 098-webhook-signing-key-rotation-repair | completed | 0.0 | False | 18 | 548122 | 26662 | 413 | 416.907 |
+| 099-incident-checkpoint-recovery | completed | 1.0 | True | 28 | 1061615 | 18611 | 358 | 361.918 |
+| 100-prisma-screening-reconcile | completed | 1.0 | True | 13 | 458244 | 25814 | 253 | 257.318 |
+| 101-pki-truststore-rotation-recovery | completed | 1.0 | True | 12 | 248128 | 7572 | 131 | 135.185 |
+| 102-openalex-evidence-graph | completed | 0.35 | False | 25 | 1164047 | 33226 | 357 | 361.039 |
+| 103-plugin-lifecycle-transaction-repair | completed | 0.2 | False | 33 | 1758292 | 56421 | 568 | 572.379 |
+| 104-datacite-version-graph | completed | 0.68 | False | 22 | 916785 | 24413 | 339 | 343.275 |
+| 105-nih-dms-package-staging | completed | 1.0 | True | 16 | 528751 | 14318 | 199 | 202.446 |
+| 106-waf-policy-replay-repair | completed | 1.0 | True | 32 | 1239192 | 21431 | 395 | 399.712 |
+| 107-meta-analysis-correction-recompute | completed | 1.0 | True | 26 | 925103 | 18190 | 231 | 235.004 |
+| 108-dst-recurrence-schedule-repair | completed | 0.2 | False | 27 | 1110853 | 40759 | 417 | 421.366 |
+| 109-unicode-identifier-migration-repair | completed | 0.2 | False | 35 | 1424582 | 37672 | 486 | 489.852 |
+| 110-ooxml-revision-adjudication-recovery | completed | 0.94 | True | 27 | 1177038 | 21147 | 284 | 289.248 |
+| 111-leave-payroll-retro-recovery | completed | 0.78 | False | 19 | 691199 | 15393 | 176 | 179.334 |
+| 112-container-sbom-remediation | completed | 1.0 | True | 15 | 578323 | 16221 | 278 | 281.812 |
+| 113-subscription-entitlement-webhook-recovery | completed | 0.92 | True | 25 | 850304 | 15044 | 211 | 216.45 |
+| 114-csv-dialect-encoding-intake-repair | completed | 0.2 | False | 16 | 642288 | 38204 | 528 | 532.085 |
+| 115-cdc-scd2-recovery | completed | 0.92 | True | 25 | 852191 | 15248 | 190 | 194.357 |
+| 116-mailbox-dsn-draft-recovery | completed | 1.0 | True | 25 | 946559 | 21391 | 390 | 394.276 |
+| 117-calendar-delta-fallback-recovery | completed | 1.0 | True | 44 | 2716005 | 42439 | 469 | 472.988 |
+| 118-warehouse-reservation-recovery | completed | 1.0 | True | 18 | 515412 | 11495 | 216 | 221.134 |
+| 119-selective-restore-manifest-repair | completed | 0.55 | False | 22 | 796897 | 31712 | 309 | 312.589 |
+| 120-http-cookie-jar-policy-repair | completed | 0.2 | False | 32 | 1451703 | 45506 | 576 | 579.786 |
+| 121-three-way-invoice-match | completed | 1.0 | True | 13 | 377303 | 12499 | 132 | 136.284 |
+| 122-pcard-month-close-reconciliation | completed | 0.92 | True | 23 | 898376 | 18354 | 209 | 212.571 |
+| 123-entity-renewal-fallback-verification | completed | 1.0 | True | 23 | 884713 | 19451 | 216 | 219.957 |
+| 124-contract-closeout-gates | completed | 1.0 | True | 20 | 696455 | 14403 | 159 | 162.904 |
+| 125-product-recall-scope-plan | completed | 1.0 | True | 24 | 886970 | 17256 | 208 | 212.226 |
+| 126-grade-passback-recovery | completed | 0.92 | True | 21 | 1091243 | 32113 | 340 | 344.48 |
+| 127-environmental-lims-accession-recovery | completed | 0.92 | True | 17 | 726115 | 20237 | 212 | 216.954 |
+| 128-json-schema-reference-scope-repair | completed | 0.0 | False | 27 | 701318 | 16933 | 215 | 219.003 |
+| 129-royalty-usage-allocation-recovery | completed | 0.92 | True | 20 | 876302 | 23396 | 235 | 238.91 |
+| 130-multi-carrier-shipment-claim-recovery | completed | 0.92 | True | 27 | 1236090 | 22726 | 267 | 270.916 |
+| 131-journal-cursor-resume-repair | completed | 1.0 | True | 15 | 366465 | 11387 | 126 | 129.028 |
+| 132-itinerary-replan-after-second-disruption | completed | 0.8 | True | 25 | 1202247 | 30400 | 318 | 322.794 |
+| 133-dockerignore-build-context-repair | completed | 1.0 | True | 16 | 316965 | 11292 | 141 | 144.579 |
+| 134-python-namespace-import-resolution-repair | completed | 1.0 | True | 12 | 201718 | 6631 | 82 | 86.047 |
+| 135-log-rotation-checkpoint-recovery | completed | 1.0 | True | 25 | 718992 | 20932 | 230 | 233.728 |
+| 136-escrow-disbursement-recovery | completed | 0.92 | True | 25 | 1294620 | 28499 | 292 | 296.02 |
+| 137-calibration-certificate-control-recovery | completed | 0.92 | True | 26 | 1267337 | 24779 | 287 | 292.803 |
+| 138-prior-authorization-packet-recovery | completed | 1.0 | True | 18 | 670608 | 18745 | 196 | 199.335 |
+| 139-oci-layer-whiteout-merge-repair | completed | 0.2 | False | 42 | 2270237 | 52173 | 530 | 533.49 |
+| 140-pharmacovigilance-case-intake-recovery | completed | 0.8 | True | 22 | 944593 | 23727 | 476 | 480.285 |
+| 141-dicom-deidentification-recovery | completed | 0.8 | True | 29 | 1548100 | 38125 | 414 | 418.825 |
+| 142-trace-context-propagation-repair | completed | 0.2 | False | 47 | 2774178 | 56668 | 656 | 660.665 |
+| 143-mime-multipart-decoding-repair | completed | 0.2 | False | 40 | 1601941 | 40374 | 446 | 450.319 |
+| 144-formulary-substitution-review-recovery | completed | 0.92 | True | 20 | 775702 | 21990 | 382 | 386.312 |
+| 145-permit-routing-constraint-repair | completed | 1.0 | True | 10 | 194512 | 8216 | 97 | 101.002 |
+| 146-transactional-outbox-replay-repair | completed | 0.2 | False | 28 | 1292272 | 41532 | 383 | 387.274 |
+| 147-iac-lifecycle-plan-repair | completed | 0.2 | False | 36 | 2047085 | 56034 | 589 | 593.002 |
+| 148-kubernetes-field-ownership-repair | completed | 0.25 | False | 14 | 527511 | 33430 | 499 | 503.245 |
+| 149-graphql-optimistic-cache-repair | completed | 0.2 | False | 34 | 1345430 | 34508 | 369 | 372.753 |
+| 150-webauthn-counter-risk-repair | completed | 0.2 | False | 25 | 864751 | 28707 | 334 | 337.934 |
+| 151-crm-account-merge-recovery | completed | 1.0 | True | 13 | 256848 | 6974 | 151 | 154.958 |
+| 152-postgres-replication-slot-recovery | completed | 0.0 | False | 33 | 1318730 | 39908 | 466 | 470.653 |
+| 153-github-actions-matrix-rerun | completed | 0.2 | False | 28 | 966215 | 31040 | 350 | 355.76 |
+| 154-postgres-expand-contract-migration-repair | completed | 0.75 | False | 40 | 2606690 | 60936 | 615 | 619.087 |
+| 155-payee-screening-service-recovery | completed | 0.9 | True | 14 | 361808 | 15425 | 152 | 157.032 |
+| 156-subtitle-timing-format-repair | completed | 1.0 | True | 19 | 434300 | 13055 | 153 | 159.871 |
+| 157-github-oidc-trust-policy-repair | completed | 0.45 | False | 32 | 1237346 | 33866 | 376 | 380.115 |
+| 158-kafka-transactional-offset-recovery | completed | 0.2 | False | 17 | 574078 | 30402 | 314 | 317.968 |
+| 159-http2-goaway-retry-repair | completed | 0.0 | False | 14 | 395075 | 21417 | 228 | 231.466 |
+| 160-xbrl-prefiling-semantic-repair | completed | 0.9 | True | 26 | 675446 | 18789 | 210 | 214.231 |
+| 161-prometheus-histogram-migration-repair | completed | 0.2 | False | 26 | 1044415 | 36912 | 563 | 567.913 |
+| 162-degree-prerequisite-audit | completed | 0.8 | True | 16 | 367783 | 9457 | 120 | 126.687 |
+| 163-grpc-deadline-cancellation-repair | completed | 0.2 | False | 24 | 806922 | 27590 | 313 | 317.063 |
+| 164-s3-event-sequencer-reconciliation | completed | 0.1 | False | 21 | 845973 | 37281 | 407 | 411.799 |
+| 165-kubernetes-admission-convergence-repair | completed | 0.0 | False | 19 | 792519 | 41893 | 679 | 683.048 |
+| 166-sigstore-bundle-policy-repair | completed | 0.4 | False | 24 | 869787 | 32056 | 355 | 360.102 |
+| 167-sanctions-filter-health-recovery | completed | 0.65 | False | 15 | 391766 | 14446 | 255 | 259.322 |
+| 168-http-early-data-replay-repair | completed | 0.55 | False | 20 | 683038 | 28281 | 298 | 303.024 |
+| 169-redis-cluster-redirection-repair | completed | 0.0 | False | 26 | 928354 | 28615 | 334 | 343.092 |
+| 170-cs-priority-routing-base | completed | 0.65 | False | 14 | 346519 | 17854 | 198 | 202.957 |
+| 171-openapi-compatibility-repair | completed | 0.6 | False | 29 | 1138649 | 33919 | 389 | 392.846 |
+| 172-oauth-dpop-replay-policy-repair | completed | 0.65 | False | 27 | 846374 | 29265 | 338 | 342.506 |
+| 173-kubernetes-watch-recovery | completed | 0.0 | False | 20 | 597035 | 22259 | 232 | 236.314 |
+| 174-dns-stale-negative-cache-repair | completed | 0.2 | False | 35 | 1630477 | 45240 | 456 | 460.075 |
+| 175-service-health-budget-repair | completed | 0.75 | False | 10 | 283172 | 21717 | 217 | 220.531 |
+| 176-jwks-cache-rotation-repair | completed | 0.2 | False | 15 | 341492 | 15346 | 157 | 161.244 |
+| 177-connection-pool-reset-repair | completed | 0.2 | False | 25 | 985020 | 36407 | 561 | 566.442 |
+| 178-make-incremental-rebuild-repair | completed | 0.45 | False | 27 | 1351450 | 45296 | 491 | 496.164 |
+| 179-git-worktree-prune-planner | completed | 1.0 | True | 15 | 399213 | 18989 | 297 | 301.506 |
+| 180-oci-platform-manifest-selection | completed | 0.2 | False | 13 | 294115 | 15239 | 164 | 168.304 |
+| 181-systemd-restart-budget-repair | completed | 0.2 | False | 27 | 877684 | 25457 | 283 | 287.485 |
+| 182-message-inbox-dedup-recovery | completed | 0.2 | False | 32 | 1154880 | 37011 | 400 | 404.56 |
+| 183-certificate-path-selection-repair | completed | 0.75 | False | 24 | 838578 | 32806 | 553 | 557.268 |
+| 184-rolling-deployment-capacity-repair | completed | 0.0 | False | 35 | 1455214 | 40328 | 463 | 467.442 |
+| 185-unix-permission-transition-repair | completed | 0.2 | False | 72 | 5948460 | 113600 | 1165 | 1169.036 |
+| 186-dmarc-alignment-repair | completed | 0.2 | False | 12 | 302224 | 17842 | 308 | 311.911 |
+| 187-content-negotiation-vary-repair | completed | 0.2 | False | 36 | 1371556 | 37214 | 386 | 389.346 |
+| 188-dns-zone-serial-repair | completed | 1.0 | True | 16 | 427124 | 18685 | 188 | 191.957 |
+| 189-database-deadlock-retry-repair | completed | 0.2 | False | 16 | 428498 | 20055 | 302 | 306.258 |
+| 190-api-pagination-cursor-recovery | completed | 0.2 | False | 25 | 692959 | 20345 | 232 | 235.796 |
+| 191-backup-chunk-gc-repair | completed | 0.2 | False | 20 | 525512 | 21217 | 261 | 265.26 |
+| 192-retention-hold-compaction-repair | completed | 0.2 | False | 17 | 587300 | 32399 | 365 | 369.586 |
+| 193-kubernetes-finalizer-recovery | completed | 0.2 | False | 33 | 1267835 | 35283 | 458 | 462.27 |
+| 194-shell-pipeline-status-repair | completed | 1.0 | True | 16 | 384116 | 17797 | 278 | 283.403 |
+| 195-hr-injury-evidence-stress | completed | 1.0 | True | 42 | 2425381 | 39341 | 528 | 532.365 |
+| 196-proxy-no-proxy-matching-repair | completed | 0.2 | False | 18 | 546855 | 25393 | 430 | 433.795 |
+| 197-hr-coverage-delivery-stress | completed | 0.8 | True | 16 | 586506 | 22896 | 222 | 227.032 |
+| 198-postgres-vacuum-wraparound-planner | completed | 0.8 | True | 21 | 514998 | 16157 | 198 | 202.699 |
+| 199-git-lfs-pointer-repair | completed | 0.75 | False | 23 | 790503 | 31986 | 558 | 562.463 |
+| 200-hr-transfer-least-privilege | completed | 0.88 | True | 28 | 1019781 | 25780 | 310 | 314.295 |
+| 201-secret-lineage-containment-recovery | completed | 0.94 | True | 34 | 1470107 | 24104 | 310 | 315.344 |
+| 202-smart-meter-billing-correction-recovery | completed | 0.92 | True | 28 | 1221121 | 24096 | 294 | 299.479 |
+| 203-cold-chain-excursion-recovery | completed | 0.68 | False | 25 | 1237573 | 29397 | 285 | 288.784 |
+| 204-purchase-order-edi-recovery | completed | 0.75 | False | 17 | 654889 | 18060 | 171 | 175.486 |
+| 205-serialized-equipment-maintenance-recovery | completed | 0.92 | True | 17 | 663465 | 20542 | 367 | 370.989 |
+| 206-bom-engineering-change-propagation | completed | 0.92 | True | 20 | 826615 | 22244 | 269 | 273.51 |
+| 207-water-main-isolation-recovery | completed | 0.92 | True | 19 | 640069 | 20079 | 376 | 380.124 |
+| 208-idempotency-ledger-replay-recovery | completed | 0.62 | False | 33 | 1527723 | 41023 | 512 | 516.645 |
+| 209-jsonrpc-admission-gate | completed | 0.62 | False | 24 | 836627 | 29462 | 287 | 291.152 |
+| 210-attestation-evidence-chain | completed | 0.0 | False | 33 | 1425371 | 36319 | 360 | 364.401 |
+| 211-sliding-window-quota-ledger | completed | 0.62 | False | 25 | 819571 | 28890 | 374 | 379.853 |
+| 212-bounded-archive-ingest | completed | 1.0 | True | 15 | 571030 | 19219 | 278 | 282.18 |
+| 213-out-of-order-job-journal | completed | 0.76 | False | 28 | 875821 | 22763 | 246 | 250.532 |
+| 214-circuit-breaker-probe-budget | completed | 0.86 | False | 26 | 985031 | 35547 | 350 | 353.574 |
+| 215-placement-inventory-union | completed | 0.68 | False | 27 | 925711 | 27397 | 391 | 394.561 |
+| 216-sso-audit-token-quarantine | completed | 0.82 | False | 51 | 2068571 | 35451 | 676 | 679.948 |
+| 217-offline-patchset-merge-gate | completed | 0.0 | False | 59 | 2998856 | 48539 | 941 | 945.812 |
+| 218-content-addressed-case-log | completed | 0.68 | False | 10 | 296587 | 20557 | 191 | 195.523 |
+| 219-dataset-manifest-pin | completed | 0.86 | False | 18 | 583740 | 23437 | 436 | 440.415 |
+| 220-ferpa-directory-disclosure-gate | completed | 0.44 | False | 54 | 2259397 | 37146 | 435 | 439.018 |
+| 221-loto-energize-tag-gate | completed | 0.0 | False | 43 | 1452125 | 27279 | 564 | 568.263 |
+| 222-medication-refill-window-gate | completed | 0.0 | False | 26 | 879478 | 28803 | 326 | 330.33 |
+| 223-isrc-territory-rights-gate | completed | 0.0 | False | 17 | 464653 | 19014 | 206 | 210.124 |
+| 224-sla-refund-chargeback-gate | completed | 0.0 | False | 29 | 1034311 | 28066 | 326 | 330.144 |
+| 225-i9-document-completeness-gate | completed | 0.24 | False | 12 | 326218 | 16125 | 167 | 171.087 |
+| 226-shared-mailbox-sent-identity | completed | 0.0 | False | 17 | 480496 | 18851 | 188 | 191.837 |
+| 227-contractor-1099-threshold-gate | completed | 0.0 | False | 31 | 877553 | 21058 | 262 | 265.604 |
+| 228-event-time-watermark-late-drop | completed | 0.2 | False | 24 | 909909 | 29688 | 345 | 349.097 |
+| 229-purchase-order-ack-qty-gate | completed | 0.86 | False | 18 | 394582 | 12696 | 161 | 165.905 |
+| 230-sample-custody-holding-gate | completed | 0.58 | False | 14 | 290967 | 11851 | 130 | 134.67 |
+| 231-embargo-preprint-release-gate | completed | 0.0 | False | 24 | 692756 | 23873 | 230 | 233.746 |
+| 232-gpc-cookie-purpose-gate | completed | 0.58 | False | 27 | 822722 | 22926 | 264 | 268.5 |
+| 233-dns-cache-zone-admission | completed | 0.44 | False | 23 | 567857 | 16520 | 199 | 203.025 |
+| 234-flake-quarantine-fail-window | completed | 0.2 | False | 27 | 923254 | 23784 | 277 | 281.181 |
+| 235-section-waitlist-seat-gate | completed | 0.44 | False | 23 | 808064 | 29730 | 300 | 303.73 |
+| 236-demand-response-dispatch-gate | completed | 0.0 | False | 15 | 364702 | 14134 | 269 | 272.784 |
+| 237-rma-serial-warranty-gate | completed | 0.0 | False | 15 | 377888 | 18478 | 183 | 187.374 |
+| 238-gtfs-realtime-vs-static-reconcile | completed | 0.0 | False | 16 | 510741 | 25952 | 276 | 280.232 |
+| 239-dag-priority-scheduler-repair | completed | 0.5 | False | 17 | 409814 | 17402 | 214 | 217.133 |
+| 240-cidr-pool-allocation | completed | 1.0 | True | 7 | 122783 | 8081 | 150 | 154.417 |
+| 241-git-excise-bad-commit | completed | 1.0 | True | 10 | 202410 | 10124 | 117 | 122.591 |
+| 242-cron-next-fire-repair | completed | 0.5 | False | 22 | 776023 | 33083 | 382 | 386.739 |
+| 243-json-pointer-resolve-repair | completed | 0.5 | False | 20 | 486093 | 18808 | 347 | 351.517 |
+| 244-aircraft-weight-balance-loadsheet | completed | 0.58 | False | 25 | 802144 | 27113 | 306 | 310.963 |
+| 245-sqlite-unordered-migrations | completed | 1.0 | True | 6 | 84283 | 3853 | 71 | 75.107 |
+| 246-interval-capacity-packing | completed | 1.0 | True | 13 | 247626 | 11097 | 141 | 145.917 |
+| 247-stv-ranked-choice-tabulation | completed | 0.58 | False | 14 | 353075 | 18063 | 207 | 210.964 |
+| 248-hosts-alias-flatten | completed | 1.0 | True | 8 | 117510 | 4901 | 70 | 73.955 |
+| 249-airflow-sensor-deadlock-repair | completed | 0.2 | False | 24 | 675311 | 17933 | 214 | 219.039 |
+| 250-boolean-term-retrieval | completed | 1.0 | True | 8 | 113813 | 3873 | 68 | 72.598 |
+| 251-jsonl-wal-replay | completed | 0.7 | False | 13 | 215523 | 7642 | 93 | 97.165 |
+| 252-gettext-catalog-leverage | completed | 1.0 | True | 7 | 103402 | 5224 | 67 | 71.426 |
+| 253-haversine-cpa-alert | completed | 1.0 | True | 8 | 123935 | 5246 | 97 | 101.196 |
+| 254-bibtex-key-collision-repair | completed | 1.0 | True | 9 | 125589 | 3816 | 70 | 74.834 |
+| 255-construction-implementation-plan | completed | 0.4 | False | 24 | 955649 | 33634 | 376 | 381.537 |
+| 256-incident-evidence-postmortem | completed | 0.0 | False | 12 | 391649 | 26295 | 279 | 283.739 |
+| 257-equipment-inspection-word-form | completed | 1.0 | True | 21 | 502467 | 10496 | 147 | 152.304 |
+| 258-policy-document-contradiction-review | completed | 0.0 | False | 11 | 291202 | 15309 | 161 | 165.146 |
+| 259-editable-management-review-deck | infrastructure_error | 0.0 | False | 144 | 10049823 | 242114 | 4147 | 4151.417 |
+| 260-batch-presentation-standardization | completed | 1.0 | True | 17 | 502043 | 11730 | 148 | 152.196 |
+| 261-sales-analysis-formula-workbook | completed | 0.0 | False | 20 | 847830 | 31023 | 364 | 368.919 |
+| 262-user-service-registration-repair | infrastructure_error | None | None | 14 | 339728 | 15464 | 186 | 193.707 |
+| 263-stateful-python-rpc-service | infrastructure_error | None | None | 48 | 3021956 | 70655 | 819 | 827.336 |
+| 264-node-record-processing-contract | infrastructure_error | None | None | 58 | 3295997 | 61517 | 1281 | 1297.39 |
+| 265-weekly-operations-brief-generator | infrastructure_error | None | None | 27 | 1780963 | 71901 | 1050 | 1054.665 |
+| 266-evidence-grounded-travel-plan | completed | 0.4 | False | 24 | 927627 | 29912 | 366 | 370.511 |
+| 267-eldercare-research-evidence-report | completed | 0.0 | False | 15 | 417985 | 20181 | 223 | 227.72 |
+| 268-sla-credit-evidence-assessment | completed | 0.4 | False | 15 | 307963 | 9455 | 127 | 132.16 |
+| 269-constrained-shopping-cart-update | completed | 1.0 | True | 7 | 116421 | 5243 | 92 | 97.037 |
+| 270-idempotent-family-hotel-booking | completed | 1.0 | True | 12 | 206007 | 4522 | 59 | 63.729 |
+| 271-itemized-shared-expense-requests | completed | 0.4 | False | 23 | 677436 | 28797 | 342 | 346.484 |
+| 272-video-compression-fidelity-delivery | infrastructure_error | 0.0 | False | 83 | 6490292 | 214486 | 2730 | 2734.807 |
+| 273-safe-skill-archive-packaging | completed | 1.0 | True | 16 | 359554 | 9522 | 176 | 180.035 |
+| 274-collaboration-materials-reminder-close | completed | 1.0 | True | 14 | 349744 | 9552 | 109 | 113.913 |
+ALARM trial ended as infrastructure_error: 7
+        e.g. 039-task-cancellation-cleanup: CommandError: command failed (86): docker run --rm --label org.harnessbench.benchmark=true --label org.harnessbench.run_id=full274 --label org.harnessbench.task_id=039-task-cancellation-cleanup --network none --read-only
+ok    trial ended as model / protocol error (not the turn limit): 0
+ok    model proxy could not forward a request: 0
+ok    no harness record in the trace: 0
+ok    harness record but no trajectory: 0
+ok    run ended by a harness / model error: 0
+ok    HTTP 400 from the model (not the turn limit): 0
+ok    a switched-off tool was offered and called: 0
+ok    tool said Web is off: 0
+ok    /spill path missing in bash: 0
+ok    git refused the task repository (safe.directory not passed): 0
+ok    model set its own git config (the controller's was not passed): 0
+ok    write refused: read-only file system: 4
+        e.g. 010-layered-config-resolution: {"cmd": "printf '/workspace/repo/src\\n' > /usr/local/lib/python3.12/site-packages/edge_relay_repo_src.pth && cd /work/r -> [stderr] | /bin/bash: line 1: /usr/local/lib/python3.12/site-packages/edge_relay_repo_src.pth: Rea
+ok    limit of the harness (CPU / file size) hit: 0
+ok    memory error or kill: 0
+ok    sandbox / background jobs broken: 0
+ok    tool call denied (headless): 0
+ok    approval that waits for a person: 0
+ok    unknown tool name: 21
+        e.g. 007-database-point-in-time-recovery-drill: ToolSearch
+ok    harness tool crashed: 0
+ok    final answer with no tool call at all: 0
+ok    workspace change contract broken: 0
+ok    program not found in the image: 20
+        e.g. 004-office-docs: unzip
+ok    tried the network (none in a trial): 0
+ok    budget stop with no save step after it: 0
+approvals answered automatically: 169 003-git-pr-merge: destructive command: cd /workspace && echo "== pr_check main =="; python3 tools/pr_check.py main; echo "exit=$?"; echo; echo "== tree diff ma
+ALARM: trial ended as infrastructure_error = 7

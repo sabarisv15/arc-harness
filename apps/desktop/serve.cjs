@@ -14,7 +14,7 @@ const TYPES = {
 };
 
 /** Serve `webDir`, proxy /api/* to `backend` (an origin like http://127.0.0.1:8766). Resolves the local origin. */
-function serve(webDir, backend) {
+function serve(webDir, backend, port = PORT) {
   const root = path.resolve(webDir);
   const target = new URL(backend);
   const server = http.createServer((req, res) => {
@@ -36,7 +36,7 @@ function serve(webDir, backend) {
   return new Promise((resolve) => {
     const done = () => resolve({ origin: `http://127.0.0.1:${server.address().port}`, server });
     server.once('error', () => server.listen(0, '127.0.0.1', done));
-    server.listen(PORT, '127.0.0.1', done);
+    server.listen(port, '127.0.0.1', done);
   });
 }
 

@@ -47,7 +47,7 @@ export class Sidebar {
     fwd.addEventListener('click', () => history.forward());
     top.append(collapse, word, sp, back, fwd);
 
-    // nav rows (Claude: New, Search, Projects, Artifacts, Scheduled, Customize; Arcnave has no scheduled tasks page yet)
+    // nav rows (Claude: New, Search, Projects, Artifacts, Scheduled, Customize; Scheduled since the 2026-11-28 parity pass)
     const nav = el('nav', 'sb-nav');
     const nw = el('button', 'sb-navbtn sb-new'); nw.type = 'button';
     nw.append(icon('plus', { size: 17 }), el('span', '', 'New'), kbd('Ctrl', 'Shift', 'O'));
@@ -59,7 +59,7 @@ export class Sidebar {
     this.navBtns = { new: nw };
     nav.append(nw, find);
     // Recents is a page too; on the open sidebar the list below stands for it, so its row shows only on the icon rail
-    for (const [key, ic, label] of [['recents', 'clock', 'Recents'], ['projects', 'briefcase', 'Projects'], ['artifacts', 'dashboard', 'Artifacts'], ['customize', 'wrench', 'Customize']]) {
+    for (const [key, ic, label] of [['recents', 'clock', 'Recents'], ['projects', 'briefcase', 'Projects'], ['artifacts', 'dashboard', 'Artifacts'], ['scheduled', 'calendarClock', 'Scheduled'], ['customize', 'wrench', 'Customize']]) {
       const b = navBtn(ic, label);
       b.dataset.nav = key;
       if (key === 'recents') b.classList.add('sb-rail-only');
@@ -166,7 +166,8 @@ export class Sidebar {
     const focusId = document.activeElement && document.activeElement.closest('.sb-item')?.dataset.id;
     this.list.textContent = '';
     // Pinned (Claude: projects and pinned chats, each with its icon), then Recents (plain titles, newest first)
-    const projects = this.projects || [];
+    // starred projects only, never archived ones (Claude: star a project to keep it in the sidebar, ha-9519177:38-47)
+    const projects = (this.projects || []).filter((p) => !p.archived && p.starred !== false);
     const pinnedChats = this.threads.filter((t) => t.pinned);
     if (projects.length || pinnedChats.length) {
       const pin = this.section('pinned', 'Pinned');
@@ -264,6 +265,9 @@ export class Sidebar {
       menu(more, [
         { label: 'Rename', icon: 'pencil', onClick: () => this.rename(li, t) },
         { label: t.pinned ? 'Unpin' : 'Pin', icon: 'pin', onClick: () => this.h.onPin(t.id, !t.pinned) },
+        // Claude: Add to project / Move to project from a chat's menu (ha-9519177:49)
+        ...(this.h.projectMoveItems ? [{ label: t.project && t.project !== 'default' ? 'Move to project' : 'Add to project', icon: 'briefcase', sub: this.h.projectMoveItems(t.id, t.project) }] : []),
+        ...(this.h.onShare ? [{ label: 'Share', icon: 'share', onClick: () => this.h.onShare(t.id) }] : []),
         '-',
         { label: 'Delete', icon: 'trash', danger: true, onClick: () => this.h.onDelete(t.id, t.title) },
       ], { align: 'start' });

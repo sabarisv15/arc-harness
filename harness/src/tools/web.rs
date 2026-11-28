@@ -91,6 +91,20 @@ pub fn check_url(url: &str) -> (String, String) {
     (urlunsplit(&Split { scheme, netloc, path, query: parts.query.clone(), fragment: String::new() }), String::new())
 }
 
+/// Hosts of the http(s) links in `text` join this chat's web_search_hosts (web_fetch may open them next). Capped so a
+/// link farm cannot grow the set without end.
+fn note_link_hosts(ctx: &ToolContext, text: &str) {
+    static RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rx = RX.get_or_init(|| regex::Regex::new(r"https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,})").unwrap());
+    let mut st = ctx.state.lock().unwrap();
+    for c in rx.captures_iter(text).take(400) {
+        if st.web_search_hosts.len() >= 5000 {
+            break;
+        }
+        st.web_search_hosts.insert(c[1].to_lowercase());
+    }
+}
+
 /// True when the user's own messages name this host or one of its parents.
 pub fn user_named(user_texts: &[String], host: &str) -> bool {
     let blob = user_texts.join("\n").to_lowercase();
@@ -878,24 +892,21 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
         let st = ctx.state.lock().unwrap();
         (st.user_texts.clone(), st.web_search_hosts.contains(&host), st.web_hosts_allowed.contains(&host))
     };
+    // 2026-11-28 (owner: "even in auto allow kekuthu"; a research run asked 22 times): Claude's web fetch never asks;
+    // it "is limited to search results and URLs you've shared" (support ha-13364135:66), and the API tool takes only
+    // URLs "provided by the user or that come from previous web search or web fetch results". So: a host the user
+    // named, one a web_search returned, one linked from a page fetched in this chat, or one allowed before (an old
+    // "Always allow") is fetched; any other URL the model made up is refused with the way forward, no prompt.
     if let Some(texts) = user_texts {
-        if !from_search && !user_named(&texts, &host) {
-            let Some(gate) = &ctx.approvals else {
-                return Ok(format!("[error] web_fetch: {host} is not a site the user named in this chat, and nobody can approve it."));
-            };
-            if !allowed_before && !gate.always_allowed(&ctx.session_id, &format!("web:{host}")) {
-                let p: String = prompt.chars().take(300).collect();
-                let ok = gate.confirm(&ctx.session_id, &format!("Open a web page the user did not name: {host}"),
-                                      &format!("url: {norm}\nprompt: {p}"), false, Some(vec![format!("web:{host}")])).await;
-                if !ok {
-                    return Ok(format!("[denied by user] web_fetch: the user did not allow reading {host}. Do not try another way \
-                                       to reach that site; use the files here or another source the user named."));
-                }
-            }
+        let always = ctx.approvals.as_ref().is_some_and(|g| g.always_allowed(&ctx.session_id, &format!("web:{host}")));
+        if !from_search && !allowed_before && !always && !user_named(&texts, &host) {
+            return Ok(format!("[not allowed] web_fetch: {host} did not come from the user, a web_search result or a page fetched in this chat, so it is not fetched (URLs are never made up). Run web_search for what you need and fetch one of its result URLs, or follow a link from a page you fetched."));
         }
     }
     ctx.state.lock().unwrap().web_hosts_allowed.insert(host.clone());
     let (fin, text, err, cached) = page(ctx, &norm).await;
+    // links in what was fetched (and a redirect's target) may be fetched next: "URLs ... from previous web fetch results"
+    note_link_hosts(ctx, if err.is_empty() { &text } else { &err });
     if !err.is_empty() {
         return Ok(err);
     }

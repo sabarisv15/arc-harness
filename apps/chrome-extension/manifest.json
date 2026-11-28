@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Arcnave in Chrome",
+  "short_name": "Arcnave",
+  "version": "0.1.0",
+  "description": "Lets the Arcnave desktop app read and act on web pages in your own Chrome, with your own sign-ins. Pairs with the app on this computer only.",
+  "minimum_chrome_version": "120",
+  "background": { "service_worker": "sw.js", "type": "module" },
+  "action": { "default_title": "Arcnave", "default_popup": "popup.html" },
+  "permissions": ["tabs", "tabGroups", "scripting", "debugger", "storage", "alarms", "webNavigation"],
+  "host_permissions": ["<all_urls>"]
+}

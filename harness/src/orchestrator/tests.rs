@@ -588,11 +588,11 @@ async fn p1_webfetch_allow_rule_covers_every_call_of_a_parallel_group() {
     for r in &got {
         assert!(r.starts_with("[web_fetch https://") && r.contains("The value is 42."), "allowed by rule: {r}");
     }
-    // one host by rule: the other two are still refused in dontAsk (nobody can answer the prompt)
+    // one host by rule: the other two are refused (not from the user, a search or a fetched page; 2026-11-28 web.rs)
     let got = run("one", vec!["WebFetch(domain:two.p1web.example)"]).await;
-    assert!(got[0].starts_with("[denied"), "{}", got[0]);
+    assert!(got[0].starts_with("[not allowed"), "{}", got[0]);
     assert!(got[1].starts_with("[web_fetch https://two.p1web.example/b"), "{}", got[1]);
-    assert!(got[2].starts_with("[denied"), "{}", got[2]);
+    assert!(got[2].starts_with("[not allowed"), "{}", got[2]);
 }
 
 /// 2026-11-26 (TB smoke, chess-best-move): Model Studio's HTTP 400 "Download multimodal file timed out" is a failed

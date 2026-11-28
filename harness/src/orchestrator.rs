@@ -23,7 +23,7 @@ use crate::pytext::{py, pyfmt};
 use crate::readonly::{command_keys, names_work, net_command, read_only_command};
 use crate::sandbox::{make_sandbox, Sandbox, SandboxUnavailable};
 use crate::skills::SkillRegistry;
-use crate::tools::{default_registry, docs, existing_path, in_call_scope, invalid_json_args, invalid_json_result, misc,
+use crate::tools::{default_registry, docs, existing_path, in_call_scope_for, invalid_json_args, invalid_json_result, misc,
                    BudgetShare, ToolContext, ToolRegistry};
 use crate::trajectory::{now_s, Trajectory};
 use serde_json::{json, Map, Value};
@@ -295,6 +295,8 @@ pub struct OrchOpts {
     pub budget: Option<BudgetShare>,
     /// B2: the subagent's turn cap, 0 = none (Claude Code subagent `maxTurns`)
     pub max_turns: i64,
+    /// R12: a sandbox that fails its self-test does not stop the chat; it starts without code tools (sandbox_down)
+    pub sandbox_down_ok: bool,
 }
 
 impl OrchOpts {
@@ -302,7 +304,44 @@ impl OrchOpts {
         Self { settings, workdir: workdir.into(), effort: "standard".into(), llm: None, tools: None, tool_allowlist: None,
                skills: None, system_prompt: None, memory_text: String::new(), instructions_text: String::new(),
                session_id: None, user: "local".into(), approvals: None, sandbox: None, stream_content: true,
-               deadline_s: None, budget: None, max_turns: 0 }
+               deadline_s: None, budget: None, max_turns: 0, sandbox_down_ok: false }
+    }
+}
+
+/// Per-message switches the client sends with each message (api.rs chat_completions), applied to the next run.
+/// Absent body fields leave everything as before (all false / empty).
+#[derive(Debug, Clone, Default)]
+pub struct ChatSwitches {
+    /// R1 body `thinking: false`: no extended thinking for this message (ha-8664678.txt:23-34)
+    pub thinking_off: bool,
+    /// tools not offered for this message (R2 past_chats/incognito, R5 file_tools, R12 sandbox down, R13/R14)
+    pub hidden: BTreeSet<String>,
+    /// R7 body `mcp_off`: MCP servers whose tools are hidden in this chat (ha-11176164.txt:64-68)
+    pub mcp_off: BTreeSet<String>,
+    /// R7 per-tool MCP choices as permission rules: ("allow" | "ask", tool name); "never" is in `hidden`
+    /// (ha-11176164.txt:56-60 "Always allow / Needs approval / Never")
+    pub tool_rules: Vec<(String, String)>,
+}
+
+impl ChatSwitches {
+    /// A tool these switches take out of the model's list (and so out of offered_names, which gates execution).
+    /// R5 (Claude "Create and edit files" off, ha-12111783.txt:21) and R12 (sandbox down): the tools that write files or
+    /// run code. With `keep_files` (R12) the harness's own path-checked file tools stay: only code runs in the sandbox.
+    pub fn code_tools(keep_files: bool) -> Vec<&'static str> {
+        let mut v = vec!["bash", "PowerShell", "Monitor", "TaskStop", "EnterWorktree", "ExitWorktree", "render_animation",
+                         "check_page", "make_picture"];
+        if !keep_files {
+            v.extend(["write", "edit", "NotebookEdit"]);
+        }
+        v
+    }
+
+    pub fn hides(&self, name: &str) -> bool {
+        if self.hidden.contains(name) {
+            return true;
+        }
+        // MCP tools are named mcp__<server>__<tool> (mcp.md:825-831)
+        name.strip_prefix("mcp__").and_then(|r| r.split_once("__")).is_some_and(|(srv, _)| self.mcp_off.contains(srv))
     }
 }
 
@@ -400,6 +439,10 @@ pub struct Orchestrator {
     pub mode_cap: Option<Mode>,
     /// P3: the chosen folder's CLAUDE.md / AGENTS.md / rules (project_memory.rs); None with `project_memory: false`
     pub project_mem: Option<crate::project_memory::ProjectMemory>,
+    /// the client's per-message switches (thinking off, hidden tools, MCP servers off)
+    pub switches: ChatSwitches,
+    /// R12: why the sandbox failed its self-test (the chat then runs without code tools); None = it works
+    pub sandbox_down: Option<String>,
 }
 
 impl Orchestrator {
@@ -411,8 +454,14 @@ impl Orchestrator {
         let llm = o.llm.clone().unwrap_or_else(|| LlmClient::new(s.clone()));
         let workdir = crate::sandbox::resolve(Path::new(&o.workdir)).display().to_string();
         let shared_sandbox = o.sandbox.is_some();
+        let mut sandbox_down = None;
         let sandbox = match o.sandbox.clone() {
             Some(sb) => sb,
+            None if o.sandbox_down_ok && s.sandbox.fail_closed => {
+                let (sb, why) = crate::sandbox::make_sandbox_or_down(s.clone(), &workdir).await;
+                sandbox_down = why;
+                Arc::new(tokio::sync::RwLock::new(sb))
+            }
             None => Arc::new(tokio::sync::RwLock::new(make_sandbox(s.clone(), &workdir).await?)),
         };
         let tools = o.tools.clone().unwrap_or_else(|| Arc::new(default_registry()));
@@ -563,6 +612,7 @@ impl Orchestrator {
             state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, last_max_tokens: 0, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
+            switches: ChatSwitches::default(), sandbox_down,
         };
         me.tctx.state.lock().unwrap().wall_deadline = me.wall_deadline();
         bus().emit(&session_id, "session_start", data!("effort" => effort_name, "workdir" => workdir, "sandbox" => backend));
@@ -575,14 +625,19 @@ impl Orchestrator {
 
     /// Every tool this agent is offered, deferred ones included (a deferred tool is a known name the model may load).
     fn offered_names(&self) -> std::collections::HashSet<String> {
+        self.base_schemas().iter().filter_map(|s| s["function"]["name"].as_str().map(String::from)).collect()
+    }
+
+    /// The registry's schemas for this agent's allowlist, minus what the per-message switches hide.
+    fn base_schemas(&self) -> Vec<Value> {
         let allow = self.allow_refs();
-        self.tools.schemas(&self.settings, Some(&self.skills), allow.as_deref()).iter()
-            .filter_map(|s| s["function"]["name"].as_str().map(String::from)).collect()
+        let mut all = self.tools.schemas(&self.settings, Some(&self.skills), allow.as_deref());
+        all.retain(|s| !self.switches.hides(s["function"]["name"].as_str().unwrap_or("")));
+        all
     }
 
     fn schemas(&self) -> Vec<Value> {
-        let allow = self.allow_refs();
-        let mut all = self.tools.schemas(&self.settings, Some(&self.skills), allow.as_deref());
+        let mut all = self.base_schemas();
         if self.settings.fixes.claude_tools_only {
             // descriptions that name a removed tool (read: "use view_pages") are reworded like every other harness text
             fn walk(v: &mut Value) {
@@ -1070,7 +1125,14 @@ impl Orchestrator {
             rec["error"] = json!(error);
         }
         self.traj.record("final", rec);
-        self.emit("final", data!("text" => "", "stopped_by" => stopped_by));
+        let mut fin = data!("text" => "", "stopped_by" => stopped_by);
+        if stopped_by == "context_full" {
+            // R15 (ha-11647753.txt:15-21, 33): machine-readable, so the client can offer "New chat"
+            fin.insert("reason".into(), json!("context_full"));
+            fin.insert("action".into(), json!("new_chat"));
+            self.emit("context_full", data!("text" => header, "action" => "new_chat"));
+        }
+        self.emit("final", fin);
         self.emit("receipt", data!("text" => receipt));
         self.save_state();
     }
@@ -1185,6 +1247,10 @@ impl Orchestrator {
         for raw in deny {
             r.add(Kind::Deny, &raw, "");
         }
+        // R7: the app's per-tool MCP choices (Always allow / Needs approval)
+        for (k, tool) in &self.switches.tool_rules {
+            r.add(if k == "ask" { Kind::Ask } else { Kind::Allow }, tool, "");
+        }
         r
     }
 
@@ -1287,7 +1353,7 @@ impl Orchestrator {
         self.traj.record("tool_start", json!({"id": tc.id, "name": tc.name, "args": tc.arguments}));
         self.emit("tool_start", data!("id" => tc.id.clone(), "name" => tc.name.clone(), "args" => Value::Object(tc.arguments.clone()), "step" => self.hooks.s.steps));
         let t1 = now_s();
-        let (mut obs, scope) = in_call_scope(self.tools.call(&tc.name, &self.tctx, Value::Object(tc.arguments.clone()))).await;
+        let (mut obs, scope) = in_call_scope_for(&tc.id, self.tools.call(&tc.name, &self.tctx, Value::Object(tc.arguments.clone()))).await;
         {
             let sb = self.tctx.sandbox.read().await;
             if sb.backend == "native" && tc.name != "read" {
@@ -2693,7 +2759,7 @@ impl Orchestrator {
                         force = true;
                     }
                     if why.is_none() && ruled_allow && tc.name == "web_fetch" {
-                        // the allow rule stands in for web_fetch's own "a site the user did not name" prompt
+                        // an allow rule (WebFetch(domain:x)) adds the host to what web_fetch may open (web.rs: user, search, fetched links)
                         if let Some(h) = tc.arguments.get("url").and_then(Value::as_str).and_then(permrules::host_of) {
                             self.tctx.state.lock().unwrap().web_hosts_allowed.insert(h);
                         }
@@ -2943,6 +3009,12 @@ impl Orchestrator {
         if fx.medium_effort && self.effort_name == "standard" && effort_override.is_none() {
             o.reasoning_effort = Some("medium".into());
         }
+        // R1 body `thinking: false` (ha-8664678.txt:23-34): the template's own off switch (llm.rs build_request:
+        // enable_thinking false / Inkling "none" / Hy4 "no_think"). The help article says thinking cannot be disabled at
+        // xhigh or max effort (:27), so at those levels it stays on.
+        if self.switches.thinking_off && !thinking_locked(&eff.reasoning_effort) {
+            o.enable_thinking = Some(false);
+        }
         let base = self.ctx.system_messages().len() + self.ctx.messages.len();
         let extra: Vec<Value> = msgs.get(base..).map(|x| x.to_vec()).unwrap_or_default();
         let mut recoveries = vec!["mask", "summarize", "minimal"];
@@ -3171,7 +3243,7 @@ impl Orchestrator {
             // breaks the cache). The appended STALL_REASK_NOTE does the steering.
             let o2 = if fx.budget_context_fixes {
                 RequestOpts { tools: o.tools.clone(), effort: o.effort.clone(), reasoning_effort: o.reasoning_effort.clone(),
-                              max_tokens: o.max_tokens, tool_choice: o.tool_choice.clone(), ..Default::default() }
+                              max_tokens: o.max_tokens, tool_choice: o.tool_choice.clone(), enable_thinking: o.enable_thinking, ..Default::default() }
             } else {
                 RequestOpts { tools: o.tools.clone(), enable_thinking: Some(false), max_tokens: o.max_tokens,
                               tool_choice: o.tool_choice.clone(), ..Default::default() }
@@ -3450,6 +3522,12 @@ fn truthy_v(v: Option<&Value>) -> bool {
 }
 
 /// "ultrathink" as a word in the message (any case), as Claude Code reads it in a prompt or a skill.
+/// R1: effort levels at which thinking cannot be switched off (ha-8664678.txt:27: "attempting to disable thinking at
+/// xhigh or max effort returns an error").
+pub fn thinking_locked(reasoning_effort: &str) -> bool {
+    matches!(reasoning_effort, "xhigh" | "max")
+}
+
 pub fn has_ultrathink(text: &str) -> bool {
     // LOG-01-434: not when quoted or inside a path; the word itself, any case
     let t = text.to_lowercase();

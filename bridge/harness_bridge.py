@@ -105,7 +105,9 @@ def _huser(login: str) -> str:
 HUSER = _huser(LOGIN)                                          # the harness's user folder name (memory, workspaces)
 # 2026-11-25 owner ("agent ku bathila models and efforts vei"): the composer's effort menu Low / Medium / High / Max
 # sends quick / think / deep / max (the stored mode names stay, so old chats still load)
-EFFORT = {"quick": "light", "think": "standard", "deep": "high", "max": "ultra"}
+# 2026-11-28 parity: Extra high between High and Max (ha-8664678:9-20)
+EFFORT = {"quick": "light", "think": "standard", "deep": "high", "xhigh": "xhigh", "max": "ultra"}
+PERM_MODES = ("ask", "accept_edits", "plan", "auto")
 # The reply format (chat answer in the user's language, LaTeX, a closing "Files:" line naming only the deliverables)
 # is in the harness system prompt's <final_answer> section since 2026-10-28; the bridge no longer adds a note to
 # every message pretending to be the user. FILES_LINE still reads that closing line.
@@ -183,6 +185,10 @@ def load_all() -> None:
         except Exception:
             continue
         t["running_run"] = None
+        if t.get("incognito"):
+            with contextlib.suppress(OSError):
+                p.unlink()
+            continue
         # a run cut off by a restart left a question without an answer: say so (contract error RUN_LOST). Its steps,
         # saved while it ran (Run.persist), stay with the thread so the user can see how far it got (audit F07).
         if t["messages"] and t["messages"][-1]["role"] == "user":
@@ -249,7 +255,11 @@ def save_projects() -> None:
 
 
 def project_row(pr: dict) -> dict:
-    return {k: pr.get(k) for k in ("id", "name", "instructions", "folder", "created_at", "updated_at")}
+    row = {k: pr.get(k) for k in ("id", "name", "instructions", "folder", "created_at", "updated_at", "description")}
+    row.update({"account_memory": pr.get("account_memory", True) is not False, "archived": bool(pr.get("archived")),
+                "starred": bool(pr.get("starred", True)), "managed_folder": bool(pr.get("managed_folder")),
+                "chats": sum(1 for t in THREADS.values() if t.get("project") == pr["id"] and not t["deleted"])})
+    return row
 
 
 def save_uploads() -> None:
@@ -316,11 +326,30 @@ MIME = {".py": "text/x-python", ".md": "text/markdown", ".txt": "text/plain", ".
         ".webp": "image/webp", ".mp4": "video/mp4", ".webm": "video/webm", ".pdf": "application/pdf", ".html": "text/html", ".sh": "text/x-sh", ".js": "text/javascript",
         ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".jsx": "text/javascript", ".tsx": "text/javascript", ".mmd": "text/plain", ".css": "text/css", ".htm": "text/html",
+        ".odt": "application/vnd.oasis.opendocument.text", ".epub": "application/epub+zip", ".rtf": "application/rtf"}
 
 
 def mime_of(path: str) -> str:
     return MIME.get(Path(path).suffix.lower(), "application/octet-stream")
+
+
+# 2026-11-28 parity (audit gap 1): files a user reads as a result (documents, pages, pictures, tables, diagrams) are
+# artifacts as soon as they are made; scripts and data the model writes for itself stay in the Files panel unless the
+# answer names them (Claude shows each artifact it creates, ha-17153992:60,65)
+DELIVERABLE = {".html", ".htm", ".svg", ".pdf", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+               ".mp4", ".webm", ".csv", ".md", ".jsx", ".tsx", ".mmd", ".odt", ".ods", ".odp", ".epub", ".tex"}
+
+
+def is_deliverable(p: str) -> bool:
+    parts = Path(p).parts
+    if any(x.startswith((".", "_")) or x.lower() in ("tmp", "temp", "scratch", "cache", "node_modules") for x in parts[:-1]):
+        return False
+    name = Path(p).name.lower()
+    if name in ("readme.md", "notes.md", "todo.md", "plan.md", "requirements.txt"):
+        return False
+    return Path(p).suffix.lower() in DELIVERABLE
 
 
 # ------------------------------------------------------------------ step titles (harness tool -> words)
@@ -350,6 +379,26 @@ def question_options(options: list, details: str) -> tuple[list[dict], str]:
 
 def step_title(name: str, args: dict) -> tuple[str, str]:
     a = args if isinstance(args, dict) else {}
+    # 2026-11-28 parity tools
+    if name == "conversation_search":
+        return f"Searching your past chats for “{str(a.get('query') or '')[:40]}”", str(a.get("query") or "")
+    if name == "recent_chats":
+        return "Looking at your recent chats", ""
+    if name == "image_search":
+        return f"Searching images of “{str(a.get('query') or '')[:40]}”", str(a.get("query") or "")
+    if name == "computer":
+        act = str(a.get("action") or "")
+        what = {"screenshot": "Looking at the screen", "type": "Typing", "key": f"Pressing {a.get('text') or ''}".strip(),
+                "scroll": "Scrolling", "zoom": "Zooming in on the screen", "cursor_position": "Finding the pointer",
+                "wait": "Waiting"}.get(act) or ("Clicking" if "click" in act else act.replace("_", " ").capitalize() or "Using the computer")
+        return f"{what} (computer)", json.dumps({k: v for k, v in a.items() if k != "text" or act != "type"})[:300]
+    if name == "browser":
+        act = str(a.get("action") or "")
+        if act == "navigate":
+            return f"Opening {str(a.get('url') or '')[:60]}", str(a.get("url") or "")
+        return {"screenshot": "Looking at the page", "read_page": "Reading the page", "get_text": "Reading the page",
+                "find": f"Finding “{str(a.get('query') or '')[:30]}” on the page", "type": "Typing on the page",
+                "click": "Clicking on the page", "scroll": "Scrolling the page"}.get(act, f"Browser: {act}"), json.dumps(a)[:300]
     if name == "bash":
         cmd = str(a.get("cmd") or a.get("command") or "")
         first = cmd.strip().splitlines()[0].strip() if cmd.strip() else ""
@@ -425,7 +474,7 @@ HOOK_TEXT = {
 
 class Run:
     def __init__(self, thread: dict, mode: str, text: str, user_msg_id: str, attachments: list[str], context: str,
-                 web: bool = False):
+                 web: bool = False, opts: dict | None = None):
         self.id = new_id("r_")
         self.thread = thread
         self.mode = mode
@@ -434,6 +483,7 @@ class Run:
         self.attachments = attachments
         self.context = context
         self.web = web                   # composer Web toggle: internet for this message (harness decides with its config)
+        self.opts = opts or {}           # 2026-11-28 parity: thinking, research, permission mode, computer/browser, connectors
         self.events: list[dict] = []
         self.cond = asyncio.Condition()
         self.status = "running"
@@ -611,6 +661,8 @@ class Run:
             changed = await self.diff_files()
             if self.verify is not None:
                 self.verify["changed"] += len(changed)
+            if ok and changed:
+                await self.stream_artifact(changed)
             await self.emit("step.finished", step_id=sid, ok=ok, duration_s=ev.get("duration_s"), output_preview=out[:1500],
                             files_changed=changed)
             if ok and name == "web_search":
@@ -687,6 +739,8 @@ class Run:
         elif t == "approval_result":
             self.pending_approvals.discard(str(ev.get("request_id") or ""))
             data = {"answer": ev["answer"]} if "answer" in ev else {"approved": bool(ev.get("approved"))}
+            if "answer" in ev and (ev["answer"] is True or str(ev["answer"]).lower() in ("yes", "always")):
+                data["approved"] = True   # 2026-11-28 audit: the card read approved, which an answer-only result never set (bug in code)
             if ev.get("comment"):             # CC2-19-5: the note the user attached to Yes or No
                 data["comment"] = str(ev["comment"])[:2000]
             await self.emit("approval.resolved", request_id=ev.get("request_id"), auto=False, **data)
@@ -696,10 +750,44 @@ class Run:
         elif t == "final":
             self.final_text = ev.get("text") or ""
             self.stopped_by = ev.get("stopped_by") or "answer"
+            if ev.get("reason") == "context_full":      # harness R15: the UI offers "New chat" (ha-11647753:15-21,33)
+                self.stopped_by = "context_full"
             if self.hold and not self.answer:
                 await self.say(self.hold)
                 self.hold = ""
             await self.close_verify()
+        elif t == "notice":            # 2026-11-28 parity: sandbox down, thinking kept on at Extra high/Max, ...
+            await self.emit("notice", kind="hook", name=str(ev.get("kind") or "notice"), text=str(ev.get("text") or "")[:600])
+        elif t == "computer_action":   # 2026-11-28: the app shows that computer use is on (Claude Code computer-use:115-119)
+            await self.emit("computer.action", action=str(ev.get("action") or "")[:40], title=str(ev.get("title") or "")[:120])
+        elif t == "permission_mode":   # plan approved -> the composer's chip follows (permission-modes.md)
+            await self.emit("permission.mode", mode=str(ev.get("mode") or "ask"), by=str(ev.get("by") or ""))
+        elif t == "past_chats":        # past-chat citations: each chat found, a link back (ha-11817273:96-97)
+            chats = [c for c in (ev.get("chats") or []) if isinstance(c, dict) and c.get("chat_id")]
+            if chats:
+                # the chat's own name in the list (the harness only knows the first message)
+                await self.emit("past_chats", chats=[{"id": str(c["chat_id"]), "title": ((THREADS.get(str(c["chat_id"])) or {}).get("title") or str(c.get("title") or ""))[:120],
+                                                      "date": str(c.get("date") or "")} for c in chats[:10]])
+        elif t == "image_results":     # web image results (ha-10684626:37-44)
+            imgs = [i for i in (ev.get("images") or []) if isinstance(i, dict) and str(i.get("image_url", "")).startswith("http")]
+            if imgs:
+                await self.emit("images", query=str(ev.get("query") or ""), images=[{
+                    "title": str(i.get("title") or "")[:140], "src": i["image_url"], "page": str(i.get("source_url") or "")}
+                    for i in imgs[:12]])
+        elif t == "mcp_app":            # interactive connector (MCP Apps, ha-13454812): the view goes to the UI to render
+            html = str(ev.get("html") or "")
+            if html and len(html) <= 2_000_000:
+                await self.emit("mcp_app", server=str(ev.get("server") or ""), tool=str(ev.get("tool") or ""),
+                                tool_remote=str(ev.get("tool_remote") or ""), call_id=str(ev.get("call_id") or ""),
+                                uri=str(ev.get("uri") or ""), html=html, csp=ev.get("csp") or {},
+                                prefers_border=ev.get("prefers_border"), tool_input=ev.get("tool_input"),
+                                tool_result=ev.get("tool_result"), is_error=bool(ev.get("is_error")))
+        elif t == "mcp_app_error":
+            await self.emit("notice", kind="hook", name="mcp_app_error",
+                            text=f"The {ev.get('server', '')} app could not be shown: {str(ev.get('error') or '')[:200]}")
+        elif t == "mcp_auth":
+            await self.emit("notice", kind="hook", name="mcp_auth",
+                            text=f"{ev.get('server', '')}: {'signed in' if ev.get('status') == 'signed_in' else ev.get('status')}")
         elif t == "receipt":
             self.receipt_text = ev.get("text") or ""
             self.saw_receipt.set()
@@ -736,6 +824,53 @@ class Run:
                 self.thread.setdefault("made", {})[p] = cur[p][1]     # the Files panel of a folder chat
         return changed
 
+    def mem_on(self) -> bool:
+        """Memory for this chat: the account switch, the chat's own "+ > Memory" (set when it starts) and incognito
+        (ha-11817273:44-61, 82)."""
+        t = self.thread
+        return mem_enabled() and t.get("memory", True) is not False and not t.get("incognito")
+
+    def extra_body(self, per_message: bool = True) -> dict:
+        """The 2026-11-28 parity fields for the harness (absent = its old behaviour)."""
+        o, t, st = self.opts, self.thread, settings_get()
+        d: dict = {}
+        if per_message:
+            if "thinking" in o:
+                d["thinking"] = bool(o["thinking"])
+            if o.get("research"):
+                d["research"] = True
+            if o.get("permission_mode") in PERM_MODES:
+                d["permission_mode"] = o["permission_mode"]
+            if o.get("computer_use"):
+                d["computer_use"] = True
+            if o.get("browser") in ("pane", "chrome", "auto"):     # auto = preferred browser (2026-11-28, ha-16607400)
+                d["browser"] = o["browser"]
+            if o.get("output") in ("doc", "deck", "slides", "sheet", "pdf", "page", "dash", "diagram", "react"):
+                d["output"] = o["output"]          # the message box's Output (ha-17153992:54); the harness adds how
+            if isinstance(o.get("mcp_off"), list):
+                d["mcp_off"] = [str(x)[:64] for x in o["mcp_off"]][:50]
+        if t.get("incognito"):
+            d["incognito"] = True
+        d["past_chats"] = bool(st.get("past_chats")) and self.mem_on()
+        d["file_tools"] = bool(st.get("file_tools"))
+        d["memory_sensitive"] = bool(st.get("memory_sensitive"))
+        pr = PROJECTS.get(t.get("project") or "")
+        if pr:
+            # Claude project memory: its own memory, plus the account memory unless "Use account memory" is off
+            d["memory_scope"] = f"project:{pr['id']}"
+            d["account_memory"] = pr.get("account_memory", True) is not False
+        return d
+
+    async def stream_artifact(self, paths: list[str]) -> None:
+        """Claude shows an artifact as soon as it is made (ha-17153992:60,65): a deliverable file appears beside the
+        chat when the tool that wrote it ends, not only when the answer names it at the end."""
+        for p in paths:
+            if p in self.artifacts or not is_deliverable(p):
+                continue
+            size = self.changed.get(p, 0)
+            self.artifacts[p] = {"path": p, "size": size, "mime": mime_of(p)}
+            await self.emit("artifact", path=p, size=size, mime=mime_of(p), url=f"/api/threads/{self.thread['id']}/files/{p}")
+
     async def offer_files(self) -> None:
         """Download cards only for the files the user asked for: the answer's last "Files: ..." line (system prompt <final_answer>),
         else the file names in the user's own message. Helper scripts and data files stay in the Files panel."""
@@ -745,7 +880,9 @@ class Run:
             # an explainer video (render_animation) is part of the answer, like a picture: the tool tells the model
             # the chat shows it by itself and not to name it, so it is always offered (2026-11-05: two videos made
             # for a static-electricity doubt never appeared)
-            if Path(p).name.lower() in wanted or Path(p).suffix.lower() in (".mp4", ".webm"):
+            if p in self.artifacts:
+                continue
+            if Path(p).name.lower() in wanted or Path(p).suffix.lower() in (".mp4", ".webm") or is_deliverable(p):
                 self.artifacts[p] = {"path": p, "size": size, "mime": mime_of(p)}
                 await self.emit("artifact", path=p, size=size, mime=mime_of(p),
                                 url=f"/api/threads/{self.thread['id']}/files/{p}")
@@ -792,7 +929,8 @@ class Run:
         (2026-11-10). The caller then runs the message after this run. Raises when the harness says no otherwise."""
         body = {"model": "arcnave", "stream": False, "session_id": self.session, "effort": EFFORT[self.mode],
                 **self.model_arg(), "workspace": self.thread["id"], "messages": [{"role": "user", "content": text}],
-                "attachments": attachments, "web": self.web, "queue_only": True, "memory": mem_enabled(),
+                "attachments": attachments, "web": self.web, "queue_only": True, "memory": self.mem_on(),
+                **self.extra_body(per_message=False),
                 **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
         async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=10, read=120, write=60, pool=10)) as c:
             r = await c.post(f"{HARNESS}/v1/chat/completions", json=body, headers={"X-User": LOGIN, **HHEAD})
@@ -855,13 +993,17 @@ class Run:
                     f"{pr['instructions'].strip()}\n\n" + task)
         # ARCNAVE: "/name ..." at the start of the typed text names skills to load (Claude Code user-invoked skills); sent
         # apart because older chat context may come before the text. The harness keeps only real skill names.
+        # a design system picked for this message goes next to the question (ha-17153992.txt:61)
+        ds = ds_load().get(str(self.opts.get("design") or "")) if self.opts.get("design") else None
+        if ds:
+            task = task + "\n\n" + ds_note(ds)
         skills = re.findall(r"/([a-z0-9][a-z0-9-]*)", (re.match(r"\s*(?:/[a-z0-9][a-z0-9-]*\s*)+", self.text) or [""])[0])
         body = {"model": "arcnave", "stream": True, "session_id": self.session, "effort": EFFORT[self.mode],
                 **self.model_arg(), "skills": skills,
                 "workspace": tid, "messages": [{"role": "user", "content": task}], "attachments": self.attachments,
                 "include_reasoning": True, "web": self.web,
                 # memory off: the harness injects no memory and writes no session note for this message
-                "memory": mem_enabled(),
+                "memory": self.mem_on(), **self.extra_body(),
                 **({"folder": self.thread["folder"]} if self.thread.get("folder") else {})}
         headers = {"X-User": LOGIN, **HHEAD}
         await self.emit("run.status", phase="reading_files" if self.attachments else "thinking")
@@ -914,6 +1056,11 @@ class Run:
             await self.say("\n\n" + footer)
         await self.diff_files()
         await self.offer_files()
+        for p in list(self.artifacts):
+            f = ws_file(self.thread["id"], p)
+            if f and f.is_file():
+                with contextlib.suppress(OSError):
+                    ver_add(self.thread["id"], p, f.read_bytes(), "model")
         await self.finish()
 
     async def follow_bus(self, c: httpx.AsyncClient, started: asyncio.Event) -> None:
@@ -1215,6 +1362,9 @@ async def lifespan(_app):
     load_all()
     asyncio.create_task(schedule_memory_consolidation())
     asyncio.create_task(learn_memory_tool())
+    asyncio.create_task(sched_loop())          # 2026-11-28 parity: scheduled tasks (ha-13854387)
+    with contextlib.suppress(Exception):
+        await share_server_sync()               # shared chat links (ha-9547008), only when there are any
     yield
 
 
@@ -1276,10 +1426,13 @@ async def models():
 
 
 @app.get("/api/health")
-async def health():
+async def health(model: str = ""):
+    # 2026-11-28 (owner's screenshot: Qwen 3.8 Flash picked, "model server is not answering"): the model the message box
+    # will use is the one probed, not only the harness's default row
+    params = {"model": model[:80]} if model else None
     try:
         async with httpx.AsyncClient(verify=SSL_CTX, timeout=8) as c:
-            h = (await c.get(f"{HARNESS}/health", headers=HHEAD)).json()
+            h = (await c.get(f"{HARNESS}/health", headers=HHEAD, params=params)).json()
         return {"model": "up" if h.get("ok") else "down", "sandbox": h.get("sandbox"), "harness": "up", "llm": h.get("model")}
     except Exception:
         return {"model": "down", "harness": "down"}
@@ -1323,7 +1476,9 @@ def thread_row(t: dict) -> dict:
     return {"id": t["id"], "title": t["title"], "updated_at": t["updated_at"], "created_at": t["created_at"],
             "pinned": t["pinned"], "project": t["project"], "folder": t.get("folder"), "model": t.get("model") or "", "running": bool(t["running_run"]),
             # a run waiting for the user's OK (Claude Code Projects: the Overview marks threads "Waiting on you")
-            "needs_input": bool(t["running_run"] and getattr(RUNS.get(t["running_run"]), "pending_approvals", None))}
+            "needs_input": bool(t["running_run"] and getattr(RUNS.get(t["running_run"]), "pending_approvals", None)),
+            "memory": t.get("memory", True) is not False, "incognito": bool(t.get("incognito")),
+            "scheduled": t.get("scheduled") or None}
 
 
 def folder_of(body: dict) -> str | None:
@@ -1336,7 +1491,7 @@ def folder_of(body: dict) -> str | None:
 
 @app.get("/api/threads")
 async def list_threads(q: str = ""):
-    rows = [t for t in THREADS.values() if not t["deleted"]]
+    rows = [t for t in THREADS.values() if not t["deleted"] and not t.get("incognito")]   # incognito: never listed
     if q.strip():
         ql = q.lower()
         rows = [t for t in rows if ql in t["title"].lower() or any(ql in (m.get("text") or "").lower() for m in t["messages"])]
@@ -1349,7 +1504,7 @@ async def list_artifacts():
     """ARCNAVE-DESKTOP: Claude's Artifacts page, every file a chat offered for download (newest first), with its chat."""
     out = []
     for t in THREADS.values():
-        if t["deleted"]:
+        if t["deleted"] or t.get("incognito"):
             continue
         for rid, r in (t.get("runs") or {}).items():
             for ev in r.get("events") or []:
@@ -1358,11 +1513,20 @@ async def list_artifacts():
                                 "mime": ev.get("mime"), "url": ev.get("url"), "at": ev.get("ts") or t["updated_at"],
                                 "project": t.get("project"), "folder": t.get("folder")})
     seen, rows = set(), []
+    meta = art_meta()
     for a in sorted(out, key=lambda x: -(x["at"] or 0)):
         k = (a["thread_id"], a["path"])
-        if k not in seen:
-            seen.add(k)
-            rows.append(a)
+        if k in seen:
+            continue
+        seen.add(k)
+        m = meta.get(f"{a['thread_id']}|{a['path']}") or {}
+        if m.get("hidden"):
+            continue
+        a["title"] = m.get("title") or ""
+        a["pinned"] = bool(m.get("pinned"))
+        a["versions"] = len(ver_list(a["thread_id"], a["path"]))
+        rows.append(a)
+    rows.sort(key=lambda a: not a["pinned"])
     return {"artifacts": rows[:500]}
 
 
@@ -1382,6 +1546,12 @@ def _project_fields(body: dict, pr: dict) -> dict | None:
         pr["instructions"] = str(body.get("instructions") or "")[:8000]
     if "folder" in body:
         pr["folder"] = folder_of(body)
+        pr.pop("managed_folder", None)
+    if "description" in body:
+        pr["description"] = str(body.get("description") or "")[:500]
+    for k in ("account_memory", "archived", "starred"):
+        if k in body:
+            pr[k] = bool(body[k])
     pr["updated_at"] = now()
     return pr
 
@@ -1409,13 +1579,16 @@ async def edit_project(pid: str, req: Request):
 
 
 @app.delete("/api/projects/{pid}")
-async def delete_project(pid: str):
-    """The project goes; its chats stay, outside any project (Claude asks before deleting chats with it)."""
+async def delete_project(pid: str, chats: int = 0):
+    """The project goes; its chats stay, outside any project, unless the user also chose to delete them (Claude asks
+    before deleting chats with it, ha-9519177:80-91)."""
     if PROJECTS.pop(pid, None) is None:
         return err(404, "NOT_FOUND", "This project does not exist.")
     for t in THREADS.values():
         if t.get("project") == pid:
             t["project"] = "default"
+            if chats:
+                t["deleted"] = True
             save(t)
     save_projects()
     return Response(status_code=204)
@@ -1462,6 +1635,10 @@ async def thread_detail(tid: str):
         r = t["runs"].get(m.get("run_id")) if m["role"] == "assistant" else None
         if r:
             row["run"] = {"id": m["run_id"], "status": r["status"], "mode": r["mode"], "events": coalesce_deltas(r["events"])}
+        if m["role"] == "user":
+            b = branch_rows(t).get(m.get("slot") or m["id"])
+            if b and b["count"] > 1:
+                row["branch"] = b
         if m["role"] == "assistant" and msgs:
             q = next((x for x in reversed(msgs) if x["role"] == "user"), None)
             if q and (t.get("versions") or {}).get(q["id"]):
@@ -1484,6 +1661,14 @@ async def patch_thread(tid: str, req: Request):
         t["title"] = str(body["title"]).strip()[:120]
     if "pinned" in body:
         t["pinned"] = bool(body["pinned"])
+    if "project" in body:                     # Claude: add a chat to a project, move it, or take it out (ha-9519177:48-51)
+        pid = body.get("project") or "default"
+        if pid != "default" and pid not in PROJECTS:
+            return err(404, "NOT_FOUND", "That project does not exist.")
+        if t.get("incognito"):
+            return err(400, "BAD_REQUEST", "Incognito chats cannot go into a project.")
+        t["project"] = pid
+        t["updated_at"] = now()
     save(t)
     return thread_row(t)
 
@@ -1495,6 +1680,17 @@ async def delete_thread(tid: str):
         return err(404, "NOT_FOUND", "This chat does not exist.")
     t["deleted"] = True
     save(t)
+    # 2026-11-28 audit: a deleted chat's shared links stop working (ha-9547008:81 "If you delete the artifact: Everyone
+    # you invited loses access."); before, its snapshot stayed served
+    sh = shares()
+    gone = [k for k, v in sh.items() if v.get("thread_id") == tid]
+    if gone:
+        for k in gone:
+            sh.pop(k)
+            with contextlib.suppress(OSError):
+                (DATA / "shares" / f"{k}.html").unlink()
+        shares_save(sh)
+        await share_server_sync()
     return Response(status_code=204)
 
 
@@ -1541,6 +1737,10 @@ async def start_run(tid: str, req: Request):
     t = new_thread(folder_of(body) or (pr or {}).get("folder")) if tid == "new" else get_thread(tid)
     if not t:
         return err(404, "NOT_FOUND", "This chat does not exist.")
+    if tid == "new":
+        # set when the chat starts and never changed after (ha-11817273:44-61; incognito ha-11817273:21-22, 82)
+        t["memory"] = body.get("memory") is not False
+        t["incognito"] = bool(body.get("incognito")) and not pr
     if isinstance(body.get("model"), str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", body["model"]):
         t["model"] = body["model"]       # the composer's model picker: this chat's model from this message on
     if pr:
@@ -1584,6 +1784,7 @@ async def start_run(tid: str, req: Request):
         return JSONResponse({"queued": True, "user_msg_id": user_msg["id"], "run_id": next_run.id if next_run else run.id,
                              "after_run": not joined})
     context = ""
+    edit_slot = None
     if body.get("regenerate_of"):
         idx = next((i for i, m in enumerate(t["messages"]) if m["id"] == body["regenerate_of"]), None)
         if idx is None or t["messages"][idx]["role"] != "assistant":
@@ -1597,6 +1798,19 @@ async def start_run(tid: str, req: Request):
         vers = t.setdefault("versions", {}).setdefault(user_msg["id"], [])
         vers.append({k: old.get(k) for k in ("id", "text", "run_id", "created_at", "model", "mode")})
         del vers[:-10]
+        if len(t["messages"]) > idx + 1:
+            # 2026-11-28 audit: Try again on an earlier answer kept only that answer and dropped the later turns; the
+            # question and everything after it stay as a branch, as the edit path does (Claude: < k/N >, ha-16761823:56)
+            slot = user_msg.get("slot") or user_msg["id"]
+            b = t.setdefault("branches", {}).setdefault(slot, {"alts": [None], "cur": 0})
+            b["alts"][b["cur"]] = [dict(m) for m in t["messages"][uidx:]]
+            b["alts"].append(None)
+            b["cur"] = len(b["alts"]) - 1
+            if len(b["alts"]) > 10:
+                drop = len(b["alts"]) - 10
+                b["alts"] = b["alts"][drop:]
+                b["cur"] -= drop
+            user_msg["slot"] = slot
         del t["messages"][idx:]
         text, atts = user_msg["text"], [a["hash"] for a in user_msg.get("attachments", [])]
         t["gen"] += 1
@@ -1606,17 +1820,33 @@ async def start_run(tid: str, req: Request):
             idx = next((i for i, m in enumerate(t["messages"]) if m["id"] == body["edit_of"]), None)
             if idx is None:
                 return err(400, "BAD_REQUEST", "The message to edit was not found.")
+            # 2026-11-28 parity: the old question and everything after it stay as a branch of this message (Claude keeps
+            # each edit as a version, < k/N >; ha-16761823:56), instead of being deleted
+            slot = edit_slot = t["messages"][idx].get("slot") or t["messages"][idx]["id"]
+            b = t.setdefault("branches", {}).setdefault(slot, {"alts": [None], "cur": 0})
+            b["alts"][b["cur"]] = t["messages"][idx:]
+            b["alts"].append(None)
+            b["cur"] = len(b["alts"]) - 1
+            if len(b["alts"]) > 10:              # the oldest go
+                drop = len(b["alts"]) - 10
+                b["alts"] = b["alts"][drop:]
+                b["cur"] -= drop
             del t["messages"][idx:]
             t["gen"] += 1
             context = context_of(t["messages"])
         if not text:
             return err(400, "BAD_REQUEST", "Type a message first.")
+        if not body.get("edit_of") and t.pop("needs_context", False):
+            context = context_of(t["messages"])   # after a branch switch the new harness session needs the turns before
         atts = [h for h in body.get("attachments") or [] if h in UPLOADS]
         user_msg = {"id": new_id("m_"), "role": "user", "text": text[:20000], "created_at": now(),
                     "attachments": [{"hash": h, "name": UPLOADS[h]["name"], "size": UPLOADS[h]["size"], "mime": UPLOADS[h]["mime"]}
                                     for h in atts]}
+        if edit_slot:
+            user_msg["slot"] = edit_slot
         t["messages"].append(user_msg)
-    run = Run(t, mode, text, user_msg["id"], atts, context, web=bool(body.get("web")))
+    opts = {k: body[k] for k in ("thinking", "research", "permission_mode", "computer_use", "browser", "mcp_off", "design", "output") if k in body}
+    run = Run(t, mode, text, user_msg["id"], atts, context, web=bool(body.get("web")), opts=opts)
     RUNS[run.id] = run
     t["running_run"] = run.id
     t["updated_at"] = now()
@@ -1675,6 +1905,24 @@ async def send_now(rid: str):
     return JSONResponse({"ok": ok})
 
 
+@app.post("/api/runs/{rid}/permission_mode")
+async def run_permission_mode(rid: str, req: Request):
+    """2026-11-28: the picker changed while this answer runs; Claude Code applies a mode change to the running session
+    (permission-modes.md:166-235). Plan mode still waits for the next message (the harness says next_message)."""
+    run = RUNS.get(rid)
+    if not run or run.status != "running":
+        return JSONResponse({"ok": False, "next_message": True})
+    body = await req.json()
+    mode = str(body.get("mode") or "")
+    if mode not in PERM_MODES:
+        return err(400, "BAD_MODE", "Unknown permission mode.")
+    run.opts["permission_mode"] = mode
+    async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
+        r = await c.post(f"{HARNESS}/sessions/{run.session}/permission_mode", json={"mode": mode}, headers={"X-User": LOGIN, **HHEAD})
+    d = r.json() if r.status_code == 200 else {}
+    return JSONResponse({"ok": bool(d.get("ok")), "mode": d.get("mode"), "next_message": bool(d.get("next_message"))})
+
+
 @app.post("/api/runs/{rid}/approvals/{aid}")
 async def approve(rid: str, aid: str, req: Request):
     if rid not in RUNS:
@@ -1701,8 +1949,8 @@ async def approve(rid: str, aid: str, req: Request):
 async def upload(req: Request):
     name = Path(unquote(req.headers.get("x-filename") or "file")).name[:120]
     data = await req.body()
-    if len(data) > 25 * 1024 * 1024:
-        return err(413, "TOO_LARGE", "Files can be up to 25 MB.")
+    if len(data) > 30 * 1024 * 1024:            # 2026-11-28 parity: Claude allows 30 MB per file in chat (ha-8241126:32)
+        return err(413, "TOO_LARGE", "Files can be up to 30 MB.")
     if not data:
         return err(400, "BAD_REQUEST", "The file is empty.")
     mime = req.headers.get("content-type") or "application/octet-stream"
@@ -1714,6 +1962,9 @@ async def upload(req: Request):
     except Exception as e:
         return err(502, "MODEL_DOWN", f"The harness could not read the file ({type(e).__name__}).", True)
     h = m.get("hash")
+    if not h and r.status_code in (413, 415) and isinstance(m.get("error"), str):
+        # 2026-11-28 (chat t_ad2287d011): the harness's own reason, e.g. a password-protected PDF, said as it is
+        return err(r.status_code, "UNSUPPORTED_FILE", m["error"][:300])
     if not h:
         return err(502, "INTERNAL", f"The harness could not read the file: {str(m)[:200]}")
     UPLOADS[h] = {"name": name, "size": len(data), "mime": mime, "pages": m.get("pages") or 1}
@@ -1858,6 +2109,9 @@ async def list_skills():
     """ARCNAVE-DESKTOP: the Customize page (Claude's Customize lists Skills with a "Try" button; seen live 2026-11-16).
     The list is the harness's skills folder (every folder with a SKILL.md, which is what the harness loads). It is read
     here, not from the harness's /health, because /health also probes the model and takes seconds while the model is off."""
+    r = await hcall("GET", "/skills")
+    if isinstance(r, dict) and isinstance(r.get("skills"), list):
+        return {"skills": sorted(r["skills"], key=lambda x: str(x.get("name")))}
     root = HERE.parent / "harness" / "skills"
     try:
         names = sorted(d.name for d in root.iterdir() if d.is_dir() and (d / "SKILL.md").is_file())
@@ -1951,7 +2205,8 @@ async def feedback(mid: str, req: Request):
     body = await req.json()
     DATA.mkdir(parents=True, exist_ok=True)
     with open(DATA / "feedback.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"message_id": mid, "rating": body.get("rating"), "reason": body.get("reason"), "ts": now()},
+        f.write(json.dumps({"message_id": mid, "rating": body.get("rating"), "reason": body.get("reason"),
+                            "comment": str(body.get("comment") or "")[:2000], "ts": now()},
                            ensure_ascii=False) + "\n")
     # 2026-11-25: the rating is kept on the message too, so the thumbs still show after the chat is opened again
     t = get_thread(str(body.get("thread_id") or "")) if body.get("thread_id") else None
@@ -1961,6 +2216,1216 @@ async def feedback(mid: str, req: Request):
             m["rating"] = body.get("rating")
             save(t)
     return {"ok": True}
+
+
+
+# ================================================================== 2026-11-28 parity pass (apps/docs/claude-parity-audit-20261128.md)
+# Each block names the Claude Help Center article it follows (docs/reference/anthropic-raw/inv/raw/APP/ha-*.txt).
+
+# ------------------------------------------------------------------ settings: Capabilities (ha-16761823:44, ha-12111783:21)
+SETTINGS_DEFAULT = {"past_chats": True, "file_tools": True, "memory_sensitive": False, "share_lan": False,
+                    "share_port": 47870, "beta": True}
+
+
+def settings_get() -> dict:
+    out = dict(SETTINGS_DEFAULT)
+    with contextlib.suppress(Exception):
+        out.update(json.loads((DATA / "settings.json").read_text(encoding="utf-8")))
+    return out
+
+
+def settings_put(d: dict) -> dict:
+    cur = settings_get()
+    for k, v in d.items():
+        if k in SETTINGS_DEFAULT and type(v) is type(SETTINGS_DEFAULT[k]):
+            cur[k] = v
+    p = DATA / "settings.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cur), encoding="utf-8")
+    tmp.replace(p)
+    return cur
+
+
+@app.get("/api/settings")
+async def get_settings():
+    return settings_get()
+
+
+@app.put("/api/settings")
+async def put_settings(req: Request):
+    body = await req.json()
+    cur = settings_put(body if isinstance(body, dict) else {})
+    if "share_lan" in (body or {}) or "share_port" in (body or {}):
+        await share_server_sync()
+    return cur
+
+
+# ------------------------------------------------------------------ branches: an edited question keeps the old answer path
+# (Claude: editing a message creates a new branch; < k/N > moves between them, ha-16761823:56, ha-17153992:70)
+
+def branch_rows(t: dict) -> dict:
+    out = {}
+    for slot, b in (t.get("branches") or {}).items():
+        out[slot] = {"slot": slot, "count": len(b.get("alts") or []), "index": b.get("cur", 0)}
+    return out
+
+
+@app.post("/api/threads/{tid}/branches/{slot}")
+async def switch_branch(tid: str, slot: str, req: Request):
+    t = get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    if t["running_run"]:
+        return err(409, "THREAD_BUSY", "This chat is still answering. Stop it first.")
+    b = (t.get("branches") or {}).get(slot)
+    body = await req.json()
+    j = body.get("index")
+    if not b or not isinstance(j, int) or not 0 <= j < len(b["alts"]):
+        return err(400, "BAD_REQUEST", "No such version of this message.")
+    idx = next((i for i, m in enumerate(t["messages"]) if (m.get("slot") or m["id"]) == slot and m["role"] == "user"), None)
+    if idx is None:
+        return err(400, "BAD_REQUEST", "That message is not in the chat now.")
+    if j != b["cur"]:
+        b["alts"][b["cur"]] = t["messages"][idx:]
+        t["messages"] = t["messages"][:idx] + list(b["alts"][j] or [])
+        b["alts"][j] = None
+        b["cur"] = j
+        t["gen"] += 1                       # a fresh harness session, given the turns before as context
+        t["needs_context"] = True
+        t["updated_at"] = now()
+        save(t)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ artifacts: rename / pin / delete, versions, edit in place
+# (Claude artifacts: open, rename, delete; versions; edit in the panel, ha-17153992:60-71)
+
+def art_meta() -> dict:
+    with contextlib.suppress(Exception):
+        return json.loads((DATA / "artifact_meta.json").read_text(encoding="utf-8"))
+    return {}
+
+
+def art_meta_save(m: dict) -> None:
+    p = DATA / "artifact_meta.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(p)
+
+
+def ver_dir(tid: str, path: str) -> Path:
+    return DATA / "versions" / tid / hashlib.sha1(path.encode("utf-8")).hexdigest()[:16]
+
+
+def ver_list(tid: str, path: str) -> list[dict]:
+    with contextlib.suppress(Exception):
+        return json.loads((ver_dir(tid, path) / "index.json").read_text(encoding="utf-8"))
+    return []
+
+
+VERSION_MAX_BYTES = 20 * 1024 * 1024
+VERSION_KEEP = 30
+
+
+def ver_add(tid: str, path: str, data: bytes, source: str) -> None:
+    """One saved copy of a file (the model's run end, or a save in the panel). The same bytes twice in a row are one."""
+    if len(data) > VERSION_MAX_BYTES:
+        return
+    d = ver_dir(tid, path)
+    d.mkdir(parents=True, exist_ok=True)
+    rows = ver_list(tid, path)
+    h = hashlib.sha1(data).hexdigest()
+    if rows and rows[-1].get("sha1") == h:
+        return
+    n = (rows[-1]["n"] + 1) if rows else 1
+    (d / f"{n}.bin").write_bytes(data)
+    rows.append({"n": n, "at": now(), "size": len(data), "sha1": h, "source": source, "path": path})
+    for old in rows[:-VERSION_KEEP]:
+        with contextlib.suppress(OSError):
+            (d / f"{old['n']}.bin").unlink()
+    rows = rows[-VERSION_KEEP:]
+    (d / "index.json").write_text(json.dumps(rows), encoding="utf-8")
+
+
+def ws_file(tid: str, path: str) -> Path | None:
+    root = workspace(tid).resolve()
+    with contextlib.suppress(Exception):
+        f = (root / path).resolve()
+        if root in f.parents:
+            return f
+    return None
+
+
+@app.patch("/api/artifacts")
+async def artifact_patch(req: Request):
+    body = await req.json()
+    key = f"{body.get('thread_id')}|{body.get('path')}"
+    m = art_meta()
+    row = m.setdefault(key, {})
+    if "title" in body:
+        title = str(body.get("title") or "").strip()[:120]
+        if title:
+            row["title"] = title
+        else:
+            row.pop("title", None)
+    if "pinned" in body:
+        row["pinned"] = bool(body["pinned"])
+    art_meta_save(m)
+    return {"ok": True}
+
+
+@app.delete("/api/artifacts")
+async def artifact_delete(thread_id: str, path: str):
+    t = get_thread(thread_id)
+    f = ws_file(thread_id, path) if t else None
+    if not t or not f:
+        return err(404, "NOT_FOUND", "Artifact not found.")
+    if f.is_file():
+        with contextlib.suppress(OSError):
+            ver_add(thread_id, path, f.read_bytes(), "deleted")     # one copy kept, so a mistake can be undone
+            f.unlink()
+    m = art_meta()
+    m.setdefault(f"{thread_id}|{path}", {})["hidden"] = True
+    art_meta_save(m)
+    return Response(status_code=204)
+
+
+@app.get("/api/threads/{tid}/versions/{path:path}")
+async def versions_get(tid: str, path: str, n: int = 0):
+    if not get_thread(tid):
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    rows = ver_list(tid, path)
+    if not n:
+        return {"versions": [{k: v for k, v in r.items() if k != "sha1"} for r in rows]}
+    f = ver_dir(tid, path) / f"{n}.bin"
+    if not f.is_file():
+        return err(404, "NOT_FOUND", "That version is gone.")
+    m = mime_of(path)
+    if m == "text/html":
+        m = "text/plain"
+    return Response(f.read_bytes(), media_type=m + ("; charset=utf-8" if m.startswith("text/") else ""),
+                    headers={"Content-Security-Policy": "default-src 'none'", "X-Content-Type-Options": "nosniff"})
+
+
+@app.post("/api/threads/{tid}/versions/{path:path}")
+async def version_restore(tid: str, path: str, req: Request):
+    body = await req.json()
+    t = get_thread(tid)
+    f = ws_file(tid, path) if t else None
+    src = ver_dir(tid, path) / f"{int(body.get('n') or 0)}.bin"
+    if not f or not src.is_file():
+        return err(404, "NOT_FOUND", "That version is gone.")
+    if t["running_run"]:                 # 2026-11-28 audit: same 409 as file_put; a restore mid-run raced the model's writes
+        return err(409, "THREAD_BUSY", "Wait for the answer to finish before restoring a version.")
+    if f.is_file():
+        ver_add(tid, path, f.read_bytes(), "before restore")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(src.read_bytes())
+    ver_add(tid, path, f.read_bytes(), f"restored v{body.get('n')}")
+    return {"ok": True}
+
+
+TEXT_EDIT = {".html", ".htm", ".svg", ".md", ".txt", ".csv", ".json", ".py", ".js", ".jsx", ".ts", ".tsx", ".css", ".mmd",
+             ".sh", ".yaml", ".yml", ".xml", ".tex"}
+
+
+@app.put("/api/threads/{tid}/files/{path:path}")
+async def file_put(tid: str, path: str, req: Request):
+    """The user's own edit of a text artifact in the panel (Claude: edit an artifact directly, ha-17153992:68)."""
+    t = get_thread(tid)
+    f = ws_file(tid, path) if t else None
+    if not f or not f.is_file() or f.suffix.lower() not in TEXT_EDIT:
+        return err(404, "NOT_FOUND", "Only text files made in this chat can be edited here.")
+    if t["running_run"]:
+        return err(409, "THREAD_BUSY", "Wait for the answer to finish before editing its files.")
+    data = await req.body()
+    if len(data) > VIEW_MAX:
+        return err(413, "TOO_LARGE", "This file is too large to edit here.")
+    ver_add(tid, path, f.read_bytes(), "model")
+    f.write_bytes(data)
+    ver_add(tid, path, data, "you")
+    return {"ok": True, "size": len(data)}
+
+
+@app.post("/api/threads/{tid}/save")
+async def save_visual(tid: str, req: Request):
+    """A visual from an answer saved as a file of the chat (Claude: save a visual as an artifact, ha-13979539:20)."""
+    t = get_thread(tid)
+    body = await req.json()
+    name = Path(str(body.get("name") or "visual.html")).name
+    if not t or not re.fullmatch(r"[\w.-]{1,80}\.(html|svg)", name):
+        return err(400, "BAD_REQUEST", "That cannot be saved.")
+    data = str(body.get("text") or "").encode("utf-8")
+    if not data or len(data) > VIEW_MAX:
+        return err(413, "TOO_LARGE", "This visual is too large to save.")
+    rel = f"visuals/{name}"
+    f = ws_file(tid, rel)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(data)
+    if t.get("folder"):
+        t.setdefault("made", {})[rel] = len(data)
+    rid = t.get("runs") and list(t["runs"])[-1]
+    if rid:                                    # listed on the Artifacts page like a file a run made
+        t["runs"][rid].setdefault("events", []).append({"event": "artifact", "path": rel, "size": len(data), "mime": mime_of(rel),
+                                                        "url": f"/api/threads/{tid}/files/{rel}", "ts": now()})
+    save(t)
+    ver_add(tid, rel, data, "you")
+    return {"ok": True, "path": rel}
+
+
+# ------------------------------------------------------------------ projects: page, knowledge files, move chats
+# (Claude Projects: project page with its chats and knowledge, add/move chats, description, archive, ha-9519177)
+
+def free_name(d: Path, name: str) -> Path:
+    """2026-11-28 audit: an added file never overwrites one already there; it becomes "name (2).ext", as Windows
+    Explorer and macOS Finder name a copy (the same name silently replaced the earlier file before)."""
+    p = d / name
+    stem, ext = Path(name).stem, Path(name).suffix
+    n = 2
+    while p.exists() and n < 10000:
+        p = d / f"{stem} ({n}){ext}"
+        n += 1
+    return p
+
+
+def project_knowledge_dir(pr: dict) -> Path:
+    if pr.get("folder") and Path(pr["folder"]).is_dir():
+        return Path(pr["folder"])
+    d = DATA / "projects" / pr["id"] / "knowledge"
+    d.mkdir(parents=True, exist_ok=True)
+    pr["folder"] = str(d.resolve())
+    pr["managed_folder"] = True
+    save_projects()
+    return d
+
+
+@app.get("/api/projects/{pid}")
+async def project_detail(pid: str):
+    pr = PROJECTS.get(pid)
+    if not pr:
+        return err(404, "NOT_FOUND", "This project does not exist.")
+    chats = sorted((t for t in THREADS.values() if not t["deleted"] and not t.get("incognito") and t.get("project") == pid),
+                   key=lambda t: -t["updated_at"])
+    files = []
+    folder = Path(pr["folder"]) if pr.get("folder") else None
+    if folder and folder.is_dir():
+        for p in sorted(folder.iterdir(), key=lambda x: x.name.lower())[:300]:
+            if p.is_file() and not p.name.startswith("."):
+                st = p.stat()
+                files.append({"name": p.name, "size": st.st_size, "modified": st.st_mtime, "mime": mime_of(p.name)})
+    return {"project": project_row(pr), "chats": [thread_row(t) for t in chats], "files": files}
+
+
+@app.post("/api/projects/{pid}/files")
+async def project_file_add(pid: str, req: Request):
+    """Project knowledge (ha-9519177:11-15): a file the user adds goes into the project's folder, where its chats read it.
+    A project without a folder gets one of its own under the bridge data."""
+    pr = PROJECTS.get(pid)
+    if not pr:
+        return err(404, "NOT_FOUND", "This project does not exist.")
+    name = Path(unquote(req.headers.get("x-filename") or "file")).name[:120]
+    if not name or name.startswith("."):
+        return err(400, "BAD_REQUEST", "That file name cannot be used.")
+    data = await req.body()
+    if len(data) > 30 * 1024 * 1024:
+        return err(413, "TOO_LARGE", "Files can be up to 30 MB.")
+    if not data:
+        return err(400, "BAD_REQUEST", "The file is empty.")
+    d = project_knowledge_dir(pr)
+    p = free_name(d, name)
+    p.write_bytes(data)
+    name = p.name
+    pr["updated_at"] = now()
+    save_projects()
+    return {"ok": True, "name": name, "size": len(data)}
+
+
+@app.post("/api/projects/{pid}/text")
+async def project_text_add(pid: str, req: Request):
+    """'Add text content' to project knowledge (ha-9519177:13): saved as a Markdown file in the project folder."""
+    pr = PROJECTS.get(pid)
+    if not pr:
+        return err(404, "NOT_FOUND", "This project does not exist.")
+    body = await req.json()
+    title = re.sub(r"[^\w .-]+", " ", str(body.get("title") or "Notes")).strip()[:60] or "Notes"
+    text = str(body.get("text") or "")
+    if not text.strip():
+        return err(400, "BAD_REQUEST", "Write something first.")
+    d = project_knowledge_dir(pr)
+    p = free_name(d, f"{title}.md")
+    p.write_text(text, encoding="utf-8")
+    return {"ok": True, "name": p.name}
+
+
+@app.delete("/api/projects/{pid}/files/{name}")
+async def project_file_delete(pid: str, name: str):
+    pr = PROJECTS.get(pid)
+    if not pr or not pr.get("folder"):
+        return err(404, "NOT_FOUND", "File not found.")
+    root = Path(pr["folder"]).resolve()
+    f = (root / Path(name).name).resolve()
+    if not f.is_file() or f.parent != root:
+        return err(404, "NOT_FOUND", "File not found.")
+    if not pr.get("managed_folder"):
+        return err(403, "FORBIDDEN", "This file is in your own folder; remove it there.")
+    f.unlink()
+    return Response(status_code=204)
+
+
+# ------------------------------------------------------------------ memory: reset, read a topic, import, export
+# (ha-11817273:40-43,93-95; ha-12123587 import)
+
+@app.post("/api/memory/reset")
+async def memory_reset():
+    """Reset memory: every memory is deleted, project memories too; Instructions stay (they are not memory)."""
+    root = (HDATA / "memory" / HUSER).resolve()
+    if root.is_dir():
+        for p in list(root.iterdir()):
+            if p.name.lower() == "instructions.md":
+                continue
+            with contextlib.suppress(OSError):
+                if p.is_dir():
+                    import shutil
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+    with contextlib.suppress(OSError):
+        mem_off_file().unlink()
+    with contextlib.suppress(Exception):
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=10) as c:
+            await c.post(f"{HARNESS}/memory/reset", headers={"X-User": LOGIN, **HHEAD}, json={})
+    mem_file().parent.mkdir(parents=True, exist_ok=True)
+    mem_file().write_text("# Memory\n", encoding="utf-8")
+    return mem_payload()
+
+
+@app.get("/api/memory/{mid}/full")
+async def memory_full(mid: str):
+    for i in mem_items():
+        if i["id"] == mid:
+            f = mem_linked_file(i["_line"])
+            text = f.read_text(encoding="utf-8", errors="replace") if f else i["text"]
+            return {"id": mid, "text": text, "file": f.name if f else None}
+    return err(404, "NOT_FOUND", "Memory item not found.")
+
+
+@app.put("/api/memory/{mid}/full")
+async def memory_full_put(mid: str, req: Request):
+    """Edit one topic in full: its file is rewritten in place (it used to be replaced by a one-line memory)."""
+    text = str((await req.json()).get("text") or "").replace("\r\n", "\n")
+    for i in mem_items():
+        if i["id"] == mid:
+            f = mem_linked_file(i["_line"])
+            if not f:
+                return await memory_edit(mid, _FakeReq({"text": text}))
+            f.write_text(text.rstrip() + "\n", encoding="utf-8")
+            return mem_payload()
+    return err(404, "NOT_FOUND", "Memory item not found.")
+
+
+class _FakeReq:
+    def __init__(self, body):
+        self._b = body
+
+    async def json(self):
+        return self._b
+
+
+@app.post("/api/memory/import")
+async def memory_import(req: Request):
+    """Import memory from another assistant (ha-12123587): the pasted text, one memory per line or bullet."""
+    text = str((await req.json()).get("text") or "")
+    n = 0
+    for raw in text.replace("\r\n", "\n").split("\n"):
+        line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", raw).strip()
+        if len(line) >= 3 and not line.startswith("#"):
+            mem_add(line[:300])
+            n += 1
+            if n >= 200:
+                break
+    return {**mem_payload(), "imported": n}
+
+
+@app.get("/api/memory/export")
+async def memory_export():
+    root = (HDATA / "memory" / HUSER).resolve()
+    parts = []
+    if root.is_dir():
+        for p in sorted(root.rglob("*.md")):
+            if "sessions" in p.relative_to(root).parts[:1]:
+                continue
+            parts.append(f"<!-- {p.relative_to(root).as_posix()} -->\n" + p.read_text(encoding="utf-8", errors="replace"))
+    return Response("\n\n".join(parts) or "# Memory\n", media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": "attachment; filename=arcnave-memory.md"})
+
+
+# ------------------------------------------------------------------ all your data in one file (ha-11817273:88, ha-15520349:32-35)
+
+@app.get("/api/export")
+async def export_all():
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for t in THREADS.values():
+            if t["deleted"] or t.get("incognito"):
+                continue
+            keep = {k: v for k, v in t.items() if k not in ("running_run", "runs")}
+            z.writestr(f"chats/{t['id']}.json", json.dumps(keep, ensure_ascii=False, indent=1))
+        z.writestr("projects.json", json.dumps(PROJECTS, ensure_ascii=False, indent=1))
+        root = (HDATA / "memory" / HUSER)
+        if root.is_dir():
+            for p in root.rglob("*"):
+                if p.is_file() and p.stat().st_size < 5_000_000:
+                    z.write(p, "memory/" + p.relative_to(root).as_posix())
+        # 2026-11-28 audit: the export promises "All your chats, projects and memory" (ha-11817273:88): project knowledge
+        # files (the files the project page lists), scheduled tasks and design systems were missing
+        for pid, pr in PROJECTS.items():
+            pdir = Path(pr["folder"]) if pr.get("folder") else None
+            if pdir and pdir.is_dir():
+                for p in sorted(pdir.iterdir(), key=lambda x: x.name.lower())[:300]:
+                    if p.is_file() and not p.name.startswith(".") and p.stat().st_size <= 30 * 1024 * 1024:
+                        z.write(p, f"projects/{pid}/knowledge/{p.name}")
+        for extra in ("schedules.json", "design_systems.json"):
+            if (DATA / extra).is_file():
+                z.write(DATA / extra, extra)
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f"attachment; filename=arcnave-export-{time.strftime('%Y%m%d')}.zip"})
+
+
+# ------------------------------------------------------------------ skills, connectors, plugins: the harness's own lists
+# (ha-12512180 skills on/off, upload, delete; ha-11176164 connectors; ha-16761823:34 plugins)
+
+async def hcall(method: str, path: str, **kw):
+    async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=5, read=60, write=60, pool=5)) as c:
+        r = await c.request(method, f"{HARNESS}{path}", headers={"X-User": LOGIN, **HHEAD, **kw.pop("headers", {})}, **kw)
+    try:
+        data = r.json()
+    except Exception:
+        data = {"error": r.text[:300]}
+    if r.status_code >= 400:
+        msg = data.get("error") if isinstance(data, dict) else None
+        if isinstance(msg, dict):
+            msg = msg.get("message")
+        return err(r.status_code, f"HARNESS_{r.status_code}", str(msg or f"The harness said HTTP {r.status_code}.")[:300])
+    return data
+
+
+@app.post("/api/skills/{name}/enabled")
+async def skill_enable(name: str, req: Request):
+    return await hcall("POST", f"/skills/{quote(name)}/enabled", json=await req.json())
+
+
+@app.post("/api/skills/install")
+async def skill_install(req: Request):
+    data = await req.body()
+    if len(data) > 30 * 1024 * 1024:
+        return err(413, "TOO_LARGE", "A skill ZIP can be up to 30 MB.")
+    return await hcall("POST", "/skills/install", content=data, headers={"Content-Type": "application/zip"})
+
+
+@app.delete("/api/skills/{name}")
+async def skill_delete(name: str):
+    return await hcall("DELETE", f"/skills/{quote(name)}")
+
+
+@app.get("/api/skills/{name}/files")
+async def skill_files(name: str):
+    return await hcall("GET", f"/skills/{quote(name)}/files")
+
+
+@app.get("/api/skills/{name}/file")
+async def skill_file(name: str, path: str):
+    return await hcall("GET", f"/skills/{quote(name)}/file", params={"path": path})
+
+
+@app.get("/api/connectors")
+async def connectors_list():
+    r = await hcall("GET", "/mcp/servers")
+    if isinstance(r, JSONResponse):
+        return {"servers": [], "error": "The harness has no connector list yet."}
+    return r
+
+
+# 2026-11-28 audit: ':' stays literal in connector paths ("plugin:<p>:<s>"); it is a valid path character (RFC 3986
+# 3.3 pchar) and the harness matches raw path segments without decoding, so %3A never matched
+@app.put("/api/connectors/{name}")
+async def connector_put(name: str, req: Request):
+    return await hcall("PUT", f"/mcp/servers/{quote(name, safe=':')}", json=await req.json())
+
+
+@app.delete("/api/connectors/{name}")
+async def connector_delete(name: str):
+    return await hcall("DELETE", f"/mcp/servers/{quote(name, safe=':')}")
+
+
+@app.post("/api/connectors/{name}/enabled")
+async def connector_enable(name: str, req: Request):
+    return await hcall("POST", f"/mcp/servers/{quote(name, safe=':')}/enabled", json=await req.json())
+
+
+@app.get("/api/connectors-directory")
+async def connectors_directory():
+    """The connectors directory (ha-11176164:6-29): servers named in the local docs, from the harness."""
+    r = await hcall("GET", "/mcp/directory")
+    return r if not isinstance(r, JSONResponse) else {"servers": []}
+
+
+@app.post("/api/connectors/{name}/auth/start")
+async def connector_auth_start(name: str):
+    """OAuth sign-in for a remote connector (mcp.md:1055-1258): the UI opens authorize_url in the system browser; the
+    service sends the browser back to the harness's own callback on 127.0.0.1."""
+    return await hcall("POST", f"/mcp/servers/{quote(name, safe=':')}/auth/start", json={})
+
+
+@app.post("/api/connectors/{name}/logout")
+async def connector_logout(name: str):
+    return await hcall("POST", f"/mcp/servers/{quote(name, safe=':')}/logout", json={})
+
+
+@app.post("/api/threads/{tid}/mcp-call")
+async def mcp_call(tid: str, req: Request):
+    """tools/call from an interactive connector's view (MCP Apps spec, SEP-1865): only that server's app tools, in this
+    chat's harness session; the harness applies the tool's permission and asks when it must."""
+    t = get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    body = await req.json()
+    return await hcall("POST", "/mcp/call", json={"session_id": f"{tid}-g{t['gen']}", "server": str(body.get("server") or ""),
+                                                  "tool": str(body.get("tool") or ""), "arguments": body.get("arguments") or {}})
+
+
+@app.get("/api/plugins")
+async def plugins_list():
+    r = await hcall("GET", "/plugins")
+    if isinstance(r, JSONResponse):
+        return {"plugins": []}
+    return r
+
+
+@app.post("/api/plugins/{name}/enabled")
+async def plugin_enable(name: str, req: Request):
+    return await hcall("POST", f"/plugins/{quote(name)}/enabled", json=await req.json())
+
+
+# ------------------------------------------------------------------ scheduled tasks (ha-13854387)
+# Saved here; each run is its own chat (Claude: "Each scheduled task runs as its own Cowork session"), so its answer, steps
+# and files are read like any chat. Cadences: hourly, daily, weekdays, weekly, manual. Runs while the app is open.
+
+SCHEDULES: dict[str, dict] = {}
+CADENCES = ("hourly", "daily", "weekdays", "weekly", "manual")
+
+
+def sched_load() -> None:
+    with contextlib.suppress(Exception):
+        SCHEDULES.update(json.loads((DATA / "schedules.json").read_text(encoding="utf-8")))
+
+
+def sched_save() -> None:
+    p = DATA / "schedules.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(SCHEDULES, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(p)
+
+
+def sched_next(s: dict, after: float) -> float | None:
+    """The next local time this task is due after `after` (None for manual)."""
+    cad = s.get("cadence")
+    if cad == "manual":
+        return None
+    hh, mm = (int(x) for x in (str(s.get("time") or "09:00") + ":0").split(":")[:2])
+    lt = time.localtime(after)
+    if cad == "hourly":
+        base = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, mm, 0, 0, 0, -1))
+        return base if base > after else base + 3600
+    for d in range(0, 9):
+        day = time.localtime(after + d * 86400)
+        at = time.mktime((day.tm_year, day.tm_mon, day.tm_mday, hh, mm, 0, 0, 0, -1))
+        if at <= after:
+            continue
+        wd = time.localtime(at).tm_wday
+        if cad == "weekdays" and wd > 4:
+            continue
+        if cad == "weekly" and wd != int(s.get("weekday", 0)):
+            continue
+        return at
+    return None
+
+
+def sched_row(s: dict) -> dict:
+    return {**{k: v for k, v in s.items() if k != "runs"}, "runs": (s.get("runs") or [])[-20:][::-1]}
+
+
+def sched_fields(body: dict, s: dict) -> str | None:
+    if "name" in body:
+        s["name"] = str(body.get("name") or "").strip()[:80]
+    if "prompt" in body:
+        s["prompt"] = str(body.get("prompt") or "").strip()[:8000]
+    if "cadence" in body:
+        if body["cadence"] not in CADENCES:
+            return "Pick how often it runs."
+        s["cadence"] = body["cadence"]
+    if "time" in body:
+        if not re.fullmatch(r"\d{1,2}:\d{2}", str(body["time"] or "")):
+            return "The time must look like 09:00."
+        s["time"] = str(body["time"])
+    if "weekday" in body:
+        s["weekday"] = max(0, min(6, int(body.get("weekday") or 0)))
+    for k in ("model", "mode"):
+        if k in body:
+            s[k] = str(body.get(k) or "")[:64]
+    if "approval" in body:
+        s["approval"] = "auto" if body.get("approval") == "auto" else "ask"
+    if "folder" in body:
+        s["folder"] = folder_of(body)
+    if "paused" in body:
+        s["paused"] = bool(body["paused"])
+    if not s.get("name") or not s.get("prompt"):
+        return "Give the task a name and say what it should do."
+    s["next_at"] = None if s.get("paused") else sched_next(s, now())
+    return None
+
+
+@app.get("/api/schedules")
+async def schedules_list():
+    return {"schedules": [sched_row(s) for s in sorted(SCHEDULES.values(), key=lambda x: x.get("created_at", 0))]}
+
+
+@app.post("/api/schedules")
+async def schedule_create(req: Request):
+    s = {"id": new_id("sc_"), "created_at": now(), "cadence": "daily", "time": "09:00", "approval": "ask", "runs": [],
+         "paused": False}
+    e = sched_fields(await req.json(), s)
+    if e:
+        return err(400, "BAD_REQUEST", e)
+    SCHEDULES[s["id"]] = s
+    sched_save()
+    return sched_row(s)
+
+
+@app.patch("/api/schedules/{sid}")
+async def schedule_edit(sid: str, req: Request):
+    s = SCHEDULES.get(sid)
+    if not s:
+        return err(404, "NOT_FOUND", "This scheduled task does not exist.")
+    e = sched_fields(await req.json(), s)
+    if e:
+        return err(400, "BAD_REQUEST", e)
+    sched_save()
+    return sched_row(s)
+
+
+@app.delete("/api/schedules/{sid}")
+async def schedule_delete(sid: str):
+    if SCHEDULES.pop(sid, None) is None:
+        return err(404, "NOT_FOUND", "This scheduled task does not exist.")
+    sched_save()
+    return Response(status_code=204)
+
+
+def sched_fire(s: dict) -> dict:
+    """One run: a new chat titled with the task's name, the saved prompt as its message."""
+    folder = s.get("folder")
+    note = ""
+    if folder and not Path(folder).is_dir():   # 2026-11-28 audit: a moved/deleted folder made every run fail (bug in code)
+        note = f"The folder {folder} no longer exists; this run used the chat's own workspace."
+        folder = None
+    t = new_thread(folder)
+    t["title"] = s["name"][:120]
+    t["scheduled"] = s["id"]
+    if s.get("model"):
+        t["model"] = s["model"]
+    text = s["prompt"]
+    user_msg = {"id": new_id("m_"), "role": "user", "text": text, "created_at": now(), "attachments": []}
+    t["messages"].append(user_msg)
+    mode = s.get("mode") if s.get("mode") in EFFORT else "think"
+    run = Run(t, mode, text, user_msg["id"], [], "", web=True,
+              opts={"permission_mode": "auto" if s.get("approval") == "auto" else "ask"})
+    RUNS[run.id] = run
+    t["running_run"] = run.id
+    t["updated_at"] = now()
+    save(t)
+    run.task = asyncio.create_task(run.run())
+    s.setdefault("runs", []).append({"at": now(), "thread_id": t["id"], "run_id": run.id, **({"note": note} if note else {})})
+    del s["runs"][:-50]
+    s["last_at"] = now()
+    return {"thread_id": t["id"], "run_id": run.id}
+
+
+@app.post("/api/schedules/{sid}/run")
+async def schedule_run_now(sid: str):
+    s = SCHEDULES.get(sid)
+    if not s:
+        return err(404, "NOT_FOUND", "This scheduled task does not exist.")
+    out = sched_fire(s)
+    sched_save()
+    return out
+
+
+async def sched_loop() -> None:
+    sched_load()
+    for s in SCHEDULES.values():                       # a time missed while the app was closed runs once now
+        if not s.get("paused") and s.get("next_at") is None and s.get("cadence") != "manual":
+            s["next_at"] = sched_next(s, now())
+    while True:
+        changed = False
+        for s in list(SCHEDULES.values()):
+            if s.get("paused") or not s.get("next_at") or s["next_at"] > now():
+                continue
+            # 2026-11-28 audit: one task's error no longer stops the others or leaves next_at in the past (it refired every
+            # 30 s); a run still going is not started again (systemd.timer: a timer does not restart a unit still active)
+            try:
+                last = (s.get("runs") or [{}])[-1].get("run_id")
+                prev = RUNS.get(last) if last else None
+                if prev is not None and prev.status == "running":
+                    s.setdefault("skipped", []).append(now())
+                    del s["skipped"][:-20]
+                else:
+                    sched_fire(s)
+            except Exception as e:
+                print(f"harness_bridge: scheduler {s.get('id')}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            finally:
+                try:
+                    s["next_at"] = sched_next(s, now() + 1)
+                except Exception:
+                    s["next_at"] = None
+                changed = True
+        if changed:
+            with contextlib.suppress(Exception):
+                sched_save()
+        await asyncio.sleep(30)
+
+
+# ------------------------------------------------------------------ share a chat (ha-9547008: a snapshot of the chat up to
+# now, later messages not included; anyone with the link can read it). Offline rule: the link is served by this
+# computer on the local network only, when Settings > "Share on my network" is on; the snapshot is a static page.
+
+# 2026-11-28 audit: URL attributes keep only http, https, mailto or a relative/# link; the value is checked after the
+# HTML parser decoded its entities (a.value) and with C0 controls/spaces removed, as the WHATWG URL parser strips them
+# (WHATWG URL Standard "basic URL parser"; OWASP XSS Prevention Cheat Sheet, URL contexts)
+SHARE_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · shared from Arcnave</title><style>
+:root{{color-scheme:light dark;--bg:#fff;--fg:#1d1f1e;--mut:#5d6461;--bubble:#f1f3f2;--line:#e3e6e4}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#151716;--fg:#e8ebe9;--mut:#a3aaa6;--bubble:#222624;--line:#2e3330}}}}
+body{{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}}
+main{{max-width:760px;margin:0 auto;padding:32px 16px 64px}} h1{{font-size:22px;margin:0 0 4px}} .meta{{color:var(--mut);font-size:13px;margin-bottom:28px}}
+.u{{background:var(--bubble);border-radius:16px;padding:10px 14px;margin:24px 0 12px auto;max-width:85%;width:fit-content;white-space:pre-wrap}}
+.a{{margin:8px 0 8px}} .a pre{{overflow:auto;background:var(--bubble);padding:12px;border-radius:10px}} .a table{{border-collapse:collapse}}
+.a td,.a th{{border:1px solid var(--line);padding:4px 8px}} footer{{color:var(--mut);font-size:12px;border-top:1px solid var(--line);margin-top:40px;padding-top:12px}}
+</style></head><body><main><h1>{title}</h1><div class="meta">Shared {when} · a snapshot; later messages are not included</div>
+<div id="c"></div><footer>Shared from Arcnave. Arcnave can make mistakes; check important facts.</footer></main>
+<script>{marked}</script><script>
+const M={msgs};const c=document.getElementById('c');
+for(const m of M){{const d=document.createElement('div');d.className=m.r==='user'?'u':'a';
+if(m.r==='user')d.textContent=m.t;else{{d.innerHTML=marked.parse(m.t,{{async:false}});d.querySelectorAll('script,iframe,object,embed').forEach(n=>n.remove());
+d.querySelectorAll('*').forEach(n=>[...n.attributes].forEach(a=>{{const v=a.value.replace(/[\\u0000-\\u0020\\u007f]+/g,'');
+if(/^on/i.test(a.name)||/^javascript:/i.test(v)){{n.removeAttribute(a.name);return}}
+if(/^(href|src|xlink:href|action|formaction|poster|srcset)$/i.test(a.name)){{const s=/^([a-z][a-z0-9+.\\-]*):/i.exec(v);if(s&&!/^(https?|mailto)$/i.test(s[1]))n.removeAttribute(a.name)}}}}));}}c.appendChild(d);}}
+</script></body></html>"""
+
+
+def shares() -> dict:
+    with contextlib.suppress(Exception):
+        return json.loads((DATA / "shares.json").read_text(encoding="utf-8"))
+    return {}
+
+
+def shares_save(d: dict) -> None:
+    p = DATA / "shares.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def lan_ip() -> str:
+    import socket
+    with contextlib.suppress(Exception):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))              # no packet is sent; this only picks the outgoing interface
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    return "127.0.0.1"
+
+
+def share_url(token: str) -> str:
+    st = settings_get()
+    host = lan_ip() if st.get("share_lan") else "127.0.0.1"
+    return f"http://{host}:{st.get('share_port', 47870)}/s/{token}"
+
+
+@app.post("/api/threads/{tid}/share")
+async def share_create(tid: str):
+    t = get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    if t.get("incognito"):
+        return err(400, "BAD_REQUEST", "Incognito chats cannot be shared.")
+    msgs = [{"r": m["role"], "t": m.get("text") or ""} for m in t["messages"] if (m.get("text") or "").strip()]
+    marked_js = (WEB / "vendor" / "marked.umd.js").read_text(encoding="utf-8") if (WEB / "vendor" / "marked.umd.js").is_file() else ""
+    import html as _h
+    page = SHARE_PAGE.format(title=_h.escape(t["title"]), when=time.strftime("%b %d, %Y"),
+                             marked=marked_js.replace("</script", "<\\/script"),
+                             msgs=json.dumps(msgs, ensure_ascii=False).replace("</", "<\\/"))
+    token = secrets.token_urlsafe(16)
+    d = DATA / "shares"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{token}.html").write_text(page, encoding="utf-8")
+    sh = shares()
+    sh[token] = {"thread_id": tid, "title": t["title"], "at": now(), "messages": len(msgs)}
+    shares_save(sh)
+    bind_err = await share_server_sync()
+    if bind_err:                         # 2026-11-28 audit: a failed bind was hidden and the link never opened (bug in code)
+        return err(503, "SHARE_SERVER_DOWN", f"The link was saved, but this computer could not serve it: {bind_err}", True)
+    return {"token": token, "url": share_url(token), "lan": bool(settings_get().get("share_lan"))}
+
+
+@app.get("/api/shares")
+async def shares_list():
+    return {"shares": [{"token": k, **v, "url": share_url(k)} for k, v in sorted(shares().items(), key=lambda kv: -kv[1]["at"])],
+            "lan": bool(settings_get().get("share_lan"))}
+
+
+@app.delete("/api/shares/{token}")
+async def share_delete(token: str):
+    sh = shares()
+    if token not in sh:
+        return err(404, "NOT_FOUND", "This link does not exist.")
+    sh.pop(token)
+    shares_save(sh)
+    with contextlib.suppress(OSError):
+        (DATA / "shares" / f"{token}.html").unlink()
+    await share_server_sync()            # 2026-11-28 audit: the server stops when no links remain (its own docstring)
+    return Response(status_code=204)
+
+
+_share_srv = None
+
+
+async def share_server_sync() -> str:
+    """A tiny read-only server for shared snapshots only: GET /s/<token>. On 127.0.0.1, or on the LAN address when the
+    user turned on "Share on my network". It serves nothing else (no API, no files). Returns "" or why it could not bind."""
+    global _share_srv
+    st = settings_get()
+    # 2026-11-28 audit: bind only the one LAN address the link names, not every interface (0.0.0.0), per Python asyncio
+    # start_server(host=...) docs; the link already uses lan_ip()
+    want = (lan_ip() if st.get("share_lan") else "127.0.0.1", int(st.get("share_port") or 47870))
+    if _share_srv and getattr(_share_srv, "_arc_bind", None) == want and shares():
+        return ""   # 2026-11-28 audit: "and shares()": with no links left the server now stops (it kept running)
+    if _share_srv:
+        _share_srv.close()
+        with contextlib.suppress(Exception):
+            await _share_srv.wait_closed()
+        _share_srv = None
+    if not shares():
+        return ""
+
+    async def handle(reader, writer):
+        try:
+            line = (await asyncio.wait_for(reader.readline(), 10)).decode("latin-1")
+            while (await asyncio.wait_for(reader.readline(), 10)) not in (b"\r\n", b"\n", b""):
+                pass
+            m = re.match(r"GET /s/([A-Za-z0-9_-]{16,40}) HTTP/1\.[01]", line)
+            f = DATA / "shares" / f"{m.group(1)}.html" if m else None
+            if f and f.is_file() and m.group(1) in shares():
+                body, status = f.read_bytes(), "200 OK"
+            else:
+                body, status = b"Not found", "404 Not Found"
+            csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:"
+            writer.write((f"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {len(body)}\r\n"
+                          f"Content-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+                          "Cache-Control: no-store\r\nConnection: close\r\n\r\n").encode() + body)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    try:                                 # 2026-11-28 audit: a failed bind is reported, not hidden (bug in code)
+        _share_srv = await asyncio.start_server(handle, want[0], want[1])
+        _share_srv._arc_bind = want
+    except OSError as e:
+        print(f"harness_bridge: share server {want[0]}:{want[1]}: {e}", file=sys.stderr, flush=True)
+        return f"port {want[1]} on {want[0]} is not available ({e.strerror or e})."
+    return ""
+
+
+# ------------------------------------------------------------------ dictation: local whisper.cpp (owner OK 2026-11-28)
+
+WHISPER = HERE.parent / "tools" / "whisper"
+
+
+@app.post("/api/transcribe")
+async def transcribe(req: Request):
+    exe = WHISPER / "bin" / "Release" / ("whisper-cli.exe" if os.name == "nt" else "whisper-cli")
+    model = WHISPER / "ggml-base.bin"
+    if not exe.is_file() or not model.is_file():
+        return err(503, "NO_SPEECH_MODEL", "Dictation needs the local speech model (tools/whisper), which is not installed.")
+    data = await req.body()
+    if len(data) < 1000 or len(data) > 20 * 1024 * 1024 or data[:4] != b"RIFF":
+        return err(400, "BAD_REQUEST", "Send a WAV recording.")
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        wav = Path(d) / "take.wav"
+        wav.write_bytes(data)
+        proc = await asyncio.create_subprocess_exec(
+            # -sns: whisper.cpp's own switch to suppress non-speech tokens (fewer words made up from noise)
+            str(exe), "-m", str(model), "-f", str(wav), "-l", "auto", "-nt", "-np", "-sns", "-t", str(max(2, (os.cpu_count() or 4) // 2)),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0))
+        try:
+            out, errb = await asyncio.wait_for(proc.communicate(), 180)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return err(504, "TIMEOUT", "Turning the speech into text took too long.")
+    if proc.returncode != 0:
+        return err(500, "SPEECH_FAILED", (errb.decode("utf-8", "replace").strip().splitlines() or ["whisper failed"])[-1][:200])
+    text = re.sub(r"\[(?:BLANK_AUDIO|MUSIC|Music|SOUND|silence)\]|\((?:music|silence)\)", "", out.decode("utf-8", "replace"))
+    text = re.sub(r"\s+", " ", text).strip()
+    # Whisper's well-known output for near silence: a lone "you" / "Thank you." is dropped (the UI already refuses a
+    # take with no sound; this catches very quiet ones)
+    if re.fullmatch(r"(?i)\W*(you|thank you|thanks for watching)\W*", text):
+        text = ""
+    return {"text": text}
+
+
+
+
+
+# ================================================================== 2026-11-28 parity pass, part 2 (owner: "paniru")
+
+# ------------------------------------------------------------------ artifacts that use the model, and keep data
+# Claude Help "Artifacts" (ha-17153992.txt:218-236): an artifact can call Claude and store data between sessions;
+# new artifacts ask permission the first time they use Claude (the UI asks); storage is text only, 20 MB per artifact.
+# Here: the page posts to the app (artifacts2.js), the app calls these routes; every prompt goes through the safety
+# screen first (CLAUDE.md "Screen first"), runs on the chat's model with thinking off, and is rate-limited.
+ART_STORE_MAX = 20 * 1024 * 1024
+_art_calls: dict[str, list[float]] = {}
+
+
+def art_store_file(tid: str, path: str) -> Path:
+    return DATA / "artifact_storage" / tid / (hashlib.sha1(path.encode("utf-8")).hexdigest()[:16] + ".json")
+
+
+def art_store_load(tid: str, path: str) -> dict:
+    with contextlib.suppress(Exception):
+        return json.loads(art_store_file(tid, path).read_text(encoding="utf-8"))
+    return {}
+
+
+@app.post("/api/threads/{tid}/artifact-api")
+async def artifact_api(tid: str, req: Request):
+    t = get_thread(tid)
+    if not t:
+        return err(404, "NOT_FOUND", "This chat does not exist.")
+    body = await req.json()
+    path, op = str(body.get("path") or ""), str(body.get("op") or "")
+    if not path or not ws_file(tid, path):
+        return err(400, "BAD_REQUEST", "Unknown artifact.")
+    if op == "complete":
+        prompt = str(body.get("prompt") or "")[:20000]
+        if not prompt.strip():
+            return err(400, "BAD_REQUEST", "Empty prompt.")
+        key = f"{tid}|{path}"
+        calls = [x for x in _art_calls.get(key, []) if x > now() - 60]
+        if len(calls) >= 20:
+            return err(429, "RATE_LIMITED", "This page asked the model too often; wait a minute.")
+        _art_calls[key] = calls + [now()]
+        decision = screen_input(prompt)
+        blocks = decision.blocks_model() if callable(decision.blocks_model) else decision.blocks_model
+        if blocks:
+            return err(400, "BLOCKED", reply_text(decision))
+        try:
+            async with httpx.AsyncClient(verify=SSL_CTX, timeout=120) as c:
+                r = await c.post(f"{HARNESS}/complete", headers=HHEAD, json={
+                    **({"arc_model": t["model"]} if t.get("model") else {}), "max_tokens": 2048,
+                    "messages": [{"role": "user", "content": prompt}]})
+            if r.status_code != 200:
+                return err(502, "MODEL_DOWN", f"The model did not answer (HTTP {r.status_code}).", True)
+            return {"text": r.json().get("content") or ""}
+        except Exception as e:
+            return err(502, "MODEL_DOWN", f"The model did not answer ({type(e).__name__}).", True)
+    store = art_store_load(tid, path)
+    shared = "shared" if body.get("shared") else "personal"
+    space = store.setdefault(shared, {})
+    k = str(body.get("key") or "")[:200]
+    if op == "get":
+        return {"value": space.get(k)}
+    if op == "list":
+        pre = str(body.get("prefix") or "")
+        return {"keys": sorted(x for x in space if x.startswith(pre))[:1000]}
+    if op in ("set", "delete"):
+        if not k:
+            return err(400, "BAD_REQUEST", "A key is needed.")
+        if op == "set":
+            v = body.get("value")
+            if not isinstance(v, str):
+                return err(400, "BAD_REQUEST", "Storage keeps text only.")
+            space[k] = v
+        else:
+            space.pop(k, None)
+        data = json.dumps(store, ensure_ascii=False)
+        if len(data.encode("utf-8")) > ART_STORE_MAX:
+            return err(413, "TOO_LARGE", "This artifact's storage is full (20 MB).")
+        f = art_store_file(tid, path)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(data, encoding="utf-8")
+        return {"ok": True}
+    return err(400, "BAD_REQUEST", "Unknown operation.")
+
+
+# ------------------------------------------------------------------ design systems (ha-17153992.txt:61: "Designs and decks
+# can use a design system, so new work picks up your colors, fonts, and components")
+
+def ds_load() -> dict:
+    with contextlib.suppress(Exception):
+        return json.loads((DATA / "design_systems.json").read_text(encoding="utf-8"))
+    return {}
+
+
+def ds_save(d: dict) -> None:
+    p = DATA / "design_systems.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def ds_note(ds: dict) -> str:
+    """The design system as a short note next to the question (rules near the question are followed better than ones
+    in the long system prompt: memory "prompt rules near the question", 2026-11-26)."""
+    c = ds.get("colors") or {}
+    lines = [f"[Design system \"{ds.get('name')}\" — use it for any page, deck, design or chart you make in this message]"]
+    if c:
+        lines.append("Colours: " + ", ".join(f"{k} {v}" for k, v in c.items() if v))
+    if ds.get("fonts"):
+        lines.append("Fonts: " + ", ".join(f"{k}: {v}" for k, v in ds["fonts"].items() if v))
+    if ds.get("radius"):
+        lines.append(f"Corner radius: {ds['radius']}")
+    if (ds.get("notes") or "").strip():
+        lines.append("Components and rules: " + ds["notes"].strip()[:3000])
+    return "\n".join(lines)
+
+
+@app.get("/api/design-systems")
+async def ds_list():
+    d = ds_load()
+    return {"design_systems": sorted(d.values(), key=lambda x: x.get("created_at", 0)),
+            "default": next((k for k, v in d.items() if v.get("default")), None)}
+
+
+@app.put("/api/design-systems/{did}")
+async def ds_put(did: str, req: Request):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", did):
+        return err(400, "BAD_REQUEST", "Bad id.")
+    body = await req.json()
+    name = str(body.get("name") or "").strip()[:60]
+    if not name:
+        return err(400, "BAD_REQUEST", "Give the design system a name.")
+    d = ds_load()
+    hexok = lambda v: isinstance(v, str) and re.fullmatch(r"#[0-9A-Fa-f]{3,8}", v)
+    row = {"id": did, "name": name, "created_at": (d.get(did) or {}).get("created_at") or now(),
+           "colors": {k: v for k, v in (body.get("colors") or {}).items() if k in ("primary", "accent", "background", "surface", "text", "muted") and hexok(v)},
+           "fonts": {k: str(v)[:80] for k, v in (body.get("fonts") or {}).items() if k in ("heading", "body", "mono") and v},
+           "radius": str(body.get("radius") or "")[:20], "notes": str(body.get("notes") or "")[:4000],
+           "default": bool(body.get("default"))}
+    if row["default"]:
+        for v in d.values():
+            v["default"] = False
+    d[did] = row
+    ds_save(d)
+    return row
+
+
+@app.delete("/api/design-systems/{did}")
+async def ds_delete(did: str):
+    d = ds_load()
+    if d.pop(did, None) is None:
+        return err(404, "NOT_FOUND", "Not found.")
+    ds_save(d)
+    return Response(status_code=204)
+
+
+# ------------------------------------------------------------------ Office files rendered as they look (LibreOffice in the
+# WSL distro the harness sandbox already uses, headless --convert-to pdf; the same route Claude's file previews take
+# for Office files is a rendered view, ha-15520349:59). Cached by content hash. Nothing goes online.
+RENDER_EXT = {".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".odt", ".odp", ".ods", ".rtf"}
+_render_lock = asyncio.Lock()
+WSL_DISTRO = os.environ.get("ARCNAVE_WSL_DISTRO", "Ubuntu-24.04")
+
+
+def wsl_path(p: Path) -> str:
+    s = str(p.resolve())
+    m = re.match(r"^([A-Za-z]):\\(.*)$", s)
+    return f"/mnt/{m.group(1).lower()}/{m.group(2).replace(chr(92), '/')}" if m else s
+
+
+async def render_pdf(src: Path) -> Path | None:
+    data = src.read_bytes()
+    out_dir = DATA / "render_cache"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha1(data).hexdigest()[:20]
+    pdf = out_dir / f"{h}.pdf"
+    if pdf.is_file():
+        return pdf
+    async with _render_lock:
+        if pdf.is_file():
+            return pdf
+        work = out_dir / f"in-{h}"
+        work.mkdir(exist_ok=True)
+        inp = work / f"doc{src.suffix.lower()}"
+        inp.write_bytes(data)
+        # 2026-11-28 audit: killing wsl.exe on timeout left a hung soffice running inside WSL; coreutils
+        # `timeout -k 5 110` kills it there first (GNU coreutils timeout(1): TERM at 110 s, KILL 5 s later)
+        if os.name == "nt":
+            cmd = ["wsl.exe", "-d", WSL_DISTRO, "--", "timeout", "-k", "5", "110", "soffice", "--headless", "--norestore",
+                   "--convert-to", "pdf", "--outdir", wsl_path(work), wsl_path(inp)]
+        else:
+            cmd = ["timeout", "-k", "5", "110", "soffice", "--headless", "--norestore", "--convert-to", "pdf",
+                   "--outdir", str(work), str(inp)]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                    creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0))
+        try:
+            await asyncio.wait_for(proc.communicate(), 120)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return None
+        made = work / "doc.pdf"
+        if made.is_file():
+            made.replace(pdf)
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
+    return pdf if pdf.is_file() else None
+
+
+@app.get("/api/threads/{tid}/render/{path:path}")
+async def file_render(tid: str, path: str):
+    t = get_thread(tid)
+    f = ws_file(tid, path) if t else None
+    if not f or not f.is_file() or f.suffix.lower() not in RENDER_EXT:
+        return err(404, "NOT_FOUND", "File not found.")
+    if f.stat().st_size > 30 * 1024 * 1024:
+        return err(413, "TOO_LARGE", "This file is too large to show here; download it instead.")
+    pdf = await render_pdf(f)
+    if not pdf:
+        return err(503, "RENDER_FAILED", "This file could not be shown (the converter did not finish).")
+    return Response(pdf.read_bytes(), media_type="application/pdf",
+                    headers={"Content-Security-Policy": "default-src 'none'", "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/api/uploads/{h}/render")
+async def upload_render(h: str):
+    f = upload_original(h)
+    if not f or f.suffix.lower() not in RENDER_EXT:
+        return err(404, "NOT_FOUND", "File not found.")
+    if f.stat().st_size > 30 * 1024 * 1024:   # 2026-11-28 audit: the same 30 MB cap as file_render (ha-8241126:32)
+        return err(413, "TOO_LARGE", "This file is too large to show here; download it instead.")
+    pdf = await render_pdf(f)
+    if not pdf:
+        return err(503, "RENDER_FAILED", "This file could not be shown.")
+    return Response(pdf.read_bytes(), media_type="application/pdf",
+                    headers={"Content-Security-Policy": "default-src 'none'", "X-Content-Type-Options": "nosniff"})
+
 
 
 app.mount("/", StaticFiles(directory=str(WEB), html=True), name="web")

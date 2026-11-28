@@ -155,12 +155,19 @@ async fn web_fetch_end_to_end_on_a_stub() {
     assert!(r.contains("HTTP 403. The site refuses automated readers"), "{r}");
     let r = reg.call("web_fetch", &c, json!({"url": "https://stub.example/page", "prompt": " "})).await;
     assert!(r.contains("needs a prompt"));
-    // a host the user never named waits for approval; nobody approves (deny_all) -> denied
+    // 2026-11-28: a host the user never named, no search returned and no fetched page linked is refused, never asked
+    // (Claude's web fetch: "limited to search results and URLs you've shared", ha-13364135:66)
     let gate = Arc::new(ApprovalGate::new(Some(Mode::DenyAll), None, Settings::default().gates, crate::events::EventBus::new(10)));
     let u = ctx_web("named", true, Some(gate));
     u.state.lock().unwrap().user_texts = Some(vec!["please read wikipedia".into()]);
     let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page", "prompt": "x"})).await;
-    assert!(r.starts_with("[denied by user] web_fetch: the user did not allow reading stub.example"), "{r}");
+    assert!(r.starts_with("[not allowed] web_fetch: stub.example did not come from the user"), "{r}");
+    // a host a web_search returned is fetched without a prompt
+    u.state.lock().unwrap().web_search_hosts.insert("stub.example".into());
+    let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page", "prompt": "x"})).await;
+    assert!(r.starts_with("[web_fetch"), "from search: {r}");
+    u.state.lock().unwrap().web_search_hosts.clear();
+    u.state.lock().unwrap().web_hosts_allowed.clear();
     u.state.lock().unwrap().user_texts = Some(vec!["see stub.example/page".into()]);
     let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page", "prompt": "x"})).await;
     assert!(r.starts_with("[web_fetch"), "{r}");

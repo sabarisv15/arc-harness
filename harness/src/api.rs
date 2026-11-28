@@ -39,8 +39,13 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod manage;
+use manage::{chat_memory_text, MsgSwitches, CHAT_OPTIONAL_TOOLS};
+
 pub type Body = BoxBody<Bytes, Infallible>;
-pub const MAX_UPLOAD_BYTES: usize = 200 * 1024 * 1024;
+/// R9: Claude's chat upload limit, 30 MB per file (Claude Help Center ha-8241126.txt:32); was 200 MB. The request may
+/// be up to 1 MB more (the multipart framing), see handle().
+pub const MAX_UPLOAD_BYTES: usize = 30 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 pub const STREAM_CLAIM_S: f64 = 30.0;
 pub const HEALTH_TTL_S: f64 = 60.0;
@@ -51,7 +56,13 @@ pub const WIDGET_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-
 /// tool, the Task tools in place of todo_write, and its other built-in tools, the rarely used ones behind tool_search.
 pub fn agent_tools(s: &crate::config::Settings) -> Vec<String> {
     if s.fixes.claude_tools_only {
-        return crate::tools::claude::CLAUDE_AGENT_TOOLS.iter().map(|t| t.to_string()).collect();
+        let mut v: Vec<String> = crate::tools::claude::CLAUDE_AGENT_TOOLS.iter().map(|t| t.to_string()).collect();
+        // R11 2026-11-28 owner: inline visuals back on (overriding the 2026-11-22 removal): make_picture joins Claude
+        // Code's set when fixes.picture_job and prompt_visual_explain are on (Claude inline visuals, ha-13979539.txt:1-5)
+        if s.fixes.picture_job && s.fixes.prompt_visual_explain {
+            v.push("make_picture".into());
+        }
+        return v;
     }
     AGENT_TOOLS.iter().map(|t| t.to_string()).collect()
 }
@@ -240,6 +251,11 @@ pub struct Chat {
     pub skills: Arc<SkillRegistry>,
     /// P5: one row per MCP server of the chat's folder (status, tools), for GET /mcp
     pub mcp: Mutex<Vec<Value>>,
+    /// R7: project servers approved while a turn was running; they start before this chat's next message (M1: also a
+    /// server signed in while the chat was open)
+    pub mcp_todo: Mutex<Vec<String>>,
+    /// M3: the chat's tool context (its MCP tools for POST /mcp/call, without waiting for a running turn)
+    pub tctx: Arc<crate::tools::ToolContext>,
 }
 
 #[derive(Clone)]
@@ -259,7 +275,8 @@ struct RunHandle {
 pub struct App {
     pub settings: Arc<Settings>,
     pub gate: Arc<ApprovalGate>,
-    pub skills: Arc<SkillRegistry>,
+    /// every skill (built-in, uploaded, plugins), switched-off ones included; rebuilt when skills change (R6)
+    skills: std::sync::RwLock<Arc<SkillRegistry>>,
     pub index: Arc<Index>,
     pub queue: Arc<Queue>,
     chats: Mutex<HashMap<String, Arc<Chat>>>,
@@ -287,7 +304,7 @@ impl App {
         }
         let settings = crate::plugins::with_plugin_hooks(settings, &plugins);
         let gate = Arc::new(ApprovalGate::new(crate::approvals::configured_mode(&settings), None, settings.gates.clone(), bus().clone()));
-        let skills = Arc::new(SkillRegistry::new(Path::new(&settings.paths.skills_dir)).with_plugins(&plugins));
+        let skills = std::sync::RwLock::new(Arc::new(Self::build_skills(&settings, &plugins)));
         let index = Arc::new(Index::open(&settings.paths.index_db, "", "")?);
         let queue = Queue::open(&settings.paths.queue_db)?;
         let idle = std::env::var("ARCNAVE_SESSION_IDLE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(900.0);
@@ -299,6 +316,28 @@ impl App {
                                   model_cache: Mutex::new(HashMap::new()) });
         app.register_handlers();
         Ok(app)
+    }
+
+    /// R6: built-in skills, then the user's uploads, then the plugins' skills.
+    fn build_skills(s: &Settings, plugins: &[crate::plugins::Plugin]) -> SkillRegistry {
+        SkillRegistry::new(Path::new(&s.paths.skills_dir)).with_user_dir(&crate::skillmgr::user_dir(s)).with_plugins(plugins)
+    }
+
+    /// Every skill, switched-off ones included (GET /skills).
+    pub fn skills_all(&self) -> Arc<SkillRegistry> {
+        self.skills.read().unwrap().clone()
+    }
+
+    /// The skills a new chat loads: every skill but the ones the user switched off (ha-12512180.txt:87).
+    pub fn skills(&self) -> Arc<SkillRegistry> {
+        let off = crate::skillmgr::disabled(&self.settings);
+        let all = self.skills_all();
+        if off.is_empty() { all } else { Arc::new(all.without(&off)) }
+    }
+
+    fn rebuild_skills(&self) {
+        let (plugins, _) = crate::plugins::load(&self.settings);
+        *self.skills.write().unwrap() = Arc::new(Self::build_skills(&self.settings, &plugins));
     }
 
     /// The picker row a request names (`arc_model`), else the configured default; ("", base settings) when the config
@@ -321,7 +360,19 @@ impl App {
     /// (the model VM, stopped after its idle timer), so one 250 KB image took 391 s of connect retries before the
     /// upload finished. Without a picker it stays the base `llm`.
     fn ingest_llm(&self) -> LlmClient {
-        LlmClient::new(self.model_settings(None).map(|(_, s)| s).unwrap_or_else(|_| self.settings.clone()))
+        let s = self.model_settings(None).map(|(_, s)| s).unwrap_or_else(|_| self.settings.clone());
+        // scan_route "image" (Claude's PDF design: nothing is transcribed at upload, the model sees the page at message
+        // time) leaves only the upright check as a model call during an upload. It is optional and must not hold the
+        // upload: with the model down, llm.max_retries 10 (backoff to 32 s) kept a photo on "Reading the pages…" for
+        // minutes (owner's screenshot 2026-11-28, upload 1025fc0f551ec058 with an empty pages/). One try, at most 60 s;
+        // when it fails the picture is kept as uploaded. Chats keep their own retries.
+        if s.ingest.scan_route == "image" && (s.llm.max_retries > 0 || s.llm.timeout_s > 60 || s.llm.timeout_s <= 0) {
+            let mut t = (*s).clone();
+            t.llm.max_retries = 0;
+            t.llm.timeout_s = if t.llm.timeout_s > 0 { t.llm.timeout_s.min(60) } else { 60 };
+            return LlmClient::new(Arc::new(t));
+        }
+        LlmClient::new(s)
     }
 
     /// GET /models: the picker rows (no keys, no URLs) and which one a new chat uses.
@@ -404,7 +455,8 @@ impl App {
         let (parts, body) = req.into_parts();
         let path = parts.uri.path().to_string();
         let query: HashMap<String, String> = crate::pyurl::parse_qsl(parts.uri.query().unwrap_or("")).into_iter().collect();
-        let limit = if path == "/ingest" { MAX_UPLOAD_BYTES + (1 << 20) } else { MAX_JSON_BYTES };
+        let limit = if path == "/ingest" { MAX_UPLOAD_BYTES + (1 << 20) }
+                    else if path == "/skills/install" { crate::skillmgr::MAX_ZIP + (1 << 20) } else { MAX_JSON_BYTES };
         if header(&parts.headers, "content-length").and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n > limit) {
             return json_resp(413, json!({"error": format!("the upload is larger than the limit of {} MB and was not ingested", MAX_UPLOAD_BYTES >> 20)}));
         }
@@ -441,6 +493,7 @@ impl App {
             }
             (&Method::POST, ["sessions", sid, "cancel"]) => self.session_cancel(h, sid).await,
             (&Method::POST, ["sessions", sid, "send_now"]) => self.session_send_now(h, sid),
+            (&Method::POST, ["sessions", sid, "permission_mode"]) => self.session_perm_mode(h, sid, &bytes),
             // one running subagent of this session (Claude Code: stop a single agent from the agent view)
             (&Method::POST, ["sessions", sid, "subagents", sub, "stop"]) => {
                 if !self.owner_ok(h, sid, &Map::new()) { forbidden() } else { json_resp(200, json!({"ok": crate::subagents::stop(sid, sub)})) }
@@ -464,15 +517,42 @@ impl App {
                 }
                 Err(r) => r,
             },
-            (&Method::GET, ["health"]) => self.health().await,
+            (&Method::GET, ["health"]) => self.health(query.get("model").map(String::as_str)).await,
             // P3: the skills a chat can use, for the UI's `/` menu (argument-hint, user-invocable: skills.md:422-425)
             (&Method::GET, ["skills"]) => {
                 let sid = query.get("session_id").cloned().unwrap_or_default();
                 let reg = if sid.is_empty() { None } else if !self.owner_ok(h, &sid, &Map::new()) { return forbidden() } else {
                     self.chat(&sid).map(|c| c.skills.clone())
                 };
-                json_resp(200, json!({"skills": reg.unwrap_or_else(|| self.skills.clone()).ui_rows()}))
+                // R6: rows carry `enabled` and `source` (builtin | user | folder | command | plugin)
+                let off = crate::skillmgr::disabled(&self.settings);
+                json_resp(200, json!({"skills": reg.unwrap_or_else(|| self.skills_all()).ui_rows_with(&off)}))
             }
+            // R6 skills management (ha-12512180.txt:10-30, 82-96)
+            (&Method::POST, ["skills", "install"]) => self.skill_install(h, &bytes),
+            (&Method::POST, ["skills", name, "enabled"]) => self.skill_enabled(name, &bytes),
+            (&Method::DELETE, ["skills", name]) => self.skill_delete(name),
+            (&Method::GET, ["skills", name, "files"]) => self.skill_files(name),
+            (&Method::GET, ["skills", name, "file"]) => self.skill_file(name, &query),
+            // R7 connectors (ha-11176164.txt:6-29, 56-91)
+            (&Method::GET, ["mcp", "servers"]) => self.mcp_servers(h),
+            (&Method::PUT, ["mcp", "servers", name]) => self.mcp_server_put(name, &bytes),
+            (&Method::DELETE, ["mcp", "servers", name]) => self.mcp_server_delete(name),
+            (&Method::POST, ["mcp", "servers", name, "enabled"]) => self.mcp_server_enabled(name, &bytes),
+            (&Method::GET, ["mcp", "tool_permissions"]) => json_resp(200, json!({"tools": crate::mcp::tool_permissions(&self.settings)})),
+            // M1 OAuth sign-in (mcp.md:1055-1258), M2 the connectors directory, M3 a rendered MCP App calling its server
+            (&Method::POST, ["mcp", "servers", name, "auth", "start"]) => self.mcp_auth_start(name).await,
+            (&Method::POST, ["mcp", "servers", name, "logout"]) => self.mcp_logout(name).await,
+            (&Method::GET, ["mcp", "oauth", "callback"]) => self.mcp_oauth_callback(&query).await,
+            (&Method::GET, ["mcp", "directory"]) => self.mcp_directory(),
+            (&Method::POST, ["mcp", "call"]) => match self.json_body(&bytes) { Ok(b) => self.mcp_call(h, b).await, Err(r) => r },
+            (&Method::POST, ["mcp", "tool_permissions"]) => self.mcp_tool_permission(&bytes),
+            // R8 plugins
+            (&Method::GET, ["plugins"]) => json_resp(200, json!({"plugins": crate::plugins::listing(&self.settings)})),
+            (&Method::POST, ["plugins", name, "enabled"]) => self.plugin_enabled(name, &bytes),
+            // R10 memory reset and one topic
+            (&Method::POST, ["memory", "reset"]) => self.memory_reset(h, &bytes),
+            (&Method::GET, ["memory", "topic"]) => self.memory_topic(h, &query),
             // P5: the chat folder's MCP servers; approve or deny a project server (mcp.md:902, 255)
             (&Method::GET, ["mcp"]) => self.mcp_get(h, &query),
             (&Method::POST, ["mcp"]) => match self.json_body(&bytes) { Ok(b) => self.mcp_post(h, b).await, Err(r) => r },
@@ -492,7 +572,10 @@ impl App {
         let h = req.headers();
         let path = req.uri().path();
         let tok = &self.settings.api_token;
-        if !tok.is_empty() && path != "/health" {
+        // M1: the OAuth callback is the browser coming back from the service's sign-in page: it has no API token and
+        // no same-origin Origin; it accepts only a state this harness issued (single use, 10 minutes, mcp_oauth.rs)
+        let callback = req.method() == Method::GET && path == crate::mcp_oauth::CALLBACK_PATH;
+        if !tok.is_empty() && path != "/health" && !callback {
             let got = header(h, "x-api-token").map(String::from)
                 .or_else(|| header(h, "authorization").map(|a| crate::pystr::strip(a.strip_prefix("Bearer ").unwrap_or(a)).to_string()))
                 .unwrap_or_default();
@@ -514,7 +597,7 @@ impl App {
                 }
             }
         }
-        if let Some(origin) = header(h, "origin") {
+        if let Some(origin) = header(h, "origin").filter(|_| !callback) {
             let u = crate::pyurl::urlsplit(origin);
             let same = u.hostname().is_some_and(|n| bound_loopback && matches!(n.as_str(), "127.0.0.1" | "localhost" | "::1"))
                 && u.port().map(i64::from) == Some(self.settings.port);
@@ -614,7 +697,27 @@ impl App {
             let raw = content_text(last_user.and_then(|m| m.get("content")));
             tokio::spawn(async move { crate::screen::screen(&raw).await })
         };
-        let use_memory = body.get("memory") != Some(&Value::Bool(false));
+        // R2 / R10: incognito (no memory, no past-chat search, never found by it: ha-11817273.txt:21-22, 82) and the
+        // project memory scope (ha-9519177.txt:54, ha-14116274.txt:25); bad values are refused before anything runs
+        let incognito = !is_falsy(body.get("incognito"));
+        let project = match s_val(body.get("memory_scope")) {
+            None => None,
+            Some(v) if v == "account" => None,
+            Some(v) => match v.strip_prefix("project:") {
+                Some(id) if crate::memory::project_id_ok(id) => Some(id.to_string()),
+                _ => return err_obj(400, "memory_scope must be \"account\" or \"project:<id>\" (id: letters, digits, '-' or '_', at most 40)", "bad_memory_scope"),
+            },
+        };
+        let account_memory = body.get("account_memory") != Some(&Value::Bool(false));
+        // R3: the message box's permission picker
+        let perm_mode = match s_val(body.get("permission_mode")) {
+            None => None,
+            Some(v) => match crate::approvals::picker_mode(&v) {
+                Some(m) => Some(m),
+                None => return err_obj(400, "permission_mode must be ask, accept_edits, auto or plan", "bad_permission_mode"),
+            },
+        };
+        let use_memory = body.get("memory") != Some(&Value::Bool(false)) && !incognito;
         let ws = match self.workspace_of(&body, &user).await {
             Ok(w) => w,
             Err(r) => return r,
@@ -622,6 +725,11 @@ impl App {
         let mem = match Memory::new(&self.settings, &user) {
             Ok(m) => m,
             Err(e) => return err_obj(400, &e, "bad_user"),
+        };
+        let pmem = match project.as_deref().map(|p| Memory::for_project(&self.settings, &user, p)) {
+            Some(Ok(m)) => Some(m),
+            Some(Err(e)) => return err_obj(400, &e, "bad_memory_scope"),
+            None => None,
         };
         let chat = match self.chat(&sid) {
             Some(c) => {
@@ -644,24 +752,40 @@ impl App {
                 if mem_tool {
                     allow.push("memory".into());
                 }
+                // R2 past chats, R13 computer, R14 browser, R16 image search: in the list, offered per message
+                // (ChatSwitches::hidden hides them unless the message turns them on)
+                allow.extend(CHAT_OPTIONAL_TOOLS.iter().map(|t| t.to_string()));
                 o.tool_allowlist = Some(allow);
-                o.skills = Some(self.skills.clone());
-                o.memory_text = if !use_memory { String::new() } else if mem_tool { mem.index_text() } else { mem.inject_text() };
+                o.skills = Some(self.skills());
+                o.memory_text = chat_memory_text(&mem, pmem.as_ref(), use_memory, mem_tool, account_memory);
                 o.instructions_text = mem.instructions_text();
                 // W004-30: the model is told which MCP tools were left out and why
                 if let Some(n) = crate::mcp::excluded_note(&mcp_rows) {
                     o.instructions_text = if o.instructions_text.is_empty() { n } else { format!("{}\n\n{n}", o.instructions_text) };
                 }
+                // M4, mcp.md:1080: servers that need sign-in are named, with the words to tell the user
+                if let Some(n) = crate::mcp::needs_auth_note(&mcp_rows) {
+                    o.instructions_text = if o.instructions_text.is_empty() { n } else { format!("{}\n\n{n}", o.instructions_text) };
+                }
                 o.session_id = Some(sid.clone());
                 o.user = user.clone();
                 o.approvals = Some(self.gate.clone());
+                // R12: a sandbox that fails its self-test starts the chat without code tools instead of a 503
+                o.sandbox_down_ok = true;
                 let mut orch = match Orchestrator::new(o).await {
                     Ok(x) => x,
                     Err(e) => return err_obj(503, &format!("sandbox unavailable (fail-closed): {e}"), "sandbox_unavailable"),
                 };
+                if let Some(why) = &orch.sandbox_down {
+                    // R12 (ha-14479288.txt:40): the user is told code tools are off, and why
+                    bus().emit(&sid, "notice", data!("kind" => "sandbox_down", "reason" => why.clone(),
+                        "text" => format!("The code sandbox could not start ({}), so this chat runs without shell and code tools. \
+                                          Reading and writing files in the chat's folder and web tools still work.", why.chars().take(200).collect::<String>())));
+                }
                 orch.tctx.state.lock().unwrap().effort_name = effort.clone();
                 if mem_tool {
-                    orch.tctx.state.lock().unwrap().memory_dir = Some(mem.root.clone());
+                    // R10: a project chat's memory tool works in the project's own folder
+                    orch.tctx.state.lock().unwrap().memory_dir = Some(pmem.as_ref().map(|p| p.root.clone()).unwrap_or_else(|| mem.root.clone()));
                 }
                 let resumed = match orch.load_state() {
                     Ok(true) => {
@@ -678,7 +802,7 @@ impl App {
                 // P4: write / edit / NotebookEdit save a path's bytes before its first change in a turn (checkpointing.md:17)
                 orch.tctx.state.lock().unwrap().checkpoints = ws.tool_store(&sid);
                 let c = Arc::new(Chat { control: orch.control.clone(), workdir: orch.workdir.clone(), workspace: Arc::new(ws), hooks: orch.cmd_hooks.clone(),
-                                        skills: orch.skills.clone(), mcp: Mutex::new(mcp_rows),
+                                        skills: orch.skills.clone(), mcp: Mutex::new(mcp_rows), mcp_todo: Mutex::new(vec![]), tctx: orch.tctx.clone(),
                                         orch: Arc::new(tokio::sync::Mutex::new(orch)), run: Mutex::new(None), model: Mutex::new(model_id.clone()) });
                 self.chats.lock().unwrap().insert(sid.clone(), c.clone());
                 c
@@ -737,6 +861,10 @@ impl App {
                 }
             }
         }
+        // R1-R16: this message's switches (absent fields = as before); the notes go next to the question
+        let web_on = !is_falsy(body.get("web")) && self.settings.sandbox.network;
+        let msg = MsgSwitches { incognito, project: project.clone(), use_memory, perm_mode, web: web_on };
+        let switch_notes = self.apply_switches(&sid, &user, &chat, &body, &msg).await;
         // /compact [focus] (commands.md:72) starts no turn, so it makes no checkpoint (checkpointing.md:19); it runs
         // after the safety screen below, since its focus text goes to the summarizer model
         let compact_cmd = parse_compact(&text);
@@ -807,6 +935,9 @@ impl App {
         if self.settings.fixes.reply_style_note {
             task += &format!("\n\n{}", crate::prompts_p0b::REPLY_STYLE_NOTE);
         }
+        for n in &switch_notes {
+            task += &format!("\n\n{n}");
+        }
         // attachments by hash (A6: only the caller's own uploads or a shared scope's), summaries before the question
         let mut docs = vec![];
         for hh in body.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
@@ -815,6 +946,12 @@ impl App {
             let mine = self.index.has_document(&user, file, hh) || m.get("binary").is_some()
                 || self.settings.gates.protected_scopes.iter().any(|s| self.index.has_document(s, file, hh));
             if !mine {
+                // not silent for a file of no pages (nothing indexed, so never "mine"): chat t_ad2287d011, 2026-11-28, a
+                // locked PDF uploaded before ingest refused those was dropped here and the model said one PDF was attached
+                if crate::llm::is_falsy(m.get("binary")) && m.get("pages").and_then(Value::as_u64).unwrap_or(0) == 0 {
+                    docs.push(format!("[Attachment failed] {file}: no page of it could be read (a password-protected or damaged \
+                                       file), so nothing from it reached this chat. Tell the user, and ask for a copy without a password."));
+                }
                 continue;
             }
             let ing = Ingestor::new(self.settings.clone(), self.ingest_llm(), self.index.clone());
@@ -931,7 +1068,7 @@ impl App {
         }
         let run = self.start_run(&sid, &chat, task.clone(), invoked, skill_args);
         let finish = {
-            let (me, chat, task, sid) = (self.clone(), chat.clone(), task.clone(), sid.clone());
+            let (me, chat, task, sid, project) = (self.clone(), chat.clone(), task.clone(), sid.clone(), project.clone());
             move |r: Option<RunResult>| async move {
                 let w = chat.workspace.clone();
                 let msg = format!("session {sid}: {}", task.chars().take(60).collect::<String>());
@@ -945,7 +1082,10 @@ impl App {
                 // fixes.memory_tool: no after-the-chat note. Claude help 11817273: "Claude saves memory as a set of
                 // individual topics as you chat, rather than summarizing conversations after they end"
                 if let (Some(r), true) = (r, use_memory && !me.settings.fixes.memory_tool) {
-                    if let Ok(m) = Memory::new(&me.settings, &me.owner_of(&sid).unwrap_or_default()) {
+                    let owner = me.owner_of(&sid).unwrap_or_default();
+                    // R10: a project chat's notes go to the project's memory
+                    let m = match project.as_deref() { Some(p) => Memory::for_project(&me.settings, &owner, p), None => Memory::new(&me.settings, &owner) };
+                    if let Ok(m) = m {
                         m.note_session(&sid, &task, &r.final_text);
                     }
                 }
@@ -970,6 +1110,11 @@ impl App {
                                           "cached_tokens": r.cached_tokens}});
                     if r.stopped_by == "length" {
                         o["choices"][0]["finish_reason"] = json!("length");
+                    }
+                    // R15 (ha-11647753.txt:15-21, 33): a chat whose context is full offers a new chat
+                    if r.stopped_by == "context_full" {
+                        o["arcnave"]["reason"] = json!("context_full");
+                        o["arcnave"]["action"] = json!("new_chat");
                     }
                     json_resp(200, o)
                 }
@@ -1076,8 +1221,22 @@ impl App {
                     Outcome::Cancelled
                 }
             };
+            // R15: run_end says how the run ended; a full context adds reason "context_full" and action "new_chat"
+            // (ha-11647753.txt:15-21, 33: Claude offers a new chat when a conversation reaches its context limit)
+            let mut end = Map::new();
+            match &res {
+                Outcome::Done(r) => {
+                    end.insert("stopped_by".into(), json!(r.stopped_by));
+                    if r.stopped_by == "context_full" {
+                        end.insert("reason".into(), json!("context_full"));
+                        end.insert("action".into(), json!("new_chat"));
+                    }
+                }
+                Outcome::Error(_) => { end.insert("stopped_by".into(), json!("error")); }
+                Outcome::Cancelled => { end.insert("stopped_by".into(), json!("cancelled")); }
+            }
             *outcome.lock().unwrap() = Some(res);
-            bus().emit(&sid, "run_end", Map::new());
+            bus().emit(&sid, "run_end", end);
             me.gate.cancel_session(&sid);
             done.notify_waiters();
             done.notify_one();
@@ -1328,6 +1487,30 @@ impl App {
         }
     }
 
+    /// 2026-11-28 (owner: "even in auto allow kekuthu"): the picker changed while an answer ran, but the harness kept
+    /// the mode the message was sent with. Claude Code switches a running session's mode from its mode selector
+    /// ("During a session", permission-modes.md:166-235), and the next tool call follows it (subagents too: the gate's
+    /// mode is the chat's). Plan mode changes what the agent may do inside the run, so going in or out of plan still
+    /// waits for the next message.
+    fn session_perm_mode(&self, h: &HeaderMap, sid: &str, bytes: &Bytes) -> Response<Body> {
+        if !self.owner_ok(h, sid, &Map::new()) {
+            return forbidden();
+        }
+        let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+        let Some(pm) = v.get("mode").and_then(Value::as_str).and_then(crate::approvals::picker_mode) else {
+            return json_resp(400, json!({"error": "mode must be ask, accept_edits, auto or plan"}));
+        };
+        let prev = self.gate.session_mode(sid).unwrap_or(self.gate.mode);
+        if pm == crate::approvals::Mode::Plan || prev == crate::approvals::Mode::Plan {
+            return json_resp(200, json!({"ok": false, "next_message": true}));
+        }
+        if prev != pm {
+            self.gate.set_session_mode(sid, Some(pm));
+            bus().emit(sid, "permission_mode", data!("mode" => crate::approvals::picker_name(pm), "by" => "picker"));
+        }
+        json_resp(200, json!({"ok": true, "mode": crate::approvals::picker_name(self.gate.mode_for(sid))}))
+    }
+
     fn session_send_now(&self, h: &HeaderMap, sid: &str) -> Response<Body> {
         if !self.owner_ok(h, sid, &Map::new()) {
             return forbidden();
@@ -1359,7 +1542,7 @@ impl App {
         o.effort = s_val(body.get("effort")).unwrap_or_else(|| "standard".into());
         o.tools = Some(Arc::new(crate::subagents::registry_with_subagents()));
         o.tool_allowlist = Some(agent_tools(&self.settings));
-        o.skills = Some(self.skills.clone());
+        o.skills = Some(self.skills());
         o.session_id = Some(sid.to_string());
         o.user = user.to_string();
         o.approvals = Some(self.gate.clone());
@@ -1543,7 +1726,16 @@ impl App {
         };
         let Ok(mut o) = chat.orch.try_lock() else {
             set_row(json!({"name": server, "scope": "project", "status": status, "tools": []}));
-            return json_resp(200, json!({"ok": true, "status": status, "note": "a turn is running: the change applies to the next chat"}));
+            // R7 (audit: approved project servers never started): approved during a turn = started in this chat before
+            // its next message (api/manage.rs apply_switches); a deny or reset takes it off that list
+            {
+                let mut todo = chat.mcp_todo.lock().unwrap();
+                todo.retain(|x| x != &server);
+                if decision == Some(true) {
+                    todo.push(server.clone());
+                }
+            }
+            return json_resp(200, json!({"ok": true, "status": status, "note": "a turn is running: the server starts before this chat's next message"}));
         };
         // whatever the decision, this server's tools leave first (a deny or reset stops it: its client is dropped)
         let mut reg = (*o.tools).clone();
@@ -1558,9 +1750,9 @@ impl App {
                     reg = reg.with_mcp(st.tools);
                 }
                 Err(e) => {
-                    out["status"] = json!("failed");
+                    out["status"] = json!(crate::mcp::error_status(&e));
                     out["error"] = json!(e);
-                    set_row(json!({"name": server, "scope": "project", "status": "failed", "error": e, "tools": []}));
+                    set_row(json!({"name": server, "scope": "project", "status": crate::mcp::error_status(&e), "error": e, "tools": []}));
                 }
             }
         } else {
@@ -1633,8 +1825,12 @@ impl App {
         json_resp(200, json!({"ok": true}))
     }
 
-    async fn health(&self) -> Response<Body> {
-        let (mid, ms) = self.model_settings(None).unwrap_or_else(|_| (String::new(), self.settings.clone()));
+    /// `model`: the picker row the message box will use. Without it /health probed only the default row, so the UI said
+    /// "The model server is not answering" with a hosted row picked whose API answered (owner's screenshot 2026-11-28:
+    /// Qwen 3.8 Flash picked, the default VM row down). An unknown id falls back to the default row.
+    async fn health(&self, model: Option<&str>) -> Response<Body> {
+        let (mid, ms) = model.and_then(|m| self.model_settings(Some(m)).ok())
+            .unwrap_or_else(|| self.model_settings(None).unwrap_or_else(|_| (String::new(), self.settings.clone())));
         // W003-35: the reason the model service cannot be reached (HTTP status or error), not only a yes / no
         let llm_error = LlmClient::new(ms.clone()).health_error().await;
         let ok = llm_error.is_none();
@@ -1646,7 +1842,7 @@ impl App {
         }
         let sb = self.health_cache.lock().unwrap().as_ref().map(|x| x.1.clone()).unwrap_or_else(|| "unknown".into());
         json_resp(200, json!({"ok": ok, "llm_error": llm_error, "llm": ms.llm.base_url, "model": ms.llm.model, "model_id": mid, "sandbox": sb, "memory_tool": self.settings.fixes.memory_tool,
-                              "skills": self.skills.names(), "sessions": self.chats.lock().unwrap().len(), "offline_mode": self.settings.offline_mode}))
+                              "skills": self.skills().names(), "sessions": self.chats.lock().unwrap().len(), "offline_mode": self.settings.offline_mode}))
     }
 
     fn static_file(&self, rest: &[&str]) -> Response<Body> {
@@ -1801,7 +1997,7 @@ impl App {
                 o.effort = s_val(p.get("effort")).unwrap_or_else(|| "standard".into());
                 o.tools = Some(Arc::new(me.chat_tools(&sid, &ws.path).await.0));
                 o.tool_allowlist = Some(agent_tools(&me.settings));
-                o.skills = Some(me.skills.clone());
+                o.skills = Some(me.skills());
                 o.session_id = Some(sid.clone());
                 o.user = user;
                 // BUILD-36-31, GH2-08-43, BUILD-36-30: a scheduled job runs with nobody watching; this paragraph is for
@@ -2017,6 +2213,10 @@ pub async fn serve_listener(app: Arc<App>, listener: tokio::net::TcpListener) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_oauth;
+#[cfg(test)]
+mod tests_parity;
 
 /// BUILD-36-31, GH2-08-43, BUILD-36-30: the paragraph for runs nobody watches (scheduled jobs).
 pub const UNATTENDED_NOTE: &str = "This task runs unattended: nobody will read or answer you until it is finished. Do not stop to ask a question; when a decision is needed, choose the sensible option, act on it and record what you chose and why. Do not end early with a summary that announces the next step, an offer to continue, a list of decisions that do not block you, or a note that this is a good place to report; carry on until the task is done or truly blocked, and then say what blocked it. A text-only reply is a report, not proof of completion: check your list of steps first, and wait for background commands still running.";

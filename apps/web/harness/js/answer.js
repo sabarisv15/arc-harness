@@ -7,6 +7,7 @@ import { icon } from './icons.js';
 import { drawSvgPicture } from '../../js/svgpicture.js';   // ARCNAVE: animated picture (```widget:svg)
 import { drawSandbox } from '../../js/sandbox.js';         // ARCNAVE: interactive picture (```widget:html), locked iframe
 import { drawLab } from '../../js/labpicture.js';         // ARCNAVE: hand-built simulation (```widget:lab), same sandbox
+import { upgradeMermaidBlocks, visualTools } from './artifacts2.js';   // 2026-11-28 parity: Mermaid, visual tools
 
 const CITE_RE = /\[(\d{1,2}(?:\s*[,–-]\s*\d{1,2})*)\]/g;
 
@@ -162,6 +163,8 @@ export class AnswerView {
       wrap.append(head, pre);
       if (final && code) highlight(code, lang);
     });
+    // ```mermaid blocks become diagrams once the block is complete (Claude renders Mermaid, ha-12111783:137)
+    if (final) upgradeMermaidBlocks(node);
     // links open outside the app
     node.querySelectorAll('a[href]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
   }
@@ -192,8 +195,9 @@ function pendingNode(type) {
 
 function drawWidget(seg) {
   const slot = el('div', 'widget-slot');
-  if (seg.type === 'svg') return drawSvgPicture(slot, seg.src);   // shown as an <img>: no scripts, no network
-  if (seg.type === 'html') return drawSandbox(slot, seg.src, { label: true });   // study-visual skill; see js/sandbox.js
+  // full screen, download, save as artifact under each visual (Claude's visual tools, ha-13979539:5,18-20)
+  if (seg.type === 'svg') { drawSvgPicture(slot, seg.src); visualTools(slot, seg.src, 'svg'); return slot; }   // an <img>: no scripts, no network
+  if (seg.type === 'html') { drawSandbox(slot, seg.src, { label: true }); visualTools(slot, seg.src, 'html'); return slot; }
   if (seg.type === 'lab') return drawLab(slot, seg.src);         // study-visual skill: {"sim", "lang", "set"}
   let spec = seg.src;
   try {

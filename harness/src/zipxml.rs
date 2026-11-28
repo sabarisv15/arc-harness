@@ -23,6 +23,8 @@ pub struct Zip {
     inflated: std::cell::Cell<u64>,
     /// (name, method, compressed size, size, local header offset), in central-directory order
     entries: Vec<(String, u16, u64, u64, u64)>,
+    /// R6: each entry's external attributes (Unix mode in the high 16 bits), for the symlink check of skill uploads
+    attrs: Vec<u32>,
 }
 
 fn u16le(b: &[u8], i: usize) -> Option<u16> {
@@ -55,6 +57,7 @@ impl Zip {
             }
         }
         let mut entries = vec![];
+        let mut attrs = vec![];
         let mut p = cd as usize;
         for _ in 0..count {
             if u32le(&data, p) != Some(0x02014b50) {
@@ -65,6 +68,7 @@ impl Zip {
             let mut size = u32le(&data, p + 24).ok_or_else(bad)? as u64;
             let (nlen, xlen, clen) = (u16le(&data, p + 28).ok_or_else(bad)? as usize, u16le(&data, p + 30).ok_or_else(bad)? as usize,
                                       u16le(&data, p + 32).ok_or_else(bad)? as usize);
+            attrs.push(u32le(&data, p + 38).ok_or_else(bad)?);
             let mut off = u32le(&data, p + 42).ok_or_else(bad)? as u64;
             let name = String::from_utf8_lossy(data.get(p + 46..p + 46 + nlen).ok_or_else(bad)?).into_owned();
             // ZIP64 extra field: the 0xFFFFFFFF fields in order
@@ -86,11 +90,23 @@ impl Zip {
             entries.push((name, method, csize, size, off));
             p = xend + clen;
         }
-        Ok(Self { data, entries, inflated: std::cell::Cell::new(0) })
+        Ok(Self { data, entries, attrs, inflated: std::cell::Cell::new(0) })
     }
 
     pub fn namelist(&self) -> Vec<String> {
         self.entries.iter().map(|e| e.0.clone()).collect()
+    }
+
+    /// R6: an entry stored as a symbolic link (Unix file type S_IFLNK in the external attributes' high 16 bits;
+    /// APPNOTE.TXT 4.4.15 "external file attributes", host-dependent, Info-ZIP's Unix layout).
+    pub fn is_symlink(&self, name: &str) -> bool {
+        self.entries.iter().position(|e| e.0 == name).and_then(|i| self.attrs.get(i))
+            .is_some_and(|a| (a >> 16) & 0o170000 == 0o120000)
+    }
+
+    /// R6: the size an entry says it unpacks to.
+    pub fn size_of(&self, name: &str) -> Option<u64> {
+        self.entries.iter().find(|e| e.0 == name).map(|e| e.3)
     }
 
     pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {

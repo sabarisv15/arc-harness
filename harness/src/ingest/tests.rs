@@ -215,3 +215,39 @@ fn eml_header_and_decoded_body() {
     let h = eml_text("Subject: x\nContent-Type: text/html\n\n<b>Hi</b> &amp; bye");
     assert!(h.ends_with("Hi & bye"), "{h}");
 }
+
+/// Claude API PDF support takes "Standard PDF (no passwords/encryption)" and errors on the others: a locked PDF is refused
+/// with the reason, not ingested as 0 pages (chat t_ad2287d011, 2026-11-28), and an old 0-page manifest is not a cache hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_pdf_is_refused_with_the_reason() {
+    if std::env::var_os("ARCNAVE_ROOT").is_none() && Path::new(r"D:\arcnave\harness").exists() {
+        std::env::set_var("ARCNAVE_ROOT", r"D:\arcnave\harness");
+    }
+    let up = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("ingest");
+    let base = std::env::temp_dir().join(format!("arc-ingest-locked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let inc = base.join("incoming");
+    std::fs::create_dir_all(&inc).unwrap();
+    std::fs::copy(up.join("locked.pdf"), inc.join("a1b2c3_statement.pdf")).unwrap();
+    std::fs::write(inc.join("d4e5f6_broken.pdf"), b"%PDF-1.4\nnot really a pdf").unwrap();
+    let mut s = Settings::default();
+    s.paths.uploads_dir = base.join("uploads").display().to_string();
+    let s = Arc::new(s);
+    let index = Arc::new(Index::open(&base.join("index.sqlite").display().to_string(), "", "").unwrap());
+    let ing = Ingestor::new(s.clone(), LlmClient::new(s.clone()), index);
+    // a manifest left by the old behaviour (0 pages, "done") must not be served from the cache
+    let h = file_hash(&inc.join("a1b2c3_statement.pdf")).unwrap();
+    let dir = base.join("uploads").join(&h);
+    std::fs::create_dir_all(dir.join("pages")).unwrap();
+    std::fs::write(dir.join("manifest.json"), json!({"file": "statement.pdf", "source": "statement.pdf", "hash": h, "pages": 0,
+        "route": [], "chars": 0, "layout_text": true, "ingest_version": 3}).to_string()).unwrap();
+    let e = ing.ingest(&inc.join("a1b2c3_statement.pdf"), "owner", "t", false).await.unwrap_err();
+    assert_eq!(e, "UnsupportedFormat: statement.pdf is password-protected, so it cannot be read. Upload a copy without the \
+                   password (open it and save or print it again as a PDF).");
+    let e = ing.ingest(&inc.join("d4e5f6_broken.pdf"), "owner", "t", false).await.unwrap_err();
+    assert_eq!(e, "UnsupportedFormat: broken.pdf has no pages that can be opened; it may be damaged or not a real PDF.");
+    // an ordinary PDF still ingests
+    std::fs::copy(up.join("two.pdf"), inc.join("aaaaaa_two.pdf")).unwrap();
+    assert!(pdf_open_error(&inc.join("aaaaaa_two.pdf"), "two.pdf").is_none());
+    let _ = std::fs::remove_dir_all(&base);
+}
