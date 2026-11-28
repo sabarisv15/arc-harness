@@ -2,8 +2,9 @@
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
 
-**2026-11-28 evening UI audit round 2: Settings and the running state — 3 fixes in the working tree, NOT in the
-installed app, not committed** (owner: "UI audit continue panu, settings and running state paaru"). Test bridge
+**2026-11-28 evening UI audit round 2: Settings and the running state — 3 fixes, committed (07f6fbc, not pushed) and
+installed 18:20** (`npm run dist`, old installer `...before-audit2-20261128.exe`, `/S /allusers` exit 0, started from
+the Start menu: harness ok, bridge 200, :47861 serves the new dialogs.js and main.js; harness exe unchanged) (owner: "UI audit continue panu, settings and running state paaru"). Test bridge
 :47936 + test harness :47935 at 1280x800, model Tess-4.5 on the VM; three real runs (files + table, 4 slow steps, a
 `sleep 40` stopped half way). Fixed and re-checked on the test UI:
 - The task count disagreed on one screen while a run worked: the docked list said "Tasks 5/8" (the step in hand), the
