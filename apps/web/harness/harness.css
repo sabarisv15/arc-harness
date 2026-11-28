@@ -253,7 +253,11 @@ button.tl-row:hover { background: var(--color-hover); }
 .tk-com { color: var(--syn-com); font-style: italic; }
 .tk-fn { color: var(--color-text); font-weight: 400; }
 .table-scroll { max-width: 100%; overflow-x: auto; }
-.table-scroll table { border-collapse: collapse; width: max-content; min-width: 100%; font-family: var(--font-ui); }
+/* 2026-11-28 UI audit: `width: max-content` made every table as wide as its unwrapped text (a 4-column table was 800 px
+   in a 690 px column at every window size), so even small tables scrolled sideways. Now the table takes the column's
+   width and its cells wrap; it scrolls only when it cannot get narrower. Same behaviour as github-markdown-css
+   (`table { max-width: 100%; overflow: auto }`: cells wrap first, then the table scrolls). */
+.table-scroll table { border-collapse: collapse; width: 100%; font-family: var(--font-ui); }
 .table-scroll th, .table-scroll td { border-bottom: 1px solid var(--color-line); text-align: left; vertical-align: top; }
 .table-scroll th { font-weight: 500; white-space: nowrap; }
 .table-scroll tr:last-child td { border-bottom: 0; }
@@ -1377,8 +1381,11 @@ html.is-desktop:not(.os-darwin) .main.is-landing .topbar { height: 48px; overflo
 /* the row under the box (Claude: Project left, model chip right; in a chat + and tools left, the note centred) */
 .c-below { display: flex; align-items: center; gap: 4px; min-height: 28px; margin-top: 8px; padding: 0 6px; }
 .c-below-l, .c-below-r { display: flex; align-items: center; gap: 2px; flex: 1 1 0; min-width: 0; }
-.c-below-r { justify-content: flex-end; }
-.c-note { flex: none; font-size: 13px; line-height: 17px; color: var(--color-text-2); white-space: nowrap; }
+/* 2026-11-28 UI audit: both sides were `flex: 1 1 0`, so the side with the model name got the same width as the side
+   with only the + button and the name was cut ("Qwen 3.8 Flash-Next NV…") while 190 px beside the + stayed empty,
+   at every window width. The model side now keeps the width of its content; the note gives way first. */
+.c-below-r { justify-content: flex-end; flex: 1 0 auto; }
+.c-note { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 13px; line-height: 17px; color: var(--color-text-2); white-space: nowrap; }
 .composer:not(.is-followup) .c-note { display: none; }
 @container main (max-width: 720px) {
   .c-note { display: none; }

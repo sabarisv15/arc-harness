@@ -93,6 +93,12 @@ impl Queue {
     pub fn add(&self, kind: &str, payload: &Value, run_at: &Value, every_s: &Value, owner: &str) -> Result<String, String> {
         let run_at = number(run_at, "run_at")?.filter(|x| *x != 0.0).unwrap_or_else(now_s);
         let every_s = number(every_s, "every_s")?.filter(|x| *x != 0.0);
+        // CC2-27-22: at most 50 scheduled tasks are waiting per owner
+        let waiting = self.db().query("SELECT COUNT(*) AS n FROM jobs WHERE owner=? AND status='pending'", &[owner.into()])
+            .ok().and_then(|r| r.first().and_then(|row| match row.first() { Some(crate::sqlite::Val::Int(n)) => Some(*n), _ => None })).unwrap_or(0);
+        if waiting >= MAX_WAITING_JOBS {
+            return Err(format!("ValueError: {waiting} scheduled tasks are already waiting; the limit is {MAX_WAITING_JOBS}. Cancel one first."));
+        }
         let jid = new_id(10);
         self.db().execute("INSERT INTO jobs(id, kind, payload, status, run_at, every_s, created, owner, series, due) VALUES (?,?,?,?,?,?,?,?,?,?)",
             &[jid.clone().into(), kind.into(), crate::llm::py_dumps(payload).into(), "pending".into(), run_at.into(), every_s.into(),
@@ -121,6 +127,32 @@ impl Queue {
         n += db.execute("UPDATE jobs SET every_s=NULL WHERE (id=? OR series=?) AND status='running' AND every_s IS NOT NULL",
                         &[jid.into(), series.into()]).unwrap_or(0);
         n > 0
+    }
+
+    /// APP-37-09: pause (pending -> paused) or resume (paused -> pending) a job and the rest of its series; owner-checked
+    /// like cancel. A paused job is not picked up, because only pending jobs run.
+    pub fn set_paused(&self, jid: &str, owner: Option<&str>, pause: bool) -> bool {
+        let db = self.db();
+        let Ok(rows) = db.query("SELECT series, owner FROM jobs WHERE id=?", &[jid.into()]) else { return false };
+        let Some(row) = rows.into_iter().next() else { return false };
+        if owner.is_some_and(|o| row[1].as_str() != Some(o)) {
+            return false;
+        }
+        let series = row[0].as_str().filter(|s| !s.is_empty()).unwrap_or(jid).to_string();
+        let (from, to) = if pause { ("pending", "paused") } else { ("paused", "pending") };
+        db.execute(&format!("UPDATE jobs SET status='{to}' WHERE (id=? OR series=?) AND status='{from}'"), &[jid.into(), series.into()])
+            .unwrap_or(0) > 0
+    }
+
+    /// APP-37-09: run a pending job now (its run time set to now); owner-checked.
+    pub fn run_now(&self, jid: &str, owner: Option<&str>) -> bool {
+        let db = self.db();
+        let Ok(rows) = db.query("SELECT owner FROM jobs WHERE id=? AND status='pending'", &[jid.into()]) else { return false };
+        let Some(row) = rows.into_iter().next() else { return false };
+        if owner.is_some_and(|o| row[0].as_str() != Some(o)) {
+            return false;
+        }
+        db.execute("UPDATE jobs SET run_at=? WHERE id=? AND status='pending'", &[now_s().into(), jid.into()]).unwrap_or(0) > 0
     }
 
     /// Newest first; with owner, only that owner's jobs.
@@ -230,7 +262,11 @@ impl Queue {
         };
         // the next occurrence once this one is finished for good, planned from this one's planned time
         if let Some(every) = every {
-            if status != "pending" && !self.series_cancelled(jid) {
+            // W047-33: a run that failed for good records the failure and pauses the schedule (no next run)
+            if status == "failed" {
+                bus().emit("queue", "job_paused", crate::data!("id" => jid, "kind" => kind.clone()));
+            }
+            if status != "pending" && status != "failed" && !self.series_cancelled(jid) {
                 let now = now_s();
                 let base = job["due"].as_f64().filter(|d| *d != 0.0).or(job["run_at"].as_f64().filter(|d| *d != 0.0)).unwrap_or(now);
                 let mut nxt = base + every;
@@ -298,3 +334,6 @@ fn glob_files(root: &Path, pattern: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests;
+
+/// CC2-27-22: the most scheduled tasks one owner may have waiting.
+pub const MAX_WAITING_JOBS: i64 = 50;

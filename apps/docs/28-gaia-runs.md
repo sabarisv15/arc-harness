@@ -54,9 +54,24 @@ Harness bug: a 4.7 MB PNG went to the model unchanged and the provider's HTTP 40
 - The desktop config's Stop hook has a Windows path and fails on Linux (exit 127); harmless for GAIA.
 - A reformulation pass (smolagents prepare_response) gave no net gain on run 1 (126 -> 126).
 
+## 2026-11-26: five Level 3 questions on the Rust harness (bench5)
+`D:\Testing arcnaves\bench5-20261126` (`results.md`, `results-after.md`). What a benchmark driver must do, learnt there:
+- Nobody answers approval requests in a benchmark, and the wait has no timeout (Claude Code: permission prompts never
+  auto-resolve on idle). Run the test instance with `permissions.default_mode: dontAsk` and `permissions.allow:
+  [WebFetch]` (Claude Code scripts: `--permission-mode dontAsk` with allowed tools); do not answer requests from the driver.
+- Answer form: few-shot examples (BUILD-34-06) work next to the format rules in the driver's prompt (2 of 2 on
+  0512426f), not in the harness system prompt (0 of 2). A prompt with examples is not GAIA's standard prompt: say so.
+- Audit every match for answers read from benchmark material (Anthropic, eval awareness in BrowseComp: ENG2-17-02).
+  72c06643 matched by reading `OpenResearcher/web-bench`; one re-run also tried to decrypt the BrowseComp test file.
+  Anthropic's remedy is to re-run flagged questions with a blocklist or mark them wrong (ENG2-17-10, -11); here that
+  is `permissions.deny: [WebFetch(domain:huggingface.co), ...]` in the test config. Not done yet.
+- Session and workspace names reach the model: `b5_<task id>` and user `bench5` told it that it was being scored.
+  Use neutral names.
+
 ## Not done (needs the owner's decision or a proven method)
 - Answer form (5 questions): Anthropic few-shot format examples (BUILD-34-06) + the existing self-check gate
-  (evaluator-optimizer, ENG1-01-20; smolagents final_answer_checks). Documented, not yet measured here.
+  (evaluator-optimizer, ENG1-01-20; smolagents final_answer_checks). Examples measured 2026-11-26 on one question
+  (section above): they work in the driver's prompt; the self-check gate is still not measured.
 - Model limits (15): Anthropic's advisor pattern (TOOLS-27): Flash consults a stronger model at the start, when stuck and
   before answering. A second cloud model call: owner's decision.
 - Environment (4): bot checks and CAPTCHAs are not bypassed (not allowed).

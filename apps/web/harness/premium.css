@@ -87,7 +87,9 @@ select option { background: var(--color-raised); color: var(--color-text); }
    Open/close: scale .95 + fade, 150 ms cubic-bezier(.16,1,.3,1) / (.7,0,.84,0). Fill and thumb glide 300 ms
    cubic-bezier(.2,.8,.2,1). Our brand green, our sea-wave dot field (canvas, composer.js), our maker logos. */
 .model-menu.mm5 { --mm5-strong: color-mix(in srgb, var(--color-brand) 82%, #000); --mm5-ink: rgba(20, 30, 28, .92);
-  width: 270px; max-width: calc(100vw - 16px); padding: 0; border: 0; border-radius: 12px; overflow: hidden auto;
+  /* 2026-11-28 UI audit: at a fixed 270 px a long model name was cut in its own menu ("Qwen 3.8 Flash-Next N"); the
+     menu now grows with its longest row, up to 380 px */
+  width: max-content; min-width: 270px; max-width: min(380px, calc(100vw - 16px)); padding: 0; border: 0; border-radius: 12px; overflow: hidden auto;
   background: var(--color-raised);
   box-shadow: 0 0 0 .5px rgba(11, 40, 32, .1), 0 1px 0 rgba(11, 40, 32, .02), 0 1px 2px rgba(11, 40, 32, .02),
               0 2px 6px -2px rgba(11, 40, 32, .08), 0 6px 20px -5px rgba(11, 40, 32, .12);
@@ -307,7 +309,9 @@ select option { background: var(--color-raised); color: var(--color-text); }
 
 /* the head, as the reference's "1 queued follow-up" line: chevron, label, and the count at the far end */
 .plan-card.is-docked .plan-head { height: 40px; padding: 0 14px 0 12px; gap: 8px; color: var(--pd-soft); font: 500 13px/1 var(--font-ui); }
-.plan-card.is-docked .plan-head:hover { color: var(--pd-ink); }
+/* 2026-11-28 (owner: "tasks thapa highlight aaguthu"): comet.css paints a grey hover band on .plan-head; in the panel it
+   showed as a square dark strip poking out of the rounded top. Hover changes the words only. */
+.plan-card.is-docked .plan-head:hover { color: var(--pd-ink); background: transparent; }
 .plan-card.is-docked .plan-head:focus-visible { outline: 2px solid var(--pd-mark); outline-offset: -3px; border-radius: 12px; }
 .plan-card.is-docked .plan-head-chev { order: -1; color: inherit; transform: rotate(0); }
 .plan-card.is-docked.is-folded .plan-head-chev { transform: rotate(-90deg); }
@@ -322,6 +326,9 @@ select option { background: var(--color-raised); color: var(--color-text); }
 .plan-card.is-docked.is-folded .plan-list { padding-bottom: 0; }
 .plan-card.is-docked .plan-item { gap: 10px; padding: 4px 0; font-size: 14px; line-height: 21px; color: var(--pd-ink); }
 .plan-card.is-docked .plan-item.now .plan-text { color: var(--color-text); font-weight: 500; }
+/* the step in hand stands out from the rest: a soft band of the panel's own teal behind its row */
+.plan-card.is-docked .plan-item.now { margin: 1px -6px; padding: 4px 6px; border-radius: 8px;
+  background: color-mix(in srgb, var(--pd-cool) 11%, transparent); }
 .plan-card.is-docked .plan-mark { width: 16px; height: 16px; margin: 2.5px 0 0; border: 1.5px solid color-mix(in srgb, var(--pd-mark) 45%, transparent); }
 .plan-card.is-docked .plan-item.now .plan-mark { border: 0; color: var(--pd-mark); }
 .plan-card.is-docked .plan-item.done .plan-mark { border: 0; background: color-mix(in srgb, var(--pd-mark) 22%, transparent); color: var(--pd-mark); }
@@ -337,3 +344,32 @@ select option { background: var(--color-raised); color: var(--color-text); }
   .dock-shell.has-plan .composer-card { transition: none; }
   .plan-card.is-docked, .plan-card.is-docked.leaving, .plan-card.is-docked .plan-item.fx-done .plan-text { animation: none; }
 }
+
+/* ================================================================ 2026-11-26: sidebar open / close (main.js slideSidebar)
+   The width is no longer a transition (it laid the chat out again on every frame): the new layout is applied at once
+   and the motion is played with transforms and clip-path (FLIP). While it plays the bar sits above the main area and
+   above the picture of the open bar that is wiped away on closing. */
+@media (min-width: 900px) {
+  .sidebar { transition: background-color var(--cm-med); }
+  .sidebar.is-sliding { position: relative; z-index: 5; }
+  /* closing: the words are on the picture that is being wiped, so the rail's own copies go at once (they used to fade
+     for 80 ms on top of the logo) */
+  .sidebar.is-sliding.is-rail :is(.sb-word, .sb-who, .sb-list, .sb-navbtn > span, .sb-top-space ~ .ib) { transition: none; }
+  .sidebar.sb-ghost { position: fixed; left: 0; top: 0; bottom: 0; z-index: 4; display: flex; padding: 0 8px; pointer-events: none; }
+}
+
+/* 2026-11-28 approval card additions, in the card's existing look: why it asks (LOG-01-D006), "1 of N" (LOG-01-327),
+   the optional note (CC2-19-4), options with descriptions and multi-select toggles (SDK-12-30, LOG-01-330) */
+.approval-count { margin-left: auto; font: 400 12px var(--font-ui); color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.approval-why { margin: 0 0 6px; font: 400 12.5px/18px var(--font-ui); color: var(--color-muted); }
+.approval-note { width: 100%; height: 34px; min-height: 34px; margin-top: 10px; }
+.approval-opt { flex-direction: column; align-items: flex-start; height: auto; min-height: 30px; padding-top: 5px; padding-bottom: 5px; text-align: left; }
+.approval-opt-desc { font: 400 12px/16px var(--font-ui); color: var(--color-muted); white-space: normal; }
+.approval-opt.is-picked { box-shadow: inset 0 0 0 1.5px var(--color-brand); background: color-mix(in srgb, var(--color-brand) 10%, transparent); }
+
+/* 2026-11-28 owner screenshot: the chat's model chip under the box wrapped a long label ("DeepSeek V4.1 Flash
+   (TokenRouter)") onto three lines that spilled below the composer. Bug reproduced from the screenshot; the chip
+   now stays on one line and a long name ends in "…" (CSS text-overflow), the full name stays in its aria-label. */
+.c-model { display: inline-flex; align-items: center; white-space: nowrap; max-width: 100%; min-width: 0; }
+.c-model > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+.c-model > svg { flex: none; }

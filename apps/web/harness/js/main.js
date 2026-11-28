@@ -433,11 +433,88 @@ async function deleteProject(id) {
   await refreshThreads();
 }
 
+/* 2026-11-26 (owner: "side bar open close smooth ah ila"). Two causes, both seen on a 40-turn chat: (1) the bar's width
+   was a CSS transition, so the whole chat beside it was laid out again on every frame; (2) the icon-rail layout was
+   applied on the first frame, while the bar was still wide, so the icons jumped to its middle and slid back.
+   Now FLIP (Paul Lewis, "FLIP your animations": First, Last, Invert, Play; web.dev animations guide: animate only
+   transform and opacity): the new layout is applied once, then each piece that moved is played from where it was with
+   a transform. The bar's edge moves with clip-path: opening reveals the real bar; closing wipes a picture of the open
+   bar (a clone, inert) that lies under the rail. Nothing is laid out during the motion. */
+let sbSlide = null;
+function slideSidebar(open, apply) {
+  const sb = ui.sidebar.el;
+  if (sbSlide) sbSlide.end();
+  if (document.documentElement.dataset.motion === 'reduced' || !sb.animate) { apply(); return; }
+  const opt = { duration: 260, easing: 'cubic-bezier(.2, .8, .2, 1)' };
+  const box = (e) => (e && e.getClientRects().length ? e.getBoundingClientRect() : null);
+  // [what is moved, what is measured]: a sidebar button changes size between the two layouts, so its icon is the anchor
+  const pieces = [
+    ...[...sb.querySelectorAll('.sb-toggle, .sb-navbtn, .sb-user')].map((b) => [b, b.querySelector('svg') || b]),
+    ...[...ui.top.children, ...ui.banner.children, ui.column, ...ui.pages.el.children, ...ui.dock.children].map((e) => [e, e]),
+  ];
+  const first = pieces.map(([, probe]) => box(probe));
+  const w0 = sb.getBoundingClientRect().width;
+  let ghost = null;
+  if (!open) {
+    const list = sb.querySelector('.sb-list');
+    ghost = sb.cloneNode(true);
+    ghost.removeAttribute('id'); ghost.classList.add('sb-ghost'); ghost.inert = true; ghost.setAttribute('aria-hidden', 'true');
+    ghost.style.width = `${w0}px`;
+    ui.shell.appendChild(ghost);
+    const gl = ghost.querySelector('.sb-list');
+    if (list && gl) gl.scrollTop = list.scrollTop;
+  }
+  // opening: the main area gets narrower at once, and its pieces start to the left of its new edge, where the main
+  // area and the scroll box would cut them off. For the time of the motion those boxes reach left by the bar's growth
+  // (negative margin, the same padding), so their content stays where the layout puts it and nothing is cut.
+  const reach = [];
+  if (open) {
+    const grow = (parseFloat(getComputedStyle(sb).getPropertyValue('--cm-sb')) || 272) - w0;
+    for (const e of [ui.main, ui.top, ui.scroller, ui.pages.el]) {
+      const cs = getComputedStyle(e);
+      reach.push([e, e.style.marginLeft, e.style.paddingLeft]);
+      e.style.marginLeft = `${parseFloat(cs.marginLeft) - grow}px`;
+      e.style.paddingLeft = `${parseFloat(cs.paddingLeft) + grow}px`;
+    }
+  }
+  sb.classList.add('is-sliding');
+  apply();
+  const w1 = sb.getBoundingClientRect().width;            // one layout, here
+  const anims = [];
+  pieces.forEach(([node, probe], i) => {
+    const a = first[i], b = box(probe);
+    if (!b) return;
+    // only on the rail (Recents): it comes in during the second half, after the icons below it have passed its place
+    if (!a) { anims.push(node.animate([{ opacity: 0 }, { opacity: 0, offset: .5 }, { opacity: 1 }], opt)); return; }
+    const dx = a.left - b.left, dy = a.top - b.top;
+    if (Math.abs(dx) < .5 && Math.abs(dy) < .5) return;
+    // composite "add": a piece that is already placed with a transform (the jump button) keeps it
+    anims.push(node.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0, 0)' }], { ...opt, composite: 'add' }));
+  });
+  const gap = Math.abs(w1 - w0);
+  if (ghost) anims.push(ghost.animate([{ clipPath: 'inset(0 0 0 0)' }, { clipPath: `inset(0 ${gap}px 0 0)` }], { ...opt, fill: 'forwards' }));
+  else anims.push(sb.animate([{ clipPath: `inset(0 ${gap}px 0 0)` }, { clipPath: 'inset(0 0 0 0)' }], opt));
+  const me = { end: () => {
+    if (sbSlide !== me) return;
+    sbSlide = null;
+    for (const a of anims) a.cancel();
+    if (ghost) ghost.remove();
+    for (const [e, ml, pl] of reach) { e.style.marginLeft = ml; e.style.paddingLeft = pl; }
+    sb.classList.remove('is-sliding');
+  } };
+  sbSlide = me;
+  Promise.allSettled(anims.map((a) => a.finished)).then(me.end);
+}
+
 function setSidebar(open) {
-  ui.shell.dataset.sb = open ? 'open' : 'closed';
-  // wide windows keep a 56 px icon rail when the sidebar is closed (Perplexity in Comet); phones close it fully
-  ui.sidebar.setRail(!open && innerWidth >= 900);
-  if (innerWidth >= 900) store.set('sidebar', open ? 'open' : 'closed');
+  const wide = innerWidth >= 900;
+  const apply = () => {
+    ui.shell.dataset.sb = open ? 'open' : 'closed';
+    // wide windows keep a 56 px icon rail when the sidebar is closed (Perplexity in Comet); phones close it fully
+    ui.sidebar.setRail(!open && wide);
+  };
+  if (wide && ui.shell.dataset.sb !== (open ? 'open' : 'closed')) slideSidebar(open, apply); else apply();
+  if (wide) store.set('sidebar', open ? 'open' : 'closed');
   if (open && innerWidth < 900) ui.sidebar.el.querySelector('.sb-new').focus();
 }
 
@@ -1123,7 +1200,7 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
       // streamed words count into Tokens used as they arrive; the Details panel redraws at most once a second for them
       else if (/delta$/.test(ev.event) && live.tid === S.tid && Date.now() - (live.ovAt || 0) > 1000) { live.ovAt = Date.now(); asideSoon(); }
       if (ev.event === 'source' && ui.panel.isOpen) ui.panel.setSources(run.sources);
-      if (ev.event === 'memory.updated') toast('Saved to memory', { action: 'View', onAction: () => openMemory() });
+      if (ev.event === 'memory.updated') toast(ev.action === 'removed' ? 'Removed from memory' : 'Saved to memory', { action: 'View', onAction: () => openMemory() });
       view.update();
     },
   }).then((term) => {
@@ -1170,6 +1247,13 @@ function finishLive(live, term) {
   // Settings > Permissions > Notifications: off / in background / always (ChatGPT desktop, learn.chatgpt.com/docs/notifications)
   if (term && term.event === 'run.completed' && (document.hidden || !document.hasFocus() || store.get('notifyWhen', '') === 'always')) {
     notify('Answer ready', S.title || 'Arcnave finished your answer.', { always: true });
+  }
+  // W009-29: also notify when the run hits an error or is blocked and needs the user (not while they are viewing it;
+  // a waiting approval notifies through approvalWaiting)
+  if (term && (term.event === 'error' || term.event === 'run.blocked') && (document.hidden || !document.hasFocus())) {
+    notify(term.event === 'error' ? 'Arcnave hit an error' : 'Arcnave needs your input',
+      term.event === 'error' ? String(term.message || S.title || 'The answer stopped with an error.').slice(0, 120)
+        : (S.title || 'Your message was not answered; open the chat to see why.'));
   }
   if (live.tid === S.tid) ui.composer.focus();
   afterAnswer(live.tid);
@@ -1495,8 +1579,11 @@ function renderOverview(box, go) {
     const list = el('ol', 'plan-list ov-plan'); list.hidden = !ovPlanOpen; list.dataset.key = 'plan';
     const r = row(work, 'list', 'Plan', `${done}/${todoRun.todos.length}`, () => { ovPlanOpen = !ovPlanOpen; r.classList.toggle('open', ovPlanOpen); list.hidden = !ovPlanOpen; });
     r.classList.toggle('open', ovPlanOpen);
-    for (const t of todoRun.todos) {
-      const st = t.status === 'completed' || finished ? 'done' : t.status === 'in_progress' ? 'now' : 'todo';
+    // no item marked in_progress while the run works: the first unfinished one is in hand (as the docked list shows)
+    let nowIdx = todoRun.todos.findIndex((t) => t.status === 'in_progress');
+    if (nowIdx < 0) nowIdx = todoRun.todos.findIndex((t) => t.status !== 'completed');
+    for (const [i, t] of todoRun.todos.entries()) {
+      const st = t.status === 'completed' || finished ? 'done' : i === nowIdx ? 'now' : 'todo';
       const li = el('li', 'plan-item ' + st), mark = el('span', 'plan-mark');
       if (st === 'done') mark.appendChild(icon('check', { size: 13 })); else if (st === 'now') mark.appendChild(spinner(14));
       li.append(mark, el('span', 'plan-text', t.content.replace(/\*\*|__|`/g, '')));

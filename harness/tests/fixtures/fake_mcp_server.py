@@ -66,7 +66,17 @@ for line in sys.stdin:
         elif name == "fail":
             r = text("it broke", err=True)
         elif name == "slow":
-            time.sleep(float(a.get("s", 1)))
+            # tick > 0: a notifications/progress for the call's _meta.progressToken every tick seconds (idle timeout test)
+            total, tick = float(a.get("s", 1)), float(a.get("tick", 0))
+            tok = (params.get("_meta") or {}).get("progressToken")
+            if tick > 0 and tok is not None:
+                t0, n = time.time(), 0
+                while time.time() - t0 < total:
+                    time.sleep(tick)
+                    n += 1
+                    send({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": tok, "progress": n}})
+            else:
+                time.sleep(total)
             r = text("slept")
         elif name == "big":
             r = text("y" * int(a.get("n", 10)))

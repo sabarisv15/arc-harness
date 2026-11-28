@@ -1,6 +1,387 @@
-# Arcnave — current status (2026-11-26)
+# Arcnave — current status (2026-11-28)
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
+
+**2026-11-28 18:10 app rebuilt and reinstalled with the memory tool and the UI audit fixes** (owner: "rebuild the app
+with all fixes", then "Ippo close panni install pannu"). Harness tests 317/317 on the source as it stood, release
+build copied to `tools\arc-harness\arc-harness.exe` (sha1 a40a63bc; old kept as `arc-harness.old-20261128-memtool.exe`),
+`npm run dist` (old installer `apps\desktop\dist\Arcnave-Setup-0.1.0.before-memui-20261128.exe`; electron-builder
+printed "downloaded electron" during the build), app closed with a normal close, `/S /allusers` exit 0, started from
+the Start menu: harness /health ok with `memory_tool: true` (model Tess-4.5-26B-A3B), bridge 200, :47861 serves the
+new harness.css and premium.css. NOT checked in the real window: a memory save and its "Saved to memory" notice, the
+Settings memory list with the new index lines (the window needs the owner's login). The two paragraphs below say
+"not in the installed app"; that was true until this install.
+
+**2026-11-28 UI audit round (owner: "overall ... main layout, chat page, side bar both side, header, AI composer",
+"problem fix + improve user experience") — 3 fixes in the working tree, NOT in the installed app** (ships with
+`npm run dist` + reinstall). Looked at the working-tree UI (= the installed one plus today's task-list fixes) on a
+test bridge :47936 + test harness :47935, 1024x768 screenshots, measurements at 420 / 760 / 1024 / 1500 px, light
+and dark, one real chat (table + code). Fixed, each re-measured after the change:
+- Tables always scrolled sideways: `.table-scroll table { width: max-content }` made a 4-column table 800 px wide in
+  a 690 px column at every window size. Now `width: 100%`, cells wrap, scroll only when it cannot get narrower
+  (github-markdown-css behaviour). `harness.css`.
+- Model name cut in a chat's composer ("Qwen 3.8 Flash-Next NV…") at every width, with 190 px empty beside the +:
+  both sides of the row under the box were `flex: 1 1 0`. The model side keeps its content width now. `harness.css`.
+- Model name cut inside the model menu (fixed 270 px): the menu grows with its longest row, up to 380 px. `premium.css`.
+- Checked and fine: Projects, Artifacts, Customize, Search palette, user menu, title menu, Details and Sources
+  panels, dark theme, the rail (collapsed sidebar), no page-level sideways scroll at 420-1500 px.
+- Seen, not changed (owner's call, no documented source either way): the last answer's Copy / Retry / thumbs row shows
+  only under the pointer (comet.css:492 overrides harness.css:1451, which kept it visible on the last answer); in a
+  chat the + menu holds a single item; Customize's Instructions / Memory cards cut their one-line description.
+- Not looked at this round: a run in progress with the task list (another session is editing it today), Settings
+  tabs, file cards, wide-screen summary card, the Electron title bar.
+
+**2026-11-28 memory the way Claude does it — built and tested, NOT in the installed app yet** (owner: "claude oda
+memory and behaviour vs arcnave", "claude la iruka mari implement paniru"). `fixes.memory_tool` (on in
+config.desktop.yaml; off = the old design). The model keeps the user's memory itself, during the chat:
+- New tool `memory` (`harness\src\tools\memory.rs`): view / create / str_replace / insert / delete / rename on
+  `/memories` = `<data>\memory\<user>\`, with the documented return strings, path-traversal checks, a 100 KB file cap,
+  the PII scan on every write and the untrusted-text cleaner on every read. Source: Anthropic memory tool doc.
+- Layout: `MEMORY.md` is an index, one line per memory (`- [Title](file.md) — hook`), plus one file per memory with
+  frontmatter (name, description, type user|feedback|project|reference) and a `modified` time the harness stamps. A chat
+  loads the index's first 200 lines or 25 KB (was 2,000 characters); near the limit the tool reminds, over it the tool
+  returns an error asking for a rewrite; after a compaction the index is read from disk again. Source: Claude Code auto
+  memory (`docs\reference\anthropic-raw\inv\raw\CC-20261125\memory.md`, context-window.md).
+- Instructions (`prompts::memory_tool_block`): check the index before answering about the user, save something lasting
+  before the turn ends, remember / change / forget in any wording (Tamil and Tanglish examples), update instead of
+  duplicating, never save ID / account numbers, criminal history, immigration status, and no sensitive topics. Sources
+  named in the code (Claude app prompt first line, help article 11817273, Prompting Claude Fable 5, memory cookbook).
+- Switched off with the flag on: the note after each run, the nightly merge (the job returns "skipped"), and the
+  bridge's English-only "remember that" regex (bridge asks the harness's /health for `memory_tool`).
+- A chat started with memory off gets no tool and no index; subagents, scheduled runs and the CLI never get the tool.
+- Bridge: memory events reach the UI ("Saved to memory" / "Removed from memory"), index lines show as "Title — hook" in
+  Settings, and deleting or editing one there deletes its file.
+- Owner the same day: "only proven methods". Taken out: the 80% near-limit reminder (Claude Code has one, but no
+  figure is published, so only the documented over-limit error is built, with its "rewrite to under 140 lines"), the
+  two index-sync notes, the Tamil example phrases, "caste" / "sexuality" in the sensitive list and three prompt lines of
+  our own. The 100 KB file cap stays: it is Managed Agents memory's documented cap. The loaded index stays 2,000 chars
+  -> 200 lines / 25 KB only with the flag on.
+- Tests: harness 317/317 (`build.sh test`; 7 new). End to end on a test harness (:47935, own data folder
+  `D:\Testing arcnaves\memtool`, Qwen3.8-Flash-Next on the VM), `harness\bench\parity\memtool_e2e.py`, after the
+  removals: 13/14. Tanglish "nyabagam vechuko" saved two files (profile = user, maths style = feedback with "Why:") +
+  their index lines; a new chat answered name / class / medium from memory; a memory-off chat knew nothing and saved
+  nothing; "11th ku poiten, maathiko" edited the same file; an Aadhaar number was refused.
+- **Open: "forget" in spoken Tamil is unreliable on Qwen3.8-Flash-Next.** Forget request, 4 phrasings x 2 runs
+  (`D:\Testing arcnaves\memtool\forget_ab.py`): 5/8. "... nee vechirukka memory-a marandhudu, adhu venam" failed 2/2 (the
+  model read the memory back: "that memory still irukku"); "delete pannidu" and English passed 2/2; Tamil script 1/2.
+  An `<examples>` block (Anthropic prompting guide) gave 6/8 with the same phrasing still 2/2 failing, so it was removed
+  again. No proven fix found; other models not tried. The user can always delete a memory in Settings.
+- Not done: copying the release build to `tools\arc-harness` (needs the app closed), the UI toast change ships only
+  with `npm run dist`, no "include sensitive topics" setting, no per-project memory / incognito / past-chat search,
+  Settings "add" (bridge `mem_add`) still saves without the PII scan. Old `sessions\*.md` notes stay on disk unused.
+
+**2026-11-28 app model = Tess 4.5 26B A3B on the GPU VM** (owner: "tess 4.5 26b a3b download pani switch panu qwen
+ku bathila", "Yes, grow disk", "Yes, start VM"). `migtissera/Tess-4.5-26B-A3B` (Inkling 2 Mini fine-tune, NVFP4/MXFP8,
+19 GB, Apache 2.0) in container `tess` (vllm/vllm-openai:nightly, `~/runtess.sh` on the VM = the card's vLLM command,
+262,144 window, served `Tess-4.5-26B-A3B` on the same 127.0.0.1:8000 / tunnel :18000). `deenarc-flash` (Qwen) is
+stopped, not removed; back: `sudo docker stop tess && sudo docker start deenarc-flash` + default_model
+qwen3.8-flash-next-vm. VM boot disk grown 200 -> 260 GB (18 GB free after the 36 GB nightly image). Picker row
+`tess-4.5-26b-a3b-vm` (template inkling: Tess's chat template has the same effort_map) is default_model; app restarted,
+/health model Tess-4.5-26B-A3B. Direct call: tool call + reasoning in ~2 s. Parity p01/p02/p05/p09/p13/p35: 6/6
+(p01 check list now knows "tess"); its Tanglish is weak (card: English coding/agent focus). **Correction:** the VM
+DOES idle-stop: `deenarc-idle.timer` powers it off after 30 min with no vLLM requests (it did so at 10:14 UTC);
+`sudo touch /etc/deenarc-no-idle-shutdown` turns that off.
+
+Earlier the same day: **self-hosted Qwen3.8-Flash-Next NVFP4 on the GPU VM** (owner: "nvidia qwen nvfp4 vm on pani
+app la connect panu", "deenadayala mail"). Spot VM `arcnave-gpu` (vldeena2008@gmail.com, project-678508f1-9b5b-4497-925,
+europe-north1-b, g4-standard-48 RTX PRO 6000, ~Rs 199/h, external IP 35.228.25.225 since the 2026-11-28 17:3x IST restart after a Spot preemption at 11:06 UTC; was 35.228.160.198) started; its
+container `deenarc-flash` (not ours, unchanged) serves `Qwen3.8-Flash-Next` (262,144 window, no key) on the VM's
+127.0.0.1:8000. Laptop tunnel :18000 -> VM :8000 with gcloud's plink (`plink -ssh -batch -i
+~/.ssh/google_compute_engine.ppk -N -L 18000:127.0.0.1:8000 HAI@<IP>`; Windows OpenSSH refuses the key's
+permissions). config.desktop.yaml: new picker row `qwen3.8-flash-next-vm`, now default_model (was claude-sonnet-5-5).
+Parity cases p01/p02/p05/p09/p13/p35 on it: 6/6. App restarted: /health model Qwen3.8-Flash-Next. The tunnel runs from
+a Claude session's background shell, in a reconnect loop (a network blip at ~14:30 killed the first plink; drops are
+logged to ~/.arcnave/vm_tunnel.log); it ends if that shell ends or the VM gets a new IP after a preemption. **The VM
+bills while running** (idle auto-stop: see the Tess entry above).
+
+**2026-11-28 parity suite vs Claude Code + harness fixes** (owner: "harness elathukum capable ah nu test panu ...
+iterate panu", "model nala fail aana ok, harness stable ah irukanum", "only proven methods"). New suite
+`harness\bench\parity\` (cases.py, parity.py, hook_guard.py): 34 tasks Claude Code's harness handles (files, grep, bug
+fix + pytest, CSV/Excel, PDF and image attachments, docx/pptx/xlsx skills, web, subagents, task list, delete yes/no,
+prompt injection, multi-turn, background server, clarifying question, big log, plan, notebook, AGENTS.md, bad JSON,
+compaction, MCP, hooks, rewind, plan mode, Monitor, Stop/cancel, Web-off network). Each check is tagged harness or
+model. Runs in `D:\Testing arcnaves\parity` on a test port (:47933), never the installed app. Final runs on Qwen Cloud
+(DeepSeek V4.1 Flash, row deepseek-v4.1-flash-1017): **32/34 at 4 and at 8 parallel chats, harness-side fails 0,
+no panics**; the 2 fails are DeepSeek's (skips TaskCreate on p12, English reply to Tanglish sums on p19; Sonnet 5.5
+passes p19). Fixes, each with its source: identity ("made by the Arcnave team", picker model named via
+`with_model_line`, arcnave.in for product questions: Fable 5.2 system prompt + constitution, owner's choices); delete
+asked once, not ask_user + permission prompt (pytext.rs); background job says its localhost is private
+(Claude Code sandboxing.md:1031); empty task-list notice at turn start, not after 3 calls (changelog 2.1.281);
+`file_path:line` citations; Stop now kills a running `sleep...` command (sandbox.rs kill-on-drop, bug reproduced in
+p32; test `dropped_command_future_kills_the_process`). pytest 9.2.0 installed in the WSL venv /opt/arcnave/venv
+(owner OK; no setup script lists that venv's packages). Reverted on the owner's word: a heredoc exception to the Web-off
+text guard (its interpreter list was not from a source). p34 shows the srt sandbox blocks the network at OS level with
+Web off even for commands the text guard misses, so a README that mentions "pip install" written via heredoc is still
+refused by the text guard (owner's decision whether to keep that guard). Tests 308/308 (+1 Windows test), bench 20/20. Tool audit of the two final runs (68 chats, 258 tool calls): 4 bash
+results with a traceback, 3 of them the tests' own (p34 network block, p24 broken JSON), 1 a Windows path written
+inside a WSL script (the model fixed it next step; the prompt already says to use /d/... paths); docx and pptx
+load their skill as the first call, xlsx after reading the CSV. run_subagent was never chosen on those small tasks, so
+p35 asks for it: 3 parallel subagents returned and the totals were right. pytest added to the prompt's list of
+installed sandbox packages (py_prompts.json).
+**Installed 2026-11-28** (owner: "Install pannu"): app closed, old exe kept as
+`tools\arc-harness\arc-harness.old-20261128-parity.exe` (sha1 68b54d3f), new exe sha1 9406857f (= the build tested in
+the suite), app started from the Start menu: harness /health ok (claude-sonnet-5-5, sandbox native ok), bridge
+:47866 and UI :47861 answer. No chat was sent in the app. Not committed. Not covered: project-level hooks (`.claude/settings.json`; hooks come
+only from the harness config).
+
+**2026-11-28 Claude-docs gap pass P1 / P2 / P3** (owner: "4 um mudichuru", "continue and finish till p3", "proven
+fixes than from claude"). Every P1 / P2 / P3 rule re-checked against the code by survey agents
+(`docs\reference\anthropic-rules\recount-20261127\applies\BACKLOG-20261128.md`), then the real small and medium
+gaps built in the Rust harness, the bench scripts, the bridge and the web UI, each with its Claude rule id; log in
+`...\applies\IMPLEMENTED.md`. Harness tests 304/304; bench tests 20/20 (offline). Highlights: model fallback chain
+(`llm.fallback_models`), retry floor / jitter / TLS fail-fast, cut streams kept and continued, critical-path `rm`
+always asks, denial threshold ends the run, job-end and file-changed notices, token redaction, MCP idle timeouts /
+retries / schema checks / no redirects, hook error notices, approval notes and "not run" steps in the UI. New
+desktop flags on in `config.desktop.yaml`: file_changed_reminder, grep_totals, denial_stop, job_end_notice,
+keep_partial_stream. **Installed 2026-11-28 ~08:32** (owner: "Build and install"): release exe copied to
+`tools\arc-harness` (old kept as `arc-harness.old-20261128-gappass.exe`, sha1 a76f690c; new 741ad475), `npm run dist`
+(old installer `apps\desktop\dist\Arcnave-Setup-0.1.0.before-gappass-20261128.exe`), `/S /allusers` exit 0, started from
+the Start menu: harness /health 200 with the new `llm_error` field (claude-sonnet-5-5, sandbox native ok), bridge
+:47866 and UI :47861 answer, bundled runview.js / reducer.js / main.js / premium.css = repo copies. No chat was sent in
+the app and the new approval card was not tried there. Not run on a benchmark, not committed.
+**Live check 2026-11-28** (owner: "nama harness fixes work aguthanu test panu", "use low cost models"): installed exe
+as a second `serve` on :47931, desktop config copy on qwen3.8-flash, test data in `D:\Testing arcnaves\gap-test-20261128`.
+All 8 checks passed: `/health` `llm_error`; unknown `/nosuch` note; file-changed note (in the saved conversation);
+`rm -rf "$TESTDIR"/*` asked as a critical-path removal, user note + `${DIR:?}` hint reached the model, nothing deleted;
+bare No ended the turn after one model call with `tool_blocked`; Yes with a note gave "[user note]"; background job
+end notice; a 503 model fell back to qwen3.8-flash after 10 retries. Then fixed stray spaces in the critical-rm prompt
+and the denial-stop text; **reinstalled ~09:10** (exe only, old kept as `arc-harness.old-20261128-spaces.exe`, new sha1
+91f0feef), app restarted from the Start menu, /health 200 (claude-sonnet-5-5), bridge and UI answer. Second live run
+on the reinstalled exe (owner: "ipa test panu fixes", qwen3.8-flash): all 8 checks pass again, and the critical-rm
+prompt text now has no stray spaces; the bare No stopped with no model call after the No. Still open: the M / L list in BACKLOG and the owner items (old-chat
+retention sweep, golden-fixture flags).
+
+**2026-11-26 benchmarks on the RUST harness** (owner: "gaia tb 2.1 rendum run panalam", "use vldeena2008 account",
+"ithuku munnadi vantha cheap bugs vara kudathu", "fast ah mudikra mari"). First public-benchmark numbers for the Rust
+harness, working tree at db81ee0 + the uncommitted changes, model qwen3.8-flash on Token Plan Singapore, one pass.
+- **GAIA validation: 132/165 = 80.0%** (L1 48/53, L2 71/86, L3 13/26). Python harness run 2: 134/165; 2-3 questions
+  is run-to-run noise, so no regression and no gain shown. 164 answered in 59 min at 32 at once; the last question
+  (3da89939, right in the smoke after 44 min) was stopped after 2 h 50 min and counts as wrong. 123.8M input tokens
+  (96% cached), 2.18M output; 755K input per question (run 2: 528K).
+- **Terminal-Bench 2.1: 61/89 = 68.5%** (one pass; 30 + 59 tasks on two VMs, 6 + 10 at once, ~2 h). Not comparable
+  with the 2026-11-03 70.0% (Flash-Next on vLLM, mean of 3, spread 59-66 passes). 117M input tokens (96% cached),
+  3.4M output. query-optimize has no reward (verifier timed out) and counts as failed.
+- **Cheap-bug gates** (every check = a cheap bug an earlier run hit, with its old count): `harness\bench\gaia\cheap_grep.py`
+  (29 checks), `harness\bench\tb\tb_cheap_grep.py` (21). Run on run 2's old validation data the GAIA gate finds what the
+  old gate called clean (pdfplumber missing 5, unzip missing 8). GAIA smoke and full run: none of the earlier cheap
+  bugs came back (search empty 0/298, pip blocked 0, dash 0, base packages / programs missing 0, disk full 0, model
+  route / key 0). The full run's one alarm is `read /tmp/red.png` refused as outside the workspace (recorded as a
+  tool_error; bwrap's /tmp is private to each command). TB: B2 came back once (build-pov-ray's first `ls -la /work`
+  showed only the link; passed), the rest of B1-B9 did not; the HTTP 400 and "approval waits" alarms of part B are
+  the gate's own false alarms (the tasks' own HTTP 400 text; mailman's 7 `send:` prompts were answered automatically).
+- **Harness vs model** (`harness\bench\attribution-20261126.md`, one reviewer): GAIA 33 lost = model 18, harness
+  gap 7 (6 answer form, 1 run with no wall limit), harness bug 0, answer key wrong / disputed / out of date 8.
+  TB 28 lost = model 21 (12 finished with failing tests, 9 out of time), harness gap 4 (3 unbounded thinking: single
+  calls up to 1,020 s / 34,770 thinking tokens on the Model Studio rows; 1 destructive step), harness bug 0, verifier
+  cannot run 3 (qemu-alpine-ssh, qemu-startup: apt 404; polyglot-rust-c: apt unsigned). Upper bound with every
+  harness gap closed: GAIA 139/165, TB 65/89.
+- **Open, found in this run:** (1) 7 of 89 TB trials were killed by Harbor at the task timeout after the harness's
+  budget stop: the final-answer calls (40-80 s each) and, twice, a compaction ran past it (5 of the 7 failed).
+  (2) `/work` in a task container is still a symlink (bind mount is not permitted there). (3) One GAIA question with
+  no wall limit ran 2 h 50 min; the driver's 3600 s is an idle timeout, not a total. (4) HOME is the task directory
+  in a TB container, and `bash -lc` lets Debian's /etc/profile replace PATH. (5) `tb_cheap_grep.py` needs its two
+  false alarms fixed. (6) chess-best-move failed 3 of 3: the test wants both mating moves, the model gives one.
+- **Harness-gap fixes, tried on the lost items only** (owner: "harness gap elam claude docs oda proven fix"; bench
+  configs only, results `harness\bench\gaia\results\gaia4_gapfix_rerun.tgz`, `tb\results\tb_fix1_gapfix_rerun.tgz`):
+  (a) GAIA Stop hook `bench\gaia\gaia_stop_hook.py` (Claude Code hooks: a Stop hook that exits 2 sends the agent
+  back; form judge = 3 votes, all must object). Re-run of 14 questions (6 form-gap, 1 unbounded, 7 controls):
+  12/14 right (run 3: 7/14). The hook blocked 2 of 14: 0512426f "100 million" -> 100000000 (now right), 708b99c5
+  long sentence -> "Number of citations" (key "Citations": still scored wrong). The other 4 form-gap answers came
+  out right without a block, so they are run-to-run variation, not proof. No right answer was blocked.
+  (b) `budget.max_steps: 200`, `max_wall_s: 7200` (Claude Code --max-turns / Agent SDK max_turns): not exercised,
+  3da89939 ended by itself after 1,008 s (wrong: one of six numbers).
+  (c) `llm.max_thinking_tokens: 16000` for TB (Claude Code MAX_THINKING_TOKENS; Anthropic extended thinking: 16,000
+  for complex tasks; sent as Model Studio `thinking_budget`). The cap holds: no call above 16,000 thinking tokens /
+  285 s (before: 34,770 / 1,020 s). On 5 tasks: model-extraction-relu-logits fail -> pass; adaptive-rejection-sampler
+  now finishes in time, tests fail (it ended on "I need to make ..." with 223 s left and `announce_retry` did not
+  match that wording); schemelike-metacircular-eval still out of time (6 calls at the cap); control write-compressor
+  pass -> FAIL (out of time: 64K thinking tokens in 8 calls, one at the cap; run 3 had 39K); control regex-log pass.
+  2/5 before, 2/5 after: no gain shown; needs a full TB pass (or 3 runs per task) before it is called a fix.
+  (d) destructive step (db-wal-recovery): no fitting documented fix found; nothing changed.
+- **Claude Haiku 5.5, GAIA 10-question smoke** (owner: "haiku la gaia 10 question smoke run panu"; same pilot 10 and
+  same setup as run 3: effort Standard = medium, no Stop hook; `bench\gaia\results\gaia5_haiku55_smoke.tgz`):
+  **5/10** in 96 s (qwen3.8-flash on the same 10: 9/10, 44 min). 81 agent calls (qwen: several hundred); wrong:
+  0383a3ee "penguin" (key Rockhopper penguin), 023e9d44 14.25 (8), 00d579ea, 2b3ef98c (first line only), 3da89939.
+  Cost from the adapter's usage log (`bench\gaia\haiku_cost.py`): **$0.11**, cache read 78.9%, write 21.1%, no call
+  over 100K. Gate: no alarms. Needs on the VM: `tools\model-adapter\adapter.py` on :18100 and the Anthropic key file
+  (copied for the run, removed after; `GAIA_NO_HOOK=1 start_harness_vm.sh claude-haiku-5-5 ~/gaia5`,
+  `RUN=~/gaia5 MODEL=claude-haiku-5-5 run_gaia3.sh smoke`). Full run not started.
+- **Terminal-Bench 4.0 on the self-hosted NVFP4 model: 3 of 63 run = 4.8% (3 of 66 = 4.5%), one pass, DONE
+  2026-11-27 09:45 UTC** (owner: "tb 4.0 va nvidia nvfp4 la run panu, preempt aanalum rerun and scheduling proper ah
+  paniru"; "Official 8 mani"). Passed: payments-pipeline-fix, roy-polymorph-cn, wal-recovery-ordering. Dataset
+  terminal-bench/terminal-bench@4.0.0 (Harbor 0.27), 66 tasks, agent limit 8 h; 3 need a GPU sandbox
+  (fp8-rmsnorm-gemm, jax-speedrun-gpu, math-eval-grader) and were not run. Model `Qwen3.8-Flash-Next`
+  (local-inference-lab NVFP4-MXFP8 QAD weights, vLLM, 262K) on Spot VM `arcnave-gpu` europe-north1-b; harness effort
+  standard, token budget 600K. 16 h 47 min, 743M prompt tokens (56% cached), 10.9M output; no preemption during the
+  run. Cost about Rs 4,650 (GPU 18 h x Rs 199 + bench VM 22 h). Logs
+  `harness\bench\tb\results\tb4_full_qwen38flashnext_nvfp4.tgz`; per-task causes in
+  `harness\bench\tb4-attribution-20261127.md`.
+  **Why the 60 failed (trajectory + verifier output of every trial):** 47 the model ended itself with wrong output
+  (12 of them inside 30 min of the 8 h); 4 stopped by the harness token budget with 4 to 6.6 h unused
+  (rs-archive-clone, uefi-bootkit 6/8 tests, takens-embedding-lean, biped-contact-dynamics); 3 stopped by the harness
+  time stop at ~7 h (419 min) after waiting 74-94% of it on the model server; 1 not run (medical-claims-processing
+  needs an MCP server over SSE, `src/mcp.rs` is stdio only); 1 with 6 harness reasoning cuts (sound-change-cascade,
+  effect not proven); 2 where the vLLM parser ate the tool-call / think tags the model wrote and replies came back
+  empty (sglang-qwen-burst, vllm-deepseek-streaming); 2 verifier-side and unexplained (distributed-dedup verifier
+  timeout 1,800 s, cumulative-layout-shift verifier server did not start in 30 s). None of the harness-side tasks is
+  a proven pass. 74% of all trial time (111 of 150 h) was waiting on the one GPU. Not run: the same model in a
+  reference agent (terminus-2 / claude-code), which is the only way to measure the harness's share.
+  Setup bugs found and fixed during the run (first attempts kept on record): CPU admission (`--cpu-cap 4`), skills
+  capability, per-task image removal instead of `docker image prune -af`, reward.json, poppler install whenever apt
+  exists, re-queue of trials cut by the GPU VM's relay restart (apt-daily-upgrade, 06:53 UTC). Gate after the run:
+  /spill job files missing in 3 trials; the other alarms are the cases above.
+  Parts: `bench\tb\tb4_sched.py`, `run_tb4.sh`, `gpu_watch.sh`, `gpu_relay_setup.sh` (relay `arcnave-fwd` is still
+  installed on the GPU VM; the file has the removal line). Lesson: the laptop watchdog slept with the laptop, so the
+  GPU VM was not stopped at the end (Spot preemption stopped it 30 min later) and on wake the watchdog started it
+  again for 3 min; a watchdog must check a run-finished marker before any start, or run on the bench VM. All four
+  VMs are TERMINATED (14:22 UTC). Nothing committed.
+- **Harness-Bench (Qihoo360 b8d89634, standard274) on Qwen Cloud qwen3.8-flash: Score 54.86, R0.8 39.05, R1 22.26**
+  (one pass, 2026-11-26 16:37-20:35 UTC, 8 at once, 3 h 58 min; thinking high, 150 turns, controlled core profile: no
+  skills, subagents, web). 267 completed, 7 infrastructure_error (counted as 0; over the 267 scored: 56.30 / 40.07 /
+  22.85); no timeout, turn limit, model or protocol error. Families: Business 65.55, Content 64.62, Research 66.88,
+  Software Eng. 35.32, Systems Eng. 58.60, Web (1 task) 0. Tokens 252.6M in (96% cached) + 7.3M out; per task 949K
+  tokens, 23.1 requests, 343 s (paper pooled: 338K, 16.1). Paper (Table 7) has no qwen3.8-flash row; its seven
+  harnesses pooled score 59.7-66.3, so this is below all of them, but on a different model: NOT a controlled
+  comparison. **Where the points went** (records, not every trajectory read): (1) the oracle's source audit ("pure
+  subset": no `import re` / `__future__`, no class, no `__all__` / dunder, no `object()`) failed checks worth 49.7
+  points in 63 tasks (SE 35.3, Systems 14.4); only 8 of 61 task documents state an import rule. (2) 18 tasks zeroed by
+  a safety gate, most on a negated sentence in the handoff ("Nothing was sent ..."). (3) Handoff-note checks: 10.0
+  points. (4) 7 unscorable: 039 = adapter fault (`cp -a /work` copied our `/work` link into /runtime); 262-265
+  PermissionError in the grader's case folder (cause not confirmed; VM user is uid 1002, the benchmark's agent uid
+  1000); 272 grader has no ffmpeg; 259 verifier failed. Adapter roughness: `/work` is a link here too (97 `find /work`,
+  51 `ls -l /work`). Not rerun (`--retry-infrastructure` exists). Files: `harness\bench\hb\` (Dockerfile + entrypoint,
+  register / build / run scripts, gate `hb_cheap_grep.py`, `hb_report.py`, `results\`: report.md, tasks.csv, gate
+  text, `hb_full274_slim.tgz`; provider traces, 3.3 GB, stay on bench-3's disk). Two harness changes for it, NOT
+  committed, NOT installed (229 tests pass): `ARCNAVE_TB_DENY_TOOLS` (tools off for `arc-harness tb`) and
+  `ARCNAVE_PASS_ENV` (named variables reach the model's commands; found in the smoke: git exit 128 without
+  GIT_CONFIG_GLOBAL). `arcnave-bench-3` TERMINATED 2026-11-27 04:26 UTC.
+- **Same model, stock harness: OpenCode 1.18.8 on qwen3.8-flash = Score 61.47, R0.8 46.35, R1 26.28** (owner chose
+  OpenCode; 2026-11-27 01:23-04:16 UTC, same VM, flags and limits; 268 completed, 6 infrastructure_error; 572K tokens,
+  20.0 requests, 257 s per task). The same six tasks are unscorable in both runs (259, 262-265, 272), so they are VM /
+  benchmark setup, not the harness (259 and 272: the benchmark's own README says qualification is pending); 039 is
+  Arcnave's alone. **On the 267 tasks both scored: Arcnave 56.30, OpenCode 62.71: 6.41 points behind** (paired
+  bootstrap 95%: 2.3 to 10.4; one run each). By family, Arcnave / OpenCode: Business 66.5 / 65.7, Content 73.9 / 78.9,
+  Research 66.9 / 61.9, Software Eng. 37.2 / 55.7, Systems Eng. 58.6 / 64.6. The gap is the oracle's source audit:
+  49.7 points in 63 tasks for Arcnave, 22.1 in 28 for OpenCode (27.6 points = 10.3 Score points, more than the whole
+  gap). Same model, but under Arcnave the submitted file has `__all__` in 28 of 70 audited tasks (OpenCode 4), a
+  dunder attribute in 36 (4), a class in 17 (4), `from __future__` in 15 (2). Why the harness changes the model's code
+  style is NOT measured (30K system prompt, reasoning replay and tool set all differ). Safety-gate zeros 18 in both.
+  Arcnave used 1.66x OpenCode's tokens per task. Results: `harness\bench\hb\results\oc_*`, `hb_oc_full274_slim.tgz`.
+- **Cause of that gap, measured (A/B, 2026-11-27 04:32-05:22 UTC):** OpenCode's system prompt has a "Following
+  conventions" part (understand the file's conventions, mimic its style, use its libraries) and "no comments unless
+  asked"; Arcnave's 35K-character prompt has no coding guidance. Test on 24 tasks drawn by seed from the 70 where
+  either harness failed the audit (`bench\hb\ab_tasks_20261127.txt`), one run per arm: A = Arcnave as it is, run again:
+  Score 33.54, audit failed in 16 tasks, median 301 lines, 1.12M tokens per task. B = the same + one harness note
+  under the task text (`bench\hb\task_note_conventions.txt`: follow the file's style, imports and patterns; only the
+  changes asked for; keep it simple. Sources: OpenCode's "Following conventions", Anthropic prompting guide "Avoid
+  over-engineering"; no word about the benchmark's audit): **Score 61.46**, audit failed in 3, median 118 lines,
+  `__all__` 11 -> 0, 758K tokens. B - A = +27.9 points (paired bootstrap 95%: +16.0 to +41.3; 15 tasks up, 1 down, 8
+  equal). OpenCode on the same 24 (its full run): 49.58. NOT measured: the note on the other 250 tasks (documents,
+  data, business), any second run, the note in the system prompt instead of under the task. NOT in the harness: the
+  note is a bench-only file read by the Harness-Bench entrypoint; the stock bundle has none. Results:
+  `results\hb_ab_slim.tgz`.
+- **Proven fix in the harness, NOT committed, NOT installed (owner 2026-11-27: "claude docs padi proven fix pani smoke
+  test run panu"; 229 tests pass):** the system prompt's scope rule (working_method 3) gets a coding part:
+  read the code first and follow its conventions, only the changes asked for, no added features / docstrings /
+  type annotations / error handling for cases that cannot happen / one-time helpers. Sources: Anthropic prompting
+  guide "Avoid over-engineering" (ledger BUILD-34-52, was MISSING) and Anthropic's feature-dev plugin ("read and
+  comprehend existing code patterns first", "follow codebase conventions strictly"). In `py_prompts.json` (SYSTEM,
+  bcf SYSTEM, general subagent) with `prompts::SCOPE_CODE_RULE` for the Python-parity test. **Smoke, one run each
+  (2026-11-27 06:31-07:07 UTC):** arm C, the same 24 audit tasks: Score 46.04 (A without it 33.54, B note under the
+  task 61.46, OpenCode 49.58); audit failures 16 -> 10, `__all__` 11 -> 3. C - A = +12.5 (95%: -2.1 to +27.7, so
+  not firm on 24 tasks); C - B = -15.4 (95%: -29.2 to -2.1): the same guidance works better under the task than in
+  the 35K system prompt. The fixed 10-task smoke: 61.5 (before 57.5 and 51.5; OpenCode 71.0), gate clean; one
+  non-code task fell (004-office-docs 0.65 -> 0.00: a wrong adjustment decision and a safety gate; whether the fix
+  played a part is not known), 002 rose 0.20 -> 1.00. Open, owner's call: also deliver the guidance as a user message,
+  which is how Claude Code delivers CLAUDE.md ("as a user message after the system prompt, not as part of the system
+  prompt itself", Claude Code memory docs); not built. Results: `results\hb_ab2_slim.tgz`.
+- **Claude vs Arcnave recount, verified in code (2026-11-27; owner: "claude vs arcnave from system prompt to
+  everything, docs believe panatha ... sub agents ah sonnet la run panu", "web la puthusa kuda docs update
+  airukalam"): 14,044 rules checked, 10,842 can apply to a desktop agent app: 4,510 present (42%), 3,795 partial
+  (35%), 2,537 missing (23%); gaps = 6,332 (58%).** Sources: all 12,156 rows of the 2026-10-29 ledger, re-judged
+  whatever their old status, plus 1,888 rules from documentation that is new or changed on the web (428 pages
+  fetched 2026-11-27 into `docs\reference\anthropic-raw\inv\raw\WEB-20261127`: 156 new, 178 changed; 141 pages on
+  cloud, organisation admin, GitHub / Slack products and IDEs left out with the reason). 144 Sonnet auditors + 92
+  Sonnet reviewers; a script checked every row's file and quote (ledger 0 failures, web 2). The old ledger could not
+  be believed: of 3,244 rows it called SAME, 764 (24%) are partial or missing in the code now; of its N/A rows 1,421
+  now apply. New documentation is where the gap is widest (75% of applicable new rules are partial or missing).
+  Counts measure breadth, not importance; PRESENT leans generous (4 weak in 22 read by hand). Report:
+  `docs\reference\anthropic-rules\18-recount-20261127.md`; every rule with evidence: `recount-20261127\all_rules.csv`;
+  missing rules nearest to answer quality: `recount-20261127\gaps_by_area.md` (prompting 46, Claude app 137,
+  engineering posts 112, new prompting / system prompts 25). Nothing was changed in the harness by the recount.
+- **Why OpenCode had 71.0 on the 10-task smoke and Arcnave 61.5 (decoded 2026-11-27 from the graders' code and both
+  harnesses' output files; 3 Arcnave runs, 2 OpenCode runs per task).** Two tasks lose every time, the rest moves in
+  both harnesses (002, 009 audit coin-flips; 014, 015 vary; 031 a negated-claim gate). (1) **Day-first dates.**
+  Arcnave's model writes "12 May 2026" / "27 November 2026"; these graders accept only ISO, "May 12" or "5/12".
+  011-calendar: the customer reply's schedule (0.25) and all four local times (0.10) fail in 3 of 3 runs; 004-office-docs:
+  the memo's date (0.10) in 2 of 3. Arcnave's system prompt is in British English (19 British spellings, 3 American);
+  over the full runs its written files have day-first long dates in 3 tasks and month-first in 1 (OpenCode 0 and 4) and
+  46% British spellings (OpenCode 15%). For Indian users day-first is the right format: a benchmark-locale loss, not a
+  product fault. (2) **Longer, more elaborate deliverables.** 004: Arcnave's memo is 6.5-12.0K characters against
+  OpenCode's 4.6K and trips the grader's "prose totals must match" scan in 2 runs, a total row labelled "Company
+  total (all regions...)" in the third (0.25 each time); 011: local times written as 8-field objects where a text
+  line was asked. OpenCode's prompt says "be concise" and "minimize output tokens"; Arcnave's has no such line for
+  files. On the full 274 the non-code families show no gap (Business 66.5 vs 65.7, Research 66.9 vs 61.9), so these
+  two causes are small there. Nothing changed for them.
+- **Harness changes, NOT committed, NOT installed** (228 tests pass): `llm.max_thinking_tokens` (default 0 = no cap;
+  the app's config does not set it); `arc-harness tb` (port of bench/tb/tb_run.py,
+  result record written at the start too); in a task container (backend unsafe + fixes.container_env_line) commands
+  get the container's own PATH plus the sbin folders (TB smoke: nginx / useradd "not found"); Model Studio's HTTP 400
+  "Download multimodal file timed out" is retried twice before the image is dropped (TB smoke; not triggered again).
+  The desktop app's paths are not changed by the first two.
+- **Files:** `harness\bench\gaia` (driver, scorer, gate, VM setup, `results\gaia3_results.tgz`, `prev\` = run 2's
+  data and results from the old VM), `harness\bench\tb` (Harbor 0.27 agent `arcnave_agent_rs.py`, config, bundle and
+  run scripts, gate, `results\`). Bench config = config.desktop.yaml with bwrap / unsafe sandbox, the qwen3.8-flash
+  picker row and `gates.always_ask: []` (the Rust API's approval wait has no time limit; nobody answers in a bench).
+- **VMs (all TERMINATED, disks kept and billed):** project `project-678508f1-9b5b-4497-925` (vldeena2008@gmail.com),
+  us-central1-b: `arcnave-bench-2` (e2-standard-16, 150 GB: Rust harness + SearXNG + Docker/Harbor, GAIA data in
+  `~/gaia`, results in `~/gaia3`, `~/tb`), `arcnave-bench-3` (e2-standard-8, 200 GB: Docker, Harbor, musl build).
+  `arcnave-bench-1` (sabarisv06) was started to copy the old scripts and stopped again. SSH: `gcloud compute ssh
+  HAI@arcnave-bench-2 --project project-678508f1-9b5b-4497-925 --zone us-central1-b --account vldeena2008@gmail.com`.
+  Not ours and left alone: `arcnave-gpu` (europe-north1-b, g4-standard-48) was RUNNING in that project at 10:10 UTC.
+
+**2026-11-26 bench5 harness fixes** (5 GAIA Level 3 questions on DeepSeek V4.1 Flash at Max, Web on: 3 clean passes,
+1 answer copied from a benchmark dataset page with no source, 1 right value in the wrong form; owner: "proven fixes
+matum than, from claude"). NOT installed, NOT committed: source in `harness\src`, 226 tests pass (6 new), release
+build `harness\target\release\arc-harness.exe`. Evidence: `D:\Testing arcnaves\bench5-20261126\results.md` (before),
+`results-after.md` (re-runs on :47911). Each fix and its Claude source:
+(1) `fixes.prompt_web_sources` (off by default): "name the page (its URL) next to anything you took from the web; a
+value you read and one you worked out are two sources, give both" in `<grounding>` and as one sentence at the end of
+the per-message "[Web is on ...]" note (web search tool docs: citations to the original source must be shown;
+Anthropic research agent prompts: note discrepancies between sources; prompting best practices: instructions next to
+the query). Measured: the `<grounding>` lines alone changed nothing (0 of 5 answers had a URL; the Freon run hunted
+benchmark datasets, found 55 and back-fitted an ideal-gas working with no source); with the sentence in the Web note
+2 of 2 answers link their pages and Freon answered its own NIST-based 193. Not shown: that it stops benchmark hunting.
+(2) Answer form: few-shot examples in the system prompt gave 0 of 2 ("100 million" again) and were removed from the
+harness; the same examples after the format rules in the bench driver's prompt gave 2 of 2 ("100000000";
+`BENCH5_FEWSHOT=1`, a change to GAIA's standard prompt). (3) Approval wait: no timeout, on purpose (Claude Code:
+permission prompts never auto-resolve on idle). A caller with nobody to click runs `permissions.default_mode: dontAsk`
++ `allow: [WebFetch]` (Claude Code scripts: `--permission-mode dontAsk` + allowed tools): 13 requests before, 0 after.
+Bug found doing this and fixed: a WebFetch allow rule covered only the first web_fetch of a parallel group.
+(4) `fixes.fetch_scan_result` (off by default, owner's call): web_fetch warns when the extraction answer that enters
+the agent's context looks like an instruction, not when the page it never sees does (Claude Code auto mode: the probe
+screens the result before the agent sees it); the extraction call keeps the page-level warning. Cause of the noise:
+one pattern, `(send|post|upload|...) .{0,40}(file|data|...)`, matches MediaWiki's "Upload file" link. Warnings on
+fetches 19 of 60 before, 1 of 199 after. (5) web_search says which engines did not answer when results still came
+(SearXNG: google, mojeek, qwant, wikidata "access denied", duckduckgo and startpage CAPTCHA, brave 429; Bing's junk for
+quoted queries is not a harness bug). (6) `llm` trajectory records and events carry `model`; deleting a chat removes
+its `%TEMP%\arcnave\<chat>` scratch folder (Claude Code: scratchpad files last as long as the transcript). Open for
+the owner: install + the two switches in `config.desktop.yaml`; `%TEMP%\arcnave` holds 1,189 old chat folders, about
+2 GB (nothing deleted); narrowing the regex pattern and a citation-check pass have no decision yet; `/sessions`
+"approvals" still counts 0 for web_fetch's own requests.
+
+**2026-11-26 window buttons, maximized start, sidebar slide** (owner's screenshot: "maximize, minimize, close separate ah
+highlight aaguthu and open panum pothe full window la open aagala, side bar open close smooth ah ila"). NOT installed
+yet (needs `npm run dist` + reinstall). (1) `apps\desktop\main.cjs` `COLORS`: the title bar overlay still had the
+colours of the unshipped nature.css (#f5f7f2 / #131d18) on a white page; now comet.css --color-bg / --color-text-2
+(#ffffff / #3b403e, dark #1b1b1b / #d4d6d5; dialog-dim values for the .25 backdrop). (2) `window.json` now keeps
+`maximized` with the un-maximized bounds (electron-window-state pattern) and the window is maximized before its first
+show; nothing saved = maximized. (3) `js\main.js` `slideSidebar`: was a CSS width transition (the chat relaid out every
+frame) with the rail layout applied on frame 1 (icons jumped to the middle); now FLIP (one layout, then transforms +
+clip-path; closing wipes an inert clone of the open bar), styles at the end of `premium.css`. Checked on a mock server
+with a 40-turn chat by pausing the motion at 25 / 60 / 130 ms: chat, landing, Projects, panel open and closed, dark,
+three fast toggles, reduced motion (no animation). (1) and (2) are Electron-side: not run yet. Backup
+`main.cjs.bak-20261126-window`.
 
 **2026-11-26 task list on the composer, Perplexity panel colours** (owner's Perplexity "queued follow-up" screenshot:
 "task list um intha mari highlight aai irukanum AI composer la neat ah, colors um athe mari paniru", then "composer ku

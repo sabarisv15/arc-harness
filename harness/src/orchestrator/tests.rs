@@ -16,6 +16,12 @@ pub(super) fn sse_for(r: &Value, k: usize) -> String {
     if let Some(t) = r.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
         chunks.push(json!({"choices": [{"index": 0, "delta": {"content": t}, "finish_reason": null}]}));
     }
+    if r.get("cut").and_then(Value::as_bool) == Some(true) {
+        // the connection closes after the text: no finish_reason, no [DONE]
+        return chunks.iter().map(|c| format!("data: {c}
+
+")).collect::<String>();
+    }
     let calls = r.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
     for (i, c) in calls.iter().enumerate() {
         chunks.push(json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": i, "id": c[0], "type": "function",
@@ -401,8 +407,9 @@ async fn p3_folder_claude_md_reaches_the_model_and_subfolders_load_on_demand() {
     let sys = orch.ctx.system_messages();
     let texts: Vec<String> = sys.iter().map(|m| m["content"].as_str().unwrap_or("").to_string()).collect();
     let user_i = texts.iter().position(|t| t.contains("USER-SETTINGS")).unwrap();
-    let proj_i = texts.iter().position(|t| t.contains("Always answer in haiku.")).expect("the folder's CLAUDE.md is a system message");
-    assert!(proj_i > user_i && sys[proj_i]["role"] == "system", "after the user's instructions");
+    let proj_i = texts.iter().position(|t| t.contains("Always answer in haiku.")).expect("the folder's CLAUDE.md reaches the model");
+    // P0-B instruction-delivery (CC1-06-57): a user message after the system prompt, after the user's instructions
+    assert!(proj_i > user_i && sys[proj_i]["role"] == "user", "after the user's instructions, as a user message");
     assert!(texts[proj_i].contains("STYLE-IMPORTED") && texts[proj_i].contains("UNSCOPED-RULE") && !texts[proj_i].contains("SUBFOLDER-RULE"));
     // the folder skill is listed for the model
     assert!(texts[0].contains("- summarize: summarize in a fork"), "{}", texts[0]);
@@ -510,4 +517,526 @@ fn image_side_follows_the_model_row() {
     assert_eq!(s.agent_image_side(), 1568);
     s.models = vec![crate::config::ModelChoice { id: "q".into(), llm: serde_json::from_value(json!({"image_long_side_px": 1000})).unwrap(), ..Default::default() }];
     assert_eq!(s.for_model("q").unwrap().agent_image_side(), 1000);
+}
+
+/// Bug 2026-11-26 (bench5 re-run with `permissions.allow: [WebFetch]` in dontAsk mode): two web_fetch calls in one turn
+/// run as a parallel group, and the allow rule stood in for web_fetch's own "a site the user did not name" prompt only
+/// for the first; the second was refused (duckduckgo.com, raw.githubusercontent.com in the logs). A WebFetch allow rule
+/// covers every call it matches (permissions.md:556-562).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_webfetch_allow_rule_covers_every_call_of_a_parallel_group() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p1web-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    // a page server for both hosts
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let page_base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let body = "<html><head><title>T</title></head><body><p>The value is 42.</p></body></html>";
+                let out = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(out.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    for h in ["one.p1web.example", "two.p1web.example", "three.p1web.example"] {
+        crate::tools::web::host_map().lock().unwrap().insert(h.into(), page_base.clone());
+    }
+    let run = |tag: &'static str, allow: Vec<&'static str>| {
+        let base = base.clone();
+        async move {
+            // reply 1: three fetches in one turn; replies 2-4 answer the extraction calls; reply 5 ends the run
+            let (url, _) = stub(vec![
+                json!({"tool_calls": [["f1", "web_fetch", {"url": "https://one.p1web.example/a", "prompt": "the value"}],
+                                      ["f2", "web_fetch", {"url": "https://two.p1web.example/b", "prompt": "the value"}],
+                                      ["f3", "web_fetch", {"url": "https://three.p1web.example/c", "prompt": "the value"}]]}),
+                json!({"content": "The value is 42."}), json!({"content": "The value is 42."}), json!({"content": "The value is 42."}),
+                json!({"content": "done"})]).await;
+            let mut s = Settings::default();
+            let data = base.join(tag).join("data");
+            s.paths.data_dir = data.display().to_string();
+            s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+            s.paths.skills_dir = base.join("noskills").display().to_string();
+            s.sandbox.backend = "unsafe".into();
+            s.llm.max_model_len = 128000;
+            s.llm.max_retries = 0;
+            s.llm.base_url = url;
+            s.budget.parallel_read_only = true;
+            s.budget.max_tool_calls_per_step = 8;
+            s.permissions.allow = allow.iter().map(|x| x.to_string()).collect();
+            for e in s.efforts.values_mut() {
+                e.plan_preview = false;
+            }
+            let s = Arc::new(s);
+            let wd = base.join(tag).join("work");
+            std::fs::create_dir_all(&wd).unwrap();
+            let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+            o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DontAsk), None, s.gates.clone(), bus().clone())));
+            let mut orch = Orchestrator::new(o).await.unwrap();
+            orch.tctx.state.lock().unwrap().web = Some(true);
+            orch.run_session("what is the value?").await.unwrap();
+            ["f1", "f2", "f3"].map(|id| orch.ctx.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+                .and_then(|m| m["content"].as_str()).unwrap_or("").to_string())
+        }
+    };
+    let got = run("allow", vec!["WebFetch"]).await;
+    for r in &got {
+        assert!(r.starts_with("[web_fetch https://") && r.contains("The value is 42."), "allowed by rule: {r}");
+    }
+    // one host by rule: the other two are still refused in dontAsk (nobody can answer the prompt)
+    let got = run("one", vec!["WebFetch(domain:two.p1web.example)"]).await;
+    assert!(got[0].starts_with("[denied"), "{}", got[0]);
+    assert!(got[1].starts_with("[web_fetch https://two.p1web.example/b"), "{}", got[1]);
+    assert!(got[2].starts_with("[denied"), "{}", got[2]);
+}
+
+/// 2026-11-26 (TB smoke, chess-best-move): Model Studio's HTTP 400 "Download multimodal file timed out" is a failed
+/// request, retried before the image is given up; an HTTP 400 that blames the image itself is not retried.
+#[test]
+fn image_timeout_is_told_from_an_image_refusal() {
+    use crate::orchestrator::text::{is_image_refusal, is_image_timeout};
+    let t = r#"HTTP 400 from /chat/completions: data: {"error":{"code":"invalid_parameter_error","message":"Download multimodal file timed out"}}"#;
+    assert!(is_image_refusal(t) && is_image_timeout(t));
+    let r = r#"HTTP 400 from /chat/completions: {"error":{"message":"The image length and width do not meet the model restrictions"}}"#;
+    assert!(is_image_refusal(r) && !is_image_timeout(r));
+    assert!(!is_image_timeout("HTTP 500: upstream timed out"));
+}
+
+#[test]
+fn ultrathink_and_result_subtypes() {
+    // P0-A CC1-17-26: the word, any case, not a part of another word
+    assert!(has_ultrathink("please ULTRATHINK about this"));
+    assert!(has_ultrathink("ultrathink: why?"));
+    assert!(!has_ultrathink("ultrathinking is not the keyword"));
+    // LOG-01-434: not when quoted or inside a path
+    assert!(!has_ultrathink("what does \"ultrathink\" mean?"));
+    assert!(!has_ultrathink("open docs/ultrathink/notes.md"));
+    assert!(!has_ultrathink("the `ultrathink` keyword"));
+    assert!(has_ultrathink("don't stop, ultrathink this"));
+    // P0-A SDK-07-75 / SDK-32-143
+    assert_eq!(result_subtype("final"), ("success", "completed", false, "end_turn"));
+    assert_eq!(result_subtype("max_turns"), ("error_max_turns", "max_turns", true, "end_turn"));
+    assert_eq!(result_subtype("budget").0, "error_max_budget_usd");
+    assert_eq!(result_subtype("refusal"), ("success", "completed", true, "refusal")); // SDK-32-140
+}
+
+#[test]
+fn invisible_characters_leave_the_users_message() {
+    // P0-B CC1-13-27: zero-width, bidi and tag characters go; Tamil's ZWJ / ZWNJ stay
+    let (t, n) = crate::gates::strip_invisible("hi\u{200b} there\u{202e}\u{e0041} க்\u{200d}ஷ");
+    assert_eq!(n, 3);
+    assert_eq!(t, "hi there க்\u{200d}ஷ");
+    assert_eq!(crate::gates::strip_invisible("plain"), ("plain".to_string(), 0));
+}
+
+/// P0-C prefix-cache-test (BUILD-14-06 "diff consecutive request bodies; system, tools and shared messages must be
+/// identical up to the new turns"; BUILD-36-05; W043-39): an ordinary run of two tool steps and an answer, and a second
+/// message in the same chat, sends requests that only append to the one before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p0c_consecutive_requests_only_append() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p0c-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, served) = stub(vec![json!({"tool_calls": [["k1", "bash", {"cmd": "echo one"}]]}),
+                                  json!({"tool_calls": [["k2", "bash", {"cmd": "echo two"}]]}),
+                                  json!({"content": "done one"}),
+                                  json!({"content": "done two"})]).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("run the two commands").await.unwrap();
+    orch.run_session("and again").await.unwrap();
+    assert_eq!(*served.lock().unwrap(), 4);
+    let traj = std::fs::read_to_string(&orch.traj.path).unwrap();
+    let divs: Vec<String> = traj.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| r["kind"] == "llm" || r["type"] == "llm")
+        .filter_map(|r| r["data"]["cache_divergence"].as_str().or(r["cache_divergence"].as_str()).map(String::from)).collect();
+    let llm_n = traj.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|r| r["kind"] == "llm").count();
+    assert_eq!(llm_n, 4, "one llm record per request");
+    assert!(divs.is_empty(), "requests changed an earlier part: {divs:?}");
+    // W043-39: a deliberately changed prefix is caught (here: the system prompt edited between two messages)
+    orch.ctx.system.push_str("
+EDITED");
+    orch.run_session("third").await.unwrap();
+    let traj = std::fs::read_to_string(&orch.traj.path).unwrap();
+    let last = traj.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|r| r["kind"] == "llm").last().unwrap();
+    assert_eq!(last["cache_divergence"], "system: message 0 changed");
+}
+
+/// P1 2026-11-28 critical-path removals (CC2-20-129, SDK-22-04, CC2-20-109, CC2-20-142): an allow rule `Bash(rm *)` does
+/// not approve `rm -rf .` (the working folder) in dontAsk, and bypassPermissions still asks; the denial says how to
+/// rewrite it (CC2-20-136).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_critical_rm_not_auto_approved() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p1crit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for (tag, mode) in [("dontask", Mode::DontAsk), ("bypass", Mode::BypassPermissions)] {
+        let (url, _) = stub(vec![json!({"tool_calls": [["c1", "bash", {"cmd": "rm -rf ."}]]}), json!({"content": "done"})]).await;
+        let mut s = Settings::default();
+        let data = base.join(tag).join("data");
+        s.paths.data_dir = data.display().to_string();
+        s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+        s.paths.skills_dir = base.join("noskills").display().to_string();
+        s.sandbox.backend = "unsafe".into();
+        s.llm.max_model_len = 128000;
+        s.llm.max_retries = 0;
+        s.llm.base_url = url;
+        s.permissions.allow = vec!["Bash(rm *)".into()];
+        for e in s.efforts.values_mut() {
+            e.plan_preview = false;
+        }
+        let s = Arc::new(s);
+        let wd = base.join(tag).join("work");
+        std::fs::create_dir_all(&wd).unwrap();
+        std::fs::write(wd.join("keep.txt"), "x").unwrap();
+        let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+        o.approvals = Some(Arc::new(ApprovalGate::new(Some(mode), Some(std::time::Duration::from_millis(50)), s.gates.clone(), bus().clone())));
+        let mut orch = Orchestrator::new(o).await.unwrap();
+        orch.run_session("clean everything").await.unwrap();
+        let r = orch.ctx.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == "c1")
+            .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+        assert!(r.starts_with("[denied"), "{tag}: {r}");
+        assert!(r.contains("${DIR:?}"), "{tag}: {r}");
+        assert!(wd.join("keep.txt").exists(), "{tag}: the working folder was removed");
+    }
+}
+
+/// P1 2026-11-28 model fallback chain (CC1-17-13, CC2-17-13, SDK-05-09): an overloaded primary (503) moves the turn
+/// to the fallback row with a record; the next message tries the primary first again. A 429 never switches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_model_fallback_on_overload() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p1fb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    async fn always(status: &'static str) -> (String, Arc<std::sync::Mutex<usize>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let hits = Arc::new(std::sync::Mutex::new(0usize));
+        let h2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                let h = h2.clone();
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 65536];
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if String::from_utf8_lossy(&tmp[..n]).contains("/chat/completions") {
+                        *h.lock().unwrap() += 1;
+                    }
+                    let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy").as_bytes()).await;
+                });
+            }
+        });
+        (url, hits)
+    }
+    for (tag, status, switches) in [("o", "503 Service Unavailable", true), ("r", "429 Too Many Requests", false)] {
+        let (url_a, hits_a) = always(status).await;
+        let (url_b, served_b) = stub(vec![json!({"content": "from b"}), json!({"content": "from b again"})]).await;
+        let mut s = Settings::default();
+        let data = base.join(tag).join("data");
+        s.paths.data_dir = data.display().to_string();
+        s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+        s.paths.skills_dir = base.join("noskills").display().to_string();
+        s.sandbox.backend = "unsafe".into();
+        s.llm.max_model_len = 128000;
+        s.llm.max_retries = 0;
+        s.llm.base_url = url_a;
+        s.llm.model = "m-a".into();
+        s.llm.fallback_models = vec!["b".into()];
+        let mut row = Map::new();
+        row.insert("base_url".into(), json!(url_b));
+        row.insert("model".into(), json!("m-b"));
+        s.models = vec![crate::config::ModelChoice { id: "b".into(), label: "B".into(), maker: String::new(), note: String::new(), llm: row }];
+        for e in s.efforts.values_mut() {
+            e.plan_preview = false;
+        }
+        let s = Arc::new(s);
+        let wd = base.join(tag).join("work");
+        std::fs::create_dir_all(&wd).unwrap();
+        let o = OrchOpts::new(s.clone(), &wd.display().to_string());
+        let mut orch = Orchestrator::new(o).await.unwrap();
+        let r = orch.run_session("hi").await;
+        if switches {
+            assert_eq!(r.unwrap().final_text, "from b", "{tag}");
+            let a1 = *hits_a.lock().unwrap();
+            let r2 = orch.run_session("again").await.unwrap();
+            assert_eq!(r2.final_text, "from b again");
+            assert!(*hits_a.lock().unwrap() > a1, "the next message tries the primary first");
+            assert_eq!(*served_b.lock().unwrap(), 2);
+        } else {
+            assert!(r.is_err() || !r.as_ref().unwrap().final_text.contains("from b"), "{tag}: a 429 must not switch");
+            assert_eq!(*served_b.lock().unwrap(), 0);
+        }
+    }
+}
+
+#[test]
+fn fallback_reason_classes() {
+    assert_eq!(fallback_reason("HTTP 529 from /chat/completions: overloaded"), Some("overloaded"));
+    assert_eq!(fallback_reason("HTTP 404 from /chat/completions: model not found"), Some("not_found"));
+    assert_eq!(fallback_reason("HTTP 502 from /chat/completions: HTML error page: Bad Gateway"), Some("server_error"));
+    for no in ["HTTP 401 from x: bad key", "HTTP 429 from x: slow down", "HTTP 413 from x: too large", "HTTP 400 from x: bad",
+               "connection to /chat/completions failed after 3 tries: ConnectionError: refused"] {
+        assert_eq!(fallback_reason(no), None, "{no}");
+    }
+}
+
+/// W003-7 / W005-18: 413 and "prompt is too long" are overflows; a max_tokens error names the cap to retry with
+#[test]
+fn overflow_and_max_tokens_errors() {
+    assert!(is_context_overflow("HTTP 413 from /chat/completions: request entity too large"));
+    assert!(is_context_overflow("HTTP 400 from /chat/completions: prompt is too long: 210000 tokens > 200000 maximum"));
+    let v = "HTTP 400 from /chat/completions: 'max_tokens' is too large: 8192. This model's maximum context length is 131072 tokens and your request has 125000 input tokens (8192 > 131072 - 125000)";
+    assert_eq!(max_tokens_limit(v), Some(6072));
+    assert!(!is_context_overflow(v));
+    assert_eq!(max_tokens_limit("HTTP 400: max_tokens is too large: 50000. This model supports at most 32768 completion tokens"), Some(32768));
+    assert_eq!(max_tokens_limit("HTTP 400: Range of max_tokens should be [1, 65536]"), Some(65536));
+    assert_eq!(max_tokens_limit("HTTP 400: maximum context length is 131072"), None);
+}
+
+/// P1 2026-11-28 (ENG2-09-21, W001-51): with fixes.denial_stop, 3 denials in a row end the run and hand back to the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_denial_threshold_ends_the_run() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p1den-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let calls: Vec<Value> = (1..=4).map(|i| json!({"tool_calls": [[format!("c{i}"), "bash", {"cmd": format!("rm -f v{i}.txt")}]]})).collect();
+    let mut replies = calls;
+    replies.push(json!({"content": "done"}));
+    let (url, served) = stub(replies).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    s.fixes.denial_stop = true;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DenyAll), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run_session("clean up").await.unwrap();
+    assert!(r.final_text.contains("blocked actions"), "{}", r.final_text);
+    assert_eq!(*served.lock().unwrap(), 3, "no model call after the third denial");
+}
+
+/// P1 2026-11-28 (LOG-01-120, SDK-30-292/293): a background job that ended gets one notice saying no human input occurred.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_background_job_end_notice() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p1job-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, _) = stub(vec![
+        json!({"tool_calls": [["c1", "bash", {"cmd": "echo hi", "run_in_background": true}]]}),
+        json!({"tool_calls": [["c2", "bash", {"cmd": "sleep 1"}]]}),
+        json!({"tool_calls": [["c3", "bash", {"cmd": "echo x"}]]}),
+        json!({"content": "done"}),
+    ]).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    s.fixes.job_end_notice = true;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("start it").await.unwrap();
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert_eq!(all.matches("[Background job job1 ended with exit 0").count(), 1, "{all}");
+    assert!(all.contains("no human input has occurred"));
+}
+
+#[test]
+fn command_output_is_cleaned() {
+    let t = command_output("\u{1b}[31mred\u{1b}[0m\u{7} ok\nline2", true);
+    assert_eq!(t, "red ok\nline2");
+}
+
+/// P2 2026-11-28 (LOG-01-207, LOG-01-B146): after a rewind, a file read in the rewound turn must be read again
+/// before it is edited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p2_rewind_forgets_reads_of_rewound_turns() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p2rw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, _) = stub(vec![
+        json!({"content": "ok"}),
+        json!({"tool_calls": [["r1", "read", {"path": "/work/a.txt"}]]}),
+        json!({"content": "read it"}),
+    ]).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    std::fs::write(wd.join("a.txt"), "one\n").unwrap();
+    let o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("hi").await.unwrap();
+    orch.run_session("read a.txt").await.unwrap();
+    assert!(!orch.tctx.state.lock().unwrap().files_read.is_empty());
+    orch.rewind(1).unwrap();
+    assert!(orch.tctx.state.lock().unwrap().files_read.is_empty(), "the read of the rewound turn is forgotten");
+}
+
+/// P1 2026-11-28 (LOG-01-442, CC1-21-11, BUILD-21-06): with fixes.keep_partial_stream a reply cut mid-stream keeps
+/// its text and the model continues from where it ended; the two parts are one answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_cut_stream_is_kept_and_continued() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-p1cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, served) = stub(vec![json!({"content": "Hello wor", "cut": true}), json!({"content": "ld."})]).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    s.fixes.keep_partial_stream = true;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run_session("say hello").await.unwrap();
+    assert_eq!(r.final_text, "Hello world.");
+    assert_eq!(*served.lock().unwrap(), 2);
+}
+
+/// CC2-19-5, W010-9, SDK-12-19, W007-28: No with a note refuses only that call with the note as the reason, Yes with a
+/// note runs the call and the note follows its result, a bare No in the main chat ends the turn; refused calls emit
+/// `tool_blocked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cc2_19_5_approval_notes_and_bare_no_stops() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-cc2195-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut replies: Vec<Value> = (1..=3).map(|i| json!({"tool_calls": [[format!("c{i}"), "bash", {"cmd": format!("rm -f v{i}.txt")}]]})).collect();
+    replies.push(json!({"content": "done"}));
+    let (url, served) = stub(replies).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    for i in 1..=3 {
+        std::fs::write(wd.join(format!("v{i}.txt")), "x").unwrap();
+    }
+    let gate = Arc::new(ApprovalGate::new(Some(Mode::Default), None, s.gates.clone(), bus().clone()));
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.session_id = Some("cc2195chat".into());
+    o.approvals = Some(gate.clone());
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let g2 = gate.clone();
+    let answers = tokio::spawn(async move {
+        for ans in [json!({"approved": false, "comment": "keep v1, it is the backup"}), json!({"approved": true, "comment": "only this one"}),
+                    json!(false)] {
+            let rid = loop {
+                if let Some(r) = g2.pending_for("cc2195chat").first().cloned() {
+                    break r;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            assert!(g2.resolve(&rid, ans, None));
+            while g2.pending_for("cc2195chat").contains(&rid) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    });
+    let r = orch.run_session("clean up").await.unwrap();
+    answers.await.unwrap();
+    let res = |id: &str| orch.ctx.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+    assert_eq!(res("c1"), "[denied by user] reason: keep v1, it is the backup");
+    assert!(wd.join("v1.txt").exists());
+    assert!(res("c2").ends_with("[user note] only this one"), "{}", res("c2"));
+    assert!(!wd.join("v2.txt").exists());
+    assert!(res("c3").starts_with("[denied by user] do not perform"), "{}", res("c3"));
+    assert!(r.final_text.contains("You declined that action"), "{}", r.final_text);
+    assert_eq!(*served.lock().unwrap(), 3, "no model call after the bare No");
+    let blocked: Vec<Value> = bus().history("cc2195chat").into_iter().filter(|e| e["type"] == "tool_blocked").collect();
+    assert_eq!(blocked.len(), 2, "{blocked:?}");
+    assert!(blocked.iter().all(|e| e["by"] == "user" && e["name"] == "bash"));
+}
+
+/// P3 2026-11-28 CC1-16-27: the output style file's text (front matter left out)
+#[test]
+fn output_style_text_reads_the_style_file() {
+    let d = std::env::temp_dir().join(format!("arc-ostyle-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("output-styles")).unwrap();
+    std::fs::write(d.join("output-styles").join("teacher.md"), "---\nname: teacher\ndescription: x\n---\nExplain step by step.\n").unwrap();
+    let mut s = Settings::default();
+    s.paths.data_dir = d.display().to_string();
+    assert_eq!(output_style_text(&s), None);
+    s.output_style = "teacher".into();
+    assert_eq!(output_style_text(&s).as_deref(), Some("Explain step by step."));
+    s.output_style = "../secret".into();
+    assert_eq!(output_style_text(&s), None, "no path out of the styles folder");
 }

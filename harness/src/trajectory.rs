@@ -45,6 +45,9 @@ impl Trajectory {
 
     /// {"t": seconds since start (3 decimals), "ts": epoch seconds, "kind": kind, ...data}; data keys win, as dict.update.
     pub fn record(&self, kind: &str, data: Value) {
+        // LOG-02a-113, TOOLS-16-24: credential tokens are redacted from the saved transcript
+        let mut data = data;
+        crate::gates::redact_value(&mut data);
         let t = (self.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let mut rec = Map::new();
         rec.insert("t".into(), json!(t));

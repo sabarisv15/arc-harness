@@ -329,6 +329,25 @@ def _base(p: str) -> str:
     return Path(str(p or "")).name or str(p or "")
 
 
+def question_options(options: list, details: str) -> tuple[list[dict], str]:
+    """SDK-12-30: each ask_user option as {label, description}. The harness sends the labels and puts the descriptions
+    in details as "label: description" lines; those lines become the options' descriptions and leave details."""
+    descs: dict[str, str] = {}
+    rest = []
+    labels = [str(o.get("label", "")) if isinstance(o, dict) else str(o) for o in options]
+    for line in details.splitlines():
+        lab, sep, d = line.partition(": ")
+        if sep and lab in labels and lab not in descs:
+            descs[lab] = d.strip()
+        else:
+            rest.append(line)
+    out = []
+    for o, lab in zip(options, labels):
+        d = str(o.get("description") or "") if isinstance(o, dict) else ""
+        out.append({"label": lab, "description": d or descs.get(lab, "")})
+    return out, "\n".join(rest).strip() if descs else details
+
+
 def step_title(name: str, args: dict) -> tuple[str, str]:
     a = args if isinstance(args, dict) else {}
     if name == "bash":
@@ -363,6 +382,10 @@ def step_title(name: str, args: dict) -> tuple[str, str]:
         return "Asking for your OK", str(a.get("action") or "")
     if name == "make_picture":
         return f"Planning a picture of {str(a.get('topic') or 'the idea')[:40]}", str(a.get("plan") or "")[:600]
+    if name == "memory":          # 2026-11-28 harness fixes.memory_tool (Claude Code shows "Recalled / Saved N memories")
+        cmd = str(a.get("command") or "")
+        what = _base(a.get("path") or a.get("old_path")) if (a.get("path") or a.get("old_path")) else "memory"
+        return ("Checking memory" if cmd == "view" else "Removing a memory" if cmd == "delete" else "Updating memory"), what
     # 2026-11-22 Claude Code's other tools (harness fixes.claude_tools_only)
     if name == "TaskCreate":
         return f"Adding a task: {str(a.get('subject') or '')[:48]}", str(a.get("description") or a.get("subject") or "")[:300]
@@ -572,6 +595,9 @@ class Run:
             todos = [{"content": str(x.get("content", ""))[:200], "status": str(x.get("status", "pending"))}
                      for x in (ev.get("todos") or []) if isinstance(x, dict)]
             await self.emit("todos", todos=todos[:30])
+        elif t == "memory":           # 2026-11-28: the model saved, changed or removed a memory (harness memory tool)
+            await self.emit("memory.updated", action=str(ev.get("action") or "added"), id=str(ev.get("path") or ""),
+                            text=str(ev.get("text") or "")[:300])
         elif t == "tool_end":
             name = ev.get("name", "tool")
             ids = self.open_steps.get(name) or []
@@ -616,8 +642,22 @@ class Run:
             await self.emit("notice", kind="hook", name="retrying",
                             text=f"The model did not answer; retrying in {ev.get('wait_s', 0)} s (attempt {ev.get('attempt', 1)}"
                                  f" of {ev.get('of', 1)}).")
+        elif t == "compaction_started":
+            # W039-20: tell the user when compaction starts (and, with "compaction" below, when it completes)
+            await self.emit("notice", kind="compaction", name="compaction_started", text="Summarising older steps…")
         elif t == "compaction":
             await self.emit("notice", kind="compaction", name="compaction", text="Older steps were summarised to save room.")
+        elif t == "tool_blocked":
+            # W007-28: a call refused by a permission rule, a hook or the user is shown as not run (not as failed)
+            self.step_n += 1
+            sid = f"s{self.step_n}"
+            name = ev.get("name", "tool")
+            title, preview = step_title(name, ev.get("args") or {})
+            by = str(ev.get("by") or "")
+            why = {"rule": "a permission rule", "hook": "a hook", "user": "you", "mode": "the permission mode"}.get(by, "a check")
+            await self.emit("step.started", step_id=sid, tool=name, title=title, args_preview=preview[:600])
+            await self.emit("step.finished", step_id=sid, ok=False, blocked=True, by=by, duration_s=0,
+                            output_preview=f"Not run: refused by {why}.", files_changed=[])
         elif t == "picture_start":
             # 2026-11-07 make_picture: the picture is drawn and checked in the background while the answer streams; it
             # arrives as content under the answer. The step shows that it is coming (no app rebuild needed).
@@ -637,14 +677,18 @@ class Run:
         elif t == "approval_request":
             # multi_select / header are ask_user's AskUserQuestion fields (approvals.py); they were dropped here, so a
             # multi-choice question rendered as single choice (audit 2026-11-07 F27)
+            options, details = question_options(ev.get("options") or [], str(ev.get("details") or ""))
             await self.emit("approval.requested", request_id=ev.get("request_id"), kind=ev.get("kind", "confirm"),
-                            action=ev.get("action", ""), details=ev.get("details", ""), options=ev.get("options") or [],
+                            action=ev.get("action", ""), details=details, options=options,
                             allow_always=bool(ev.get("allow_always")), multi_select=bool(ev.get("multi_select")),
-                            header=str(ev.get("header") or ""), always_keys=list(ev.get("always_keys") or []))
+                            header=str(ev.get("header") or ""), always_keys=list(ev.get("always_keys") or []),
+                            comment_ok=bool(ev.get("comment_ok")))   # CC2-19-4: the card offers a note only then
             self.pending_approvals.add(str(ev.get("request_id") or ""))
         elif t == "approval_result":
             self.pending_approvals.discard(str(ev.get("request_id") or ""))
             data = {"answer": ev["answer"]} if "answer" in ev else {"approved": bool(ev.get("approved"))}
+            if ev.get("comment"):             # CC2-19-5: the note the user attached to Yes or No
+                data["comment"] = str(ev["comment"])[:2000]
             await self.emit("approval.resolved", request_id=ev.get("request_id"), auto=False, **data)
         elif t == "approval_auto":
             await self.emit("notice", kind="hook", name="auto_approval",
@@ -1018,6 +1062,38 @@ def instructions_file() -> Path:
 INSTRUCTIONS_MAX = 2000
 
 
+# 2026-11-28 (harness fixes.memory_tool): the model keeps MEMORY.md as an index, one line per memory file:
+# "- [Title](file.md) — one-line hook" (Claude Code auto memory, docs/reference/anthropic-raw/inv/raw/CC-20261125/
+# memory.md:532-542). Plain "- fact" lines (added here or before that change) stay as they are.
+MEM_LINK_RX = re.compile(r"^- \[(.+?)\]\(([^)\s]+)\)\s*(?:[—–-]+\s*)?(.*)$")
+
+
+def mem_linked_file(line: str) -> Path | None:
+    """The memory file an index line points to, when it is a file inside the user's memory folder (never MEMORY.md or
+    the user's INSTRUCTIONS.md)."""
+    m = MEM_LINK_RX.match(line)
+    if not m:
+        return None
+    root = mem_file().parent.resolve()
+    rel = m.group(2).removeprefix("/memories/")
+    with contextlib.suppress(Exception):
+        f = (root / rel).resolve()
+        if f.is_file() and root in f.parents and f.name.lower() not in ("memory.md", "instructions.md") \
+                and "sessions" not in f.relative_to(root).parts[:1]:
+            return f
+    return None
+
+
+def mem_drop_file(line: str) -> None:
+    """A memory removed or rewritten in Settings takes its file with it: left behind, the model would still find the old
+    text in the memory folder (Claude help 11817273: "Fix something in one topic and the change applies to every
+    conversation from then on")."""
+    f = mem_linked_file(line)
+    if f:
+        with contextlib.suppress(OSError):
+            f.unlink()
+
+
 def mem_items() -> list[dict]:
     p = mem_off_file() if not mem_enabled() else mem_file()
     lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
@@ -1026,6 +1102,9 @@ def mem_items() -> list[dict]:
         if line.startswith("- "):
             text = line[2:].strip()
             claim = text.endswith("(user claim)")
+            m = MEM_LINK_RX.match(line)
+            if m:                         # shown as "Title — hook", not as Markdown
+                text = m.group(1).strip() + (" — " + m.group(3).strip() if m.group(3).strip() else "")
             out.append({"id": hashlib.sha1(line.encode()).hexdigest()[:10], "text": text.replace(" (user claim)", ""),
                         "user_claim": claim, "_line": line})
     return out
@@ -1074,13 +1153,32 @@ REMEMBER_RX = re.compile(r"^\s*(?:please\s+)?remember\s+(?:that\s+)?(.{3,300}?)[
 async def maybe_remember(run: Run) -> None:
     """An explicit "remember that ..." is saved to the harness memory (as the user's claim) before the agent answers."""
     m = REMEMBER_RX.match(run.text)
-    if not m or not mem_enabled():
+    # 2026-11-28: with the harness's memory tool the model saves it itself, in any wording or language (Claude help
+    # 11817273: "you can also tell Claude to 'remember this'"); saving it here as well would store it twice.
+    if not m or not mem_enabled() or _memory_tool is not False:
         return
     it = mem_add(m.group(1))
     await run.emit("memory.updated", action="added", id=it["id"], text=m.group(1))
 
 
 # ------------------------------------------------------------------ app
+
+# Whether the harness runs with fixes.memory_tool (its /health says so). None = not known yet: until the harness has
+# answered, "remember that ..." is left to the model, so a start with the tool on never saves a fact twice.
+_memory_tool: bool | None = None
+
+
+async def learn_memory_tool() -> None:
+    global _memory_tool
+    for _ in range(40):
+        with contextlib.suppress(Exception):
+            async with httpx.AsyncClient(verify=SSL_CTX, timeout=20) as c:
+                h = (await c.get(f"{HARNESS}/health", headers=HHEAD)).json()
+                _memory_tool = bool(h.get("memory_tool"))      # an older harness has no such field: False
+                return
+        await asyncio.sleep(3)
+    _memory_tool = False
+
 
 async def schedule_memory_consolidation() -> None:
     """2026-11-07 (audit F08): the harness's nightly memory consolidation ran only through a systemd timer on the VM; on
@@ -1113,6 +1211,7 @@ async def lifespan(_app):
     (DATA / "threads").mkdir(parents=True, exist_ok=True)
     load_all()
     asyncio.create_task(schedule_memory_consolidation())
+    asyncio.create_task(learn_memory_tool())
     yield
 
 
@@ -1584,6 +1683,10 @@ async def approve(rid: str, aid: str, req: Request):
         payload["answer"] = body["answer"]
     else:
         payload["approved"] = bool(body.get("approved"))
+    # CC2-19-4, LOG-01-326, SDK-12-19: the user's note on Yes or No goes on to the harness (POST /approve comment)
+    comment = body.get("comment")
+    if isinstance(comment, str) and comment.strip():
+        payload["comment"] = comment.strip()[:2000]
     async with httpx.AsyncClient(verify=SSL_CTX, timeout=15) as c:
         r = await c.post(f"{HARNESS}/approve", json=payload, headers={"X-User": LOGIN, **HHEAD})
     if not r.json().get("ok"):
@@ -1803,7 +1906,9 @@ async def memory_edit(mid: str, req: Request):
     for i in mem_items():
         if i["id"] == mid and text:
             new = "- " + text.replace("\n", " ")[:300] + (" (user claim)" if i["user_claim"] else "")
-            if mem_change(i["_line"], new):
+            f_line = i["_line"]
+            if mem_change(f_line, new):
+                mem_drop_file(f_line)        # the edited text is the memory now; its old file must not contradict it
                 return mem_payload()
     return err(404, "NOT_FOUND", "Memory item not found.")
 
@@ -1811,8 +1916,13 @@ async def memory_edit(mid: str, req: Request):
 @app.delete("/api/memory/{mid}")
 async def memory_delete(mid: str):
     for i in mem_items():
-        if i["id"] == mid and mem_change(i["_line"], None):
-            return mem_payload()
+        if i["id"] == mid:
+            f = mem_linked_file(i["_line"])      # found before the line goes
+            if mem_change(i["_line"], None):
+                if f:
+                    with contextlib.suppress(OSError):
+                        f.unlink()
+                return mem_payload()
     return err(404, "NOT_FOUND", "Memory item not found.")
 
 

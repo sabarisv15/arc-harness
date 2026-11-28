@@ -259,7 +259,10 @@ async fn retries_5xx_with_retry_after_then_succeeds() {
     assert_eq!((r.content.as_str(), r.finish_reason.as_str(), r.prompt_tokens), ("hi", "tool_calls", 7));
     assert_eq!(r.tool_calls[0].name, "bash");
     assert_eq!(r.tool_calls[0].arguments["cmd"], "ls");
-    assert_eq!(*seen.lock().unwrap(), vec![(1, 3, 0.0, "HTTP 503".to_string())]);
+    // LOG-01-440: Retry-After 0 does not undercut the backoff (0.5 s on the first retry, plus up to 25% jitter)
+    let got = seen.lock().unwrap().clone();
+    assert_eq!((got.len(), got[0].0, got[0].1, got[0].3.as_str()), (1, 1, 3, "HTTP 503"));
+    assert!(got[0].2 >= 0.5 && got[0].2 <= 0.7, "{got:?}");
     assert_eq!(m.hits.lock().unwrap().len(), 2);
 }
 
@@ -370,4 +373,97 @@ async fn models_error_status_is_an_error() {
     // a failed lookup falls back to the config value and is not cached for the next client
     let w = client(&m.base, 0).context_window().await;
     assert_eq!(w, 131072);
+}
+
+/// 2026-11-26 (Terminal-Bench: single calls of up to 34,770 thinking tokens): llm.max_thinking_tokens caps thinking
+/// on the Model Studio template as Claude Code's MAX_THINKING_TOKENS does (at most max_tokens - 1, never below 1,024);
+/// the effort level is left out because Model Studio refuses the two together. 0 keeps the request as it was.
+#[test]
+fn dashscope_thinking_cap_replaces_the_effort_level() {
+    let mut s = Settings::default();
+    load_yaml_into(&mut s, "llm:\n  model: qwen3.8-flash\n  template: dashscope\n", &mut vec![]).unwrap();
+    let o = RequestOpts { max_tokens: Some(64000), ..Default::default() };
+    let b = build_request(&s, "qwen3.8-flash", &user("hi"), &o);
+    assert!(b.get("thinking_budget").is_none() && b.get("reasoning_effort").is_some());
+    s.llm.max_thinking_tokens = 16000;
+    let b = build_request(&s, "qwen3.8-flash", &user("hi"), &o);
+    assert_eq!(b["thinking_budget"], 16000);
+    assert!(b.get("reasoning_effort").is_none() && b["enable_thinking"] == true);
+    let b = build_request(&s, "qwen3.8-flash", &user("hi"), &RequestOpts { max_tokens: Some(4000), ..Default::default() });
+    assert_eq!(b["thinking_budget"], 3999);
+    s.llm.max_thinking_tokens = 100;
+    assert_eq!(build_request(&s, "qwen3.8-flash", &user("hi"), &o)["thinking_budget"], 1024);
+    let off = RequestOpts { enable_thinking: Some(false), ..Default::default() };
+    assert!(build_request(&s, "qwen3.8-flash", &user("hi"), &off).get("thinking_budget").is_none());
+}
+
+#[test]
+fn empty_200_is_reported_with_its_shape() {
+    // P0-A CC1-21-18: HTTP 200 without a model message names content type, body kind and size
+    assert!(empty_reply_problem(&json!({"choices": [{"message": {"content": "hi"}}]}), "application/json", 40).is_none());
+    let m = empty_reply_problem(&json!({}), "text/html", 12).unwrap();
+    assert!(m.contains("empty or malformed response") && m.contains("text/html") && m.contains("12 bytes"), "{m}");
+    let m = empty_reply_problem(&json!({"error": {"message": "quota"}}), "application/json", 30).unwrap();
+    assert!(m.contains("an error object") && m.contains("quota"), "{m}");
+}
+
+#[test]
+fn prefix_divergence_names_the_first_edit() {
+    // P0-C BUILD-32-01 / BUILD-32-02 / GH1-20-357
+    let req = |model: &str, tools: usize, msgs: Value| json!({"model": model, "stream": true, "max_tokens": 10,
+        "tools": (0..tools).map(|i| json!({"name": format!("t{i}")})).collect::<Vec<_>>(), "messages": msgs});
+    let m = |r: &str, c: &str| json!({"role": r, "content": c});
+    let a = req("m", 2, json!([m("system", "S"), m("user", "u1")]));
+    let b = req("m", 2, json!([m("system", "S"), m("user", "u1"), m("assistant", "a1"), m("user", "u2")]));
+    assert_eq!(prefix_divergence(&a, &b), None, "appending only");
+    let mut c = b.clone();
+    c["max_tokens"] = json!(99);
+    c["stream"] = json!(false);
+    assert_eq!(prefix_divergence(&b, &c), None, "parameters outside the prefix");
+    assert!(prefix_divergence(&a, &req("n", 2, json!([]))).unwrap().starts_with("model"));
+    assert!(prefix_divergence(&a, &req("m", 3, json!([]))).unwrap().starts_with("tools: 2 -> 3"));
+    let d = req("m", 2, json!([m("system", "S2"), m("user", "u1")]));
+    assert_eq!(prefix_divergence(&a, &d).unwrap(), "system: message 0 changed");
+    let e = req("m", 2, json!([m("system", "S"), m("user", "u1 edited"), m("assistant", "a1")]));
+    assert_eq!(prefix_divergence(&b, &e).unwrap(), "messages: message 1 (user) of 4 changed");
+    let f = req("m", 2, json!([m("system", "S")]));
+    assert!(prefix_divergence(&a, &f).unwrap().contains("1 of 2 earlier messages left out"));
+}
+
+#[test]
+fn served_model_check_allows_aliases_only() {
+    // P0-E GH1-20-213 / GH1-20-254
+    assert!(!served_model_mismatch("qwen3.8-flash", "qwen3.8-flash"));
+    assert!(!served_model_mismatch("qwen3.8-flash", "Qwen3.8-Flash-2026-11-01"));
+    assert!(!served_model_mismatch("deepseek-v4", "deepseek/deepseek-v4"));
+    assert!(!served_model_mismatch("m", ""));
+    assert!(served_model_mismatch("qwen3.8-flash", "qwen3.8-max"));
+}
+
+
+/// CC1-21-6 / LOG-01-440: TLS failures are not retried; CC1-21-9: an HTML error page is shown by its title
+#[test]
+fn tls_and_html_error_text() {
+    assert!(tls_failure("error sending request: client error (Connect): invalid peer certificate: UnknownIssuer"));
+    assert!(!tls_failure("error sending request: connection refused"));
+    assert_eq!(error_body_text("<!DOCTYPE html><html><head><title> 502 Bad Gateway </title></head><body>x</body></html>"),
+               "HTML error page: 502 Bad Gateway");
+    assert_eq!(error_body_text("context too long"), "context too long");
+}
+
+/// CC2-17-18 effort cap; W007-10 step down
+#[test]
+fn effort_cap_and_step_down() {
+    assert_eq!(cap_effort("max", "high"), "high");
+    assert_eq!(cap_effort("low", "high"), "low");
+    assert_eq!(cap_effort("xhigh", ""), "xhigh");
+    assert_eq!(cap_effort("xhigh", "max"), "xhigh");
+    assert_eq!(lower_effort("max"), Some("xhigh"));
+    assert_eq!(lower_effort("low"), Some("minimal"));
+    assert_eq!(lower_effort("minimal"), None);
+    let mut s = Settings::default();
+    s.llm.max_effort = "high".into();
+    let o = RequestOpts { reasoning_effort: Some("max".into()), ..Default::default() };
+    let body = build_request(&s, "m", &[serde_json::json!({"role": "user", "content": "x"})], &o);
+    assert!(!body.to_string().contains("\"max\""), "{body}");
 }

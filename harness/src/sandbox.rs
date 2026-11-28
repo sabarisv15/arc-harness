@@ -125,9 +125,10 @@ fn norm_component(c: Component) -> String {
 /// working directory, shell startup files (.bashrc, .zshrc), .gitconfig, .vscode and .idea, `hooks` and `config` in
 /// .git, the .claude settings and .mcp.json, and the top-level `HEAD`, `objects`, `refs`, `config` that would make the
 /// folder a bare git repository. As in Claude Code on Linux and WSL2, a path that does not exist yet is not held.
-pub const PROTECTED_REL: [&str; 21] = [".git/hooks", ".git/config", ".bashrc", ".bash_profile", ".profile", ".zshrc",
+/// CC2-23-17, W005-12: `.claude/commands` is held too.
+pub const PROTECTED_REL: [&str; 22] = [".git/hooks", ".git/config", ".bashrc", ".bash_profile", ".profile", ".zshrc",
     ".zprofile", ".gitconfig", ".gitmodules", ".vscode", ".idea", ".claude/settings.json", ".claude/settings.local.json",
-    ".claude/hooks", ".claude/skills", ".claude/agents", ".mcp.json", "HEAD", "objects", "refs", "config"];
+    ".claude/hooks", ".claude/skills", ".claude/agents", ".claude/commands", ".mcp.json", "HEAD", "objects", "refs", "config"];
 
 /// The PROTECTED_REL entries present in `workdir` (a link counts). A top-level `config` counts only as a file, as in
 /// Claude Code ("A file named config is denied even with no HEAD"); a project's config/ folder stays writable.
@@ -141,6 +142,84 @@ pub fn protected_existing(workdir: &str) -> Vec<&'static str> {
 /// The unsafe backend runs only with ARCNAVE_ALLOW_UNSAFE_SANDBOX=1. A pure function so the test checks it without
 /// changing the process environment: removing the variable in one test failed the orchestrator and API tests running
 /// alongside (std::env::set_var / remove_var docs: not safe while other threads read the environment).
+/// ARCNAVE_PASS_ENV ("A,B,C"): the named variables that are set (through `get`) and whose name is a plain
+/// identifier, as (name, value). ARCNAVE_* names are never passed: they hold the harness's own settings and key.
+pub fn pass_env(names: &str, get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    names.split(',').map(str::trim)
+        .filter(|k| !k.is_empty() && !k.starts_with("ARCNAVE_") && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .filter_map(|k| get(k).map(|v| (k.to_string(), v)))
+        .collect()
+}
+
+/// W005-35, CC2-24-208: the subprocess scrub for programs the harness starts outside the sandbox (stdio MCP servers,
+/// command hooks): the harness's own ARCNAVE_* and BRIDGE_* variables (its settings, sign-in token and model key) and
+/// the sandbox.credentials `deny` variables (`deny`) are removed from the child's environment, as for a sandboxed
+/// command (native_env / wsl_prepare filter the same prefixes).
+pub fn scrub_child_env(c: &mut Command, deny: &[String]) {
+    for (k, _) in std::env::vars_os() {
+        let u = k.to_string_lossy().to_uppercase();
+        if u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") {
+            c.env_remove(&k);
+        }
+    }
+    for d in deny.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        c.env_remove(d);
+    }
+}
+
+/// CC2-17-81 / CC2-17-84: how a sandbox.credentials entry is enforced. `deny` stays deny; `mask` (its proxy
+/// substitution is not ported) fails toward protection and is enforced as `deny`; an unknown mode is stripped.
+pub fn credential_mode(mode: &str) -> Option<&'static str> {
+    match mode.trim() {
+        "deny" | "mask" => Some("deny"),
+        _ => None,
+    }
+}
+
+/// CC2-17-84: an envVars `name` starts with a letter or underscore and holds only letters, digits and underscores;
+/// any other name is stripped (CC2-17-81).
+pub fn credential_name_ok(name: &str) -> bool {
+    let n = name.trim();
+    n.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// CC2-17-81: the warning for one sandbox.credentials entry that is not enforced as written, or None.
+/// `env` = an envVars entry (its name is checked too).
+pub fn credential_entry_warning(e: &crate::config::CredentialEntry, env: bool) -> Option<String> {
+    let what = if env { format!("envVars {:?}", e.name) } else { format!("files {:?}", e.path) };
+    if env && !credential_name_ok(&e.name) {
+        return Some(format!("config: sandbox.credentials {what} is not a valid variable name (a letter or _ first, then \
+                             letters, digits or _); the entry is ignored (CC2-17-84)"));
+    }
+    match (e.mode.trim(), credential_mode(&e.mode)) {
+        ("mask", _) => Some(format!("config: sandbox.credentials {what} has mode \"mask\", which is not supported here; it is \
+                                     enforced as \"deny\" instead (CC2-17-81)")),
+        (m, None) => Some(format!("config: sandbox.credentials {what} has the unknown mode {m:?}; the entry is ignored (CC2-17-81)")),
+        _ => None,
+    }
+}
+
+/// Every sandbox.credentials warning (CC2-17-81), for the config loader.
+pub fn credential_warnings(s: &Settings) -> Vec<String> {
+    let c = &s.sandbox.credentials;
+    c.files.iter().filter_map(|e| credential_entry_warning(e, false))
+        .chain(c.env_vars.iter().filter_map(|e| credential_entry_warning(e, true))).collect()
+}
+
+/// The sandbox.credentials variable names enforced as `deny` (sandboxing.md:407; `mask` too, CC2-17-81; invalid
+/// names dropped, CC2-17-84).
+pub fn credential_deny_env(s: &Settings) -> Vec<String> {
+    s.sandbox.credentials.env_vars.iter()
+        .filter(|e| credential_mode(&e.mode).is_some() && !e.name.trim().is_empty() && credential_name_ok(&e.name))
+        .map(|e| e.name.trim().to_string()).collect()
+}
+
+/// W017-49: commands run by the shell tools get this variable, so CLIs can tell they run inside an agent.
+pub const AGENT_ENV: (&str, &str) = ("AI_AGENT", "arcnave");
+/// SDK-29-26 (`--pids-limit`, fork bombs), TOOLS-16-22: the process cap of a sandboxed command, as bwrap's RLIMIT_NPROC
+/// default; WSL's prlimit gets the same number.
+pub const NPROC_LIMIT: u64 = 4096;
+
 pub fn unsafe_flag_ok(v: Option<&str>) -> bool {
     v == Some("1")
 }
@@ -345,19 +424,17 @@ pub fn srt_extra(s: &Settings, workdir: &str, home: &str, network: bool) -> SrtE
     for d in &s.permissions.additional_directories {
         if let Some(w) = sandbox_setting_path(&to_bash(d), &wd, &hm) {
             x.allow_read.push(w.clone());
+            // W005-12, CC2-23-17: the protected paths of an added directory stay write-denied, as in the launch folder
+            x.deny_write.extend(protected_existing(d).iter().map(|rel| format!("{w}/{rel}")));
             x.allow_write.push(w);
         }
     }
     for c in &s.sandbox.credentials.files {
-        if c.mode == "deny" {
+        if credential_mode(&c.mode).is_some() { // CC2-17-81: mask enforced as deny
             x.deny_read.extend(sandbox_setting_path(&c.path, &wd, &hm));
         }
     }
-    for c in &s.sandbox.credentials.env_vars {
-        if c.mode == "deny" && !c.name.trim().is_empty() {
-            x.unset_env.push(c.name.trim().to_string());
-        }
-    }
+    x.unset_env.extend(credential_deny_env(s));
     let p = &s.permissions;
     let base = if p.config_dir.is_empty() { String::new() } else { to_bash(&p.config_dir) };
     let rules = Rules::from_lists(&p.allow, &p.ask, &p.deny, &base);
@@ -670,6 +747,13 @@ impl Sandbox {
         runs_isolated_words(cmd)
     }
 
+    /// True when the chat's folder is one of the harness's own git workspaces (paths.workspaces_dir: a checkpoint
+    /// commit per user message), not a folder the user opened.
+    pub fn in_workspaces(&self) -> bool {
+        let base = &self.settings.paths.workspaces_dir;
+        !base.is_empty() && is_within(&resolve(Path::new(&self.workdir)), &resolve(Path::new(base)))
+    }
+
     pub fn runs_libreoffice(cmd: &str) -> bool {
         for words in parsed_segments(cmd).unwrap_or_default() {
             let w: Vec<&String> = words.iter().filter(|w| !shell::is_assignment(w)).collect();
@@ -741,7 +825,8 @@ impl Sandbox {
             // under ~/.cache/ms-playwright and HOME here is the per-chat tmp folder. Playwright docs "Browsers >
             // Managing browser binaries": PLAYWRIGHT_BROWSERS_PATH names a shared folder (installed there as root,
             // read-only for the command).
-            ("PLAYWRIGHT_BROWSERS_PATH", "/opt/arcnave/ms-playwright".into())];
+            ("PLAYWRIGHT_BROWSERS_PATH", "/opt/arcnave/ms-playwright".into()),
+            (AGENT_ENV.0, AGENT_ENV.1.into())]; // W017-49
         let var_ok = regex::Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap();
         // {**env, **lin}: lin wins, env order first
         let mut merged: Vec<(String, String)> = vec![];
@@ -853,6 +938,7 @@ impl Sandbox {
             "/usr/local/bin/srt".into(), "--settings".into(), wsl_path(&d.join("settings.json").to_string_lossy()).unwrap_or_default(),
             "--".into(), "/usr/bin/prlimit".into(),
             format!("--fsize={}", self.max_file_mb * 1024 * 1024),
+            format!("--nproc={NPROC_LIMIT}"), // SDK-29-26, TOOLS-16-22: as bwrap's NPROC
             "/bin/bash".into(), format!("{dw}/cmd.sh")]);
         let penv: Vec<(String, String)> = std::env::vars()
             .filter(|(k, _)| { let u = k.to_uppercase(); !(u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") || u.starts_with("WSLENV")) })
@@ -981,14 +1067,53 @@ impl Sandbox {
         }
         let path = if self.settings.fixes.env_probe { "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
                    else { "/usr/local/bin:/usr/bin:/bin" };
+        // Benchmark lane (the harness runs inside a task container, backend "unsafe" + fixes.container_env_line): the
+        // container's own PATH, as its image set it, with the sbin folders. Bug from logs, TB smoke 2026-11-26
+        // (configure-git-webserver): commands ran with PATH=/usr/local/bin:/usr/bin:/bin, so nginx and useradd were
+        // "not found" until the model exported /usr/sbin itself, and anything an image puts on PATH (conda, cargo, go)
+        // was hidden. Claude Code's Bash tool runs with the environment of the shell it was started from.
+        let own_path = if self.backend == "unsafe" && self.settings.fixes.container_env_line {
+            std::env::var("PATH").ok().filter(|p| !p.trim().is_empty()).map(|p| {
+                let mut parts: Vec<String> = p.split(':').filter(|x| !x.is_empty()).map(String::from).collect();
+                for extra in ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"] {
+                    if !parts.iter().any(|x| x == extra) {
+                        parts.push(extra.to_string());
+                    }
+                }
+                parts.join(":")
+            })
+        } else {
+            None
+        };
+        let path = own_path.as_deref().unwrap_or(path);
         let mut base: Vec<(String, String)> = [("PATH", path), ("HOME", "/work"), ("LANG", "C.UTF-8"),
             ("PYTHONDONTWRITEBYTECODE", "1"), ("MPLBACKEND", "Agg"), ("TMPDIR", "/tmp"), ("MPLCONFIGDIR", "/tmp"),
-            ("OPENBLAS_NUM_THREADS", "1"), ("OMP_NUM_THREADS", "1")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            ("OPENBLAS_NUM_THREADS", "1"), ("OMP_NUM_THREADS", "1"), AGENT_ENV /* W017-49 */].iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())).collect();
         for (k, v) in extra_env {
             if let Some(s) = base.iter_mut().find(|(a, _)| a == k) {
                 s.1 = v.clone();
             } else {
                 base.push((k.clone(), v.clone()));
+            }
+        }
+        // Benchmark lane only (backend "unsafe" + fixes.container_env_line): variables the container was started with
+        // and that ARCNAVE_PASS_ENV names reach the commands. Bug from logs, Harness-Bench smoke 2026-11-26: the
+        // controller starts every harness container with GIT_CONFIG_GLOBAL (git safe.directory) and a HOME outside
+        // the task folder; the commands got neither, so git ended with exit 128 until the model exported its own
+        // config, and HOME = the task folder put .gitconfig into the workspace the benchmark compares. Harness-Bench
+        // gives a harness that filters the environment the same list (tools/harness_runtime.py, nanobot
+        // "allowedEnvKeys"); Claude Code's Bash tool runs with the environment of the shell it was started from.
+        let passed = if self.backend == "unsafe" && self.settings.fixes.container_env_line {
+            pass_env(&std::env::var("ARCNAVE_PASS_ENV").unwrap_or_default(), |k| std::env::var(k).ok())
+        } else {
+            vec![]
+        };
+        let home_passed = passed.iter().any(|(k, _)| k == "HOME");
+        for (k, v) in passed {
+            match base.iter_mut().find(|(a, _)| *a == k) {
+                Some(s) => s.1 = v,
+                None => base.push((k, v)),
             }
         }
         let skip = |keys: &[&str]| -> Vec<(String, String)> {
@@ -1049,8 +1174,10 @@ impl Sandbox {
                 let sh = if cfg!(windows) { which("sh").map(|p| p.to_string_lossy().into_owned()).unwrap_or("/bin/sh".into()) }
                          else { self.shell() };
                 let mut env = base.clone();
-                if let Some(h) = env.iter_mut().find(|(k, _)| k == "HOME") {
-                    h.1 = self.workdir.clone();
+                if !home_passed {
+                    if let Some(h) = env.iter_mut().find(|(k, _)| k == "HOME") {
+                        h.1 = self.workdir.clone();
+                    }
                 }
                 Ok(Prepared { argv: vec![sh, "-lc".into(), cmd.into()], cwd: Some(self.workdir.clone()), env: Some(env),
                               cleanup: None })
@@ -1278,7 +1405,7 @@ fn command(p: &Prepared, limits: Option<Limits>) -> Command {
                     set(libc::RLIMIT_AS, (l.memory_mb * 1024 * 1024) as u64);
                     set(libc::RLIMIT_CPU, l.cpu_seconds as u64);
                     set(libc::RLIMIT_FSIZE, (l.max_file_mb * 1024 * 1024) as u64);
-                    let n = std::env::var("ARCNAVE_SANDBOX_NPROC").ok().and_then(|v| v.parse().ok()).unwrap_or(4096u64);
+                    let n = std::env::var("ARCNAVE_SANDBOX_NPROC").ok().and_then(|v| v.parse().ok()).unwrap_or(NPROC_LIMIT);
                     set(libc::RLIMIT_NPROC, n);
                     libc::setsid();
                     Ok(())
@@ -1417,11 +1544,27 @@ async fn run_argv_limited(p: &Prepared, timeout: Duration, limits: Option<Limits
     let mut c = command(p, limits);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let argv = p.argv.clone();
-    tokio::task::spawn_blocking(move || run_blocking(c, &argv, timeout)).await.map_err(|e| e.to_string())?
+    // parity p32 (2026-11-28): Stop ended the turn but `sleep 300` kept running in WSL until its own end, because the
+    // blocking thread outlives the dropped future. Claude Code stops the running command when the user interrupts
+    // (Esc); the flag below is set when this future is dropped and the loop then kills the process tree.
+    struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _guard = CancelOnDrop(flag.clone());
+    tokio::task::spawn_blocking(move || run_blocking_c(c, &argv, timeout, Some(flag))).await.map_err(|e| e.to_string())?
 }
 
 /// Spawn `c`, read both pipes, and kill the whole tree at the timeout (exit code 124).
-fn run_blocking(mut c: Command, argv: &[String], timeout: Duration) -> Result<ExecResult, String> {
+fn run_blocking(c: Command, argv: &[String], timeout: Duration) -> Result<ExecResult, String> {
+    run_blocking_c(c, argv, timeout, None)
+}
+
+fn run_blocking_c(mut c: Command, argv: &[String], timeout: Duration, cancel: Option<Arc<std::sync::atomic::AtomicBool>>)
+                  -> Result<ExecResult, String> {
     {
         let t0 = Instant::now();
         let mut child = c.spawn().map_err(|e| e.to_string())?;
@@ -1444,6 +1587,11 @@ fn run_blocking(mut c: Command, argv: &[String], timeout: Duration) -> Result<Ex
                     kill_tree(&mut child, argv, job.as_ref());
                     let _ = child.wait();
                     break 124;
+                }
+                Ok(None) if cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) => {
+                    kill_tree(&mut child, argv, job.as_ref());
+                    let _ = child.wait();
+                    break 130;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => return Err(e.to_string()),

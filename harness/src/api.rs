@@ -334,7 +334,9 @@ impl App {
     /// POST /complete {arc_model, messages, max_tokens}: one plain model call, thinking off and no tools (chat titles from
     /// the bridge), on the same model as the chat.
     async fn complete(&self, body: Map<String, Value>) -> Response<Body> {
-        let (_, ms) = match self.model_settings(body.get("arc_model").and_then(Value::as_str)) {
+        // CC2-24-20, W017-18: background work (titles) runs on background_model when one is set
+        let bg = Some(self.settings.background_model.as_str()).filter(|b| !b.is_empty());
+        let (_, ms) = match self.model_settings(bg.or_else(|| body.get("arc_model").and_then(Value::as_str))) {
             Ok(x) => x,
             Err(e) => return err_obj(400, &e, "unknown_model"),
         };
@@ -428,6 +430,10 @@ impl App {
             (&Method::GET, ["tasks"]) => json_resp(200, json!({"jobs": self.queue.list(50, Some(&self.user_of(h, &query_map(&query))))})),
             (&Method::POST, ["tasks"]) => match self.json_body(&bytes) { Ok(b) => self.tasks_post(h, b), Err(r) => r },
             (&Method::POST, ["tasks", jid, "cancel"]) => json_resp(200, json!({"ok": self.queue.cancel(jid, Some(&self.user_of(h, &Map::new())))})),
+            // APP-37-09: pause, resume and run now for scheduled tasks
+            (&Method::POST, ["tasks", jid, "pause"]) => json_resp(200, json!({"ok": self.queue.set_paused(jid, Some(&self.user_of(h, &Map::new())), true)})),
+            (&Method::POST, ["tasks", jid, "resume"]) => json_resp(200, json!({"ok": self.queue.set_paused(jid, Some(&self.user_of(h, &Map::new())), false)})),
+            (&Method::POST, ["tasks", jid, "run"]) => json_resp(200, json!({"ok": self.queue.run_now(jid, Some(&self.user_of(h, &Map::new())))})),
             (&Method::GET, ["sessions"]) => {
                 let user = self.user_of(h, &query_map(&query));
                 let me = self.clone();
@@ -447,7 +453,7 @@ impl App {
             (&Method::DELETE, ["sessions", sid]) => self.session_delete(h, sid).await,
             (&Method::GET, ["files"]) => self.files(h, &query).await,
             (&Method::GET, ["memory"]) => match Memory::new(&self.settings, &self.user_of(h, &query_map(&query))) {
-                Ok(mem) => text_resp(200, "text/plain; charset=utf-8", mem.inject_text()),
+                Ok(mem) => text_resp(200, "text/plain; charset=utf-8", if self.settings.fixes.memory_tool { mem.index_text() } else { mem.inject_text() }),
                 Err(e) => err_obj(400, &e, "bad_user"),
             },
             (&Method::POST, ["memory"]) => match self.json_body(&bytes) { Ok(b) => self.memory_post(h, b), Err(r) => r },
@@ -630,10 +636,22 @@ impl App {
                 o.effort = effort.clone();
                 let (reg, mcp_rows) = self.chat_tools(&sid, ws.path()).await;
                 o.tools = Some(Arc::new(reg));
-                o.tool_allowlist = Some(agent_tools(&self.settings));
+                // fixes.memory_tool: the user's chats get the memory tool and the index of the memory folder; a chat
+                // started with memory off gets neither (Claude help 11817273: "Claude won't use or add to your memory in
+                // that chat"), and scheduled runs and the CLI never list the tool
+                let mem_tool = use_memory && model_set.fixes.memory_tool;
+                let mut allow = agent_tools(&self.settings);
+                if mem_tool {
+                    allow.push("memory".into());
+                }
+                o.tool_allowlist = Some(allow);
                 o.skills = Some(self.skills.clone());
-                o.memory_text = if use_memory { mem.inject_text() } else { String::new() };
+                o.memory_text = if !use_memory { String::new() } else if mem_tool { mem.index_text() } else { mem.inject_text() };
                 o.instructions_text = mem.instructions_text();
+                // W004-30: the model is told which MCP tools were left out and why
+                if let Some(n) = crate::mcp::excluded_note(&mcp_rows) {
+                    o.instructions_text = if o.instructions_text.is_empty() { n } else { format!("{}\n\n{n}", o.instructions_text) };
+                }
                 o.session_id = Some(sid.clone());
                 o.user = user.clone();
                 o.approvals = Some(self.gate.clone());
@@ -642,6 +660,9 @@ impl App {
                     Err(e) => return err_obj(503, &format!("sandbox unavailable (fail-closed): {e}"), "sandbox_unavailable"),
                 };
                 orch.tctx.state.lock().unwrap().effort_name = effort.clone();
+                if mem_tool {
+                    orch.tctx.state.lock().unwrap().memory_dir = Some(mem.root.clone());
+                }
                 let resumed = match orch.load_state() {
                     Ok(true) => {
                         bus().emit(&sid, "session_resumed", data!("messages" => orch.ctx.messages.len()));
@@ -762,6 +783,12 @@ impl App {
             skill_args = text.clone(); // the bridge sends the names in `skills` and the rest as the text
         }
         let mut task = format!("{text}\n\n{}", date_note(None));
+        // SDK-20-37, LOG-01-D110: a message that starts with an unknown /name says that it did not run
+        if invoked.is_empty() {
+            if let Some(name) = unknown_command(&text, &names) {
+                task.push_str(&format!("\n\n[Harness note] `/{name}` is not a command or skill in this app; nothing ran for it. Treat the message as plain text."));
+            }
+        }
         // the Web toggle, per message; A8: a message without it has Web off
         {
             let web = !is_falsy(body.get("web")) && self.settings.sandbox.network;
@@ -772,8 +799,13 @@ impl App {
                 sb.network = web;
                 t.state.lock().unwrap().web = Some(web);
                 let off = if sb.backend == "native" { py("api.WEB_OFF_NOTE_NATIVE") } else { py("api.WEB_OFF_NOTE") };
-                task += &format!("\n\n{}", if web { self.web_on_note(&sb) } else { off.to_string() });
+                let on = crate::prompts::web_note_with_sources(&self.web_on_note(&sb), self.settings.fixes.prompt_web_sources);
+                task += &format!("\n\n{}", if web { on } else { off.to_string() });
             }
+        }
+        // 2026-11-28 reply style, near the question (prompts_p0b::REPLY_STYLE_NOTE has the sources)
+        if self.settings.fixes.reply_style_note {
+            task += &format!("\n\n{}", crate::prompts_p0b::REPLY_STYLE_NOTE);
         }
         // attachments by hash (A6: only the caller's own uploads or a shared scope's), summaries before the question
         let mut docs = vec![];
@@ -910,7 +942,9 @@ impl App {
                     }
                     w.end_turn(&s3);
                 }).await;
-                if let (Some(r), true) = (r, use_memory) {
+                // fixes.memory_tool: no after-the-chat note. Claude help 11817273: "Claude saves memory as a set of
+                // individual topics as you chat, rather than summarizing conversations after they end"
+                if let (Some(r), true) = (r, use_memory && !me.settings.fixes.memory_tool) {
                     if let Ok(m) = Memory::new(&me.settings, &me.owner_of(&sid).unwrap_or_default()) {
                         m.note_session(&sid, &task, &r.final_text);
                     }
@@ -925,7 +959,18 @@ impl App {
                     finish(Some(r.clone())).await;
                     let foot = footer.as_ref().map(|f| format!("\n\n{f}")).unwrap_or_default();
                     let mut o = completion(&cid, created, &model, &format!("{}{foot}\n\n{}", r.final_text, r.receipt), r.prompt_tokens, r.completion_tokens, Some(r.cached_tokens));
-                    o["arcnave"] = json!({"session_id": sid, "steps": r.steps, "tool_calls": r.tool_calls, "interventions": r.interventions, "files": r.files});
+                    // P0-A (SDK-07-75 / SDK-07-77 / SDK-32-143): every run end carries its subtype, terminal reason,
+                    // is_error, turns, usage and session id, so a client can branch on why it stopped and resume
+                    let (subtype, terminal, is_error, stop_reason) = crate::orchestrator::result_subtype(&r.stopped_by);
+                    o["arcnave"] = json!({"session_id": sid, "steps": r.steps, "num_turns": r.steps, "tool_calls": r.tool_calls,
+                                          "interventions": r.interventions, "files": r.files, "stopped_by": r.stopped_by,
+                                          "subtype": subtype, "terminal_reason": terminal, "is_error": is_error, "stop_reason": stop_reason,
+                                          "duration_s": r.wall_s, "usage": {"prompt_tokens": r.prompt_tokens,
+                                          "completion_tokens": r.completion_tokens, "reasoning_tokens": r.reasoning_tokens,
+                                          "cached_tokens": r.cached_tokens}});
+                    if r.stopped_by == "length" {
+                        o["choices"][0]["finish_reason"] = json!("length");
+                    }
                     json_resp(200, o)
                 }
                 Some(Outcome::Error(e)) => json_resp(500, json!({"error": {"message": e, "type": "run_error"}})),
@@ -1108,6 +1153,12 @@ impl App {
                 Some(v) => json!(["1", "true", "yes"].contains(&crate::pystr::strip(&v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).to_lowercase().as_str())),
                 None => json!(false),
             }
+        };
+        // CC2-19-4, LOG-01-326, SDK-12-19: a Yes or No may carry the user's note; a confirm gets {approved, comment}
+        let comment = body.get("comment").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty());
+        let val = match comment {
+            Some(c) if self.gate.kind_of(&rid) == Some("confirm") => json!({"approved": val, "comment": c}),
+            _ => val,
         };
         let sid = s_val(body.get("session_id")).or_else(|| header(h, "x-session").map(String::from));
         if let Some(s) = &sid {
@@ -1584,7 +1635,9 @@ impl App {
 
     async fn health(&self) -> Response<Body> {
         let (mid, ms) = self.model_settings(None).unwrap_or_else(|_| (String::new(), self.settings.clone()));
-        let ok = LlmClient::new(ms.clone()).healthy().await;
+        // W003-35: the reason the model service cannot be reached (HTTP status or error), not only a yes / no
+        let llm_error = LlmClient::new(ms.clone()).health_error().await;
+        let ok = llm_error.is_none();
         let stale = self.health_cache.lock().unwrap().as_ref().is_none_or(|(t, _)| now_s() - t > HEALTH_TTL_S);
         if stale {
             let mut sb = crate::sandbox::Sandbox::new(self.settings.clone(), &Path::new(&self.settings.paths.data_dir).join("_probe").display().to_string(), None, None);
@@ -1592,7 +1645,7 @@ impl App {
             *self.health_cache.lock().unwrap() = Some((now_s(), sb.reason.clone()));
         }
         let sb = self.health_cache.lock().unwrap().as_ref().map(|x| x.1.clone()).unwrap_or_else(|| "unknown".into());
-        json_resp(200, json!({"ok": ok, "llm": ms.llm.base_url, "model": ms.llm.model, "model_id": mid, "sandbox": sb,
+        json_resp(200, json!({"ok": ok, "llm_error": llm_error, "llm": ms.llm.base_url, "model": ms.llm.model, "model_id": mid, "sandbox": sb, "memory_tool": self.settings.fixes.memory_tool,
                               "skills": self.skills.names(), "sessions": self.chats.lock().unwrap().len(), "offline_mode": self.settings.offline_mode}))
     }
 
@@ -1654,6 +1707,13 @@ impl App {
                 if (own || name.starts_with(&sub)) && std::fs::remove_file(e.path()).is_ok() {
                     n += 1;
                 }
+            }
+            // 2026-11-26 bench5: %TEMP%\arcnave held 1,181 chat folders (2 GB) because nothing removed them. Claude Code:
+            // "Scratchpad files last as long as the session's transcript" (claude-directory, Session scratchpad
+            // directory; CC1-03-14), so the chat's scratch folder goes with its trajectory. The id passed
+            // valid_session_id, so the path stays inside the harness's own temp folder.
+            if n > 0 {
+                let _ = std::fs::remove_dir_all(crate::orchestrator::scratch_home(&sid));
             }
             n
         }).await.unwrap_or(0);
@@ -1744,6 +1804,10 @@ impl App {
                 o.skills = Some(me.skills.clone());
                 o.session_id = Some(sid.clone());
                 o.user = user;
+                // BUILD-36-31, GH2-08-43, BUILD-36-30: a scheduled job runs with nobody watching; this paragraph is for
+                // such runs only, never for chats
+                o.instructions_text = if o.instructions_text.is_empty() { UNATTENDED_NOTE.to_string() }
+                                      else { format!("{}\n\n{UNATTENDED_NOTE}", o.instructions_text) };
                 o.approvals = Some(Arc::new(ApprovalGate::new(Some(crate::approvals::Mode::DenyAll), None, me.settings.gates.clone(), bus().clone())));
                 let mut orch = Orchestrator::new(o).await.map_err(|e| format!("SandboxUnavailable: {e}"))?;
                 let r = orch.run(p.get("task").and_then(Value::as_str).unwrap_or("")).await;
@@ -1771,7 +1835,14 @@ impl App {
             Box::pin(async move {
                 let me = me.upgrade().ok_or("the API has stopped")?;
                 let m = Memory::new(&me.settings, p.get("user").and_then(Value::as_str).unwrap_or("local"))?;
-                Ok(json!({"memory": m.consolidate(&LlmClient::new(me.settings.clone())).await}))
+                if me.settings.fixes.memory_tool {
+                    // the model keeps MEMORY.md as an index now; the nightly rewrite would replace it with a summary
+                    return Ok(json!({"memory": m.index_text(), "skipped": "fixes.memory_tool: the model keeps its memory during the chat"}));
+                }
+                // CC2-24-20: consolidation is background work: background_model, else the picker's default row
+                let bg = Some(me.settings.background_model.as_str()).filter(|b| !b.is_empty());
+                let ms = me.model_settings(bg).map(|x| x.1).unwrap_or_else(|_| me.settings.clone());
+                Ok(json!({"memory": m.consolidate(&LlmClient::new(ms)).await}))
             }) as HandlerFuture
         }));
     }
@@ -1946,3 +2017,19 @@ pub async fn serve_listener(app: Arc<App>, listener: tokio::net::TcpListener) {
 
 #[cfg(test)]
 mod tests;
+
+/// BUILD-36-31, GH2-08-43, BUILD-36-30: the paragraph for runs nobody watches (scheduled jobs).
+pub const UNATTENDED_NOTE: &str = "This task runs unattended: nobody will read or answer you until it is finished. Do not stop to ask a question; when a decision is needed, choose the sensible option, act on it and record what you chose and why. Do not end early with a summary that announces the next step, an offer to continue, a list of decisions that do not block you, or a note that this is a good place to report; carry on until the task is done or truly blocked, and then say what blocked it. A text-only reply is a report, not proof of completion: check your list of steps first, and wait for background commands still running.";
+
+/// SDK-20-37, LOG-01-D110: the name of a `/name` the message starts with that is not a skill or `/goal`; a path such
+/// as `/work/a.txt` is not a command.
+pub fn unknown_command(text: &str, skills: &[String]) -> Option<String> {
+    let t = text.trim_start();
+    let rest = t.strip_prefix('/')?;
+    let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == ':').collect();
+    let after = rest[name.len()..].chars().next();
+    if name.is_empty() || after.is_some_and(|c| !c.is_whitespace()) || name == "goal" || skills.iter().any(|s| s == &name) {
+        return None;
+    }
+    Some(name)
+}

@@ -528,11 +528,37 @@ fn run_tool_search<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutur
         let q = a.get("query").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let list = deferred_for(&ctx.settings);
         let found = match_deferred_in(list, &q);
-        if found.is_empty() {
+        // W005-29: a tool asked for by name that is already in the tool list (an MCP tool: every one loads upfront)
+        // is said to be there instead of "no match"
+        let asked: Vec<String> = match q.trim().strip_prefix("select:") {
+            Some(sel) => sel.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+            None if !q.trim().is_empty() && !q.trim().contains(char::is_whitespace) => vec![q.trim().to_string()],
+            None => vec![],
+        };
+        let mcp_names: Vec<String> = ctx.mcp_tools.lock().unwrap().iter().map(|t| t.name.clone()).collect();
+        let new = found;
+        let mut already: Vec<String> = vec![];
+        for a in &asked {
+            let short = format!("__{}", a.to_lowercase());
+            if let Some(m) = mcp_names.iter().find(|m| m.eq_ignore_ascii_case(a) || m.to_lowercase().ends_with(&short)) {
+                if !already.contains(m) {
+                    already.push(m.clone());
+                }
+            }
+        }
+        let have = if already.is_empty() { String::new() } else {
+            format!("{} {} already in your tool list; call {} directly.", already.join(", "),
+                    if already.len() == 1 { "is" } else { "are" }, if already.len() == 1 { "it" } else { "them" })
+        };
+        if new.is_empty() {
+            if !have.is_empty() {
+                return Ok(format!("[{have}]"));
+            }
             let names: Vec<&str> = list.iter().map(|(n, _)| *n).collect();
             return Ok(format!("[no deferred tool matches \"{q}\". Deferred tools: {}]", names.join(", ")));
         }
-        Ok(format!("Loaded: {}. They are in your tool list from your next step; call them directly.", found.join(", ")))
+        let msg = format!("Loaded: {}. They are in your tool list from your next step; call them directly.", new.join(", "));
+        Ok(if have.is_empty() { msg } else { format!("{msg} {have}") })
     })
 }
 

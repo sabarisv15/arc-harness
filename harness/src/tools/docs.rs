@@ -489,6 +489,16 @@ pub fn scan_record(ctx: &ToolContext, path: &str, key: &str, pages: &[i64]) {
 
 // ------------------------------------------------------------------ read_media
 
+/// CC1-15-86 / CC1-21-44: an image over 128 MB is refused with advice to resize, before it is read.
+pub const IMAGE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+fn image_too_big(p: &Path, name: &str) -> Option<String> {
+    let n = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    (n > IMAGE_MAX_BYTES).then(|| format!("[error] {name} is {} MB, over the {} MB limit for an image. Resize it first (for \
+                                           example with python in bash) and open the smaller copy.",
+                                          n / (1024 * 1024), IMAGE_MAX_BYTES / (1024 * 1024)))
+}
+
 /// Claude-Read-style view of a PDF or an image: page images attached to the agent's context, the text per page.
 pub async fn read_media(ctx: &ToolContext, path: &str, pages: &Value, region: &Value, zoom: &Value) -> Result<String, String> {
     let (p, mut note) = existing_path(ctx, path).await?;
@@ -515,6 +525,9 @@ pub async fn read_media(ctx: &ToolContext, path: &str, pages: &Value, region: &V
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if IMAGE_EXTS.contains(&ext.as_str()) {
         let rot = rotation(&man, 1);
+        if let Some(e) = image_too_big(&p, &name) {
+            return Ok(note + &e); // CC1-15-86 / CC1-21-44
+        }
         let data = std::fs::read(&p).map_err(|e| format!("OSError: {e}"))?;
         let (data, mime, n2) = prepare_image(&data, l, rot, reg.as_ref(), z, max_bytes)?;
         if mime != "image/png" && mime != "image/jpeg" {
@@ -719,6 +732,9 @@ async fn view_pages(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, 
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if IMAGE_EXTS.contains(&ext.as_str()) {
         let mut mime = match ext.as_str() { ".png" => "image/png", ".webp" => "image/webp", _ => "image/jpeg" }.to_string();
+        if let Some(e) = image_too_big(&p, &name) {
+            return Ok(note + &e); // CC1-15-86 / CC1-21-44
+        }
         let mut data = std::fs::read(&p).map_err(|e| format!("OSError: {e}"))?;
         if ext == ".gif" {
             match prepare_image(&data, MAX_IMAGE_PX, 0, None, 1.0, 0) {

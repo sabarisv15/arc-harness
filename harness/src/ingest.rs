@@ -66,7 +66,7 @@ pub fn read_plain_text(path: &Path) -> Result<String, UnsupportedFormat> {
         return Ok(String::from_utf8_lossy(&raw[3..]).into_owned());
     } else if raw.starts_with(b"PK\x03\x04") || raw.starts_with(b"%PDF-") || raw[..raw.len().min(8192)].contains(&0) {
     } else if let Ok(s) = String::from_utf8(raw.clone()) {
-        return Ok(s);
+        return Ok(if ext == ".eml" { eml_text(&s) } else { s }); // GH2-08-11
     }
     let name = name_of(path);
     Err(UnsupportedFormat(format!("{name}: unsupported file type '{}'; ingest reads PDF, DOCX, PPTX, XLSX, PNG/JPG/GIF/WEBP images and plain \
@@ -963,3 +963,100 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+
+/// GH2-08-11: an email (.eml) as text: the From / To / Date / Subject header, then the text/plain body (else the
+/// text/html body with tags removed). base64 and quoted-printable parts are decoded; multipart is walked.
+pub fn eml_text(raw: &str) -> String {
+    let raw = raw.replace("\r\n", "\n");
+    let (head, body) = raw.split_once("\n\n").unwrap_or((raw.as_str(), ""));
+    let headers = parse_headers(head);
+    let get = |k: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone()).unwrap_or_default();
+    let mut out = String::new();
+    for k in ["From", "To", "Date", "Subject"] {
+        let v = get(k);
+        if !v.is_empty() {
+            out += &format!("{k}: {v}\n");
+        }
+    }
+    let (plain, html) = eml_bodies(&headers, body, 0);
+    let text = if !plain.trim().is_empty() { plain } else { strip_tags(&html) };
+    format!("{out}\n{}", text.trim())
+}
+
+fn parse_headers(head: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for line in head.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some(last) = out.last_mut() {
+                last.1 = format!("{} {}", last.1, line.trim());
+            }
+        } else if let Some((n, v)) = line.split_once(':') {
+            out.push((n.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+fn eml_bodies(headers: &[(String, String)], body: &str, depth: u32) -> (String, String) {
+    let get = |k: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone()).unwrap_or_default();
+    let ctype = get("Content-Type").to_lowercase();
+    if ctype.starts_with("multipart/") && depth < 5 {
+        let full = get("Content-Type");
+        let b = full.split(';').filter_map(|p| p.trim().strip_prefix("boundary=").or_else(|| p.trim().strip_prefix("BOUNDARY=")))
+            .next().unwrap_or("").trim_matches('"').to_string();
+        if !b.is_empty() {
+            let (mut plain, mut html) = (String::new(), String::new());
+            for part in body.split(&format!("--{b}")).skip(1) {
+                if part.starts_with("--") {
+                    break;
+                }
+                let part = part.trim_start_matches('\n');
+                let (ph, pb) = part.split_once("\n\n").unwrap_or((part, ""));
+                let (p, h) = eml_bodies(&parse_headers(ph), pb, depth + 1);
+                if plain.is_empty() { plain = p; }
+                if html.is_empty() { html = h; }
+            }
+            return (plain, html);
+        }
+    }
+    let enc = get("Content-Transfer-Encoding").to_lowercase();
+    let text = if enc.contains("base64") {
+        use base64::Engine;
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD.decode(compact).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+    } else if enc.contains("quoted-printable") {
+        decode_qp(body)
+    } else {
+        body.to_string()
+    };
+    if ctype.contains("text/html") { (String::new(), text) } else if ctype.is_empty() || ctype.contains("text/plain") { (text, String::new()) } else { (String::new(), String::new()) }
+}
+
+fn decode_qp(s: &str) -> String {
+    let mut out: Vec<u8> = vec![];
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'=' {
+            if i + 1 < b.len() && b[i + 1] == b'\n' {
+                i += 2; // soft line break
+                continue;
+            }
+            if i + 2 < b.len() {
+                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_tags(html: &str) -> String {
+    let re = regex::Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>|<[^>]+>").unwrap();
+    html_escape::decode_html_entities(&re.replace_all(html, " ")).split_whitespace().collect::<Vec<_>>().join(" ")
+}

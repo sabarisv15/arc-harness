@@ -403,3 +403,75 @@ async fn p4_rewind_modes_compact_and_context() {
     assert_eq!(parse_compact(" /compact "), Some(None));
     assert_eq!(strip_harness_parts("[Attached] a.pdf\n\nhi there\n\n[Today's date: Monday 1 January 2026.]"), "hi there");
 }
+
+/// 2026-11-26 bench5: (1) a trajectory names the model that served each call (the Agent SDK's init and assistant
+/// messages carry the model, SDK-07-03); (2) deleting a chat removes its scratch folder with its trajectory (Claude
+/// Code: "Scratchpad files last as long as the session's transcript"); another chat's folder is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trajectory_names_the_model_and_delete_takes_the_scratch_folder() {
+    let s = server().await;
+    use reqwest::Method as M;
+    let sid = format!("scr{}", hex(4));
+    let other = format!("scr{}", hex(4));
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "session_id": sid, "web": false});
+    let (st, _) = s.req(M::POST, "/v1/chat/completions", "owner", Some(body)).await;
+    assert_eq!(st, 200);
+    let (st, v) = s.req(M::GET, &format!("/sessions/{sid}"), "owner", None).await;
+    assert_eq!(st, 200);
+    let llm: Vec<&Value> = v["records"].as_array().unwrap().iter().filter(|r| r["kind"] == "llm").collect();
+    assert!(!llm.is_empty() && llm.iter().all(|r| r["model"] == "m"), "{llm:?}");
+    let (mine, theirs) = (crate::orchestrator::scratch_home(&sid), crate::orchestrator::scratch_home(&other));
+    for d in [&mine, &theirs] {
+        std::fs::create_dir_all(d.join("scratchpad")).unwrap();
+        std::fs::write(d.join("scratchpad").join("note.txt"), "x").unwrap();
+    }
+    let (st, v) = s.req(M::DELETE, &format!("/sessions/{sid}"), "owner", None).await;
+    assert_eq!((st, v["ok"].clone()), (200, json!(true)), "{v}");
+    assert!(!mine.exists(), "the deleted chat's scratch folder is gone");
+    assert!(theirs.join("scratchpad").join("note.txt").exists(), "another chat's scratch folder stays");
+    let _ = std::fs::remove_dir_all(&theirs);
+    // a chat that does not exist removes nothing
+    let ghost = crate::orchestrator::scratch_home("scr-ghost-never-ran");
+    std::fs::create_dir_all(&ghost).unwrap();
+    let (st, _) = s.req(M::DELETE, "/sessions/scr-ghost-never-ran", "owner", None).await;
+    assert_eq!(st, 404);
+    assert!(ghost.exists(), "no trajectory removed, so no folder removed");
+    let _ = std::fs::remove_dir_all(&ghost);
+}
+
+/// 2026-11-26 bench5 (fixes.prompt_web_sources): with Web on, the message the model gets ends its "[Web is on ...]"
+/// note with the name-the-page sentence; with the switch off, or Web off, it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_note_carries_the_sources_sentence_only_with_the_switch() {
+    use reqwest::Method as M;
+    let sentence = "name the page (its URL) next to anything you took from the web";
+    let task_of = |v: &Value| v["records"].as_array().unwrap().iter().find(|r| r["kind"] == "task")
+        .and_then(|r| r["text"].as_str()).unwrap_or("").to_string();
+    for (on, web, want) in [(true, true, true), (true, false, false), (false, true, false)] {
+        let s = server_with(|s| {
+            s.fixes.prompt_web_sources = on;
+            s.sandbox.network = true;
+        }).await;
+        let sid = format!("wn{}", hex(4));
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "session_id": sid, "web": web});
+        let (st, _) = s.req(M::POST, "/v1/chat/completions", "owner", Some(body)).await;
+        assert_eq!(st, 200);
+        let (_, v) = s.req(M::GET, &format!("/sessions/{sid}"), "owner", None).await;
+        let task = task_of(&v);
+        assert_eq!(task.contains(sentence), want, "switch {on}, web {web}: {task}");
+        if want {
+            assert!(task.trim_end().ends_with("say which one you rely on.]"), "{task}");
+        }
+    }
+}
+
+/// SDK-20-37: an unknown /name is named; paths, skills and /goal are not
+#[test]
+fn unknown_slash_command() {
+    let sk = vec!["pdf".to_string()];
+    assert_eq!(unknown_command("/nosuch arg", &sk).as_deref(), Some("nosuch"));
+    assert_eq!(unknown_command("/pdf make one", &sk), None);
+    assert_eq!(unknown_command("/work/a.txt read it", &sk), None);
+    assert_eq!(unknown_command("/goal tests pass", &sk), None);
+    assert_eq!(unknown_command("hello /x", &sk), None);
+}

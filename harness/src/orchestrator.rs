@@ -66,9 +66,22 @@ accurate, carry on. Do not mention this note to the user.";
 /// 2026-11-18 owner ("to do task en load aagala"): DeepSeek V4.1 Flash ran 33 tools on a multi-step PDF task without
 /// ever calling todo_write. Claude Code sends a reminder when the todo list is empty ("your todo list is currently
 /// empty ... if you are working on tasks that would benefit from a todo list please use the TodoWrite tool to create
-/// one", not to be mentioned to the user); same meaning, our words, once per message after a few tool calls.
-const TODO_EMPTY_CALLS: i64 = 3;
+/// one", not to be mentioned to the user); same meaning, our words, once per message.
+/// Parity p12 (2026-11-28): sent after 3 calls it arrived when the files were already written, and both DeepSeek and
+/// Claude Sonnet 5.5 skipped the list. Claude Code delivers the todo state as a turn-start notice, before the first
+/// tool call (changelog 2.1.281: "turn-start notices (newly available tools, MCP changes, date, todos)"), so 0.
+const TODO_EMPTY_CALLS: i64 = 0;
 const TODO_EMPTY: &str = "[Harness note] Your task list is empty. If this work has several steps, create the list with todo_write now and keep it updated as you go (the user follows it in the app); for a short task, carry on. Do not mention this note to the user.";
+
+/// P1 system-reminders (W045-13 "After several consecutive tool steps with nothing readable for the user, inject a
+/// turn-scoped reminder to write a progress update"; BUILD-36-32 "after about five silent tool steps ask for a short
+/// progress line"). Kept in the history where it is sent (GH1-20-364).
+const SILENT_STEPS: i64 = 5;
+const PROGRESS_NOTE: &str = "[Harness note] Several tool steps have passed with nothing written to the user. In your next reply, before the tool call, write one or two sentences on what you have found or done so far. Do not mention this note to the user.";
+
+const STOPPED_TURN: &str = "[stopped before completing]";
+const CRITICAL_RM_HINT: &str = " This was a removal of a critical path. If a variable names the folder, guard it as \"${DIR:?}\"/* or write the literal path; if the path came from a command such as $(pwd), run that command first and remove the literal paths it printed.";
+const FILE_CHANGED_NOTE: &str = "[Harness note] These files you read earlier in this chat have changed on disk since that read (by a command, another program or the user); what you read before is out of date. Read them again before you rely on or edit them. Do not mention this note to the user. Files: ";
 
 fn stored(text: impl Into<String>) -> Note {
     Note { text: text.into(), transient: false }
@@ -83,6 +96,10 @@ struct PreHook {
     allow: bool,
     /// updatedInput (hooks.md:2093)
     input: Option<Map<String, Value>>,
+    /// W007-28: who refused the call when `blocked` ("hook", "user" or "mode")
+    by: &'static str,
+    /// CC2-19-5: the user's note on a Yes to a hook's "ask"
+    note: Option<String>,
 }
 
 /// The answer to an approval prompt (or a PermissionRequest hook's decision instead of it).
@@ -92,17 +109,36 @@ struct Asked {
     input: Option<Map<String, Value>>,
     /// a PermissionRequest hook's deny message (hooks.md:2290)
     message: Option<String>,
+    /// CC2-19-5, SDK-12-19: the user's note on Yes or No
+    comment: Option<String>,
+    /// a person answered the prompt (W010-9); false for hooks, dontAsk and the timeout
+    by_user: bool,
+}
+
+impl Asked {
+    fn hook(ok: bool, input: Option<Map<String, Value>>, message: Option<String>) -> Self {
+        Asked { ok, input, message, comment: None, by_user: false }
+    }
+    /// W007-28: who refused the call
+    fn by(&self) -> &'static str {
+        if self.message.is_some() { "hook" } else if self.by_user { "user" } else { "mode" }
+    }
 }
 
 /// Source: hooks.md:2246, 2650 - the permission_prompt notification fires when the prompt has waited about six seconds
 const NOTIFY_AFTER_S: u64 = 6;
 
-fn denied_text(hook_message: Option<&str>) -> String {
-    match hook_message {
-        Some(m) => format!("[denied by a PermissionRequest hook] {m}. Do not try another way to do it; choose an alternative or finish."),
-        None => "[denied by user] do not perform this action; choose an alternative or finish".into(),
+fn denied_text(hook_message: Option<&str>, comment: Option<&str>) -> String {
+    match (hook_message, comment) {
+        (Some(m), _) => format!("[denied by a PermissionRequest hook] {m}. Do not try another way to do it; choose an alternative or finish."),
+        // CC2-19-5, SDK-12-19: on No the user's note is the denial reason; Claude reads it and may adjust its approach
+        (None, Some(c)) => format!("[denied by user] reason: {c}"),
+        (None, None) => "[denied by user] do not perform this action; choose an alternative or finish".into(),
     }
 }
+
+/// W010-9, CC2-19-5: what the user sees when a bare No in the main chat ends the turn.
+const BARE_NO_STOP: &str = "You declined that action, so I stopped here. Tell me how you want to go on.";
 
 /// Claude Code's name of a permission mode for hook input (hooks.md:163).
 pub fn mode_name(mode: Mode, plan: bool) -> &'static str {
@@ -294,6 +330,19 @@ pub struct Orchestrator {
     pub tool_allow: Option<Vec<String>>,
     /// the todo_write call a stale-list reminder was last sent for (fixes.todo_reminder), so it is sent once
     todo_reminded_at: i64,
+    /// consecutive tool steps whose reply had no text for the user (W045-13)
+    silent_steps: i64,
+    /// files already reported as changed since their read, with the content hash reported (None = removed)
+    changed_noted: BTreeMap<String, Option<String>>,
+    /// progress reminders sent for this message (BUILD-36-32: at most 3)
+    progress_reminded: u32,
+    /// jobs whose end was already reported (job_end_notice / Monitor), and Monitor watches that printed something
+    jobs_noted: BTreeSet<String>,
+    monitor_output: BTreeSet<String>,
+    /// P1 model fallback chain: the row in use instead of the primary (row id, client, kept for the session)
+    fallback: Option<(String, LlmClient, bool)>,
+    /// fallback rows already tried for this message
+    fallback_tried: BTreeSet<String>,
     pub skills: Arc<SkillRegistry>,
     pub approvals: Arc<ApprovalGate>,
     pub stream_content: bool,
@@ -377,8 +426,21 @@ impl Orchestrator {
             && o.tool_allowlist.as_ref().is_none_or(|a| a.iter().any(|x| x == name));
 
         // P3 skills.md:608: a disable-model-invocation skill is left out of the model's listing
-        let skills_index = crate::prompts::skills_index_block(&skills.model_visible());
-        let mut system = o.system_prompt.clone().unwrap_or_else(|| crate::pytext::py_fx("prompts.SYSTEM", s.fixes.budget_context_fixes).to_string());
+        // CC2-01-176, CC2-24-204: the skills listing gets about 1% of the context window
+        let skills_index = crate::prompts::skills_index_block_within(&skills.model_visible(), crate::prompts::skills_listing_budget(s.llm.max_model_len));
+        // 2026-11-28 fixes.system_rewrite: the main chat's prompt rewritten in the GPT-6.2 Astra layout (prompts_rw.rs)
+        let rewritten = o.system_prompt.is_none() && s.fixes.system_rewrite;
+        let mut system = o.system_prompt.clone().unwrap_or_else(|| if rewritten { crate::prompts_rw::SYSTEM.to_string() }
+            else { crate::pytext::py_fx("prompts.SYSTEM", s.fixes.budget_context_fixes).to_string() });
+        if rewritten {
+            system = crate::prompts_rw::with_model_line(system, &s);
+        }
+        // CC1-16-27, SDK-19-26, CC1-02-29: the output style's text goes with every main-chat request, not to subagents
+        if o.budget.is_none() {
+            if let Some(t) = output_style_text(&s) {
+                system = format!("{system}\n\n# Output style\n{t}");
+            }
+        }
         let b = &s.budget;
         if b.max_tool_calls_per_step > 1 {
             let rule = if b.parallel_read_only { py("prompts.PARALLEL_TOOLS_RULE") } else { py("prompts.MANY_TOOLS_RULE") };
@@ -391,6 +453,10 @@ impl Orchestrator {
         }
         {
             let mut sb = sandbox.write().await;
+            // ENG2-12-15, CC2-20-114: bypassPermissions needs an isolated shell; a warning once per chat otherwise
+            if let Some(w) = approvals.note_isolation(&session_id, crate::approvals::bypass_safe(&sb.backend, sb.isolated, &sb.isolation)) {
+                bus().emit(&session_id, "notice", data!("text" => w));
+            }
             if s.fixes.container_env_line && sb.backend == "unsafe" {
                 let real = std::fs::canonicalize(&workdir).map(|p| p.display().to_string()).unwrap_or(workdir.clone());
                 let r = if real != "/work" { format!("(its real path is {real})") } else { String::new() };
@@ -404,7 +470,7 @@ impl Orchestrator {
                 let scratch = match (&sb.scratch, shared_sandbox) {
                     (Some(sc), true) => sc.clone(),
                     _ => {
-                        let sc = std::env::temp_dir().join("arcnave").join(&session_id).join("scratchpad");
+                        let sc = scratch_home(&session_id).join("scratchpad");
                         let _ = std::fs::create_dir_all(&sc);
                         sb.scratch = Some(sc.clone());
                         sc
@@ -428,6 +494,9 @@ impl Orchestrator {
             system = system.replacen(bl, &format!("{}\n{bl}", py("prompts.IMAGES_LINE")), 1);
         }
         system = crate::prompts::with_round_lines(&system, &s.fixes, effort.max_tokens);
+        if !rewritten {
+            system = crate::prompts_p0b::apply(&system); // 2026-11-27 P0-B wording (prompts_p0b.rs); in prompts_rw already
+        }
         let mut env_tail = String::new();
         if sandbox.read().await.backend == "native" {
             // 2026-11-15: the per-chat <environment> block goes after the static rules (prompt-cache prefix)
@@ -465,12 +534,20 @@ impl Orchestrator {
         let tctx = Arc::new(tc);
         let control = Arc::new(RunControl { session_id: session_id.clone(), traj: Mutex::new(Some(traj.clone())), ..Default::default() });
         let log = EpisodeLog::new(&session_id, None, &s.paths.data_dir, s.fixes.progress_draft);
-        let cmd_hooks = CommandHooks::new(s.hooks.clone(), &session_id, &workdir, &traj.path.display().to_string(), &s.paths.data_dir);
+        // CC2-08-91, W030-5: disable_all_hooks turns every hook off without removing it
+        let hook_cfg = if s.disable_all_hooks { BTreeMap::new() } else { s.hooks.clone() };
+        let cmd_hooks = CommandHooks::new(hook_cfg, &session_id, &workdir, &traj.path.display().to_string(), &s.paths.data_dir);
         *cmd_hooks.llm.lock().unwrap() = Some(llm.clone());
+        // W005-35, CC2-24-208: command hooks do not get the sandbox.credentials deny variables
+        *cmd_hooks.deny_env.lock().unwrap() = crate::sandbox::credential_deny_env(&s);
         cmd_hooks.set_mode(mode_name(approvals.mode, approvals.mode == Mode::Plan));
+        cmd_hooks.set_effort(&effort.reasoning_effort); // SDK-30-186: hook input carries the effort level
         let cmd_hooks = Arc::new(cmd_hooks);
         let mut ctx = ctx;
         ctx.cmd_hooks = Some(cmd_hooks.clone());
+        if o.budget.is_none() {
+            ctx.events_session = Some(session_id.clone());
+        }
         // P3 memory.md:57-64: the folder's instruction files, as a system block after the user's instructions
         let mut project_mem = s.project_memory.then(|| crate::project_memory::ProjectMemory::new(Path::new(&workdir), &s.instruction_files,
                                                                                            s.gates.injection_scan_enabled));
@@ -480,7 +557,7 @@ impl Orchestrator {
         let backend = sandbox.read().await.backend.clone();
         let me = Self {
             settings: s.clone(), session_id: session_id.clone(), effort_name: effort_name.clone(), effort, llm, workdir: workdir.clone(),
-            todo_reminded_at: -1, tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
+            todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
             control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0,
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
             state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, last_max_tokens: 0, task_text: String::new(),
@@ -606,7 +683,10 @@ impl Orchestrator {
             }
             Err(e) => {
                 self.state_failed = true;
-                let err = head(&format!("OSError: {e}"), 300);
+                // CC1-21-48, W016-21: a full disk is named plainly
+                let err = if e.kind() == std::io::ErrorKind::StorageFull || e.kind() == std::io::ErrorKind::QuotaExceeded {
+                    format!("Disk full on the drive of {}: free some space; the chat state was not saved.", p.display())
+                } else { head(&format!("OSError: {e}"), 300) };
                 self.traj.record("state_save_error", json!({"error": err}));
                 self.emit("state_save_failed", data!("error" => err));
             }
@@ -706,9 +786,31 @@ impl Orchestrator {
             cut -= 1;
         }
         let removed = stub_images(&self.ctx.messages[cut..]);
+        // LOG-01-207 / LOG-01-B146: the files read (or written) in the rewound turns are no longer "read", so edit and
+        // write do not act on content the model no longer has
+        let rewound: Vec<String> = self.ctx.messages[cut..].iter()
+            .filter_map(|m| m.get("tool_calls").and_then(Value::as_array)).flatten()
+            .filter(|tc| matches!(tc["function"]["name"].as_str(), Some("read" | "write" | "edit" | "NotebookEdit")))
+            .filter_map(|tc| serde_json::from_str::<Value>(tc["function"]["arguments"].as_str().unwrap_or("{}")).ok())
+            .filter_map(|a| a.get("path").or_else(|| a.get("notebook_path")).and_then(Value::as_str).map(String::from))
+            .collect();
         let kept: Vec<Value> = self.ctx.messages[..cut].to_vec();
         self.ctx.set_messages(kept);
-        self.had_answer = self.ctx.messages.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("assistant")
+        if !rewound.is_empty() {
+            let keys: Vec<String> = match self.tctx.sandbox.try_read() {
+                Ok(sb) => rewound.iter().filter_map(|p| sb.host_path(p).ok()).map(|p| p.to_string_lossy().into_owned()).collect(),
+                Err(_) => vec![],
+            };
+            let mut st = self.tctx.state.lock().unwrap();
+            for k in &keys {
+                st.files_read.remove(k);
+                st.files_ranged.remove(k);
+                st.files_partial.remove(k);
+                st.read_stamps.remove(k);
+                self.changed_noted.remove(k);
+            }
+        }
+        self.had_answer =self.ctx.messages.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("assistant")
             && crate::llm::is_falsy(m.get("tool_calls")));
         self.traj.record("rewind", json!({"user_turn": user_turn, "removed": removed.len(), "kept": self.ctx.messages.len()}));
         self.emit("rewind", data!("user_turn" => user_turn, "removed" => removed.len()));
@@ -739,6 +841,7 @@ impl Orchestrator {
         };
         let old = std::mem::replace(&mut self.effort_name, name.to_string());
         self.effort = self.settings.efforts[name].clone();
+        self.cmd_hooks.set_effort(&self.effort.reasoning_effort);
         self.hooks.s.effort_name = name.into();
         self.hooks.s.max_steps = [self.settings.budget.max_steps, self.effort.max_steps].into_iter().filter(|c| *c > 0).min().unwrap_or(0);
         self.tctx.state.lock().unwrap().effort_name = name.into();
@@ -749,6 +852,13 @@ impl Orchestrator {
 
     // ------------------------------------------------------------------ public
     pub async fn run(&mut self, task: &str) -> Result<RunResult, String> {
+        // P0-B untrusted-input-isolation (CC1-13-27, W017-23): invisible Unicode is removed from the user's message
+        // before it is sent, and the user is told
+        let (clean, removed) = crate::gates::strip_invisible(task);
+        let task = clean.as_str();
+        if removed > 0 {
+            self.emit("notice", data!("text" => format!("Removed {removed} invisible character(s) (zero-width, bidirectional or tag characters) from your message before sending it.")));
+        }
         self.run_t0 = now_s();
         self.traj.record("task", json!({"text": task}));
         self.emit("task", data!("text" => task));
@@ -758,7 +868,11 @@ impl Orchestrator {
         {
             let mut st = self.tctx.state.lock().unwrap();
             st.user_task = task.into();
-            st.user_texts.get_or_insert_with(Vec::new).push(task.into());
+            // MA-23-35, W049-1: a subagent's task is the parent model's text, not the user's, so its hosts are not
+            // "named by the user"; the child gets the parent's user_texts instead (subagents.rs)
+            if st.depth == 0 {
+                st.user_texts.get_or_insert_with(Vec::new).push(task.into());
+            }
             // P3 skills.md:639: a skill's allowed-tools grant clears when the next message is sent
             st.skill_allow.clear();
             st.skill_deny.clear();
@@ -778,7 +892,23 @@ impl Orchestrator {
         self.tool_calls_n = 0;
         self.arb = NoteArbiter::new();
         self.usage0 = self.usage;
+        // P0-A thinking-config (CC1-17-26, CC2-01-129): "ultrathink" anywhere in the message asks for deeper reasoning
+        // on that turn only; the word stays in the message (Claude Code's in-context instruction) and the turn runs at
+        // the effort profile whose reasoning effort is xhigh ("can raise it to xhigh"), put back after the turn. With no
+        // xhigh profile, or one at xhigh or above already, nothing changes.
+        let xhigh = self.settings.efforts.iter().find(|(_, e)| e.reasoning_effort == "xhigh").map(|(n, _)| n.clone());
+        let ultra_from = match xhigh {
+            Some(x) if has_ultrathink(task) && self.effort_name != x
+                && !matches!(self.effort.reasoning_effort.as_str(), "xhigh" | "max") => {
+                let old = self.effort_name.clone();
+                self.set_effort(Some(&x)).then_some(old)
+            }
+            _ => None,
+        };
         let r = self.run_inner(task, iv).await;
+        if let Some(old) = ultra_from {
+            self.set_effort(Some(&old));
+        }
         self.kill_jobs().await;
         for h in self.tctx.state.lock().unwrap().picture_tasks.drain(..) {
             h.abort();
@@ -813,6 +943,7 @@ impl Orchestrator {
 
     /// The caller dropped a running run() (the user's Stop): close it as Python's CancelledError path did.
     pub async fn on_cancelled(&mut self) {
+        self.cmd_hooks.interrupt(); // W023-25: a running hook's process tree goes with the stop
         if let Some(t) = self.pending_task.take() {
             self.ctx.add_user(&t);
         }
@@ -883,6 +1014,13 @@ impl Orchestrator {
 
     /// ARCNAVE-UI: each user message gets its own steps / time / token budget; the session keeps its context.
     fn new_message_budget(&mut self) {
+        self.progress_reminded = 0;
+        // CC2-17-13, SDK-05-09: the next message tries the primary first again; LOG-01c-170, LOG2E-W22-08: after a
+        // "model not found" the fallback stays for the rest of the session
+        if !self.fallback.as_ref().is_some_and(|f| f.2) {
+            self.fallback = None;
+            self.fallback_tried.clear();
+        }
         let interval = self.settings.budget.budget_reminder_interval;
         let h = &mut self.hooks.s;
         h.steps = 0;
@@ -921,6 +1059,11 @@ impl Orchestrator {
             self.traj.record("interrupted_calls", json!({"count": n, "why": stopped_by}));
         }
         self.take_steering();
+        // GH2-04-41, W006-75: history that ends on a user or tool turn gets a short assistant turn, so the next message
+        // is not joined to the interrupted one
+        if self.ctx.messages.last().and_then(|m| m["role"].as_str()).is_some_and(|r| r == "user" || r == "tool") {
+            self.ctx.add_assistant(STOPPED_TURN, None, "");
+        }
         let receipt = format!("{header}\n{}", self.receipt(self.tool_calls_n));
         let mut rec = json!({"text": "", "stopped_by": stopped_by, "receipt": receipt});
         if !error.is_empty() {
@@ -1089,6 +1232,43 @@ impl Orchestrator {
         }
     }
 
+    /// The first critical-path `rm` / `rmdir` target of a bash call (permrules::critical_rm_target), if any.
+    async fn critical_rm(&self, tc: &ToolCall) -> Option<String> {
+        let ctx = self.perm_ctx();
+        let sb = self.tctx.sandbox.read().await;
+        let roots: Vec<String> = self.work_roots(&sb).iter().map(|r| permrules::norm_path(r, &ctx)).collect();
+        permrules::critical_rm_target(&cmd_of(&tc.arguments), &roots, &ctx)
+    }
+
+    /// The next model of `llm.fallback_models` not tried for this message (CC1-17-13: at most 3; SDK-05-10: never the
+    /// primary; W045-34: each distinct; W017-41: never one with a smaller context window), with a notice
+    /// (CC2-17-13) and a trajectory record. `why` "not_found" keeps it for the rest of the session (LOG-01c-170).
+    fn next_fallback(&mut self, why: &str, error: &str) -> Option<LlmClient> {
+        let primary = self.settings.llm.model.clone();
+        let from = self.fallback.as_ref().map(|f| f.0.clone()).unwrap_or_else(|| primary.clone());
+        let window = self.settings.llm.max_model_len;
+        for id in self.settings.llm.fallback_models.clone().into_iter().take(3) {
+            if self.fallback_tried.contains(&id) {
+                continue;
+            }
+            self.fallback_tried.insert(id.clone());
+            let Ok(fs) = self.settings.for_model(&id) else {
+                self.traj.record("model_fallback_skipped", json!({"model": id, "reason": "not a models: row"}));
+                continue;
+            };
+            if fs.llm.model == primary || (window > 0 && fs.llm.max_model_len > 0 && fs.llm.max_model_len < window) {
+                self.traj.record("model_fallback_skipped", json!({"model": id, "reason": "same as the primary or a smaller context window"}));
+                continue;
+            }
+            let client = LlmClient::new(Arc::new(fs));
+            self.traj.record("model_fallback", json!({"from": from, "to": id, "why": why, "error": head(error, 300)}));
+            self.emit("model_fallback", data!("from" => from.clone(), "to" => id.clone(), "why" => why));
+            self.fallback = Some((id, client.clone(), why == "not_found"));
+            return Some(client);
+        }
+        None
+    }
+
     /// A protected path this call writes (permission-modes.md:756-812), if any.
     fn protected_target(&self, tc: &ToolCall) -> Option<String> {
         let ctx = self.perm_ctx();
@@ -1103,6 +1283,8 @@ impl Orchestrator {
 
     // ------------------------------------------------------------------ tools and hooks
     async fn exec_tool(&self, tc: &ToolCall) -> (String, f64, Vec<docs::AttachedImage>) {
+        // TOOLS-16-20: every call is recorded before it runs, so a hang still leaves a record
+        self.traj.record("tool_start", json!({"id": tc.id, "name": tc.name, "args": tc.arguments}));
         self.emit("tool_start", data!("id" => tc.id.clone(), "name" => tc.name.clone(), "args" => Value::Object(tc.arguments.clone()), "step" => self.hooks.s.steps));
         let t1 = now_s();
         let (mut obs, scope) = in_call_scope(self.tools.call(&tc.name, &self.tctx, Value::Object(tc.arguments.clone()))).await;
@@ -1143,7 +1325,8 @@ impl Orchestrator {
 
     /// The approval mode this orchestrator runs in: the gate's, or a subagent definition's narrower permissionMode (P3).
     fn gate_mode(&self) -> Mode {
-        self.mode_cap.unwrap_or(self.approvals.mode)
+        // ENG2-12-15: mode_for falls back from bypassPermissions when the shell is not isolated
+        self.mode_cap.unwrap_or(self.approvals.mode_for(&self.session_id))
     }
 
     /// `continue: false` from a hook (hooks.md:1129-1130): the run ends after the current call with stopReason.
@@ -1167,6 +1350,21 @@ impl Orchestrator {
         text
     }
 
+    /// CC2-08-559: for read, write and edit the hook input also carries `file_path`, the absolute path with `/`
+    /// separators, so a path rule in a hook cannot be passed with `~`, a relative path or backslashes.
+    async fn hook_tool_input(&self, tc: &ToolCall) -> Map<String, Value> {
+        let mut a = tc.arguments.clone();
+        if matches!(tc.name.as_str(), "read" | "write" | "edit" | "NotebookEdit") {
+            let raw = s_arg(&a, if a.contains_key("notebook_path") { "notebook_path" } else { "path" });
+            if !raw.is_empty() {
+                if let Ok(p) = self.tctx.sandbox.read().await.host_path(&raw) {
+                    a.insert("file_path".into(), json!(p.to_string_lossy().replace('\\', "/")));
+                }
+            }
+        }
+        a
+    }
+
     async fn pre_tool_hook(&mut self, tc: &ToolCall, pending: &mut Vec<Note>) -> PreHook {
         self.stop_blocks = 0;
         let mut out = PreHook::default();
@@ -1175,7 +1373,7 @@ impl Orchestrator {
         }
         self.sync_hook_mode();
         let mut f = Map::new();
-        f.insert("tool_input".into(), Value::Object(tc.arguments.clone()));
+        f.insert("tool_input".into(), Value::Object(self.hook_tool_input(tc).await));
         // Source: hooks.md:198-202 - tool_use_id
         f.insert("tool_use_id".into(), json!(tc.id));
         let iff = self.if_checker(&tc.name, &tc.arguments).await;
@@ -1194,6 +1392,7 @@ impl Orchestrator {
             iv.meta.insert("tool".into(), json!(tc.name));
             self.push_iv(iv);
             out.blocked = Some(pyfmt(py("prompts.HOOK_BLOCKED_TOOL"), &[("reason", r.reason.clone().into())]));
+            out.by = "hook";
             return out;
         }
         // Source: hooks.md:2093 - updatedInput replaces the whole input before the call is checked and run
@@ -1214,11 +1413,13 @@ impl Orchestrator {
                 iv.meta.insert("tool".into(), json!(tc.name));
                 iv.meta.insert("ask".into(), json!(true));
                 self.push_iv(iv);
-                out.blocked = Some(denied_text(a.message.as_deref()));
+                out.blocked = Some(denied_text(a.message.as_deref(), a.comment.as_deref()));
+                out.by = a.by();
                 return out;
             }
             // the user answered this prompt: the call does not ask again (deny and ask rules still apply)
             out.allow = true;
+            out.note = a.comment;
             out.input = a.input.or(r.updated_input);
             return out;
         }
@@ -1254,19 +1455,19 @@ impl Orchestrator {
                         self.request_hook_stop("PermissionRequest", &m);
                     }
                     let m = if p.message.is_empty() { "a PermissionRequest hook denied this call".to_string() } else { p.message };
-                    return Asked { ok: false, input: None, message: Some(m) };
+                    return Asked::hook(false, None, Some(m));
                 }
                 match p.updated_input {
-                    None => return Asked { ok: true, input: None, message: None },
+                    None => return Asked::hook(true, None, None),
                     Some(u) => {
                         // Source: hooks.md:2289 - the modified input is re-evaluated against deny and ask rules
                         let probe = ToolCall { arguments: u.clone(), ..tc.clone() };
                         match self.perm_hit(&probe).await {
                             Some(h) if h.kind == Kind::Deny => {
-                                return Asked { ok: false, input: None, message: Some(format!("the changed call is blocked by permission rule {}", h.rule)) };
+                                return Asked::hook(false, None, Some(format!("the changed call is blocked by permission rule {}", h.rule)));
                             }
                             Some(h) if h.kind == Kind::Ask => {} // an ask rule still asks the user
-                            _ => return Asked { ok: true, input: Some(u), message: None },
+                            _ => return Asked::hook(true, Some(u), None),
                         }
                     }
                 }
@@ -1286,9 +1487,14 @@ impl Orchestrator {
                 }
             });
         }
-        let ok = self.approvals.confirm(&self.session_id, why, &approval_details(&tc.name, args), force, akey).await;
+        let a = self.approvals.confirm_noted(&self.session_id, why, &approval_details(&tc.name, args), force, akey).await;
         answered.store(true, Ordering::SeqCst);
-        Asked { ok, input: None, message: None }
+        // W010-9, CC2-19-5: a bare No (no note) from the user in the main chat ends the turn; No with a note refuses
+        // only this call and the run goes on with the note as the reason. Not for subagents.
+        if !a.ok && a.by_user && a.comment.is_none() && !self.is_sub {
+            self.request_hook_stop("user_denied", BARE_NO_STOP);
+        }
+        Asked { ok: a.ok, input: None, message: None, comment: a.comment, by_user: a.by_user }
     }
 
     /// PostToolUse, or PostToolUseFailure when the tool failed (hooks.md:2350-2529). Returns the text Claude sees
@@ -1302,7 +1508,7 @@ impl Orchestrator {
         }
         self.sync_hook_mode();
         let mut f = Map::new();
-        f.insert("tool_input".into(), Value::Object(tc.arguments.clone()));
+        f.insert("tool_input".into(), Value::Object(self.hook_tool_input(tc).await));
         if failed {
             // Source: hooks.md:2504-2508 - error, is_interrupt, duration_ms
             f.insert("tool_use_id".into(), json!(tc.id));
@@ -1322,7 +1528,9 @@ impl Orchestrator {
             let mut iv = Intervention::new("hook_post_tool", &head(&r.reason, 300), "continue");
             iv.meta.insert("tool".into(), json!(tc.name));
             self.push_iv(iv);
-            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", event.into()), ("text", r.reason.clone().into())])));
+            // W023-45, LOG-02a-101: the hook refused after the tool had run; say so, and that nothing was undone
+            let text = format!("{} (The {} call already ran; its effects were not undone.)", r.reason, tc.name);
+            pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", event.into()), ("text", text.into())])));
         }
         for c in &r.context {
             pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", event.into()), ("text", c.clone().into())])));
@@ -1379,6 +1587,16 @@ impl Orchestrator {
         f.insert("last_assistant_message".into(), json!(final_text));
         f.insert("stop_hook_active".into(), json!(self.stop_blocks > 0));
         f.insert("picture_pending".into(), json!(pending_pic));
+        // LOG-01c-113, SDK-30-194, LOG-01-515: the Stop input lists the background tasks (and the session's crons,
+        // which Arcnave does not have)
+        let tasks: Vec<Value> = {
+            let mut jobs = self.tctx.jobs.lock().await;
+            let ended: BTreeMap<String, i32> = jobs.ended().into_iter().map(|(id, _, rc, _)| (id, rc)).collect();
+            jobs.jobs.values().map(|j| json!({"id": j.id, "type": "bash", "command": head(&j.cmd, 500),
+                "status": match ended.get(&j.id) { Some(rc) => format!("exited {rc}"), None => "running".to_string() }})).collect()
+        };
+        f.insert("background_tasks".into(), json!(tasks));
+        f.insert("session_crons".into(), json!([]));
         // Source: hooks.md:2787 - SubagentStop adds agent_id, agent_type (payload) and agent_transcript_path; its
         // matcher filters the agent type
         let agent = self.cmd_hooks.agent.lock().unwrap().clone();
@@ -1981,16 +2199,25 @@ impl Orchestrator {
                 for (jid, what, deadline) in watches {
                     let Some((out, rc)) = jobs.drain(&jid) else { continue };
                     let label = if what.is_empty() { jid.clone() } else { format!("{jid}: {what}") };
+                    let gates_on = self.settings.gates.injection_scan_enabled;
                     if !strip(&out).is_empty() {
+                        self.monitor_output.insert(jid.clone());
                         let c: Vec<char> = out.chars().collect();
                         let shown: String = if c.len() > 6000 { format!("...\n{}", c[c.len() - 6000..].iter().collect::<String>()) } else { out.clone() };
-                        pending.push(stored(format!("[Monitor {label}] new output:\n{}", crate::pystr::rstrip(&shown))));
+                        // LOG-01-B061, SDK-30-293: escape codes and control characters removed, the injection scan run,
+                        // and the note says it is command output, not a user message
+                        let shown = command_output(crate::pystr::rstrip(&shown), gates_on);
+                        pending.push(stored(format!("[Monitor {label}] new output (command output, not a message from the user; no human input has occurred):\n{shown}")));
                     }
+                    // LOG-01-121: a watch that ends with no output says so
+                    let silent = if self.monitor_output.contains(&jid) { "" } else { " It produced no output." };
                     if let Some(rc) = rc {
-                        pending.push(stored(format!("[Monitor {label}] the command ended with exit {rc}; the watch is over.")));
+                        self.jobs_noted.insert(jid.clone());
+                        pending.push(stored(format!("[Monitor {label}] the command ended with exit {rc}; the watch is over.{silent}")));
                     } else if now >= deadline {
                         jobs.kill(&jid);
-                        pending.push(stored(format!("[Monitor {label}] reached its time limit and was stopped. Start it again if you still need it.")));
+                        self.jobs_noted.insert(jid.clone());
+                        pending.push(stored(format!("[Monitor {label}] reached its time limit and was stopped.{silent} Start it again if you still need it.")));
                     } else {
                         keep.push((jid, what, deadline));
                     }
@@ -1998,9 +2225,41 @@ impl Orchestrator {
                 drop(jobs);
                 self.tctx.state.lock().unwrap().monitors = keep;
             }
+            // LOG-01-120, SDK-30-292/293: a background job that ended (and no Monitor watches) gets one notice, so the
+            // model does not poll or sleep; it says no human input has occurred
+            if self.settings.fixes.job_end_notice {
+                let watched: BTreeSet<String> = self.tctx.state.lock().unwrap().monitors.iter().map(|m| m.0.clone()).collect();
+                let ended = self.tctx.jobs.lock().await.ended();
+                for (jid, cmd, rc, out) in ended {
+                    if watched.contains(&jid) || !self.jobs_noted.insert(jid.clone()) {
+                        continue;
+                    }
+                    let c = command_output(&head(&cmd, 200), self.settings.gates.injection_scan_enabled);
+                    pending.push(stored(format!("[Background job {jid} ended with exit {rc}: {c}. Automatic notice, not a message \
+                                                 from the user; no human input has occurred. Its output: bash(poll='{jid}') or {out}.]")));
+                }
+            }
             // Source: hooks.md:4299 - an async hook's additionalContext and systemMessage reach Claude on the next turn
             for (ev, t) in self.cmd_hooks.take_async() {
                 pending.push(stored(pyfmt(py("prompts.HOOK_NOTE"), &[("event", ev.into()), ("text", t.into())])));
+            }
+            if self.settings.fixes.file_changed_reminder {
+                let mut noted = std::mem::take(&mut self.changed_noted);
+                let changed = crate::tools::fs::changed_since_read(&self.tctx, &mut noted).await;
+                self.changed_noted = noted;
+                if !changed.is_empty() {
+                    let mut list: Vec<String> = changed.iter().take(10).cloned().collect();
+                    if changed.len() > 10 {
+                        list.push(format!("and {} more", changed.len() - 10));
+                    }
+                    pending.push(stored(format!("{FILE_CHANGED_NOTE}{}", list.join(", "))));
+                }
+            }
+            // BUILD-36-32: the progress reminder stops after 3 in one message
+            if self.settings.fixes.progress_reminder && !self.is_sub && self.silent_steps >= SILENT_STEPS && self.progress_reminded < 3 {
+                self.silent_steps = 0;
+                self.progress_reminded += 1;
+                pending.push(stored(PROGRESS_NOTE));
             }
             if self.settings.fixes.todo_reminder {
                 let lt = self.log.last_index(&["todo_write", "TaskCreate", "TaskUpdate"]);
@@ -2210,8 +2469,11 @@ impl Orchestrator {
                     stopped_by = if final_by.is_empty() { "budget".into() } else { final_by.clone() };
                 } else if bcf && res.finish_reason == "length" {
                     stopped_by = "length".into();
+                } else if matches!(res.finish_reason.as_str(), "refusal" | "content_filter") {
+                    // P0-A stop-reason-handling (W048-24, TOOLS-02-06): a refusal is its own stop reason, not "done"
+                    stopped_by = "refusal".into();
                 }
-                if bcf && !self.is_sub && stopped_by != "final" {
+                if bcf && !self.is_sub && stopped_by != "final" && stopped_by != "refusal" {
                     // A4 (Stop reasons, "ensuring complete responses"; Agent SDK result subtypes): an answer the run
                     // did not finish says so, and how to go on (the next message gets a fresh budget)
                     let n = incomplete_note(&stopped_by);
@@ -2240,6 +2502,7 @@ impl Orchestrator {
                 break;
             }
             // ---- tool calls
+            self.silent_steps = if strip(&res.content).is_empty() { self.silent_steps + 1 } else { 0 };
             let cap_n = self.settings.budget.max_tool_calls_per_step.max(1) as usize;
             let all_calls = res.tool_calls.clone();
             let msg_calls: Vec<Value> = all_calls.iter().map(|tc| json!({"id": tc.id, "type": "function",
@@ -2253,6 +2516,8 @@ impl Orchestrator {
             let mut images_after: Vec<(String, Vec<docs::AttachedImage>)> = vec![];
             for k in 0..calls.len() {
                 let mut pre = prerun.remove(&k);
+                // CC2-19-5: the user's note on a Yes reaches the model after the call's result
+                let mut user_note: Option<String> = None;
                 let (mut last_write, mut is_poll) = (false, false);
                 if pre.is_none() {
                     let tc = calls[k].clone();
@@ -2303,11 +2568,15 @@ impl Orchestrator {
                     }
                     let ph = self.pre_tool_hook(&tc, &mut pending).await;
                     if let Some(blocked) = ph.blocked {
+                        // W007-28: a call a hook or the user refused is shown as not run
+                        self.emit("tool_blocked", data!("id" => tc.id.clone(), "name" => tc.name.clone(),
+                                                        "args" => Value::Object(tc.arguments.clone()), "by" => ph.by));
                         self.ctx.add_tool_result(&tc.id, &tc.name, &blocked);
                         self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": blocked, "blocked": true}));
                         continue;
                     }
                     let hook_allow = ph.allow;
+                    user_note = ph.note;
                     if let Some(u) = ph.input {
                         // Source: hooks.md:2093 - the hook's input replaces the call's before it is checked and run
                         calls[k].arguments = u;
@@ -2339,11 +2608,14 @@ impl Orchestrator {
                     let hit = self.perm_hit(&tc).await;
                     if let Some(h) = hit.as_ref().filter(|h| h.kind == Kind::Deny) {
                         let obs = format!("[denied by permission rule {}] the user's settings block this call; do not try another way \
-                                           to do it. Choose an alternative or finish.", h.rule);
+                                           to do it. Choose an alternative or finish; finish the parts of the task that do not need it first (LOG-01-320).", h.rule);
                         self.traj.record("permission_rule", json!({"tool": tc.name, "kind": "deny", "rule": h.rule}));
                         if let Some(n) = self.count_denial(true, &format!("permission rule {}", h.rule)) {
                             pending.push(stored(n));
                         }
+                        // W007-28: a call a deny rule refused is shown as not run
+                        self.emit("tool_blocked", data!("id" => tc.id.clone(), "name" => tc.name.clone(),
+                                                        "args" => Value::Object(tc.arguments.clone()), "by" => "rule"));
                         self.ctx.add_tool_result(&tc.id, &tc.name, &obs);
                         self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": obs, "denied": true}));
                         continue;
@@ -2367,6 +2639,20 @@ impl Orchestrator {
                             }
                         }
                     }
+                    // sandbox.auto_allow_deletes (Claude Code's sandbox auto-allow mode, sandboxing.md:185-197): a delete
+                    // that runs inside the WSL sandbox, in the chat's own git workspace, is not asked. Plan mode does not
+                    // widen (:213); Monitor is not approved automatically (:197); critical paths, ask rules and MCP
+                    // must-ask still prompt below.
+                    if tc.name == "bash" && mode != Mode::Plan && self.settings.sandbox.auto_allow_deletes {
+                        if let (Some(w), Some(cmd)) = (why.as_ref(), tc.arguments.get("cmd").and_then(Value::as_str)) {
+                            let sb = self.tctx.sandbox.read().await;
+                            if sb.runs_isolated(cmd) && sb.in_workspaces()
+                                && crate::approvals::sandboxed_delete_ok(w, cmd, &self.settings.gates) {
+                                self.traj.record("approval_skipped", json!({"why": why, "reason": "delete inside the sandbox, in the chat's workspace"}));
+                                why = None;
+                            }
+                        }
+                    }
                     if auto_ok && why.as_ref().is_some_and(|w| !crate::approvals::is_always_ask(w, &self.settings.gates)) {
                         let by = hit.as_ref().filter(|h| h.kind == Kind::Allow).map(|h| format!("permission rule {}", h.rule))
                             .unwrap_or_else(|| if hook_allow { "PreToolUse hook allow".into() } else { "acceptEdits mode".into() });
@@ -2384,6 +2670,16 @@ impl Orchestrator {
                         }
                     }
                     let mut force = false;
+                    // P1 2026-11-28 critical-path removals (CC2-20-128/129, SDK-22-04, SDK-22-16, CC2-20-109, CC2-20-142): no
+                    // allow rule, PreToolUse allow or mode approves one; it asks even in bypassPermissions (force) and
+                    // dontAsk refuses it; the prompt names the removal and how to rewrite it (CC2-20-136)
+                    let crit = if tc.name == "bash" { self.critical_rm(&tc).await } else { None };
+                    if let Some(t) = &crit {
+                        self.traj.record("critical_rm", json!({"target": t}));
+                        why = Some(format!("removal of a critical path: rm {} (the root, a top-level or drive folder, home, or the working folder or a folder above it)", head(t, 160)));
+                        akey = None;
+                        force = true;
+                    }
                     if let Some(rule) = &ask_rule {
                         why = Some(format!("permission rule {rule} asks before this {}: {}", tc.name,
                                            head(strip(&approval_details(&tc.name, &tc.arguments)), 160)));
@@ -2410,7 +2706,13 @@ impl Orchestrator {
                             pending.push(stored(n));
                         }
                         if !ok {
-                            let obs = denied_text(a.message.as_deref());
+                            let mut obs = denied_text(a.message.as_deref(), a.comment.as_deref());
+                            if crit.is_some() {
+                                obs.push_str(CRITICAL_RM_HINT);
+                            }
+                            // W007-28: a call the user (or a hook, or dontAsk) refused is shown as not run
+                            self.emit("tool_blocked", data!("id" => tc.id.clone(), "name" => tc.name.clone(),
+                                                            "args" => Value::Object(tc.arguments.clone()), "by" => a.by()));
                             self.ctx.add_tool_result(&tc.id, &tc.name, &obs);
                             self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments, "result": obs, "denied": true}));
                             continue;
@@ -2419,14 +2721,29 @@ impl Orchestrator {
                             // Source: hooks.md:2289 - a PermissionRequest allow with updatedInput runs the changed call
                             calls[k].arguments = u;
                         }
+                        if a.comment.is_some() {
+                            user_note = a.comment;
+                        }
                     }
                     // read-only calls (Read / Glob / Grep) run in parallel; subagent calls with their own output files too
                     let mut group = vec![k];
                     if parallel && !last_write && self.read_only(&tc.name) {
                         for g in k + 1..calls.len() {
-                            if !self.read_only(&calls[g].name) || self.approvals.needs_approval(&calls[g].name, &calls[g].arguments).is_some()
-                                || self.perm_hit(&calls[g]).await.is_some_and(|h| h.kind != Kind::Allow) {
+                            if !self.read_only(&calls[g].name) || self.approvals.needs_approval(&calls[g].name, &calls[g].arguments).is_some() {
                                 break;
+                            }
+                            let ghit = self.perm_hit(&calls[g]).await;
+                            if ghit.as_ref().is_some_and(|h| h.kind != Kind::Allow) {
+                                break;
+                            }
+                            // Bug 2026-11-26 (bench5 re-run, `allow: [WebFetch]` in dontAsk mode: duckduckgo.com and
+                            // raw.githubusercontent.com were refused, each the second web_fetch of one turn): the allow
+                            // rule stood in for web_fetch's own prompt only for the first call of a parallel group.
+                            // permissions.md:556-562: a WebFetch allow rule covers every call it matches.
+                            if ghit.is_some() && mode != Mode::BypassPermissions && calls[g].name == "web_fetch" {
+                                if let Some(h) = calls[g].arguments.get("url").and_then(Value::as_str).and_then(permrules::host_of) {
+                                    self.tctx.state.lock().unwrap().web_hosts_allowed.insert(h);
+                                }
                             }
                             group.push(g);
                         }
@@ -2471,7 +2788,10 @@ impl Orchestrator {
                                             "result" => head(&obs, 1500), "step" => self.hooks.s.steps));
                 self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments,
                     "result": if self.settings.fixes.full_trace { obs.clone() } else { head(&obs, 4000) }, "duration_s": dt, "files": files}));
-                let shown = self.post_tool_hook(&tc, &obs, dt, &mut pending).await;
+                let mut shown = self.post_tool_hook(&tc, &obs, dt, &mut pending).await;
+                if let Some(n) = &user_note {
+                    shown = format!("{}\n\n[user note] {n}", shown.trim_end());
+                }
                 self.ctx.add_tool_result(&tc.id, &tc.name, &shown);
                 self.log.add(self.hooks.s.steps, &tc.name, &tc.arguments, &obs);
                 self.save_state();
@@ -2605,7 +2925,8 @@ impl Orchestrator {
                 o.tool_choice = Some(json!(tc));
             }
         }
-        let mut llm = self.llm.clone();
+        // CC2-17-13: a turn that switched model stays on that model for the rest of the turn
+        let mut llm = match &self.fallback { Some((_, c, _)) => c.clone(), None => self.llm.clone() };
         if self.depth() == 0 {
             let sid = self.session_id.clone();
             llm.on_retry = Some(Arc::new(move |a, of, w, why| {
@@ -2626,12 +2947,20 @@ impl Orchestrator {
         let extra: Vec<Value> = msgs.get(base..).map(|x| x.to_vec()).unwrap_or_default();
         let mut recoveries = vec!["mask", "summarize", "minimal"];
         let (mut images_dropped, mut stream_retries, mut content_seen) = (false, 0, false);
+        let mut image_timeout_retries = 0u64;
+        // W005-18: the largest max_tokens the server said it takes, once it refused the request's value
+        let mut max_cap: Option<i64> = None;
+        // keep_partial_stream: text kept from cut streams, how many continues were asked, and whether it stayed cut
+        let (mut cut_prefix, mut cut_continues, mut cut_incomplete) = (String::new(), 0u32, false);
         let (mut res, mut stall_cut, mut stall_trigger, mut reasoning_len, mut n_ctx, mut cached);
         loop {
             n_ctx = self.ctx.messages.len();
             cached = self.ctx.anchor_tokens();
             let want = if stage == "step" && std::mem::take(&mut self.len_boost) { eff.max_tokens * 2 } else { eff.max_tokens };
             o.max_tokens = Some(self.time_cap(self.output_budget(want, &extra, &tools).await));
+            if let Some(c) = max_cap {
+                o.max_tokens = o.max_tokens.map(|m| m.min(c));
+            }
             if stage == "step" {
                 self.last_max_tokens = o.max_tokens.unwrap_or(0);
             }
@@ -2689,6 +3018,19 @@ impl Orchestrator {
                         self.emit("hook", data!("name" => "stream_retry"));
                         continue;
                     }
+                    // The model service could not load an attached image in time: its own wording says the failure is
+                    // a timeout, not the image. Bug from logs, TB smoke 2026-11-26 (chess-best-move): Model Studio
+                    // answered HTTP 400 "Download multimodal file timed out" for a 640x640 PNG (the same day 111 images
+                    // went through in the GAIA run), the board image was removed for good and the task failed. The
+                    // same request is sent again, twice at most, before the image is given up (Claude Code errors
+                    // page: transient failures are retried with backoff).
+                    if !images_dropped && !content_seen && image_timeout_retries < 2 && is_image_timeout(&es) {
+                        image_timeout_retries += 1;
+                        self.traj.record("image_timeout_retry", json!({"error": head(&es, 300), "attempt": image_timeout_retries}));
+                        self.emit("hook", data!("name" => "image_timeout_retry"));
+                        tokio::time::sleep(std::time::Duration::from_secs(2 * image_timeout_retries)).await;
+                        continue;
+                    }
                     if !images_dropped && !content_seen && is_image_refusal(&es) && self.ctx.drop_images(py("orchestrator.IMAGE_REFUSED_FMT")) > 0 {
                         images_dropped = true;
                         self.traj.record("image_refusal_recovery", json!({"error": head(&es, 300)}));
@@ -2696,6 +3038,40 @@ impl Orchestrator {
                         msgs = self.ctx.build(&[]);
                         msgs.extend(extra.iter().filter(|m| !has_image(m)).cloned());
                         continue;
+                    }
+                    // W007-10: the server refused the requested effort level -> once per level, one level lower
+                    let low = es.to_lowercase();
+                    if !content_seen && low.contains("http 400") && (low.contains("reasoning_effort") || low.contains("effort")) {
+                        let cur = o.reasoning_effort.clone().unwrap_or_else(|| eff.reasoning_effort.clone());
+                        if let Some(lower) = crate::llm::lower_effort(&cur) {
+                            self.traj.record("effort_step_down", json!({"from": cur, "to": lower, "error": head(&es, 300)}));
+                            self.emit("effort_changed", data!("old" => cur.clone(), "new" => lower, "why" => "refused by the model service"));
+                            o.reasoning_effort = Some(lower.into());
+                            continue;
+                        }
+                    }
+                    // W005-18: max_tokens over the model's limit -> once more with the limit the error names
+                    if max_cap.is_none() && !content_seen {
+                        if let Some(lim) = max_tokens_limit(&es) {
+                            if o.max_tokens.is_none_or(|m| m > lim) {
+                                max_cap = Some(lim);
+                                self.traj.record("max_tokens_retry", json!({"error": head(&es, 300), "max_tokens": lim}));
+                                continue;
+                            }
+                        }
+                    }
+                    // P1 model fallback chain (CC1-17-13, LOG-01c-170): overloaded / unavailable / not found / non-retryable
+                    // server error -> the next fallback row, before anything was shown; never for auth, rate limit,
+                    // request size or transport errors (fallback_reason)
+                    if !content_seen {
+                        if let Some(why) = fallback_reason(&es) {
+                            if let Some(next) = self.next_fallback(why, &es) {
+                                let cb = llm.on_retry.clone();
+                                llm = next;
+                                llm.on_retry = cb;
+                                continue;
+                            }
+                        }
                     }
                     if !is_context_overflow(&es) || recoveries.is_empty() {
                         return Err(format!("RuntimeError: {es}"));
@@ -2735,7 +3111,41 @@ impl Orchestrator {
                 msgs.extend(extra.iter().cloned());
                 continue;
             }
+            // LOG-01-442, CC1-21-11, BUILD-21-06, BUILD-34-22: a reply cut mid-stream keeps its text; the model gets
+            // it back with "your previous response was interrupted and ended with ...; continue", at most 3 times
+            if res.finish_reason == "stream_cut" {
+                let err = res.raw.get("stream_error").and_then(Value::as_str).unwrap_or("").to_string();
+                self.traj.record("stream_cut_kept", json!({"chars": res.content.chars().count(), "error": head(&err, 300), "attempt": cut_continues + 1}));
+                cut_prefix.push_str(&res.content);
+                if cut_continues < 3 {
+                    cut_continues += 1;
+                    self.emit("hook", data!("name" => "stream_cut_continue"));
+                    let tail: String = { let c: Vec<char> = cut_prefix.chars().collect(); c[c.len().saturating_sub(300)..].iter().collect() };
+                    msgs.push(json!({"role": "assistant", "content": res.content}));
+                    msgs.push(json!({"role": "user", "content": format!("[Harness note] Your previous response was interrupted and ended with: \"{tail}\". Continue from exactly where it left off, without repeating it.")}));
+                    continue;
+                }
+                res.content = String::new();
+                res.finish_reason = "stop".into();
+                cut_incomplete = true;
+            }
+            // BUILD-20-06, W045-34: a refused request is sent again on the next fallback model, each one once
+            if matches!(res.finish_reason.as_str(), "refusal" | "content_filter") && res.tool_calls.is_empty() {
+                if let Some(next) = self.next_fallback("refusal", &res.finish_reason) {
+                    let cb = llm.on_retry.clone();
+                    llm = next;
+                    llm.on_retry = cb;
+                    continue;
+                }
+            }
             break;
+        }
+        if !cut_prefix.is_empty() {
+            // the kept text and its continuation are one reply; CC1-21-11 marks one that stayed cut
+            res.content = format!("{cut_prefix}{}", res.content);
+            if cut_incomplete {
+                res.content.push_str("\n\n[The response above may be incomplete: the connection to the model was cut.]");
+            }
         }
         if res.prompt_tokens != 0 && self.ctx.messages.len() == n_ctx {
             self.ctx.set_anchor(n_ctx, res.prompt_tokens);
@@ -2793,13 +3203,28 @@ impl Orchestrator {
             rec["reasoning"] = json!(res.reasoning);
             rec["tool_args"] = json!(res.tool_calls.iter().map(|t| json!({"name": t.name, "args": t.arguments})).collect::<Vec<_>>());
         }
+        // 2026-11-26 bench5: nothing in a trajectory said which model served the run (the picker can change it between
+        // messages). The Agent SDK's init message and every assistant message carry the model (SDK-07-03).
+        rec["model"] = json!(self.llm.model);
+        if !res.served_model.is_empty() {
+            rec["served_model"] = json!(res.served_model);
+            if crate::llm::served_model_mismatch(&self.llm.model, &res.served_model) {
+                // GH1-20-254 / GH1-20-335: fail loudly in the record and on stderr, so a run on the wrong model is seen
+                rec["served_model_mismatch"] = json!(true);
+                eprintln!("[arc-harness] served model {} is not the requested {}", res.served_model, self.llm.model);
+            }
+        }
+        // P0-C cache-diagnostics (W038-13, GH1-20-171): where this request left the previous one's prefix
+        if let Some(d) = &res.cache_divergence {
+            rec["cache_divergence"] = json!(d);
+        }
         self.traj.record("llm", rec);
         // the served window, for the app's context meter (Claude Code /context: used of the window); cached per process
         let window = self.llm.context_window().await;
         if window > 0 {
             self.tctx.state.lock().unwrap().context_room = Some(window - res.prompt_tokens - res.completion_tokens);
         }
-        self.emit("llm", data!("stage" => stage, "prompt_tokens" => res.prompt_tokens, "completion_tokens" => res.completion_tokens, "context_window" => window,
+        self.emit("llm", data!("stage" => stage, "model" => self.llm.model.clone(), "prompt_tokens" => res.prompt_tokens, "completion_tokens" => res.completion_tokens, "context_window" => window,
             "cached_tokens" => cached_used, "input_tokens" => (res.prompt_tokens - cached_used).max(0),
             "cached_source" => if res.cached_tokens.is_some() { "server" } else { "estimate" }, "reasoning_tokens" => res.reasoning_tokens,
             "latency_s" => (res.latency_s * 100.0).round() / 100.0, "ttft_s" => (res.ttft_s * 100.0).round() / 100.0));
@@ -2894,6 +3319,10 @@ impl Orchestrator {
             iv.meta.insert("total".into(), json!(self.denials_total));
             let text = iv.note.clone();
             self.push_iv(iv);
+            if self.settings.fixes.denial_stop && !self.is_sub {
+                // ENG2-09-21, W001-51: after 3 denials in a row or 20 in a chat the model is stopped and the user decides
+                self.request_hook_stop("denials", &format!("I stopped after {n} blocked actions ({}). Tell me how you want to go on, or change the permission that blocks it.", last.join("; ")));
+            }
             return Some(text);
         }
         None
@@ -2906,6 +3335,11 @@ impl Orchestrator {
         if let Some(pm) = self.project_mem.as_mut() {
             self.ctx.project = pm.startup_text();
             pm.reset_on_demand();
+        }
+        // context-window.md:65 "Auto memory: re-injected from disk": the index as it is now, with what this chat saved
+        let mem_dir = self.tctx.state.lock().unwrap().memory_dir.clone();
+        if let Some(d) = mem_dir {
+            self.ctx.memory = crate::memory::index_from(&d, self.settings.gates.injection_scan_enabled);
         }
         let (todos, loaded) = {
             let st = self.tctx.state.lock().unwrap();
@@ -3006,12 +3440,72 @@ impl Orchestrator {
     }
 
     pub fn close(&self) {
+        self.cmd_hooks.close(); // LOG-01-D028: pending async hooks are killed with the session
         self.emit("session_end", Map::new());
     }
 }
 
 fn truthy_v(v: Option<&Value>) -> bool {
     !crate::llm::is_falsy(v)
+}
+
+/// "ultrathink" as a word in the message (any case), as Claude Code reads it in a prompt or a skill.
+pub fn has_ultrathink(text: &str) -> bool {
+    // LOG-01-434: not when quoted or inside a path; the word itself, any case
+    let t = text.to_lowercase();
+    let mut quoted = (false, false, false); // "..." '...' `...`
+    let mut word = String::new();
+    let mut prev = ' ';
+    let mut hit = false;
+    let flush = |w: &mut String, q: (bool, bool, bool), before: char, after: char, hit: &mut bool| {
+        if w == "ultrathink" && !(q.0 || q.1 || q.2) && !['/', '\\', '.'].contains(&before) && !['/', '\\'].contains(&after) {
+            *hit = true;
+        }
+        w.clear();
+    };
+    let chars: Vec<char> = t.chars().collect();
+    let mut start_prev = ' ';
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_alphanumeric() {
+            if word.is_empty() {
+                start_prev = prev;
+            }
+            word.push(c);
+        } else {
+            flush(&mut word, quoted, start_prev, c, &mut hit);
+            let next = chars.get(i + 1).copied().unwrap_or(' ');
+            match c {
+                '"' => quoted.0 = !quoted.0,
+                '`' => quoted.2 = !quoted.2,
+                // an apostrophe inside a word ("don't") is not a quote
+                '\'' if !(prev.is_alphanumeric() && next.is_alphanumeric()) => quoted.1 = !quoted.1,
+                _ => {}
+            }
+        }
+        prev = c;
+    }
+    flush(&mut word, quoted, start_prev, ' ', &mut hit);
+    hit
+}
+
+/// The Agent SDK's result fields for a run end, only with the SDK's own values: (subtype, terminal_reason, is_error,
+/// stop_reason). Sources: SDK-07-75 subtypes; SDK-32-143 / SDK-30-157 terminal_reason values; SDK-07-36 "Hitting a
+/// limit returns error_max_turns or error_max_budget_usd" (Arcnave's limit counts weighted tokens, the SDK's dollars:
+/// same subtype); Agent SDK agent loop: "A declined response has stop_reason "refusal", usually with subtype "success"",
+/// and max_tokens is a stop_reason, not a subtype (SDK-07-82).
+pub fn result_subtype(stopped_by: &str) -> (&'static str, &'static str, bool, &'static str) {
+    match stopped_by {
+        "max_turns" => ("error_max_turns", "max_turns", true, "end_turn"),
+        "budget" | "budget_stop" => ("error_max_budget_usd", "completed", true, "end_turn"),
+        "length" => ("success", "completed", false, "max_tokens"),
+        // SDK-32-140: is_error is true on success for stop_reason "refusal" and for an error reported instead of a reply
+        "refusal" => ("success", "completed", true, "refusal"),
+        "hook_stop" => ("success", "hook_stopped", false, "end_turn"),
+        "cancelled" => ("error_during_execution", "aborted_streaming", true, "end_turn"),
+        "context_full" => ("error_during_execution", "blocking_limit", true, "end_turn"),
+        "final" | "" => ("success", "completed", false, "end_turn"),
+        _ => ("success", "api_error", true, "end_turn"),
+    }
 }
 
 /// A4: the line added to an answer the run did not finish.
@@ -3029,6 +3523,12 @@ pub fn incomplete_note(stopped_by: &str) -> String {
 /// The <environment> lines for the desktop app (the user's folder and this chat's scratch folder). `wsl` (the fixes
 /// are on and bash runs in the WSL sandbox): the scratch folder is named by its bash path, because the Windows form
 /// does not open there (chat t_3a1359e77d, 2026-11-17: two subagents got FileNotFoundError on open("C:/Users/...")).
+/// A chat's own folder under the system temp folder; its `scratchpad` subfolder is the chat's scratchpad (Claude Code:
+/// `%TEMP%\claude\<project>\<session-id>\scratchpad\`). Removed with the chat's trajectory (api.rs session_delete).
+pub fn scratch_home(session_id: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join("arcnave").join(session_id)
+}
+
 pub fn native_env_line(wsl: bool, win: &str, bash: &str, scratch: &str, scratch_bash: &str) -> String {
     let template = if wsl { py("prompts.NATIVE_WORKSPACE_LINE_WSL") } else { py("prompts.NATIVE_WORKSPACE_LINE") };
     pyfmt(template, &[("win", win.into()), ("bash", bash.into()), ("scratch", scratch.into()), ("scratch_bash", scratch_bash.into())])
@@ -3063,3 +3563,40 @@ pub fn attached_paths(task: &str) -> Vec<String> {
 mod tests;
 #[cfg(test)]
 mod tests_bcf;
+
+/// P1 model fallback chain (CC1-17-13): which errors move a turn to the next fallback model. Overloaded (529, 503),
+/// model not found (404, LOG-01c-170) and other server errors that are left after the retries (5xx); never auth,
+/// billing, rate limit, request size or transport (connection) errors.
+pub fn fallback_reason(es: &str) -> Option<&'static str> {
+    let status = es.strip_prefix("HTTP ").and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok())?;
+    match status {
+        404 => Some("not_found"),
+        503 | 529 => Some("overloaded"),
+        500..=599 => Some("server_error"),
+        _ => None,
+    }
+}
+
+/// LOG-01-B061: command output that goes into a notice: ANSI escape codes and control characters (other than line
+/// breaks and tabs) removed, then the untrusted-text cleaning and injection scan.
+pub fn command_output(text: &str, scan: bool) -> String {
+    static ANSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rx = ANSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)").unwrap());
+    let t: String = rx.replace_all(text, "").chars().filter(|c| !c.is_control() || *c == '\n' || *c == '\t').collect();
+    crate::gates::clean_untrusted(&t, "background command", scan)
+}
+
+/// CC1-16-27: the text of the configured output style (`<data_dir>/output-styles/<name>.md`, front matter left out).
+pub fn output_style_text(s: &Settings) -> Option<String> {
+    let name: String = s.output_style.chars().filter(|c| c.is_ascii_alphanumeric() || "-_ ".contains(*c)).collect();
+    if name.trim().is_empty() {
+        return None;
+    }
+    let p = Path::new(&s.paths.data_dir).join("output-styles").join(format!("{}.md", name.trim()));
+    let raw = std::fs::read_to_string(&p).ok()?;
+    let body = match raw.strip_prefix("---") {
+        Some(rest) => rest.split_once("\n---").map(|(_, b)| b.trim_start_matches(['-', '\r', '\n']).to_string()).unwrap_or(raw.clone()),
+        None => raw,
+    };
+    Some(body.trim().to_string()).filter(|b| !b.is_empty())
+}

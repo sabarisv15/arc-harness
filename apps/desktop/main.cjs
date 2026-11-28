@@ -24,14 +24,17 @@ const REPO = path.resolve(__dirname, '..');
 const MOCK = process.argv.includes('--mock') && !app.isPackaged;
 const BAR_H = 48;                                     // = the window-control row above the sheet (web/harness/harness.css)
 const COLORS = {                                      // web/brand/tokens.css: --color-bg / --color-text-2, light + dark
-  // 2026-11-18: web/harness/comet.css --color-bg, light + dark (was #ffffff / #151c1a)
-  // 2026-11-25: web/harness/nature.css page colours (Mist / Canopy) and --color-text-2
-  light: { color: '#f5f7f2', symbolColor: '#3d4c43' },
-  dark: { color: '#131d18', symbolColor: '#b6c5bb' },
-  // the same colours under a dialog's backdrop (rgba(10, 20, 18, .45), harness.css .dlg::backdrop), so the window
+  // 2026-11-26 (owner: "maximize, minimize, close separate ah highlight aaguthu"): these were still the colours of
+  // nature.css (#f5f7f2 / #131d18), a theme that was never shipped (index.html does not load it), so the buttons sat
+  // on a grey-green block on a white bar. Now the page's real colours: web/harness/comet.css --color-bg and
+  // --color-text-2, light (#ffffff / #3b403e) and dark (#1b1b1b / #d4d6d5). Electron titleBarOverlay.color is the
+  // colour painted behind the window buttons, so it has to equal the bar under it.
+  light: { color: '#ffffff', symbolColor: '#3b403e' },
+  dark: { color: '#1b1b1b', symbolColor: '#d4d6d5' },
+  // the same colours under a dialog's backdrop (rgba(0, 0, 0, .25), harness.css .dlg::backdrop), so the window
   // buttons dim with the page instead of standing out
-  'light-dim': { color: '#8c908b', symbolColor: '#1e2b27' },   // nature.css backdrop: 45% #0b120e over the page
-  'dark-dim': { color: '#0f1813', symbolColor: '#707a77' },
+  'light-dim': { color: '#bfbfbf', symbolColor: '#2c302e' },
+  'dark-dim': { color: '#141414', symbolColor: '#9fa1a0' },
   // the new app (tools\arc-harness\ui\app.css: --bg / --ink2 of the day pond and the night pond)
   // (names kept; since the 2026-11-16 side-bar design these are app.css --bg / --ink2, light and dark)
   'pond-light': { color: '#edf7f1', symbolColor: '#46554c' },
@@ -240,7 +243,14 @@ async function createWindow() {
   const b = backend();
   if (b.vm) vm = new Vm(b.vm, onVmState);
   local = (await serve(WEB, new URL(b.url).origin)).origin;
-  const bounds = readJson(userFile('window.json'), { width: 1320, height: 860 });
+  // 2026-11-26 (owner: "open panum pothe full window la open aagala"): the window's size was saved only while it was
+  // not maximized and the maximized state was never saved, so every start came back as a small window. Now the state
+  // is kept with the size and restored (the electron-window-state pattern: save bounds + isMaximized, maximize before
+  // the first show); with nothing saved yet the window opens maximized.
+  const saved = readJson(userFile('window.json'), {});
+  const bounds = { width: saved.width > 0 ? saved.width : 1320, height: saved.height > 0 ? saved.height : 860,
+    ...(Number.isFinite(saved.x) && Number.isFinite(saved.y) ? { x: saved.x, y: saved.y } : {}) };
+  const startMaximized = saved.maximized !== false;
   // the window's first colour, before any page has loaded: the theme the page used last time (userData/theme.json,
   // written by theme:set), else the system's
   lastTheme = readJson(userFile('theme.json'), {}).theme || '';
@@ -260,7 +270,8 @@ async function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: true,
       backgroundThrottling: false },
   });
-  win.once('ready-to-show', () => win.show());
+  // BrowserWindow.maximize() also shows the window, so the first frame the user sees is already full size
+  win.once('ready-to-show', () => { if (startMaximized) win.maximize(); win.show(); });
   // the blank page shown while the harness starts (and the start page) must not stay in the window's history: Back at
   // the first chat went to it and left a blank, dead window (owner 2026-11-01)
   win.webContents.on('did-finish-load', () => {
@@ -269,8 +280,12 @@ async function createWindow() {
       try { win.webContents.navigationHistory.clear(); } catch { try { win.webContents.clearHistory(); } catch { /* old Electron */ } }
     }
   });
-  const save = () => { if (!win.isMaximized() && !win.isMinimized()) writeJson(userFile('window.json'), win.getBounds()); };
-  win.on('resize', save); win.on('move', save);
+  // the size kept is the window's un-maximized one (getNormalBounds), so un-maximizing after a restart gives it back
+  const save = () => {
+    if (win.isDestroyed() || win.isMinimized()) return;
+    writeJson(userFile('window.json'), { ...win.getNormalBounds(), maximized: win.isMaximized() });
+  };
+  win.on('resize', save); win.on('move', save); win.on('maximize', save); win.on('unmaximize', save);
 
   // `local` is read when a navigation happens, not now: the new app moves it to the harness's origin (useNewApp)
   const allowed = (url) => url.startsWith('file:') || url.startsWith('data:') || new URL(url).origin === local;

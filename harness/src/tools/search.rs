@@ -200,11 +200,21 @@ async fn web_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, 
         }
     }
     let mut head = format!("[web_search \"{q}\": {} result(s); read one with web_fetch]", rows.len());
+    let down: Vec<String> = data.get("unresponsive_engines").and_then(|e| e.as_array()).into_iter().flatten()
+        .filter_map(|e| e.as_array().filter(|x| x.len() >= 2).map(|x| format!("{}: {}",
+            x[0].as_str().map(String::from).unwrap_or_else(|| x[0].to_string()), x[1].as_str().map(String::from).unwrap_or_else(|| x[1].to_string()))))
+        .collect();
+    if !rows.is_empty() && !down.is_empty() {
+        // 2026-11-26 bench5: google, mojeek, qwant "access denied", duckduckgo and startpage CAPTCHA, brave "too many
+        // requests"; the engines left answered quoted queries with unrelated pages ("0 - Wikipedia") and the result
+        // said nothing, so the model searched again and then fetched search-engine pages itself. The empty case
+        // below already names the engines (ENG2-01-30: a response the agent can act on); a part-answered search does too.
+        head += &format!("\n[{} search engine(s) did not answer ({}), so these results come from the others and may miss \
+                          the best pages or be off-topic. If they are, open a source you know with web_fetch (the official \
+                          site, Wikipedia, the publisher, an archive) instead of rewording the query.]",
+                         down.len(), down.iter().take(10).cloned().collect::<Vec<_>>().join("; "));
+    }
     if rows.is_empty() {
-        let down: Vec<String> = data.get("unresponsive_engines").and_then(|e| e.as_array()).into_iter().flatten()
-            .filter_map(|e| e.as_array().filter(|x| x.len() >= 2).map(|x| format!("{}: {}",
-                x[0].as_str().map(String::from).unwrap_or_else(|| x[0].to_string()), x[1].as_str().map(String::from).unwrap_or_else(|| x[1].to_string()))))
-            .collect();
         if !down.is_empty() {
             return Ok(format!("[web_search unavailable] The search engines did not answer ({}), so this is not a finding that nothing \
                                exists. Rewording the query will not help while they are down. Open a source you know with web_fetch \

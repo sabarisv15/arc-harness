@@ -69,7 +69,8 @@ export function reduce(run, ev) {
       break;
     case 'step.finished': {
       const s = run.steps[ev.step_id] || (run.steps[ev.step_id] = { id: ev.step_id, tool: '', title: 'Step', args: '', start: ts });
-      s.status = ev.ok === false ? 'failed' : 'done';
+      // W007-28: a call refused by a permission rule, a hook or the user did not run; it is not a failure
+      s.status = ev.blocked ? 'blocked' : ev.ok === false ? 'failed' : 'done';
       s.duration = ev.duration_s ?? (ts - s.start);
       s.output = ev.output_preview || '';
       s.files = ev.files_changed || [];
@@ -102,15 +103,19 @@ export function reduce(run, ev) {
     }
     case 'approval.requested':
       run.approvals[ev.request_id] = { id: ev.request_id, kind: ev.kind || 'confirm', action: ev.action || '',
-        details: ev.details || '', options: ev.options || [], allowAlways: !!ev.allow_always, alwaysKeys: ev.always_keys || [],
-        status: 'pending', answer: null };
+        details: ev.details || '', allowAlways: !!ev.allow_always, alwaysKeys: ev.always_keys || [],
+        // SDK-12-30: each option is {label, description} (plain strings from older runs become labels)
+        options: (ev.options || []).map((o) => (o && typeof o === 'object' ? { label: String(o.label ?? ''), description: String(o.description || '') }
+          : { label: String(o), description: '' })).filter((o) => o.label),
+        multiSelect: !!ev.multi_select, header: ev.header || '', commentOk: !!ev.comment_ok,
+        status: 'pending', answer: null, comment: '' };
       addItem(run, 'approval', ev.request_id);
       break;
     case 'approval.resolved': {
       const a = run.approvals[ev.request_id];
       if (a) {
         a.status = a.kind === 'question' ? 'answered' : (ev.approved ? 'approved' : 'denied');
-        a.answer = ev.answer ?? null; a.auto = !!ev.auto;
+        a.answer = ev.answer ?? null; a.auto = !!ev.auto; a.comment = ev.comment || '';
       }
       break;
     }
@@ -211,4 +216,9 @@ export function currentStep(run) {
 
 export function pendingApproval(run) {
   return Object.values(run.approvals).find((a) => a.status === 'pending') || null;
+}
+
+/** LOG-01-327: every approval still waiting, in arrival order (the card shows "1 of N"). */
+export function pendingApprovals(run) {
+  return Object.values(run.approvals).filter((a) => a.status === 'pending');
 }

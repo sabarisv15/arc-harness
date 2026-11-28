@@ -204,3 +204,14 @@ async fn same_upload_twice_keeps_one_original() {
     assert_eq!(top(&work.join("docs").join(&h)), ["full.md", "manifest.json", "note.txt"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// GH2-08-11: an .eml upload becomes its header lines and the decoded plain body
+#[test]
+fn eml_header_and_decoded_body() {
+    let raw = "From: Ravi <r@x.in>\r\nTo: a@b.in\r\nSubject: Exam\r\n date\r\nDate: Mon, 1 Dec 2026\r\nContent-Type: multipart/alternative; boundary=\"zz\"\r\n\r\n--zz\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nThe exam is on =\r\nMonday caf=C3=A9.\r\n--zz\r\nContent-Type: text/html\r\n\r\n<p>html</p>\r\n--zz--\r\n";
+    let t = eml_text(raw);
+    assert!(t.starts_with("From: Ravi <r@x.in>\nTo: a@b.in\nDate: Mon, 1 Dec 2026\nSubject: Exam date\n"), "{t}");
+    assert!(t.ends_with("The exam is on Monday café."), "{t}");
+    let h = eml_text("Subject: x\nContent-Type: text/html\n\n<b>Hi</b> &amp; bye");
+    assert!(h.ends_with("Hi & bye"), "{h}");
+}

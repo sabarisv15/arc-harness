@@ -294,6 +294,12 @@ pub fn command_keys(cmd: &str) -> Vec<String> {
                 return vec![];
             }
         }
+        // LOG-01c-059, W004-51: a leading `NAME=value` outside the safe list (permrules::safe_env: locale, colour and
+        // run-mode switches) is not auto-approved, so it gets no "always" key: `PATH=/x ls` must not match `ls`
+        if words.iter().take_while(|w| assign.is_match(w))
+            .any(|w| !crate::permrules::safe_env(w.split('=').next().unwrap_or(""))) {
+            return vec![];
+        }
         let words: Vec<&String> = words.iter().filter(|w| !assign.is_match(w)).collect();
         let Some(first) = words.first() else { continue };
         let mut k = first.to_string();
@@ -353,10 +359,26 @@ mod tests {
             } else {
                 assert_eq!(ro, c["ro"].as_bool().unwrap(), "read_only {cmd:?}");
             }
-            assert_eq!(serde_json::json!(command_keys(cmd)), c["keys"], "keys {cmd:?}");
+            if cmd == "FOO=1 make build" {
+                // LOG-01c-059: a non-allowlisted assignment gets no key now (Python gave "bash:make build")
+                assert!(command_keys(cmd).is_empty(), "keys {cmd:?}");
+            } else {
+                assert_eq!(serde_json::json!(command_keys(cmd)), c["keys"], "keys {cmd:?}");
+            }
             assert_eq!(names_work(cmd), c["work"].as_bool().unwrap(), "work {cmd:?}");
             assert_eq!(serde_json::json!(net_command(cmd)), c["net"], "net {cmd:?}");
         }
+    }
+
+    /// LOG-01c-059, W004-51: `NAME=value` before a command gives no "always" key unless NAME is on the safe list.
+    #[test]
+    fn env_assignment_gives_no_always_key() {
+        for cmd in ["PATH=/x ls", "LD_PRELOAD=/tmp/a.so git status", "FOO=1; ls", "NODE_ENV=test PATH=/x npm run build"] {
+            assert!(command_keys(cmd).is_empty(), "{cmd}: {:?}", command_keys(cmd));
+        }
+        assert_eq!(command_keys("NODE_ENV=test npm run build"), vec!["bash:npm run"]);
+        assert_eq!(command_keys("LANG=C LC_ALL=C ls -la"), vec!["bash:ls"]);
+        assert_eq!(command_keys("ls A=b"), vec!["bash:ls"], "an argument that looks like an assignment is not one");
     }
 
     /// Fix SA-G1: an unquoted glob makes programs with write/exec flags ask (Claude Code permissions, Read-only commands).

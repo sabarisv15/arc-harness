@@ -18,6 +18,10 @@ pub const MAX_INJECT: usize = 2000;
 pub const MAX_INSTRUCTIONS: usize = 2000;
 pub const CONSOLIDATE_NOTES: usize = 40;
 pub const CONSOLIDATE_CHARS: usize = 30000;
+/// fixes.memory_tool. Source: Claude Code auto memory (docs/reference/anthropic-raw/inv/raw/CC-20261125/memory.md:550):
+/// "the first 200 lines or 25KB of MEMORY.md, whichever comes first, load at session start".
+pub const INDEX_LINES: usize = 200;
+pub const INDEX_BYTES: usize = 25_000;
 
 pub struct Memory {
     pub user: String,
@@ -59,6 +63,11 @@ impl Memory {
         let t = newest_within(&read(&self.file), MAX_INJECT);
         // MEMORY.md reloads at every session start, so a planted line would too: scan it like other untrusted text
         clean_untrusted(&t, "MEMORY.md", self.scan)
+    }
+
+    /// fixes.memory_tool: the index the chat starts with (see index_from).
+    pub fn index_text(&self) -> String {
+        index_from(&self.root, self.scan)
     }
 
     /// 2026-11-15: the user's own standing instructions, written from the app's Settings into INSTRUCTIONS.md. Kept
@@ -150,10 +159,15 @@ impl Memory {
         let Ok(r) = llm.chat(&msgs, &o).await else { return read(&self.file) };
         let new = strip(&r.content).to_string();
         if !new.is_empty() && clen(&new) < 4000 {
-            // the model call took a while: a fact remembered or forgotten meanwhile is in the file now, not in `cur`
-            self.write(&merge_changes(&cur, &read(&self.file), &new));
             let archive = dir.join("archive");
             let _ = std::fs::create_dir_all(&archive);
+            // MA-11-03, MA-11-17, GH2-08-29: the memory before this consolidation is kept, so a bad merge can be undone
+            if self.file.exists() {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let _ = std::fs::copy(&self.file, archive.join(format!("MEMORY-{stamp}.md")));
+            }
+            // the model call took a while: a fact remembered or forgotten meanwhile is in the file now, not in `cur`
+            self.write(&merge_changes(&cur, &read(&self.file), &new));
             for n in used {
                 if let Some(name) = n.file_name() {
                     let _ = std::fs::rename(&n, archive.join(name));
@@ -162,6 +176,54 @@ impl Memory {
         }
         read(&self.file)
     }
+}
+
+/// (lines, bytes) of an index text, the two figures its read limit is measured in.
+pub fn index_limits(text: &str) -> (usize, usize) {
+    (text.lines().count(), text.len())
+}
+
+/// The part of MEMORY.md a chat loads: its first INDEX_LINES lines or INDEX_BYTES bytes, whichever comes first
+/// (memory.md:550; what lies past the limit is dropped, memory.md:552), with one line saying so when it was cut.
+pub fn index_within(text: &str) -> String {
+    let (mut out, mut cut) = (String::new(), false);
+    for (i, line) in text.lines().enumerate() {
+        if i >= INDEX_LINES || out.len() + line.len() + 1 > INDEX_BYTES {
+            cut = true;
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if cut {
+        let (l, b) = index_limits(text);
+        out.push_str(&format!("[the rest of this index is not shown: it has {l} lines and {b} bytes, over the limit of {INDEX_LINES} lines \
+                               or 25 KB. Rewrite /memories/MEMORY.md shorter: one line per memory, detail in the topic files.]\n"));
+    }
+    out
+}
+
+/// The index of the memory folder `root` as a chat loads it, read from disk now (again after a compaction: Claude
+/// Code's context-window.md:65 "Auto memory: re-injected from disk"). Cleaned like other untrusted text: forged
+/// harness markup and invisible characters are neutralised before the text reaches the model (Claude Code 2.1.284).
+pub fn index_from(root: &Path, scan: bool) -> String {
+    let t = index_within(&read(&root.join("MEMORY.md")));
+    clean_untrusted(&t, "MEMORY.md", scan)
+}
+
+/// Seconds since 1970 as an ISO 8601 UTC time, "2026-11-28T09:30:00Z" (Howard Hinnant's civil_from_days).
+pub fn iso_utc(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 /// The memory text for a session, at most `limit` characters: a longer file keeps its heading and its newest lines,
@@ -218,4 +280,28 @@ pub fn merge_changes(before: &str, now: &str, new: &str) -> String {
         }
     }
     out.join("\n").trim_end_matches('\n').to_string() + "\n"
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn index_loads_the_first_200_lines_or_25_kb_and_says_when_it_was_cut() {
+        assert_eq!(index_within("# Memory\n- a\n"), "# Memory\n- a\n");
+        let long: String = (0..250).map(|i| format!("- line {i}\n")).collect();
+        let got = index_within(&long);
+        assert!(got.contains("- line 199\n") && !got.contains("- line 200\n"), "{}", &got[got.len() - 300..]);
+        assert!(got.contains("it has 250 lines"));
+        let wide: String = (0..30).map(|i| format!("- {i} {}\n", "x".repeat(1000))).collect();
+        let got = index_within(&wide);
+        assert!(got.len() < INDEX_BYTES + 300 && got.contains("- 23 ") && !got.contains("- 25 "), "{}", got.len());
+    }
+
+    #[test]
+    fn iso_times() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(1_795_858_200), "2026-11-28T09:30:00Z");
+        assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
 }

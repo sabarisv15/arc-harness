@@ -82,6 +82,13 @@ pub fn is_image_refusal(err: &str) -> bool {
     e.contains("http 400") && ["multimodal", "image", "unprocessable"].iter().any(|k| e.contains(k))
 }
 
+/// An HTTP 400 that says the service ran out of time loading an attached image (Model Studio: "Download multimodal
+/// file timed out"): a failure of that request, not of the image.
+pub fn is_image_timeout(err: &str) -> bool {
+    let e = err.to_lowercase();
+    is_image_refusal(err) && e.contains("timed out")
+}
+
 pub fn has_image(m: &Value) -> bool {
     m.get("content").and_then(Value::as_array).is_some_and(|c| c.iter()
         .any(|p| matches!(p.get("type").and_then(Value::as_str), Some("image_url") | Some("image"))))
@@ -90,7 +97,28 @@ pub fn has_image(m: &Value) -> bool {
 /// vLLM's HTTP 400 when prompt + max_tokens > max_model_len.
 pub fn is_context_overflow(err: &str) -> bool {
     let e = err.to_lowercase();
-    e.contains("http 400") && (e.contains("maximum context length") || e.contains("max_model_len") || e.contains("context length"))
+    if max_tokens_limit(err).is_some() {
+        return false; // W005-18: an output cap the server names is retried with that cap, not compacted
+    }
+    (e.contains("http 400") && (e.contains("maximum context length") || e.contains("max_model_len") || e.contains("context length")))
+        // W003-7: a request-size limit (HTTP 413) and "prompt is too long" are context overflows too
+        || e.contains("http 413") || e.contains("prompt is too long") || e.contains("request too large")
+}
+
+/// W005-18: when the request's max_tokens is over the model's limit and the error states the largest allowed value,
+/// that value (vLLM "(8192 > 131072 - 125000)", OpenAI "supports at most N completion tokens", "must be at most N",
+/// Model Studio "Range of max_tokens should be [1, N]").
+pub fn max_tokens_limit(err: &str) -> Option<i64> {
+    let e = err.to_lowercase();
+    if !["max_tokens", "max_completion_tokens", "max_new_tokens"].iter().any(|k| e.contains(k)) {
+        return None;
+    }
+    if let Some(c) = regex::Regex::new(r"\(\s*\d+\s*>\s*(\d+)\s*-\s*(\d+)\s*\)").ok()?.captures(&e) {
+        let (w, used): (i64, i64) = (c[1].parse().ok()?, c[2].parse().ok()?);
+        return (w > used).then_some(w - used);
+    }
+    let r = regex::Regex::new(r"(?:supports at most|must be at most|must be less than or equal to|should be \[1,)\s*(\d+)").ok()?;
+    r.captures(&e).and_then(|c| c[1].parse::<i64>().ok()).filter(|n| *n > 0)
 }
 
 /// The file a run_subagent call writes.

@@ -28,7 +28,11 @@ pub fn cto_text(s: &str) -> String {
             // the system prompt's places
             (r(r"in\s+the\s+app\s+and\s+in\s+check_page\s+even\s+with\s+Web\s+off\.\s+No\s+browser\s+is\s+installed\s+inside\s+the\s+sandbox;\s+when\s+check_page\s+is\s+in\s+your\s+tools,\s+it\s+opens\s+a\s+/work\s+page\s+in\s+a\s+real\s+headless\s+Chromium\s+outside\s+the\s+sandbox,\s+so\s+test\s+web\s+pages\s+with\s+check_page,\s+not\s+by\s+looking\s+for\s+a\s+browser\s+in\s+bash\."),
              "in the app even with Web off. Playwright with headless Chromium is installed in the sandbox: to test a web page you made, load the webapp-testing skill and run a Playwright script in bash."),
-            (r(r"needs\s+confirm_action\s+first;"), "needs the user's yes first (ask with ask_user and wait for the answer);"),
+            // parity p13 (2026-11-28): the model asked with ask_user, then the permission prompt asked again. Claude Code
+            // asks once, through the tool permission prompt, and an approval already in the user's request is consent.
+            (r(r"needs\s+confirm_action\s+first;"), "needs the user's yes first. A user message that asks for that exact \
+             action is their yes: make the call, and the application shows its own permission prompt; do not ask again \
+             with ask_user. Ask with ask_user, and wait, only when the action goes beyond what they asked;"),
             // Web notes and the environment line
             (r(r", and check_page pages can load only files from /work, so a page that loads scripts or fonts from a CDN shows blocked requests there"), ""),
             (r(r", and check_page pages can load any site"), ""),
@@ -242,7 +246,7 @@ mod tests {
             assert!(!sys.contains(n), "the system prompt still names {n}");
         }
         assert!(sys.contains("load the webapp-testing skill and run a Playwright script in bash"));
-        assert!(sys.contains("needs the user's yes first (ask with ask_user and wait for the answer);"));
+        assert!(sys.contains("is their yes: make the call") && sys.contains("do not ask again with ask_user"));
         assert!(sys.contains("as an image with read(path, pages=[N]) instead of guessing"));
         // an upload notice: one way to look at a page, not the same call twice
         let n = cto_text("Look at them as images with view_pages(path=/work/docs/ab/x.pdf, pages=[N]) or read(path=/work/docs/ab/x.pdf, pages=[N]); you see");

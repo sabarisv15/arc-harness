@@ -15,6 +15,7 @@ use crate::llm::estimate_tokens;
 use crate::pystr;
 use crate::sandbox::{is_within, resolve};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -199,6 +200,43 @@ fn mark_read(ctx: &ToolContext, p: &Path, data: Option<&[u8]>, whole: bool) {
     if let Some(n) = new {
         st.read_stamps.insert(k, n);
     }
+}
+
+/// P1 2026-11-28 (CC1-01-29 "It adds a note when a file Claude read earlier changes on disk"; CC1-05-33: the old read
+/// stays as it was and a reminder notes the change, so Claude re-reads if needed; SDK-19-66). Files read in this chat
+/// whose content on disk differs from the read are returned once per new content (`noted` keeps what was reported);
+/// the read stamps themselves are not touched, so edit's stale-read check still applies.
+pub async fn changed_since_read(ctx: &ToolContext, noted: &mut BTreeMap<String, Option<String>>) -> Vec<String> {
+    let stamps = ctx.state.lock().unwrap().read_stamps.clone();
+    let workdir = PathBuf::from(&ctx.sandbox.read().await.workdir);
+    let shown = |p: &Path| -> String {
+        match p.strip_prefix(&workdir) {
+            Ok(rel) => format!("/work/{}", rel.to_string_lossy().replace('\\', "/")),
+            Err(_) => p.to_string_lossy().into_owned(),
+        }
+    };
+    let mut out = vec![];
+    for (k, (m, h)) in stamps {
+        let p = Path::new(&k);
+        let now = match mtime_ns(p) {
+            None => None,
+            Some(cm) if cm == m => continue,
+            Some(_) => match std::fs::read(p) {
+                Ok(d) => Some(sha1_hex(&d)),
+                Err(_) => continue,
+            },
+        };
+        if now.as_deref() == Some(h.as_str()) {
+            noted.remove(&k);
+            continue;
+        }
+        if noted.get(&k) == Some(&now) {
+            continue;
+        }
+        out.push(format!("{}{}", shown(p), if now.is_none() { " (removed)" } else { "" }));
+        noted.insert(k, now);
+    }
+    out
 }
 
 fn mark_partial(ctx: &ToolContext, p: &Path) {
@@ -388,8 +426,17 @@ fn run_read<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
 
 async fn read(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String> {
     let path = arg_str(&a, "path").unwrap_or_default();
+    if let Some(e) = super::path_chars_refused(&path) {
+        return Ok(e); // CC1-21-43 / LOG-01-215, W006-65 / CC1-21-39
+    }
+    if super::reserved_device_name(Path::new(&path)) {
+        return Ok(super::not_regular_refused(Path::new(&path), &path).unwrap_or_default()); // LOG-01-D101
+    }
     let (p, mut note) = existing_path(ctx, &path).await?;
     let Some(p) = p else { return Ok(note) };
+    if let Some(e) = super::not_regular_refused(&p, &path) {
+        return Ok(note + &e); // LOG-01-D101: a FIFO or device is refused before it is opened
+    }
     if p.is_dir() {
         let mut items: Vec<String> = std::fs::read_dir(&p).map_err(|e| e.to_string())?.flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -507,6 +554,42 @@ async fn read(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
 
 // ------------------------------------------------------------------ write
 
+/// LOG-01c-071 / LOG2E-W25-08: Write and Edit never leave a 0-byte or truncated file. The new bytes go to a sibling
+/// temp file, are flushed to disk, then renamed over the target, so a write that fails part-way leaves the original
+/// whole. The target's permissions are kept. A rename the system refuses (the file held open elsewhere) falls back to
+/// writing the file in place, as before.
+pub fn replace_file(p: &Path, data: &[u8]) -> std::io::Result<()> {
+    replace_file_with(p, data, false)
+}
+
+/// `fail_mid`: tests only, the write stops after the temp file is written, as a failing disk would.
+pub fn replace_file_with(p: &Path, data: &[u8], fail_mid: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = p.with_file_name(format!(".{name}.arc-tmp-{}-{nonce}", std::process::id()));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        if fail_mid {
+            return Err(std::io::Error::other("simulated failure before the rename"));
+        }
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp); // the original is untouched
+        return Err(e);
+    }
+    if let Ok(m) = std::fs::metadata(p) {
+        let _ = std::fs::set_permissions(&tmp, m.permissions());
+    }
+    if std::fs::rename(&tmp, p).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return std::fs::write(p, data);
+    }
+    Ok(())
+}
+
 const WRITE_DESC: &str = "Create a new file, or replace a whole file, in the workspace with the given UTF-8 text. Use it for reports, scripts and data you generate. To change part of an existing file use edit, so the rest stays intact. Replacing an existing file is refused unless you have read the whole file (or written it) in this chat (showing all of it with cat in bash counts), so you do not overwrite work you have not seen. Text containing the replacement character U+FFFD is refused. Office files (docx, xlsx, pptx, pdf) are binary: write a script that builds them and run it with bash, as the matching skill (docx, xlsx, pptx, pdf) describes.";
 
 fn run_write<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
@@ -517,6 +600,9 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
     let path = arg_str(&a, "path").unwrap_or_default();
     if ctx.state.lock().unwrap().plan_mode {
         return Ok(super::claude::PLAN_MODE_REFUSED.into());
+    }
+    if let Some(e) = super::path_chars_refused(&path) {
+        return Ok(e); // CC1-21-43 / LOG-01-215, W006-65 / CC1-21-39
     }
     let content = arg_str(&a, "content").unwrap_or_default();
     if content.contains('\u{fffd}') {
@@ -530,6 +616,11 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
     }
     if ctx.sandbox.read().await.requested_is_link(&path) {
         return Ok(link_refused(&path)); // Fix SA-L1 (Sandbox::requested_is_link)
+    }
+    if p.is_dir() {
+        // LOG-01-223: a write to an existing directory gets a clear error
+        return Ok(format!("[error] {path} is a directory; give the path of a file inside it (for example {}/name.ext).",
+                          path.trim_end_matches(['/', '\\'])));
     }
     if p.is_file() && !known(ctx, &p, true) {
         let st = ctx.state.lock().unwrap();
@@ -552,15 +643,68 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
     }
     let (data, enc) = encode_like(&content, if existed { bom_of(&p) } else { b"" });
     ctx.checkpoint_before_write(&p);
-    std::fs::write(&p, &data).map_err(|e| format!("OSError: {e}"))?;
+    replace_file(&p, &data).map_err(|e| format!("OSError: {e}"))?; // LOG-01c-071 / LOG2E-W25-08
     {
         let mut st = ctx.state.lock().unwrap();
         st.files_touched.insert(path.clone());
         st.written_this_run.insert(key(&p));
     }
     mark_read(ctx, &p, Some(&data), true);
-    Ok(format!("{} {path} ({} chars{})", if existed { "replaced" } else { "created" }, content.chars().count(),
-               if enc.is_empty() { String::new() } else { format!("; kept the file's {enc} encoding") }))
+    let msg = format!("{} {path} ({} chars{})", if existed { "replaced" } else { "created" }, content.chars().count(),
+                      if enc.is_empty() { String::new() } else { format!("; kept the file's {enc} encoding") });
+    Ok(msg + &security_note(ctx, &path, &content))
+}
+
+// ------------------------------------------------------------------ security reminder (CC1-26-5, CC1-26-6)
+
+/// CC1-26-5: code patterns that run code or commands from their input, or render raw HTML, and the CI workflow
+/// folder; (label, test on one line).
+fn risky_patterns() -> &'static Vec<(&'static str, regex::Regex)> {
+    static R: std::sync::OnceLock<Vec<(&'static str, regex::Regex)>> = std::sync::OnceLock::new();
+    R.get_or_init(|| [
+        ("eval(", r"(?:^|[^A-Za-z0-9_.$])eval\s*\("),
+        ("new Function(", r"\bnew\s+Function\s*\("),
+        ("os.system(", r"\bos\.system\s*\("),
+        ("child_process.exec", r#"\bchild_process\.exec|require\(\s*['"]child_process['"]\s*\)\.exec"#),
+        ("pickle.load", r"\bpickle\.loads?\s*\("),
+        ("yaml.load( without SafeLoader", r"\byaml\.load\s*\("),
+        ("dangerouslySetInnerHTML", r"dangerouslySetInnerHTML"),
+        (".innerHTML =", r"\.innerHTML\s*=(?:[^=]|$)"),
+        ("document.write(", r"\bdocument\.write(?:ln)?\s*\("),
+        ("shell=True", r"\bshell\s*=\s*True\b"),
+    ].into_iter().map(|(l, p)| (l, regex::Regex::new(p).unwrap())).collect())
+}
+
+/// The patterns `text` uses (yaml.load counts only on a line without SafeLoader / safe_load); `.github/workflows/`
+/// files count as one pattern of their own.
+pub fn risky_hits(path: &str, text: &str) -> Vec<&'static str> {
+    let mut hits = vec![];
+    if path.replace('\\', "/").contains(".github/workflows/") {
+        hits.push(".github/workflows/");
+    }
+    for (label, rx) in risky_patterns() {
+        let found = text.lines().any(|l| rx.is_match(l) && !(label.starts_with("yaml.load") && (l.contains("SafeLoader") || l.contains("CSafeLoader"))));
+        if found {
+            hits.push(*label);
+        }
+    }
+    hits
+}
+
+/// CC1-26-5 / CC1-26-6: one line after a write or edit that adds a risky pattern; each (pattern, file) warns once per
+/// chat. Empty when nothing new.
+fn security_note(ctx: &ToolContext, path: &str, added: &str) -> String {
+    let hits = risky_hits(path, added);
+    if hits.is_empty() {
+        return String::new();
+    }
+    let mut st = ctx.state.lock().unwrap();
+    let new: Vec<&str> = hits.into_iter().filter(|h| st.security_warned.insert((h.to_string(), path.to_string()))).collect();
+    if new.is_empty() {
+        return String::new();
+    }
+    format!("\nSecurity reminder: {path} now uses {} - code like this can run commands or code taken from its input, or \
+             change CI; check that no untrusted text can reach it (or use a safer form).", new.join(", "))
 }
 
 // ------------------------------------------------------------------ edit
@@ -589,6 +733,9 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     let path = arg_str(&a, "path").unwrap_or_default();
     if ctx.state.lock().unwrap().plan_mode {
         return Ok(super::claude::PLAN_MODE_REFUSED.into());
+    }
+    if let Some(e) = super::path_chars_refused(&path) {
+        return Ok(e); // CC1-21-43 / LOG-01-215, W006-65 / CC1-21-39
     }
     let mut old = arg_str(&a, "old").unwrap_or_default();
     let mut new = arg_str(&a, "new").unwrap_or_default();
@@ -670,7 +817,7 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     }
     let out = if replace_all { text.replace(old.as_str(), &new) } else { text.replacen(old.as_str(), &new, 1) };
     ctx.checkpoint_before_write(&p);
-    std::fs::write(&p, out.as_bytes()).map_err(|e| format!("OSError: {e}"))?;
+    replace_file(&p, out.as_bytes()).map_err(|e| format!("OSError: {e}"))?; // LOG-01c-071 / LOG2E-W25-08
     {
         let mut st = ctx.state.lock().unwrap();
         st.files_touched.insert(path.clone());
@@ -686,6 +833,7 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         msg += ". Note: the file has other changes since your last read (made outside this edit); re-read it before edits \
                 that depend on the surrounding content.";
     }
+    msg += &security_note(ctx, &path, &new);
     Ok(msg)
 }
 
@@ -1065,6 +1213,9 @@ async fn grep(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     let pattern = arg_str(&a, "pattern").unwrap_or_default();
     let path = arg_str(&a, "path").unwrap_or_else(|| "/work".into());
     let glob = arg_str(&a, "glob").unwrap_or_else(|| "*".into());
+    if let Some(e) = super::path_chars_refused(&path) {
+        return Ok(e); // CC1-21-43 / LOG-01-215, W006-65 / CC1-21-39
+    }
     let mut root = tool_path(ctx, &path).await.map_err(perm)?;
     if !root.exists() {
         let (found, note) = existing_path(ctx, &path).await?;
@@ -1099,7 +1250,8 @@ async fn grep(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     let before = arg_i64(&a, "-B").filter(|x| *x != 0).unwrap_or(c).max(0) as usize;
     let lim = arg_i64(&a, "head_limit").unwrap_or(GREP_MAX);
     let off = arg_i64(&a, "offset").unwrap_or(0).max(0) as usize;
-    let need = if mode == "count" || lim <= 0 { None } else { Some(off + lim as usize + 1) };
+    // SDK-32-197 (fixes.grep_totals): the whole search runs so the note can give the total before head_limit / offset
+    let need = if mode == "count" || lim <= 0 || ctx.settings.fixes.grep_totals { None } else { Some(off + lim as usize + 1) };
     let single = root.is_file();
     let base = if path.starts_with('/') { path.clone() } else { format!("/work/{path}") }.trim_end_matches('/').to_string();
     let contain = contain_root(ctx, &root).await;
@@ -1147,8 +1299,15 @@ async fn grep(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     }
     let mut out = page.join("\n") + &skip_note(&skipped, "file") + &notes;
     if entries.len() > off + page.len() {
-        out += &format!("\n[entries {}-{} shown; more exist: continue with offset={}, or narrow the pattern, path or glob]",
-                        off + 1, off + page.len(), off + page.len());
+        if ctx.settings.fixes.grep_totals {
+            // SDK-32-197: the total before head_limit / offset and the limit and offset applied
+            out += &format!("\n[entries {}-{} of {} shown (head_limit={lim}, offset={off}); more exist: continue with \
+                             offset={}, or narrow the pattern, path or glob]", off + 1, off + page.len(), entries.len(),
+                            off + page.len());
+        } else {
+            out += &format!("\n[entries {}-{} shown; more exist: continue with offset={}, or narrow the pattern, path or glob]",
+                            off + 1, off + page.len(), off + page.len());
+        }
     }
     if mode == "count" {
         out += &format!("\n[total: {} match{} in {} file{}]", res.total, if res.total != 1 { "es" } else { "" }, res.nfiles,
@@ -1173,10 +1332,19 @@ fn run_glob<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
 
 /// pathlib.Path.glob for one relative pattern: `**` = this folder and every folder below (folders only as the last
 /// part), other parts matched with fnmatch per name (case-insensitive on Windows, as pathlib there).
-fn path_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
+/// CC2-24-108 (`CLAUDE_CODE_GLOB_TIMEOUT_SECONDS`, default 20 s): glob discovery stops at this deadline with a note.
+pub const GLOB_TIMEOUT_S: f64 = 20.0;
+
+/// path_glob until `deadline`; the bool is true when the walk stopped there (a PARTIAL list).
+pub fn path_glob(root: &Path, pattern: &str, deadline: Instant) -> (Vec<PathBuf>, bool) {
     let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let mut out = vec![];
-    fn rec(dir: &Path, parts: &[&str], out: &mut Vec<PathBuf>) {
+    let mut late = false;
+    fn rec(dir: &Path, parts: &[&str], out: &mut Vec<PathBuf>, dl: Instant, late: &mut bool) {
+        if *late || Instant::now() >= dl {
+            *late = true;
+            return;
+        }
         let Some((first, rest)) = parts.split_first() else {
             out.push(dir.to_path_buf());
             return;
@@ -1186,6 +1354,10 @@ fn path_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
             let mut dirs = vec![dir.to_path_buf()];
             let mut i = 0;
             while i < dirs.len() {
+                if Instant::now() >= dl {
+                    *late = true;
+                    return;
+                }
                 let d = dirs[i].clone();
                 if let Ok(rd) = std::fs::read_dir(&d) {
                     let mut subs: Vec<PathBuf> = rd.flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
@@ -1199,7 +1371,7 @@ fn path_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
                 if rest.is_empty() {
                     out.push(d);
                 } else {
-                    rec(&d, rest, out);
+                    rec(&d, rest, out, dl, late);
                 }
             }
             return;
@@ -1218,13 +1390,13 @@ fn path_glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
                 if rest.is_empty() {
                     out.push(p);
                 } else if isdir {
-                    rec(&p, rest, out);
+                    rec(&p, rest, out, dl, late);
                 }
             }
         }
     }
-    rec(root, &parts, &mut out);
-    out
+    rec(root, &parts, &mut out, deadline, &mut late);
+    (out, late)
 }
 
 async fn glob_tool(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String> {
@@ -1240,11 +1412,15 @@ async fn glob_tool(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = vec![];
     let mut skipped: Vec<String> = vec![];
     let mut seen = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs_f64(GLOB_TIMEOUT_S); // CC2-24-108
+    let mut timed_out = false;
     for pat in brace_expand(&pattern) {
         if pat.starts_with('/') || pat.starts_with('\\') || (pat.len() > 1 && pat.as_bytes()[1] == b':') {
             return Err("NotImplementedError: Non-relative patterns are unsupported".into());
         }
-        for p in path_glob(&root, &pat) {
+        let (hits, late) = path_glob(&root, &pat, deadline);
+        timed_out |= late;
+        for p in hits {
             if !seen.insert(p.clone()) {
                 continue;
             }
@@ -1261,8 +1437,13 @@ async fn glob_tool(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
             }
         }
     }
+    // CC2-24-108: like grep's time limit note
+    let late_note = if timed_out {
+        format!("\n[glob stopped at its {GLOB_TIMEOUT_S} s time limit, so this list is PARTIAL: the rest of the folders were \
+                 not searched. Narrow the pattern (a folder instead of **)]")
+    } else { String::new() };
     if found.is_empty() {
-        return Ok(format!("(no files match {} under /work)", pystr::repr(&pattern)) + &skip_note(&skipped, "path"));
+        return Ok(format!("(no files match {} under /work)", pystr::repr(&pattern)) + &skip_note(&skipped, "path") + &late_note);
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
     let mut out: Vec<String> = found.iter().take(GLOB_MAX).map(|(_, p)| {
@@ -1274,7 +1455,7 @@ async fn glob_tool(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     if found.len() > GLOB_MAX {
         out.push(format!("[{GLOB_MAX} of {} shown; narrow the pattern]", found.len()));
     }
-    Ok(out.join("\n") + &skip_note(&skipped, "path"))
+    Ok(out.join("\n") + &skip_note(&skipped, "path") + &late_note)
 }
 
 // ------------------------------------------------------------------ NotebookEdit

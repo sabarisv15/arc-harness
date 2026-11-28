@@ -315,6 +315,8 @@ impl Store {
         drop(idx);
         let root = crate::sandbox::resolve(root);
         let (mut restored, mut deleted, mut skipped, mut missing) = (vec![], vec![], vec![], vec![]);
+        // W003-17: writes go first; files to delete wait until every write has worked
+        let (mut to_delete, mut write_failed, mut pending) = (vec![], false, 0usize);
         for (p, h) in target {
             let path = PathBuf::from(&p);
             if !crate::sandbox::is_within(&crate::sandbox::resolve(&path), &root) {
@@ -329,25 +331,42 @@ impl Store {
             if now == h {
                 continue;
             }
+            pending += 1;
             match &h {
-                None => match std::fs::remove_file(&path) {
-                    Ok(()) => deleted.push(p),
-                    Err(e) => skipped.push(json!({"path": p, "reason": e.to_string()})),
-                },
+                None => to_delete.push((p, path)),
                 Some(hash) => match std::fs::read(self.dir.join("blobs").join(hash)) {
                     Err(_) => missing.push(p),
                     Ok(b) => {
                         let r = path.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&path, b));
                         match r {
                             Ok(()) => restored.push(p),
-                            Err(e) => skipped.push(json!({"path": p, "reason": e.to_string()})),
+                            Err(e) => {
+                                write_failed = true;
+                                skipped.push(json!({"path": p, "reason": e.to_string()}));
+                            }
                         }
                     }
                 },
             }
         }
-        let mut out = json!({"ok": missing.is_empty() || !restored.is_empty() || !deleted.is_empty(),
-                             "restored": restored, "deleted": deleted, "skipped": skipped});
+        // W003-17: after a failed write or a missing snapshot no file is deleted
+        let hold = write_failed || !missing.is_empty();
+        for (p, path) in to_delete {
+            if hold {
+                skipped.push(json!({"path": p, "reason": "not deleted: another file of this checkpoint could not be restored"}));
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => deleted.push(p),
+                Err(e) => skipped.push(json!({"path": p, "reason": e.to_string()})),
+            }
+        }
+        // W016-35: a restore that had files to put back and put back none failed
+        let none_done = pending > 0 && restored.is_empty() && deleted.is_empty();
+        let mut out = json!({"ok": !none_done, "restored": restored, "deleted": deleted, "skipped": skipped});
+        if none_done && missing.is_empty() {
+            out["error"] = json!("No files were restored");
+        }
         if !skipped.is_empty() {
             // Source: checkpointing.md:99 - "Restored the code, but skipped N files"
             out["warning"] = json!(format!("Restored the code, but skipped {} files", skipped.len()));

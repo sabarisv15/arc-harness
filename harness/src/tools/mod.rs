@@ -10,6 +10,7 @@ pub mod claude;
 pub mod docs;
 pub mod external;
 pub mod fs;
+pub mod memory;
 pub mod misc;
 pub mod search;
 pub mod shell;
@@ -73,6 +74,8 @@ pub struct ToolState {
     /// the token cap an allow_large read used, so the common output cap does not cut that result (taken by cap_output)
     pub read_large_tokens: i64,
     pub todos: Vec<Value>,
+    /// CC1-26-6: (pattern, file) pairs whose security warning was already given in this chat
+    pub security_warned: BTreeSet<(String, String)>,
     /// the Task tools' list (claude.rs): {id, subject, description, activeForm, status}; mirrored into todos
     pub tasks: Vec<Value>,
     pub task_n: u64,
@@ -94,6 +97,8 @@ pub struct ToolState {
     pub web_search_hosts: BTreeSet<String>,
     pub web_hosts_allowed: BTreeSet<String>,
     pub web_searches: u32,
+    /// TOOLS-19-16 / W038-9: web_fetch calls in this chat, failed ones included
+    pub web_fetches: u32,
     /// when the search count was last refilled (WebSearch session limit refill)
     pub web_search_refill_at: Option<std::time::Instant>,
     /// page images for the agent's own context: the orchestrator puts them in a user message after the tool result
@@ -112,6 +117,10 @@ pub struct ToolState {
     pub effort_name: String,
     /// stopped subagents by handle: {"kind", "output_file", "effort"}
     pub subagent_handles: BTreeMap<String, Value>,
+    /// CC2-06-60: SendMessage (agent + text hash) -> when it was last sent
+    pub sent_messages: BTreeMap<String, f64>,
+    /// CC2-24-146: runs per capped command substring in this chat
+    pub script_runs: BTreeMap<String, i64>,
     pub subagent_n: i64,
     /// A1: budget tokens set aside for subagents that are running now, and what finished ones of this message spent
     pub subagent_reserved: i64,
@@ -130,6 +139,9 @@ pub struct ToolState {
     pub skill_args: String,
     /// the chat's file checkpoints (checkpoints.rs); None in subagents (checkpointing.md:80-85) and git workspaces
     pub checkpoints: Option<Arc<crate::checkpoints::Store>>,
+    /// fixes.memory_tool: the user's memory folder, which the `memory` tool serves as /memories. None = memory is off for
+    /// this chat, or this is a subagent (the main chat's memory is not loaded into subagents, memory.md:560)
+    pub memory_dir: Option<PathBuf>,
 }
 
 impl ToolContext {
@@ -587,6 +599,41 @@ pub async fn tool_path(ctx: &ToolContext, path: &str) -> Result<PathBuf, PathDen
     Ok(hp)
 }
 
+/// CC1-21-43 / LOG-01-215: a NUL byte in a path fails only that call, with an error telling the model to remove it.
+/// W006-65 / CC1-21-39: a path that hides text-direction (U+202A-202E, U+2066-2069) or C0 control characters is
+/// refused, shown with U+FFFD in place of each.
+pub fn path_chars_refused(path: &str) -> Option<String> {
+    if path.contains('\0') {
+        return Some("[error] path contains a NUL byte; remove it and try again.".into());
+    }
+    let hidden = |c: char| ('\u{202a}'..='\u{202e}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c) || (c as u32) < 0x20;
+    if path.chars().any(hidden) {
+        let shown: String = path.chars().map(|c| if hidden(c) { '\u{fffd}' } else { c }).collect();
+        return Some(format!("[error] the path {shown} contains hidden text-direction or control characters (shown as \u{fffd}); \
+                             remove them and use the plain file name."));
+    }
+    None
+}
+
+/// Windows reserved device names (LOG-01-D101): CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an extension.
+pub fn reserved_device_name(p: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_uppercase()) else { return false };
+    let stem = name.split('.').next().unwrap_or("").trim_end();
+    matches!(stem, "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// LOG-01-D101: Read never blocks on a FIFO, /dev/stdin or a device: anything that is not a regular file or a folder,
+/// and the Windows device names, is refused before it is opened.
+pub fn not_regular_refused(p: &Path, path: &str) -> Option<String> {
+    let special = reserved_device_name(p) || std::fs::metadata(p).map(|m| !m.is_file() && !m.is_dir()).unwrap_or(false);
+    special.then(|| format!("[error] {path} is a device, pipe or other special file, not a regular file, so it is not read \
+                             (reading it could block). Read a regular file instead."))
+}
+
 pub fn perm(e: PathDenied) -> String {
     format!("PermissionError: {}", e.0)
 }
@@ -752,7 +799,7 @@ pub const ORDER: [&str; 17] = ["read", "write", "edit", "grep", "glob", "bash", 
 /// Every ported tool, in the Python registration order.
 pub fn default_registry() -> ToolRegistry {
     let mut all: Vec<Tool> = fs::tools().into_iter().chain(shell::tools()).chain(docs::tools()).chain(misc::tools())
-        .chain(external::tools()).chain(web::tools()).chain(search::tools()).chain(claude::tools()).chain([fs::notebook_tool()]).collect();
+        .chain(external::tools()).chain(web::tools()).chain(search::tools()).chain(claude::tools()).chain([fs::notebook_tool()]).chain(memory::tools()).collect();
     all.sort_by_key(|t| ORDER.iter().position(|n| *n == t.name).unwrap_or(ORDER.len()));
     let mut r = ToolRegistry::default();
     for t in all {
@@ -773,3 +820,5 @@ mod tests_external;
 mod tests_p3;
 #[cfg(test)]
 mod tests_p5;
+#[cfg(test)]
+mod tests_p6;

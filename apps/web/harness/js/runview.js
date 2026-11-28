@@ -5,7 +5,7 @@ import { el, iconBtn, fmtDuration, fmtClock, fmtBytes, fmtTokens, fileTile, file
 import { icon, aiMark } from './icons.js';
 import { AnswerView } from './answer.js';
 import { renderTextInto } from '../../js/markdown.js';
-import { currentStep, pendingApproval } from './reducer.js';
+import { currentStep, pendingApproval, pendingApprovals } from './reducer.js';
 import { modelLabel, effortLabel } from './composer.js';
 
 /* ------------------------------------------------------------------ user turn */
@@ -228,6 +228,8 @@ function hlShell(cmd) {
    "destructive command: …", "deletes files: …", "network access: …", "send: …") with the command cut at 120-200 chars,
    and sends the whole command (or an edit's diff) as `details`. The command shown is the whole one. */
 const ACTION_PREFIX = /^(Run a command on your computer|destructive command|deletes files|deletes uploaded documents|network access|send): /;
+/** W006-67: how long a new approval card ignores clicks and keys. */
+const APPROVAL_ARM_MS = 500;
 
 export function approvalCommand(a) {
   if (!a || a.kind === 'question') return '';
@@ -699,9 +701,11 @@ export class RunView {
     } else if (it.type === 'step') {
       const s = r.steps[it.key];
       ic = TOOL_ICON[s.tool] || 'wrench';
-      title = s.status === 'running' ? s.title : pastTitle(s);
-      state = s.status;
-      meta = s.status === 'running' ? fmtDuration(Math.max(1, Math.floor(Date.now() / 1000 - s.start))) : s.status === 'stopped' ? 'stopped' : fmtDuration(s.duration);
+      title = s.status === 'running' ? s.title : s.status === 'blocked' ? `Not run: ${s.title}` : pastTitle(s);
+      // W007-28: a call refused by a permission rule, a hook or the user is shown as not run, not as failed
+      state = s.status === 'blocked' ? 'stopped' : s.status;
+      meta = s.status === 'running' ? fmtDuration(Math.max(1, Math.floor(Date.now() / 1000 - s.start))) : s.status === 'stopped' ? 'stopped'
+        : s.status === 'blocked' ? 'not run' : fmtDuration(s.duration);
       expandable = !!(s.args || s.output);
       body = () => {
         // Claude's opened step (owner's screenshot 2026-11-18): the command in a code block with its words coloured and
@@ -752,7 +756,7 @@ export class RunView {
       title = a.kind === 'question' ? `Asked: ${a.action}` : a.status === 'pending' ? 'Waiting for your OK'
         : a.status === 'denied' || a.status === 'expired' ? `Not allowed: ${cmd || a.action}` : `Allowed: ${cmd || a.action}`;
       meta = a.status === 'pending' ? 'waiting' : a.status === 'approved' ? 'approved' : a.status === 'denied' ? 'denied'
-        : a.status === 'answered' ? `answer: ${a.answer}` : 'no answer';
+        : a.status === 'answered' ? `answer: ${Array.isArray(a.answer) ? a.answer.join('; ') : a.answer}` : 'no answer';
       state = a.status === 'pending' ? 'waiting' : a.status === 'denied' || a.status === 'expired' ? 'stopped' : 'done';
     } else if (it.type === 'memory') {
       const m = r.memory[Number(it.key)];
@@ -836,9 +840,20 @@ export class RunView {
   renderApproval() {
     const a = pendingApproval(this.run);
     const id = a ? a.id : '';
-    if (this.approvalEl.dataset.id === id) return;
+    // LOG-01-327: stacked prompts show "2 of 5": the stack is every prompt waiting since the first of them appeared
+    const waiting = pendingApprovals(this.run);
+    if (!waiting.length) this.apStack = null;
+    else if (!this.apStack || !waiting.some((w) => this.apStack.has(w.id))) this.apStack = new Set(waiting.map((w) => w.id));
+    else waiting.forEach((w) => this.apStack.add(w.id));
+    const total = this.apStack ? this.apStack.size : 0;
+    const countText = total > 1 ? `${total - waiting.length + 1} of ${total}` : '';
+    if (this.approvalEl.dataset.id === id) {
+      if (this.apCount) { this.apCount.textContent = countText; this.apCount.hidden = !countText; }
+      return;
+    }
     this.approvalEl.dataset.id = id;
     this.approvalEl.textContent = '';
+    this.apCount = null;
     if (!a) return;
     const card = el('div', 'approval');
     card.setAttribute('role', 'group');
@@ -851,12 +866,18 @@ export class RunView {
     const change = (a.action.match(/^Change your file (.+)$/) || [])[1];
     const q = a.kind === 'question' ? 'Question for you' : cmd ? 'Allow this command?' : change ? `Allow changes to ${change}?` : 'Allow this?';
     head.appendChild(icon(a.kind === 'question' ? 'messageSquare' : cmd ? 'terminal' : 'shieldCheck', { size: 16 }));
-    head.appendChild(el('span', 'approval-kicker', q));
+    head.appendChild(el('span', 'approval-kicker', a.kind === 'question' && a.header ? a.header : q));
+    this.apCount = el('span', 'approval-count', countText);
+    this.apCount.hidden = !countText;
+    head.appendChild(this.apCount);
     card.appendChild(head);
     if (a.kind === 'question') {
       card.appendChild(el('p', 'approval-action', a.action));
       if (a.details) card.appendChild(el('pre', 'approval-details', a.details));
     } else {
+      // LOG-01-D006: the prompt says why it asks (the harness's reason) next to the whole command
+      const why = cmd ? (a.action.match(ACTION_PREFIX) || [])[1] : '';
+      if (why) card.appendChild(el('p', 'approval-why', `Why it asks: ${why}`));
       if (cmd) card.appendChild(el('pre', 'approval-cmd', cmd));
       else card.appendChild(el('p', 'approval-action', a.action));
       // everything the harness sent about the action is shown (a diff, a file's new text, a hook's reason): the user
@@ -864,15 +885,56 @@ export class RunView {
       if (a.details && a.details !== cmd) card.appendChild(el('pre', 'approval-details', a.details));
     }
     const bar = el('div', 'approval-bar');
+    // W006-67: keys typed just after sending a message, or clicks before the card is read, must not answer it; the
+    // buttons ignore clicks and keys for the first ~500 ms
+    const shownAt = Date.now();
+    const armed = () => Date.now() - shownAt >= APPROVAL_ARM_MS;
+    card.addEventListener('keydown', (e) => { if (!armed() && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); e.stopPropagation(); } }, true);
     const send = (payload, btn) => {
+      if (!armed()) return;
       bar.querySelectorAll('button, input').forEach((b) => { b.disabled = true; });
+      card.querySelectorAll('.approval-note, .approval-free input, .approval-free button').forEach((b) => { b.disabled = true; });
       if (btn) btn.classList.add('busy');
-      this.ctx.onApprove(this, a, payload).catch(() => { bar.querySelectorAll('button, input').forEach((b) => { b.disabled = false; }); });
+      this.ctx.onApprove(this, a, payload).catch(() => {
+        card.querySelectorAll('button, input').forEach((b) => { b.disabled = false; });
+      });
     };
-    if (a.kind === 'question') {
+    const optBtn = (o) => {
+      // SDK-12-30: an option shows its label and, under it, its description
+      const b = el('button', 'an-btn an-btn--secondary an-btn--sm approval-opt'); b.type = 'button';
+      b.appendChild(el('span', 'approval-opt-label', o.label));
+      if (o.description) { b.appendChild(el('span', 'approval-opt-desc', o.description)); b.title = o.description; }
+      return b;
+    };
+    if (a.kind === 'question' && a.multiSelect) {
+      // LOG-01-330, LOG-01c-123: multi-select options toggle; the answer is an array, with any typed Other text kept
+      const picked = new Set();
       for (const o of a.options || []) {
-        const b = el('button', 'an-btn an-btn--secondary an-btn--sm', o); b.type = 'button';
-        b.addEventListener('click', () => send({ answer: o }, b));
+        const b = optBtn(o);
+        b.setAttribute('aria-pressed', 'false');
+        b.addEventListener('click', () => {
+          if (!armed()) return;
+          if (picked.has(o.label)) picked.delete(o.label); else picked.add(o.label);
+          const on = picked.has(o.label);
+          b.setAttribute('aria-pressed', String(on)); b.classList.toggle('is-picked', on);
+        });
+        bar.appendChild(b);
+      }
+      const form = el('form', 'approval-free');
+      const inp = el('input', 'an-input'); inp.placeholder = 'Other (optional)'; inp.setAttribute('aria-label', 'Other answer');
+      const go = el('button', 'an-btn an-btn--primary an-btn--sm', 'Send'); go.type = 'submit';
+      form.append(inp, go);
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const ans = [...picked];
+        if (inp.value.trim()) ans.push(inp.value.trim());
+        if (ans.length) send({ answer: ans }, go);
+      });
+      card.append(bar, form);
+    } else if (a.kind === 'question') {
+      for (const o of a.options || []) {
+        const b = optBtn(o);
+        b.addEventListener('click', () => send({ answer: o.label }, b));
         bar.appendChild(b);
       }
       const form = el('form', 'approval-free');
@@ -882,10 +944,25 @@ export class RunView {
       form.addEventListener('submit', (e) => { e.preventDefault(); if (inp.value.trim()) send({ answer: inp.value.trim() }, go); });
       card.append(bar, form);
     } else {
+      // CC2-19-4, CC2-19-5, LOG-01-326: an optional note goes with Allow or Deny (not with "Always allow"); on Deny it
+      // is the reason the agent reads, and a Deny with no note ends the turn
+      let note = null;
+      if (a.commentOk) {
+        note = el('input', 'an-input approval-note');
+        note.placeholder = 'Add a note for Arc (optional)';
+        note.setAttribute('aria-label', 'Note sent with your answer');
+        note.maxLength = 2000;
+        card.appendChild(note);
+      }
+      const withNote = (p) => { const c = note && note.value.trim(); return c ? { ...p, comment: c } : p; };
       const deny = el('button', 'an-btn an-btn--secondary an-btn--sm', 'Deny'); deny.type = 'button';
       const ok = el('button', 'an-btn an-btn--primary an-btn--sm', 'Allow'); ok.type = 'button';
-      deny.addEventListener('click', () => send({ approved: false }, deny));
-      ok.addEventListener('click', () => send({ approved: true }, ok));
+      deny.addEventListener('click', () => send(withNote({ approved: false }), deny));
+      ok.addEventListener('click', () => send(withNote({ approved: true }), ok));
+      if (note) {
+        deny.dataset.tip = 'Deny. With a note, Arc tries another way; without one, it stops.';
+        deny.setAttribute('aria-label', deny.dataset.tip);
+      }
       bar.append(deny);
       // desktop app (no sandbox): Claude Code's "Yes, and don't ask again" for this kind of action, for this chat
       if (a.allowAlways) {
@@ -1033,7 +1110,10 @@ export class RunView {
     }
     this.todoEl.hidden = false;
     const done = todos.filter((t) => t.status === 'completed').length;
-    const nowIdx = todos.findIndex((t) => t.status === 'in_progress');
+    let nowIdx = todos.findIndex((t) => t.status === 'in_progress');
+    // 2026-11-28 (owner: "current la ena task run aaguthunu therila"): some models leave every item "pending". While the
+    // run works, the first unfinished item is the one in hand, which is what the head's "k/n" already counted.
+    if (nowIdx < 0 && this.run.status === 'running') nowIdx = todos.findIndex((t) => t.status !== 'completed');
     // the docked card is short: a head line (step k of n, a progress bar) that folds the rows away on click
     const open = this.planOpen ?? true;
     const prev = new Map([...this.todoEl.querySelectorAll('.plan-item')].map((li) => [li.dataset.text, li.dataset.st]));
@@ -1055,8 +1135,8 @@ export class RunView {
     }
     const ol = el('ol', 'plan-list');
     ol.setAttribute('aria-label', `Task list, ${done} of ${todos.length} done`);
-    for (const t of todos) {
-      const st = t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'now' : 'todo';
+    for (const [i, t] of todos.entries()) {
+      const st = t.status === 'completed' ? 'done' : i === nowIdx ? 'now' : 'todo';
       const text = t.content.replace(/\*\*|__|`/g, '');
       const was = prev.get(text);
       // each change gets its own motion: a tick pops in, the new step in hand slides in, a new row fades up

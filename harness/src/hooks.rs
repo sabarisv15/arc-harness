@@ -10,6 +10,7 @@ use crate::repetition::{py_re, RepetitionDetector};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -180,6 +181,14 @@ impl Hooks {
                 .with_meta(meta);
             s.interventions.push(iv.clone());
             return Some(iv);
+        }
+        if b.token_countdown && b.max_total_tokens > 0 && s.steps > 1 {
+            // P0-A token-budget-countdown (W050-5, BUILD-01-18): with the switch on, a running count of the budget
+            // left after each step, so the model paces the work and finishes before the stop. Off by default:
+            // "budget countdowns rendered into context can cause premature wrap-up" (GH1-20-77, W045-20).
+            let left = (b.max_total_tokens - s.tokens).max(0);
+            return Some(Intervention::new("budget_countdown", &format!("[Token budget: about {left} of {} tokens left for this message.]",
+                b.max_total_tokens), "continue").with_meta(meta));
         }
         // the soft reminder names steps / time only (tokens show at the 85 % warning and the stop)
         let step = b.budget_reminder_interval;
@@ -466,6 +475,10 @@ const OUTPUT_FIELDS: [&str; 9] = ["continue", "stopReason", "suppressOutput", "s
 const PROMPT_PARALLEL: usize = 12;
 /// Async command hooks: the doc does not enforce `timeout` on them (hooks.md:4291); a stuck one is still ended after a day
 const ASYNC_CAP_S: f64 = 86_400.0;
+/// LOG-01-062: a prompt / agent hook timeout under 1 s counts as 1 s
+const PROMPT_MIN_TIMEOUT_S: f64 = 1.0;
+/// CC2-08-113: on these events exit 2 with empty stdout and a missing-file stderr is a non-blocking error
+const MISSING_FILE_EVENTS: [&str; 3] = ["Stop", "SubagentStop", "TaskCompleted"];
 
 /// CLAUDE_CODE_STOP_HOOK_BLOCK_CAP raises the number of Stop-hook blocks in a row (default 8).
 pub fn stop_block_cap(default: i64) -> i64 {
@@ -512,6 +525,9 @@ pub struct HookResult {
     pub failed: bool,
     /// an HTTP WorktreeCreate hook's hookSpecificOutput.worktreePath
     pub worktree_path: Option<String>,
+    /// CC2-08-111, CC2-09-26, CC2-08-115, CC2-08-532, W004-35, W005-4, W033-21: user-visible `<hook name> hook error`
+    /// notices for failed runs (also emitted on the session bus as `hook_message` with kind "error")
+    pub notices: Vec<String>,
 }
 
 /// One handler's raw outcome, before the event rules apply.
@@ -523,6 +539,8 @@ struct Raw {
     /// a failure that is not an exit code (HTTP error, timeout, could not start)
     failure: Option<String>,
     timed_out: bool,
+    /// W023-25: the run was killed because the user stopped (the event was abandoned)
+    cancelled: bool,
     /// a prompt hook's verdict, translated to JSON output by the event rules
     prompt: Option<(bool, String, bool)>,
 }
@@ -543,20 +561,54 @@ pub struct CommandHooks {
     /// (event, text) from async hooks that finished, for the next turn (hooks.md:4299)
     async_out: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     prompt_slots: Arc<tokio::sync::Semaphore>,
+    /// W005-35, CC2-24-208: the sandbox.credentials deny variables removed from command hooks' environment
+    /// (sandbox::credential_deny_env; set by whoever builds the hooks: `*hooks.deny_env.lock().unwrap() = ...`)
+    pub deny_env: std::sync::Mutex<Vec<String>>,
+    /// SDK-30-186: the effort level sent as `effort: {level}` (set_effort)
+    pub effort: std::sync::Mutex<Option<String>>,
+    /// LOG-01-311: `once: true` handlers that already ran successfully in this session
+    once_done: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// W023-25: set by interrupt() (the user's stop); running command hooks of the abandoned event are killed
+    abort: std::sync::Mutex<Arc<AtomicBool>>,
+    /// LOG-01-D028: set by close(); pending async hooks are killed
+    closing: Arc<AtomicBool>,
 }
 
 /// Run `command` in the host shell with `stdin`; (exit code, stdout, stderr). -1 when it cannot start or times out;
 /// the whole tree is killed at the timeout.
+/// (The safety screen runs through here and keeps the full environment: its ARCNAVE_SAFETY_* settings are read there.)
 pub fn exec_hook(command: &str, stdin: &str, timeout: Duration) -> (i32, String, String) {
-    exec_hook_in(command, stdin, timeout, None)
+    exec_hook_env(command, stdin, timeout, None, None)
 }
 
-/// exec_hook in `cwd`. Source: hooks.md:405 - handlers run in the session's current directory; hooks.md:547 - the
-/// project root is exported as CLAUDE_PROJECT_DIR.
-pub fn exec_hook_in(command: &str, stdin: &str, timeout: Duration, cwd: Option<&str>) -> (i32, String, String) {
+/// exec_hook in `cwd`, for command hooks. Source: hooks.md:405 - handlers run in the session's current directory;
+/// hooks.md:547 - the project root is exported as CLAUDE_PROJECT_DIR. W005-35, CC2-24-208: a hook's environment is
+/// scrubbed of the harness's ARCNAVE_* / BRIDGE_* variables and the `deny` names (sandbox.credentials deny variables).
+pub fn exec_hook_in(command: &str, stdin: &str, timeout: Duration, cwd: Option<&str>, deny: &[String]) -> (i32, String, String) {
+    exec_hook_env(command, stdin, timeout, cwd, Some(deny))
+}
+
+fn exec_hook_env(command: &str, stdin: &str, timeout: Duration, cwd: Option<&str>, scrub: Option<&[String]>) -> (i32, String, String) {
+    exec_spawn(command, None, stdin, timeout, cwd, scrub, &[])
+}
+
+/// exec_hook_in with the exec form and a cancel signal. CC2-08-63, CC2-08-67, LOG2E-W20-04: with `args`, `command` is
+/// resolved on PATH and spawned directly, each element one argument, no shell. W023-25, LOG-01-D028: when any of
+/// `cancel` is set the process tree is killed and the run returns -1 with stderr "hook cancelled".
+pub fn exec_hook_with(command: &str, args: Option<&[String]>, stdin: &str, timeout: Duration, cwd: Option<&str>, deny: &[String],
+                      cancel: &[Arc<AtomicBool>]) -> (i32, String, String) {
+    exec_spawn(command, args, stdin, timeout, cwd, Some(deny), cancel)
+}
+
+fn exec_spawn(command: &str, args: Option<&[String]>, stdin: &str, timeout: Duration, cwd: Option<&str>, scrub: Option<&[String]>,
+              cancel: &[Arc<AtomicBool>]) -> (i32, String, String) {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
-    let mut c = if cfg!(windows) {
+    let mut c = if let Some(a) = args {
+        let mut c = Command::new(command);
+        c.args(a);
+        c
+    } else if cfg!(windows) {
         let mut c = Command::new("cmd");
         #[cfg(windows)]
         {
@@ -569,12 +621,19 @@ pub fn exec_hook_in(command: &str, stdin: &str, timeout: Duration, cwd: Option<&
         c.arg("-c").arg(command);
         c
     };
+    if let Some(deny) = scrub {
+        crate::sandbox::scrub_child_env(&mut c, deny);
+    }
     if let Some(d) = cwd.filter(|d| std::path::Path::new(d).is_dir()) {
         c.current_dir(d).env("CLAUDE_PROJECT_DIR", d);
     }
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match c.spawn() {
         Ok(ch) => ch,
+        // hooks.md:896 - a command that cannot be found ends like the shell's 127 (exec form has no shell to say so)
+        Err(e) if args.is_some() && e.kind() == std::io::ErrorKind::NotFound => {
+            return (127, String::new(), format!("hook command not found: {command}"))
+        }
         Err(e) => return (-1, String::new(), format!("hook failed to start: {e}")),
     };
     let job = crate::sandbox::Job::new().filter(|j| j.assign(&child));
@@ -593,10 +652,12 @@ pub fn exec_hook_in(command: &str, stdin: &str, timeout: Duration, cwd: Option<&
     });
     let (to, te) = (reader(Box::new(child.stdout.take().unwrap())), reader(Box::new(child.stderr.take().unwrap())));
     let t0 = Instant::now();
+    let mut cancelled = false;
     let code = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st.code().unwrap_or(-1)),
-            Ok(None) if t0.elapsed() >= timeout => {
+            Ok(None) if t0.elapsed() >= timeout || cancel.iter().any(|f| f.load(Ordering::SeqCst)) => {
+                cancelled = t0.elapsed() < timeout;
                 crate::sandbox::kill_tree(&mut child, &[], job.as_ref());
                 let _ = child.wait();
                 break None;
@@ -615,6 +676,7 @@ pub fn exec_hook_in(command: &str, stdin: &str, timeout: Duration, cwd: Option<&
     let (out, err) = (join(to), join(te));
     match code {
         Some(c) => (c, out, err),
+        None if cancelled => (-1, String::new(), "hook cancelled".into()),
         None => (-1, String::new(), format!("hook timed out after {:.0}s", timeout.as_secs_f64())),
     }
 }
@@ -722,7 +784,8 @@ pub fn handler_timeout(event: &str, h: &Map<String, Value>) -> f64 {
         return own.map(|t| t.min(60.0)).or(env).unwrap_or(1.5);
     }
     if let Some(t) = own {
-        return t;
+        // LOG-01-062: a prompt / agent hook timeout under 1 s counts as 1 s
+        return if ty == "prompt" || ty == "agent" { t.max(PROMPT_MIN_TIMEOUT_S) } else { t };
     }
     if ty == "prompt" {
         return 30.0;
@@ -841,6 +904,39 @@ struct Fold {
     reasons: Vec<String>,
     asks: Vec<String>,
     decisions: Vec<String>,
+    /// the notice name: "<Event>" or "<Event>:<tool>" on tool events (hooks.md:877, 884)
+    label: String,
+    /// SDK-23-57: PreToolUse handlers that did not respond before their timeout
+    timeouts: Vec<String>,
+}
+
+/// CC2-09-18, LOG-01-311: a handler's identity - its event, type and command (with `args`), url or prompt.
+fn handler_id(event: &str, h: &Map<String, Value>) -> String {
+    let ty = h.get("type").and_then(Value::as_str).unwrap_or("command");
+    let what = match ty {
+        "http" => s_of(h.get("url")),
+        "prompt" => s_of(h.get("prompt")),
+        _ => format!("{}\u{0}{}", s_of(h.get("command")), h.get("args").map(Value::to_string).unwrap_or_default()),
+    };
+    format!("{event}\u{0}{ty}\u{0}{what}")
+}
+
+/// CC2-08-63: the exec-form argument vector, or None for the shell form.
+fn exec_args(h: &Map<String, Value>) -> Option<Vec<String>> {
+    h.get("args").and_then(Value::as_array).map(|a| a.iter().map(|v| s_of(Some(v))).collect())
+}
+
+/// CC2-09-26: the first stderr line of a failed run.
+fn first_line(err: &str) -> String {
+    splitlines(strip(err)).first().map(|l| head_chars(l, 300)).unwrap_or_default()
+}
+
+/// CC2-08-115: the parse message of stdout that is not one JSON object.
+fn json_error(out: &str) -> String {
+    match serde_json::from_str::<Value>(strip(out)) {
+        Err(e) => e.to_string(),
+        Ok(_) => "several JSON values on stdout".into(),
+    }
 }
 
 impl CommandHooks {
@@ -849,7 +945,25 @@ impl CommandHooks {
         Self { config, session_id: session_id.into(), cwd: cwd.into(), transcript_path: transcript_path.into(),
                data_dir: data_dir.into(), spill_n: Default::default(), permission_mode: std::sync::Mutex::new("default".into()),
                llm: std::sync::Mutex::new(None), agent: std::sync::Mutex::new(None), async_out: Default::default(),
-               prompt_slots: Arc::new(tokio::sync::Semaphore::new(PROMPT_PARALLEL)) }
+               prompt_slots: Arc::new(tokio::sync::Semaphore::new(PROMPT_PARALLEL)), deny_env: Default::default(),
+               effort: Default::default(), once_done: Default::default(), abort: Default::default(), closing: Default::default() }
+    }
+
+    /// SDK-30-186: the effort level (low / medium / high / xhigh / max) sent as `effort: {level}`; "" removes it.
+    pub fn set_effort(&self, level: &str) {
+        *self.effort.lock().unwrap() = Some(level.trim().to_string()).filter(|l| !l.is_empty());
+    }
+
+    /// W023-25: the user stopped - kill the process trees of the command hooks that are running now. Hooks started
+    /// later are not affected.
+    pub fn interrupt(&self) {
+        let old = std::mem::replace(&mut *self.abort.lock().unwrap(), Arc::new(AtomicBool::new(false)));
+        old.store(true, Ordering::SeqCst);
+    }
+
+    /// LOG-01-D028: the session ends - kill pending async hooks.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
     }
 
     pub fn active(&self, event: &str) -> bool {
@@ -873,6 +987,7 @@ impl CommandHooks {
 
     fn select(&self, event: &str, key: Option<&str>, if_ok: Option<&(dyn Fn(&str) -> bool + Sync)>) -> (Vec<Map<String, Value>>, Vec<Value>) {
         let (mut out, mut skipped) = (vec![], vec![]);
+        let mut seen = HashSet::new();
         let key = if NO_MATCHER.contains(&event) { None } else { key };
         for entry in self.config.get(event).into_iter().flatten() {
             let Some(e) = entry.as_object() else { continue };
@@ -907,6 +1022,15 @@ impl CommandHooks {
                         }
                     }
                 }
+                let id = handler_id(event, h);
+                // LOG-01-311: a `once: true` handler that already succeeded is removed
+                if truthy(h.get("once")) && self.once_done.lock().unwrap().contains(&id) {
+                    continue;
+                }
+                // CC2-09-18: identical handlers in one event run once
+                if !seen.insert(id) {
+                    continue;
+                }
                 out.push(h.clone());
             }
         }
@@ -937,6 +1061,10 @@ impl CommandHooks {
         payload.insert("transcript_path".into(), json!(self.transcript_path));
         payload.insert("cwd".into(), json!(self.cwd));
         payload.insert("permission_mode".into(), json!(self.permission_mode.lock().unwrap().clone()));
+        // SDK-30-186: effort {level}
+        if let Some(l) = self.effort.lock().unwrap().clone() {
+            payload.insert("effort".into(), json!({"level": l}));
+        }
         payload.insert("hook_event_name".into(), json!(event));
         if let Some((id, ty)) = self.agent.lock().unwrap().clone() {
             payload.insert("agent_id".into(), json!(id));
@@ -970,6 +1098,9 @@ impl CommandHooks {
             Async,
         }
         let mut jobs = vec![];
+        let abort = self.abort.lock().unwrap().clone();
+        // CC2-08-67: path placeholders are substituted into an exec-form command and each argument as plain strings
+        let sub = |s: &str| s.replace("${CLAUDE_PROJECT_DIR}", &self.cwd);
         for h in &cmds {
             let ty = h.get("type").and_then(Value::as_str).unwrap_or("command").to_string();
             let timeout = Duration::from_secs_f64(handler_timeout(event, h));
@@ -984,13 +1115,34 @@ impl CommandHooks {
                     jobs.push(Job::Sync(tokio::spawn(run_prompt(llm, self.prompt_slots.clone(), text, timeout))));
                 }
                 _ => {
-                    let command = s_of(h.get("command"));
-                    if h.get("async").and_then(Value::as_bool) == Some(true) {
+                    let args = exec_args(h).map(|a| a.iter().map(|x| sub(x)).collect::<Vec<String>>());
+                    let command = if args.is_some() { sub(&s_of(h.get("command"))) } else { s_of(h.get("command")) };
+                    // CC2-08-64, GH2-22-20: asyncRewake also runs in the background
+                    let rewake = h.get("asyncRewake").and_then(Value::as_bool) == Some(true);
+                    if h.get("async").and_then(Value::as_bool) == Some(true) || rewake {
                         // Source: hooks.md:4263, 4297-4299 - runs in the background; its additionalContext and
                         // systemMessage reach Claude on the next turn; decision fields have no effect
                         let (out, ev, si, cwd) = (self.async_out.clone(), event.to_string(), stdin.clone(), self.cwd.clone());
+                        let deny = self.deny_env.lock().unwrap().clone();
+                        // hooks.md:4290 - timeout is not enforced on async hooks, but it is on asyncRewake
+                        let limit = if rewake { timeout } else { Duration::from_secs_f64(ASYNC_CAP_S) };
+                        let (closing, once) = (self.closing.clone(), truthy(h.get("once")).then(|| (self.once_done.clone(), handler_id(event, h))));
                         tokio::task::spawn_blocking(move || {
-                            let (_, o, _) = exec_hook_in(&command, &si, Duration::from_secs_f64(ASYNC_CAP_S), Some(&cwd));
+                            // LOG-01-D028: close() kills a pending async hook
+                            let (code, o, e) = exec_hook_with(&command, args.as_deref(), &si, limit, Some(&cwd), &deny, &[closing]);
+                            if code == 0 {
+                                if let Some((set, id)) = once {
+                                    set.lock().unwrap().insert(id);
+                                }
+                            }
+                            if rewake && code == 2 {
+                                // CC2-08-64: exit 2 wakes Claude with stderr, or stdout if stderr is empty, as a reminder
+                                let t = if strip(&e).is_empty() { strip(&o).to_string() } else { strip(&e).to_string() };
+                                if !t.is_empty() {
+                                    out.lock().unwrap().push((ev.clone(), escape_reminder_tags(&t)));
+                                }
+                                return;
+                            }
                             let d = match classify(&o) {
                                 Stdout::Json(d) => Some(d),
                                 _ => o.lines().map(str::trim).filter(|l| l.starts_with('{') && l.ends_with('}'))
@@ -1010,17 +1162,24 @@ impl CommandHooks {
                         });
                         jobs.push(Job::Async);
                     } else {
-                        let (si, cwd) = (stdin.clone(), self.cwd.clone());
+                        let (si, cwd, deny) = (stdin.clone(), self.cwd.clone(), self.deny_env.lock().unwrap().clone());
+                        let abort = abort.clone();
                         jobs.push(Job::Sync(tokio::task::spawn_blocking(move || {
-                            let (code, out, err) = exec_hook_in(&command, &si, timeout, Some(&cwd));
+                            // W023-25: interrupt() kills this run's process tree
+                            let (code, out, err) = exec_hook_with(&command, args.as_deref(), &si, timeout, Some(&cwd), &deny, &[abort]);
                             let timed_out = code == -1 && err.starts_with("hook timed out");
-                            Raw { code, out, err, timed_out, ..Default::default() }
+                            let cancelled = code == -1 && err == "hook cancelled";
+                            Raw { code, out, err, timed_out, cancelled, ..Default::default() }
                         })));
                     }
                 }
             }
         }
-        let mut fold = Fold::default();
+        let label = match key.filter(|_| TOOL_EVENTS.contains(&event)) {
+            Some(k) => format!("{event}:{k}"),
+            None => event.to_string(),
+        };
+        let mut fold = Fold { label, ..Default::default() };
         for (h, job) in cmds.iter().zip(jobs) {
             let ty = h.get("type").and_then(Value::as_str).unwrap_or("command");
             let mut rec = Map::new();
@@ -1050,9 +1209,22 @@ impl CommandHooks {
         rec.insert("exit".into(), json!(code));
         let block_on_fail = h.get("onFailure").and_then(Value::as_str).unwrap_or("continue").eq_ignore_ascii_case("block");
         let mut failure = String::new();
+        // CC2-08-111, CC2-09-26: the text after "<hook name> hook error: " when the run failed
+        let mut notice: Option<String> = None;
+        if raw.cancelled {
+            // W023-25: the event was abandoned by the user's stop; nothing of this run applies
+            rec.insert("cancelled".into(), json!(true));
+            return;
+        }
+        let name = head_chars(&s_of(h.get("command").or(h.get("url")).or(h.get("prompt"))), 80);
         if raw.timed_out {
             res.timed_out = true;
+            // CC2-08-532: the notice names the hook and the timeout that fired; its output is discarded
+            notice = Some(format!("Hook \"{name}\" did not respond before its timeout ({:.0}s); its output was discarded",
+                                  handler_timeout(event, h)));
         }
+        let missing_file = code == 2 && MISSING_FILE_EVENTS.contains(&event) && strip(&raw.out).is_empty()
+            && raw.err.contains("No such file or directory");
         if let Some((ok, reason, impossible)) = &raw.prompt {
             // Source: hooks.md:4174 - on Stop / SubagentStop `impossible` lets the turn end
             if !ok && *impossible && (event == "Stop" || event == "SubagentStop") {
@@ -1065,6 +1237,11 @@ impl CommandHooks {
             rec.insert("ok".into(), json!(ok));
         } else if let Some(f) = raw.failure.clone() {
             failure = f;
+        } else if missing_file {
+            // CC2-08-113: exit 2, empty stdout, stderr says a file is missing: the hook never ran - non-blocking error
+            failure = format!("exit code {code}");
+            notice = Some(format!("Failed with non-blocking status code: {}", first_line(&raw.err)));
+            rec.insert("stderr".into(), json!(head_chars(strip(&raw.err), 500)));
         } else if code == 2 && !DISCARD_ALL.contains(&event) {
             // Source: hooks.md:847-857, 1047-1080 - exit 2: blocking error; JSON on stdout is still read, and a JSON
             // blocking decision's reason replaces stderr
@@ -1104,7 +1281,11 @@ impl CommandHooks {
                         self.apply_json(event, &d, false, fold, res);
                     }
                 }
-                Stdout::Bad => failure = "its output is not valid JSON".into(),
+                Stdout::Bad => {
+                    failure = "its output is not valid JSON".into();
+                    // CC2-08-115: the notice carries the parse message
+                    notice = Some(format!("Hook output is not valid JSON: {}", json_error(&raw.out)));
+                }
                 Stdout::Text(t) => {
                     res.stdout.push(t.clone());
                     if STDOUT_CONTEXT.contains(&event) {
@@ -1119,13 +1300,33 @@ impl CommandHooks {
             let parsed = if code != -1 { classify(&raw.out) } else { Stdout::Empty };
             match parsed {
                 Stdout::Json(d) if !block_on_fail && !DISCARD_ALL.contains(&event) => self.apply_json(event, &d, false, fold, res),
-                _ => {
+                p => {
                     let e = strip(&raw.err);
+                    let line = first_line(e);
                     failure = if code == -1 {
-                        splitlines(e).first().map(|l| head_chars(l, 300)).unwrap_or_else(|| "no stderr".into())
+                        if line.is_empty() { "no stderr".into() } else { line.clone() }
+                    } else if code == 127 && event == "PreToolUse" {
+                        // W005-3: exit 127 - the command was not found, so the hook's check may not have run
+                        "exit code 127: the hook command was not found, so its check may not have run".into()
                     } else {
                         format!("exit code {code}")
                     };
+                    if notice.is_none() {
+                        notice = Some(match p {
+                            // CC2-09-26: invalid or unparsable JSON - the notice carries the parse message
+                            Stdout::Bad => format!("Hook output is not valid JSON: {}", json_error(&raw.out)),
+                            _ if code == -1 => failure.clone(),
+                            // CC2-09-26: plain or empty stdout - the first stderr line
+                            _ => {
+                                let l = if line.is_empty() { "No stderr output".to_string() } else { line.clone() };
+                                if code == 127 && event == "PreToolUse" {
+                                    format!("Failed with non-blocking status code: {l} (the hook command was not found, so its check may not have run)")
+                                } else {
+                                    format!("Failed with non-blocking status code: {l}")
+                                }
+                            }
+                        });
+                    }
                     rec.insert("stderr".into(), json!(head_chars(e, 500)));
                 }
             }
@@ -1138,8 +1339,17 @@ impl CommandHooks {
             rec.insert("failed".into(), json!(failure));
             // Source: hooks.md:982-996 - onFailure "block" makes a failure do what exit 2 does on the event (on
             // PermissionRequest it denies); never on Stop / SubagentStop
-            if block_on_fail && !FAIL_OPEN_EVENTS.contains(&event) {
-                let name = head_chars(&s_of(h.get("command").or(h.get("url")).or(h.get("prompt"))), 80);
+            let blocks = block_on_fail && !FAIL_OPEN_EVENTS.contains(&event);
+            if !DISCARD_ALL.contains(&event) {
+                let n = notice.clone().unwrap_or_else(|| failure.clone());
+                res.notices.push(if blocks { format!("{} hook error: [{name}]: {n}; blocking because onFailure is \"block\"", fold.label) }
+                                 else { format!("{} hook error: {n}", fold.label) });
+            }
+            if !blocks && raw.timed_out && event == "PreToolUse" {
+                // SDK-23-57: a PreToolUse timeout blocks the call unless another hook denied; the turn continues
+                fold.timeouts.push(format!("PreToolUse hook \"{name}\" did not respond before its timeout ({:.0}s)", handler_timeout(event, h)));
+            }
+            if blocks {
                 let why = if raw.timed_out {
                     let t = handler_timeout(event, h);
                     format!("Hook \"{name}\" timed out after {t:.0}s; blocking because onFailure is \"block\"")
@@ -1156,6 +1366,11 @@ impl CommandHooks {
                     }
                 }
             }
+        }
+        // LOG-01-311 (hooks.md:429): a `once` handler is removed after its first successful run; a run that fails,
+        // blocks with exit 2 or times out stays
+        if truthy(h.get("once")) && failure.is_empty() && code == 0 && !raw.timed_out && raw.prompt.as_ref().is_none_or(|p| p.0) {
+            self.once_done.lock().unwrap().insert(handler_id(event, h));
         }
     }
 
@@ -1257,6 +1472,13 @@ impl CommandHooks {
     fn finish(&self, event: &str, fold: Fold, mut res: HookResult) -> HookResult {
         // Source: hooks.md:2097 (PreToolUse) and 3694 (PreModelSwitch) - deny > defer > ask > allow; this harness has a
         // user to ask, so defer is treated as ask
+        // SDK-23-57: a PreToolUse hook that timed out blocks the call when no other hook denied it
+        let mut fold = fold;
+        if event == "PreToolUse" && !res.blocked && !fold.timeouts.is_empty() {
+            res.blocked = true;
+            fold.reasons = std::mem::take(&mut fold.timeouts);
+            fold.decisions.push("deny".into());
+        }
         let has = |x: &str| fold.decisions.iter().any(|d| d == x);
         if !res.blocked && (has("ask") || has("defer")) {
             res.ask = true;
@@ -1271,6 +1493,11 @@ impl CommandHooks {
         for m in &res.system_messages {
             // Source: hooks.md:150 - systemMessage surfaces a message to the user
             crate::events::bus().emit(&self.session_id, "hook_message", crate::data!("event" => event, "text" => m.clone()));
+        }
+        res.notices = std::mem::take(&mut res.notices).iter().map(|c| self.cap(c, event)).collect();
+        for m in &res.notices {
+            // CC2-08-111, W004-35, W005-4: a hook failure is shown to the user, not only written to the trajectory
+            crate::events::bus().emit(&self.session_id, "hook_message", crate::data!("event" => event, "kind" => "error", "text" => m.clone()));
         }
         res
     }

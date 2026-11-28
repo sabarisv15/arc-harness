@@ -56,6 +56,11 @@ pub struct LlmResult {
     /// usage.prompt_tokens_details.cached_tokens; None = the server did not report it
     pub cached_tokens: Option<i64>,
     pub aborted: bool,
+    /// P0-C cache-diagnostics: where this request's prefix first differs from the previous request of the same client
+    /// (prefix_divergence), None when it only appends to it.
+    pub cache_divergence: Option<String>,
+    /// P0-E (GH1-20-213 / GH1-20-254 "assert the served model on every call"): the model id the response names
+    pub served_model: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -397,6 +402,27 @@ fn inkling_effort(eff: &str) -> &'static str {
     }
 }
 
+/// Effort levels from lowest to highest (Claude Code effort levels; "no_think" counts as "none").
+pub const EFFORT_LEVELS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub fn effort_rank(e: &str) -> Option<usize> {
+    let e = if e == "no_think" { "none" } else { e };
+    EFFORT_LEVELS.iter().position(|x| *x == e)
+}
+
+/// CC2-17-18, W017-32: `eff` lowered to `cap` when it is higher; an empty or unknown cap (or "max") changes nothing.
+pub fn cap_effort(eff: &str, cap: &str) -> String {
+    match (effort_rank(eff), effort_rank(cap)) {
+        (Some(a), Some(b)) if a > b => EFFORT_LEVELS[b].to_string(),
+        _ => eff.to_string(),
+    }
+}
+
+/// W007-10: the next lower effort level, for a retry after the server refused the requested one.
+pub fn lower_effort(eff: &str) -> Option<&'static str> {
+    effort_rank(eff).filter(|r| *r > 1).map(|r| EFFORT_LEVELS[r - 1])
+}
+
 fn nonempty(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
@@ -406,6 +432,8 @@ pub fn build_request(settings: &Settings, client_model: &str, messages: &[Value]
     let s = &settings.llm;
     let eff = nonempty(&o.reasoning_effort).map(String::from)
         .unwrap_or_else(|| o.effort.as_ref().map(|e| e.reasoning_effort.clone()).unwrap_or_else(|| s.default_effort.clone()));
+    // CC2-17-18: an effort above llm.max_effort is sent as the cap
+    let eff = cap_effort(&eff, &s.max_effort);
     let mt = o.max_tokens.filter(|m| *m != 0).unwrap_or_else(|| o.effort.as_ref().map(|e| e.max_tokens).unwrap_or(32768));
     let mut tb = o.thinking_budget.unwrap_or_else(|| o.effort.as_ref().map(|e| e.thinking_budget).unwrap_or(6000));
     if tb > mt - 256 {
@@ -602,7 +630,12 @@ fn build_dashscope(settings: &Settings, model: &str, messages: &[Value], eff: &s
     }
     req.insert("stream".into(), json!(o.stream));
     req.insert("enable_thinking".into(), json!(thinking));
-    if thinking {
+    if thinking && s.max_thinking_tokens > 0 {
+        // llm.max_thinking_tokens (Claude Code MAX_THINKING_TOKENS: one below the request's max output tokens at most,
+        // never below 1,024). Model Studio refuses the two together ("'reasoning_effort' and 'thinking_budget' cannot
+        // be set simultaneously", HTTP 400, checked live 2026-11-26), so the effort level is not sent with a cap.
+        req.insert("thinking_budget".into(), json!(1024i64.max(s.max_thinking_tokens.min(mt - 1))));
+    } else if thinking {
         let e = if eff.is_empty() { "medium" } else { eff };
         let v = if q4 { lookup(&Q4_EFFORT, e, "medium") } else { lookup(&DS_EFFORT, e, "high") };
         req.insert("reasoning_effort".into(), json!(v));
@@ -632,6 +665,62 @@ fn window_cache() -> &'static Mutex<HashMap<(String, String), i64>> {
     W.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// P0-C cache-diagnostics / prefix-cache-test. Prompt caching matches a prefix, so a request should repeat the previous
+/// one and only append. Sources: BUILD-32-01 "find where two consecutive requests diverge"; BUILD-32-02 divergence types
+/// "model, system, tools, messages changed (fix the earliest first)"; GH1-20-357 "the first divergence inside the
+/// overlap is the edit"; W038-13 / W042-17 report where they diverged. None = `next` extends `prev` (or a first call).
+/// Fields that do not take part in the prefix (stream, stream_options, max_tokens) are not compared.
+pub fn prefix_divergence(prev: &Value, next: &Value) -> Option<String> {
+    if prev.get("model") != next.get("model") {
+        return Some(format!("model: {} -> {}", py_str(prev.get("model")), py_str(next.get("model"))));
+    }
+    if prev.get("tools") != next.get("tools") {
+        let n = |v: &Value| v.get("tools").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+        return Some(format!("tools: {} -> {} definitions", n(prev), n(next)));
+    }
+    let empty = vec![];
+    let (a, b) = (prev.get("messages").and_then(Value::as_array).unwrap_or(&empty),
+                  next.get("messages").and_then(Value::as_array).unwrap_or(&empty));
+    let lead = a.iter().take_while(|m| m.get("role").and_then(Value::as_str) == Some("system")).count();
+    for i in 0..a.len().min(b.len()) {
+        if a[i] != b[i] {
+            let role = py_str(a[i].get("role"));
+            return Some(if i < lead { format!("system: message {i} changed") }
+                        else { format!("messages: message {i} ({role}) of {} changed", a.len()) });
+        }
+    }
+    if b.len() < a.len() {
+        return Some(format!("messages: {} of {} earlier messages left out", a.len() - b.len(), a.len()));
+    }
+    None
+}
+
+/// P0-E (GH1-20-213: "assert the served model equals the requested one (beyond alias resolution)"): a mismatch is a
+/// served id that neither equals the requested id nor contains it or is contained in it (a dated or path-prefixed
+/// alias such as "org/model-2026-01" for "model" passes). An empty served id is not judged.
+pub fn served_model_mismatch(requested: &str, served: &str) -> bool {
+    let (r, s) = (requested.trim().to_lowercase(), served.trim().to_lowercase());
+    !(s.is_empty() || r == s || s.contains(&r) || r.contains(&s))
+}
+
+/// P0-A stop-reason-handling (CC1-21-18): an HTTP 200 reply with no model message is reported as "empty or malformed
+/// response" with its content type, body kind and size, so a proxy or gateway in between is visible.
+pub fn empty_reply_problem(payload: &Value, ctype: &str, size: usize) -> Option<String> {
+    let ok = payload.get("choices").and_then(Value::as_array).is_some_and(|c| !c.is_empty());
+    if ok {
+        return None;
+    }
+    let kind = match payload {
+        Value::Object(m) if m.contains_key("error") => "an error object",
+        Value::Object(_) => "an object with no choices",
+        Value::Array(_) => "a list",
+        Value::Null => "null",
+        _ => "a plain value",
+    };
+    let detail = payload.get("error").map(|e| format!(": {}", e.to_string().chars().take(300).collect::<String>())).unwrap_or_default();
+    Some(format!("empty or malformed response from /chat/completions: HTTP 200, content-type {ctype}, body is {kind}, {size} bytes{detail}"))
+}
+
 /// on_retry(attempt, of, wait_s, reason), called before each retry wait so the user sees "Retrying in N s".
 pub type OnRetry = Arc<dyn Fn(u32, u32, f64, &str) + Send + Sync>;
 
@@ -644,6 +733,45 @@ pub struct LlmClient {
     pub timeout_s: u64,
     pub on_retry: Option<OnRetry>,
     window: Arc<Mutex<Option<i64>>>,
+    last_body: Arc<Mutex<Option<Value>>>,
+}
+
+/// GH2-04-39: up to a quarter of the backoff added, from the clock's nanoseconds (no random crate)
+fn jitter(backoff: f64) -> f64 {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    backoff * 0.25 * (n % 1000) as f64 / 1000.0
+}
+
+/// LOG-01-D195, CC1-21-12: the error with its causes, so a connection error names what failed (refused, SSL, ...)
+fn err_chain(e: &reqwest::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(s) = src {
+        let t = s.to_string();
+        if !out.contains(&t) {
+            out = format!("{out}: {t}");
+        }
+        src = s.source();
+    }
+    out
+}
+
+/// CC1-21-6, LOG-01-440: a TLS / certificate failure is reported at once, not retried
+pub fn tls_failure(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    ["certificate", "tls handshake", "ssl", "invalid peer certificate", "unknownissuer"].iter().any(|k| m.contains(k))
+}
+
+/// CC1-21-9: an HTML error page is shown by its title, not its markup
+pub fn error_body_text(txt: &str) -> String {
+    let low = txt.to_lowercase();
+    if let (Some(a), true) = (low.find("<title>"), low.contains("<html") || low.contains("<!doctype html")) {
+        if let Some(b) = low[a + 7..].find("</title>") {
+            let t = txt[a + 7..a + 7 + b].trim();
+            return format!("HTML error page: {}", t.chars().take(300).collect::<String>());
+        }
+    }
+    txt.chars().take(2000).collect()
 }
 
 fn type_name_of(e: &reqwest::Error) -> &'static str {
@@ -661,6 +789,7 @@ impl LlmClient {
             settings,
             on_retry: None,
             window: Arc::new(Mutex::new(None)),
+            last_body: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -673,14 +802,24 @@ impl LlmClient {
         build_request(&self.settings, &self.model, messages, o)
     }
 
+    /// P0-C: remember this request body and say where it leaves the previous one's prefix.
+    fn note_body(&self, body: &Value) -> Option<String> {
+        let mut last = self.last_body.lock().unwrap();
+        let d = last.as_ref().and_then(|prev| prefix_divergence(prev, body));
+        *last = Some(body.clone());
+        d
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url.trim_end_matches('/'), path)
     }
 
     async fn wait_retry(&self, attempt: u32, retries: u32, reason: &str, retry_after: Option<&str>) {
-        let mut wait = (RETRY_BASE_S * 2f64.powi(attempt as i32)).min(RETRY_CAP_S);
+        // GH2-04-39: exponential backoff with jitter; LOG-01-440: the backoff is a floor even when Retry-After is small
+        let backoff = (RETRY_BASE_S * 2f64.powi(attempt as i32)).min(RETRY_CAP_S);
+        let mut wait = backoff + jitter(backoff);
         if let Some(ra) = retry_after.and_then(|r| r.trim().parse::<f64>().ok()) {
-            wait = ra.max(0.0).min(RETRY_AFTER_MAX_S);
+            wait = wait.max(ra.max(0.0).min(RETRY_AFTER_MAX_S));
         }
         if let Some(cb) = &self.on_retry {
             cb(attempt + 1, retries, (wait * 10.0).round() / 10.0, reason);
@@ -690,6 +829,12 @@ impl LlmClient {
 
     /// POST with retries before any response body is read (so nothing is streamed twice); other 4xx raise at once.
     async fn post(&self, path: &str, body: &Value) -> Result<reqwest::Response, LlmError> {
+        self.post_with(path, body, None).await
+    }
+
+    /// `first_byte`: P0-A (CC1-21-10) a request whose response headers have not come after this long is cut and sent
+    /// again once, then waits the full timeout_s.
+    async fn post_with(&self, path: &str, body: &Value, first_byte: Option<Duration>) -> Result<reqwest::Response, LlmError> {
         if self.settings.fixes.full_trace {
             log_request(&self.settings.paths.data_dir, path, body);
         }
@@ -697,16 +842,29 @@ impl LlmClient {
         let retries = self.settings.llm.max_retries.max(0) as u32;
         let timeout = Duration::from_secs(self.timeout_s);
         let mut attempt = 0u32;
+        let mut fb_used = first_byte.is_none();
         loop {
             let send = http().post(self.url(path)).header("Content-Type", "application/json")
                 .header("Authorization", format!("Bearer {}", self.api_key)).body(data.clone()).send();
-            let resp = match tokio::time::timeout(timeout, send).await {
-                Err(_) => Err(("TimeoutError".to_string(), "timed out".to_string())),
-                Ok(Err(e)) => Err((type_name_of(&e).to_string(), e.to_string())),
+            let wait = if fb_used { timeout } else { first_byte.unwrap_or(timeout).min(timeout) };
+            let resp = match tokio::time::timeout(wait, send).await {
+                Err(_) if !fb_used => {
+                    fb_used = true;
+                    if let Some(cb) = &self.on_retry {
+                        cb(attempt + 1, retries.max(1), 0.0, &format!("no response after {} s, sending again", wait.as_secs()));
+                    }
+                    continue;
+                }
+                Err(_) => Err(("TimeoutError".to_string(),
+                               format!("timed out after {} s (llm.timeout_s sets how long to wait)", timeout.as_secs()))),
+                Ok(Err(e)) => Err((type_name_of(&e).to_string(), err_chain(&e))),
                 Ok(Ok(r)) => Ok(r),
             };
             match resp {
                 Err((kind, msg)) => {
+                    if tls_failure(&msg) {
+                        return Err(LlmError(format!("connection to {path} failed (TLS / certificate error, not retried): {kind}: {msg}")));
+                    }
                     if attempt < retries {
                         let reason: String = format!("{kind}: {msg}").chars().take(120).collect();
                         self.wait_retry(attempt, retries, &reason, None).await;
@@ -726,7 +884,7 @@ impl LlmClient {
                             continue;
                         }
                     }
-                    let t: String = txt.chars().take(2000).collect();
+                    let t = error_body_text(&txt);
                     return Err(LlmError(format!("HTTP {status} from {path}: {t}")));
                 }
                 Ok(r) => return Ok(r),
@@ -740,13 +898,20 @@ impl LlmClient {
         let mut o = o.clone();
         o.stream = false;
         let body = self.build_request(messages, &o);
+        let div = self.note_body(&body);
         let resp = self.post("/chat/completions", &body).await?;
+        let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
         let raw = tokio::time::timeout(Duration::from_secs(self.timeout_s), resp.bytes()).await
             .map_err(|_| LlmError("reading /chat/completions timed out".into()))?
             .map_err(|e| LlmError(format!("reading /chat/completions failed: {e}")))?;
         let payload: Value = serde_json::from_slice(&raw)
             .map_err(|e| LlmError(format!("/chat/completions did not return JSON: {e}")))?;
-        Ok(self.result_from_payload(payload, t0))
+        if let Some(m) = empty_reply_problem(&payload, &ctype, raw.len()) {
+            return Err(LlmError(m));
+        }
+        let mut r = self.result_from_payload(payload, t0);
+        r.cache_divergence = div;
+        Ok(r)
     }
 
     pub fn result_from_payload(&self, payload: Value, t0: Instant) -> LlmResult {
@@ -765,6 +930,7 @@ impl LlmClient {
                                            arguments: parse_tool_args(f.get("arguments").unwrap_or(&Value::Null)) });
         }
         res.finish_reason = py_str(ch.get("finish_reason"));
+        res.served_model = py_str(payload.get("model"));
         usage_into(&mut res, payload.get("usage").unwrap_or(&json!({})), &self.base_url);
         if let Some(lp) = ch.get("logprobs").filter(|l| !is_falsy(Some(l))) {
             res.logprobs = lp.get("content").cloned();
@@ -783,30 +949,91 @@ impl LlmClient {
         o.stream = true;
         let mut body = self.build_request(messages, &o);
         body["stream_options"] = json!({"include_usage": true});
-        let resp = self.post("/chat/completions", &body).await?;
-        let idle = Duration::from_secs_f64((self.timeout_s as f64).min(STREAM_IDLE_S));
+        let div = self.note_body(&body);
+        // P0-A (W041-7): a stream that drops before the reply's end is incomplete; when nothing of it reached the
+        // caller yet, it is sent again once instead of failing the step
+        let mut tries = 0;
+        loop {
+            match self.stream_once(&body, t0, should_stop, on_event).await.map(|mut r| { r.cache_divergence = div.clone(); r }) {
+                Err((e, false)) if tries == 0 && e.0.starts_with(STREAM_CUT) => {
+                    tries += 1;
+                    if let Some(cb) = &self.on_retry {
+                        cb(1, 1, 0.0, &format!("{}; sending again", e.0.chars().take(100).collect::<String>()));
+                    }
+                }
+                Err((e, _)) => return Err(e),
+                Ok(r) => return Ok(r),
+            }
+        }
+    }
+
+    async fn stream_once(&self, body: &Value, t0: Instant, should_stop: &(dyn Fn() -> bool + Sync),
+                         on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> Result<LlmResult, (LlmError, bool)> {
+        let s = &self.settings.llm;
+        let first_byte = (s.first_byte_timeout_s > 0).then(|| Duration::from_secs(s.first_byte_timeout_s as u64));
+        let resp = self.post_with("/chat/completions", body, first_byte).await.map_err(|e| (e, false))?;
+        let idle_s = if s.stream_idle_s <= 0 { 0.0 } else { (self.timeout_s as f64).min(s.stream_idle_s as f64) };
+        let idle = (idle_s > 0.0).then(|| Duration::from_secs_f64(idle_s));
+        let emitted = std::sync::atomic::AtomicBool::new(false);
+        let mut wrap = |e: StreamEvent| { emitted.store(true, std::sync::atomic::Ordering::Relaxed); on_event(e) };
+        let on_event: &mut (dyn FnMut(StreamEvent) + Send) = &mut wrap;
         let mut st = SseState::new(&self.base_url, t0);
         let mut bytes = resp.bytes_stream();
         let mut aborted = false;
         let cut = |kind: &str, msg: &str| LlmError(format!("{STREAM_CUT} {kind}: {msg}"));
+        // LOG-01-442, LOG-01c-164, CC1-21-11: a stream cut after some text keeps that text (finish "stream_cut", the
+        // cut tool calls dropped) instead of discarding it; fixes.keep_partial_stream
+        let keep = self.settings.fixes.keep_partial_stream;
+        let partial = |st: SseState, e: &LlmError| -> LlmResult {
+            let mut r = st.res;
+            r.finish_reason = "stream_cut".into();
+            r.tool_calls.clear();
+            r.latency_s = t0.elapsed().as_secs_f64();
+            r.raw = json!({"stream_error": e.0});
+            r
+        };
         loop {
             if should_stop() {
                 aborted = true;
                 break;
             }
-            match tokio::time::timeout(idle, bytes.next()).await {
-                Err(_) => return Err(cut("TimeoutError", "timed out")),
+            let next = match idle {
+                Some(d) => tokio::time::timeout(d, bytes.next()).await,
+                None => Ok(bytes.next().await),
+            };
+            let seen = || emitted.load(std::sync::atomic::Ordering::Relaxed);
+            match next {
+                Err(_) => {
+                    let m = format!("timed out (no bytes for {idle_s:.0} s; llm.stream_idle_s sets it, 0 = off)");
+                    let e = cut("TimeoutError", &m);
+                    if keep && !st.res.content.trim().is_empty() {
+                        return Ok(partial(st, &e));
+                    }
+                    return Err((e, seen()));
+                }
                 Ok(None) => break,
-                Ok(Some(Err(e))) => return Err(cut(type_name_of(&e), &e.to_string())),
+                Ok(Some(Err(e))) => {
+                    let e = cut(type_name_of(&e), &e.to_string());
+                    if keep && !st.res.content.trim().is_empty() {
+                        return Ok(partial(st, &e));
+                    }
+                    return Err((e, seen()));
+                }
                 Ok(Some(Ok(chunk))) => {
-                    st.feed(&chunk, on_event).map_err(|m| cut("HTTPException", &m))?;
+                    if let Err(m) = st.feed(&chunk, on_event) {
+                        return Err((cut("HTTPException", &m), true));
+                    }
                 }
             }
         }
         if !aborted {
             if !st.ended {
                 // the body ended with neither [DONE] nor a finish_reason: a connection closed mid-reply
-                return Err(cut("IncompleteRead", "IncompleteRead(0 bytes read)"));
+                let e = cut("IncompleteRead", "IncompleteRead(0 bytes read)");
+                if keep && !st.res.content.trim().is_empty() {
+                    return Ok(partial(st, &e));
+                }
+                return Err((e, emitted.load(std::sync::atomic::Ordering::Relaxed)));
             }
         }
         let mut res = st.res;
@@ -876,6 +1103,11 @@ impl LlmClient {
     pub async fn healthy(&self) -> bool {
         self.models().await.is_ok()
     }
+
+    /// W003-35: why the model service cannot be reached (the HTTP status or the error), or None when it answers.
+    pub async fn health_error(&self) -> Option<String> {
+        self.models().await.err().map(|e| e.0)
+    }
 }
 
 struct Slot {
@@ -935,6 +1167,9 @@ impl SseState {
         if let Some(u) = ev.get("usage").filter(|u| !is_falsy(Some(u))) {
             let server = self.server.clone();
             usage_into(&mut self.res, u, &server);
+        }
+        if self.res.served_model.is_empty() {
+            self.res.served_model = py_str(ev.get("model"));
         }
         for ch in ev.get("choices").and_then(|c| c.as_array()).into_iter().flatten() {
             let d = ch.get("delta").cloned().unwrap_or_else(|| json!({}));

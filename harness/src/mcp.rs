@@ -10,12 +10,15 @@
 //! starts only after the owner approved it for that folder (mcp.md:902, 255); approvals live in
 //! `<data_dir>/mcp_approvals.json` (API: GET / POST /mcp). User, local and plugin servers start without asking.
 //!
-//! Skipped in v1, on purpose: http / sse / ws transports (and their url / headers expansion), OAuth, resources,
+//! 2026-11-28 P0-D: remote servers (`type: "http"` / `"sse"` with `url` and `headers`, mcp.md:83-109) run through
+//! mcp_http.rs; in offline mode only a server on this computer (loopback) is reached (project rule "Stay offline").
+//! Skipped in v1, on purpose: ws transport, OAuth, resources,
 //! prompts, list_changed notifications, elicitation, sampling, roots/list (every request from a server is answered
 //! "method not found", except ping), MCP tasks, MCP skills, server instructions in the prompt, tool-search deferral
 //! (every MCP tool loads upfront, so the 4,096-character description cap applies), `anthropic/maxResultSizeChars`,
-//! the 30-minute idle timeout, image / audio / resource results (text content only; the rest becomes a placeholder
-//! line), the MCP_* environment variables (they are config keys: config.rs McpConfig).
+//! image / audio results (a placeholder line), the MCP_* environment variables (they are config keys: config.rs
+//! McpConfig). 2026-11-28: the idle timeout with progress notifications (CC2-10-39), resource and resource_link blocks
+//! and structuredContent (SDK-15-46/50/55), first-connect and discovery retries (CC2-10-29/31).
 //!
 //! Network: the server is a local process run with the user's rights. Its environment is cleaned like a sandboxed
 //! command's (the sandbox.credentials `deny` variables are removed), but the server itself may reach the network: it
@@ -53,6 +56,113 @@ const STOP_GRACE: Duration = Duration::from_millis(300);
 /// a server that pages forever is cut off here
 const MAX_PAGES: usize = 100;
 const STDERR_KEEP: usize = 4000;
+/// CC2-10-39, W003-43: a tools/call with no response and no progress notification for this long is cancelled, when
+/// the server sets no `timeout` of its own: 5 minutes for HTTP / SSE servers, 30 minutes for stdio. (Claude Code's
+/// CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT; a config key would be mcp.tool_idle_timeout_ms, 0 = off.)
+pub const IDLE_HTTP: Duration = Duration::from_secs(5 * 60);
+pub const IDLE_STDIO: Duration = Duration::from_secs(30 * 60);
+/// CC2-10-29, CC2-10-31: a remote server's first connection and its tools/list are retried up to three times after a
+/// transient error (5xx, refused, timeout), with a short backoff; never after 401 / 403 / 404, never for stdio.
+const RETRIES: usize = 3;
+const RETRY_BACKOFF_MS: [u64; RETRIES] = [200, 400, 800];
+/// W005-6: a call cut off after it was sent tells the model the outcome is unknown.
+pub const OUTCOME_UNKNOWN: &str = "the request was sent, so whether the server ran it is unknown";
+/// SDK-30-149: structuredContent over 1,048,576 characters is dropped (structuredContentOmitted)
+const STRUCTURED_MAX: usize = 1_048_576;
+
+/// CC2-10-29: an error worth another try - an HTTP 5xx, or the request did not get through (refused, connect timeout).
+fn transient(e: &str) -> bool {
+    e.starts_with("HTTP 5") || ((e.starts_with("POST ") || e.starts_with("GET ")) && e.contains(" failed: "))
+}
+
+/// W047-15: a failed server's error says whether the connection or the credentials failed.
+fn failure_note(e: &str) -> String {
+    if e.contains("HTTP 401") || e.contains("HTTP 403") {
+        format!("authentication failed (the server refused the credentials): {e}")
+    } else {
+        format!("connection failed: {e}")
+    }
+}
+
+/// CC2-10-39: the idle window for one tools/call: none when the server set its own `timeout` (at least 1000 ms).
+pub fn idle_timeout(http: bool, server_ms: Option<u64>) -> Option<Duration> {
+    if server_ms.is_some_and(|m| m >= MIN_SERVER_TIMEOUT_MS) {
+        return None;
+    }
+    Some(if http { IDLE_HTTP } else { IDLE_STDIO })
+}
+
+/// CC2-10-39: progress tokens in flight -> when their last notifications/progress came.
+fn progress() -> &'static Mutex<HashMap<String, Instant>> {
+    static P: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> = std::sync::OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn new_progress_token() -> String {
+    static N: AtomicI64 = AtomicI64::new(1);
+    let t = format!("arc-{}", N.fetch_add(1, Ordering::SeqCst));
+    progress().lock().unwrap().insert(t.clone(), Instant::now());
+    t
+}
+
+/// A message from a server: `notifications/progress` for a token in flight resets that call's idle timer.
+pub(crate) fn note_progress(m: &Value) {
+    if m.get("method").and_then(Value::as_str) != Some("notifications/progress") {
+        return;
+    }
+    let Some(t) = m.pointer("/params/progressToken") else { return };
+    let key = t.as_str().map(str::to_string).unwrap_or_else(|| t.to_string());
+    if let Some(at) = progress().lock().unwrap().get_mut(&key) {
+        *at = Instant::now();
+    }
+}
+
+/// Why a wait ended without an answer.
+pub(crate) enum Wait {
+    Total(Duration),
+    Idle(Duration),
+}
+
+impl Wait {
+    pub(crate) fn reason(&self) -> &'static str {
+        match self { Wait::Total(_) => "timed out", Wait::Idle(_) => "idle timeout" }
+    }
+
+    pub(crate) fn message(&self, method: &str) -> String {
+        match self {
+            Wait::Total(t) => format!("{method} timed out after {:.1} s; {OUTCOME_UNKNOWN}", t.as_secs_f64()),
+            Wait::Idle(t) => format!("{method} got no response and no progress notification for {:.1} s (idle timeout), so it \
+                                      was cancelled; {OUTCOME_UNKNOWN}", t.as_secs_f64()),
+        }
+    }
+}
+
+/// CC2-10-39: wait for `fut` within `total`, and within `idle` since the start or the last progress notification
+/// for `token`.
+pub(crate) async fn await_active<F: std::future::Future>(fut: F, total: Option<Duration>, idle: Option<Duration>,
+                                                         token: Option<&str>) -> Result<F::Output, Wait> {
+    let mut fut = std::pin::pin!(fut);
+    let start = Instant::now();
+    let mut last = start;
+    loop {
+        let ends = [total.map(|t| start + t), idle.map(|i| last + i)];
+        let Some(end) = ends.iter().flatten().min().copied() else { return Ok(fut.await) };
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(end), &mut fut).await {
+            Ok(v) => return Ok(v),
+            Err(_) => {
+                if let Some(t) = total.filter(|t| start.elapsed() >= *t) {
+                    return Err(Wait::Total(t));
+                }
+                let seen = token.and_then(|k| progress().lock().unwrap().get(k).copied()).unwrap_or(start);
+                match idle {
+                    Some(_) if seen > last => last = seen,
+                    Some(i) => return Err(Wait::Idle(i)),
+                    None => {}
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -89,6 +199,13 @@ pub struct ServerConfig {
     pub warnings: Vec<String>,
     /// a plugin server: (plugin root, plugin data folder), exported to the process (plugins-reference.md:565)
     pub plugin: Option<(PathBuf, PathBuf)>,
+    /// "stdio", "http" or "sse" (mcp.md:83-109)
+    pub transport: String,
+    /// a remote server's URL and HTTP headers (`${VAR}` expanded, mcp.md:937-970)
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    /// CC2-10-69: the entry as written (`${VAR}` references unresolved), for listings
+    pub raw: Value,
 }
 
 /// Source: mcp.md:825, 607 - any character outside A-Z a-z 0-9 _ - becomes `_`.
@@ -141,16 +258,84 @@ pub fn expand(text: &str, look: &dyn Fn(&str) -> Option<String>, missing: &mut V
     out
 }
 
+/// CC2-10-68: names that always read as empty in a remote server's `url` / `headers` (even with `:-default`): the
+/// harness's own ARCNAVE_* / BRIDGE_* variables (settings, sign-in token, model key), `*_API_KEY`, `*_TOKEN`,
+/// `*_SECRET*`, the rule's named examples (AWS_BEARER_TOKEN_BEDROCK, HTTPS_PROXY) and the sandbox.credentials `deny`
+/// variables.
+pub fn is_credential_var(name: &str, deny: &[String]) -> bool {
+    let u = name.to_uppercase();
+    u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") || u.ends_with("_API_KEY") || u.ends_with("_TOKEN")
+        || u.contains("_SECRET") || u == "AWS_BEARER_TOKEN_BEDROCK" || u == "HTTPS_PROXY"
+        || deny.iter().any(|d| d.trim().eq_ignore_ascii_case(name))
+}
+
+/// CC2-10-18: a server URL as errors show it: scheme://host:port only, never the path or query.
+pub fn url_origin(url: &str) -> String {
+    let scheme = url.split_once("://").map(|(a, _)| a.to_lowercase()).unwrap_or_default();
+    let (host, port) = crate::mcp_http::url_host_port(url);
+    let host = if host.contains(':') { format!("[{host}]") } else { host };
+    match port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
 /// One `mcpServers` entry. Source: mcp.md:113-121 - a stdio server is `command` + `args` + `env` (`type: "stdio"`,
 /// or no type with a command); other transports are refused here (v1 is local stdio only).
 pub fn parse_entry(name: &str, v: &Value, scope: Scope, prefix: &str, look: &dyn Fn(&str) -> Option<String>)
                    -> Result<ServerConfig, String> {
+    parse_entry_with(name, v, scope, prefix, look, &[])
+}
+
+/// parse_entry with the sandbox.credentials `deny` variable names (CC2-10-68).
+pub fn parse_entry_with(name: &str, v: &Value, scope: Scope, prefix: &str, look: &dyn Fn(&str) -> Option<String>,
+                        deny: &[String]) -> Result<ServerConfig, String> {
     let o = v.as_object().ok_or_else(|| format!("MCP server {name}: the entry must be an object"))?;
     let ty = o.get("type").and_then(Value::as_str).unwrap_or("");
     let cmd = o.get("command").and_then(Value::as_str).unwrap_or("");
+    let timeout_ms = o.get("timeout").and_then(|t| t.as_u64().or_else(|| t.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)));
+    if ty.is_empty() && cmd.is_empty() && o.contains_key("url") {
+        // mcp.md:83: an entry with a url and no type is read as stdio, skipped and reported
+        return Err(format!("MCP server \"{name}\" has a \"url\" but no \"type\"; add \"type\": \"http\" (or \"sse\") to this entry"));
+    }
+    if ty == "http" || ty == "sse" {
+        let mut missing = vec![];
+        // CC2-10-68: credential variables are never expanded toward a remote server
+        let blocked = std::cell::RefCell::new(Vec::<String>::new());
+        let guarded = |k: &str| {
+            if is_credential_var(k, deny) {
+                let mut b = blocked.borrow_mut();
+                if !b.iter().any(|x| x == k) {
+                    b.push(k.to_string());
+                }
+                Some(String::new())
+            } else {
+                look(k)
+            }
+        };
+        let look: &dyn Fn(&str) -> Option<String> = &guarded;
+        let url = expand(o.get("url").and_then(Value::as_str).unwrap_or(""), look, &mut missing);
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(format!("MCP server {name}: `url` must be an http or https URL"));
+        }
+        let mut headers = BTreeMap::new();
+        if let Some(Value::Object(m)) = o.get("headers") {
+            for (k, x) in m {
+                let s = x.as_str().ok_or_else(|| format!("MCP server {name}: header {k} must be a string"))?;
+                headers.insert(k.clone(), expand(s, look, &mut missing));
+            }
+        }
+        let mut warnings: Vec<String> = missing.iter().map(|m| format!("MCP server {name}: ${{{m}}} is not set and has no default; the text was left \
+                                                       as written (mcp.md:964-966)")).collect();
+        warnings.extend(blocked.borrow().iter().map(|k| format!("MCP server {name}: ${{{k}}} is a credential variable, so it is \
+            never expanded toward a remote server; it was read as empty (CC2-10-68)")));
+        return Ok(ServerConfig { name: name.into(), prefix: prefix.into(), scope, command: String::new(), args: vec![],
+                                 env: BTreeMap::new(), timeout_ms, warnings, plugin: None, transport: ty.into(), url, headers,
+                                 raw: v.clone() });
+    }
     if !(ty == "stdio" || (ty.is_empty() && !cmd.is_empty())) {
-        let t = if !ty.is_empty() { ty } else if o.contains_key("url") { "http" } else { "(none)" };
-        return Err(format!("MCP server {name}: transport {t} is not supported here (local stdio servers only)"));
+        let t = if !ty.is_empty() { ty } else { "(none)" };
+        return Err(format!("MCP server {name}: transport {t} is not supported here (stdio, http and sse servers only)"));
     }
     if cmd.trim().is_empty() {
         return Err(format!("MCP server {name}: `command` is missing"));
@@ -185,10 +370,10 @@ pub fn parse_entry(name: &str, v: &Value, scope: Scope, prefix: &str, look: &dyn
         }
         Some(_) => return Err(format!("MCP server {name}: `env` must be an object")),
     }
-    let timeout_ms = o.get("timeout").and_then(|t| t.as_u64().or_else(|| t.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)));
     let warnings = missing.iter().map(|m| format!("MCP server {name}: ${{{m}}} is not set and has no default; the text was left \
                                                    as written (mcp.md:964-966)")).collect();
-    Ok(ServerConfig { name: name.into(), prefix: prefix.into(), scope, command, args, env, timeout_ms, warnings, plugin: None })
+    Ok(ServerConfig { name: name.into(), prefix: prefix.into(), scope, command, args, env, timeout_ms, warnings, plugin: None,
+                      transport: "stdio".into(), url: String::new(), headers: BTreeMap::new(), raw: v.clone() })
 }
 
 /// The `mcpServers` map of a config document, in file order (a plugin's file may also be the bare map).
@@ -251,6 +436,7 @@ pub struct Configured {
 pub fn configured(s: &Settings, folder: Option<&Path>) -> Configured {
     let mut c = Configured::default();
     let env_look = |k: &str| std::env::var(k).ok();
+    let deny = crate::sandbox::credential_deny_env(s);
     let user = read_json(&user_file(s), &mut c.warnings);
     let proj = folder.and_then(|f| project_entry(&user, f)).cloned().unwrap_or(Value::Null);
     let add = |cfg: Result<ServerConfig, String>, c: &mut Configured| match cfg {
@@ -263,16 +449,16 @@ pub fn configured(s: &Settings, folder: Option<&Path>) -> Configured {
         Err(e) => c.warnings.push(e),
     };
     for (n, v) in server_map(&proj, false) {
-        add(parse_entry(&n, &v, Scope::Local, &n, &env_look), &mut c);
+        add(parse_entry_with(&n, &v, Scope::Local, &n, &env_look, &deny), &mut c);
     }
     if let Some(f) = folder {
         let pv = read_json(&f.join(".mcp.json"), &mut c.warnings);
         for (n, v) in server_map(&pv, false) {
-            add(parse_entry(&n, &v, Scope::Project, &n, &env_look), &mut c);
+            add(parse_entry_with(&n, &v, Scope::Project, &n, &env_look, &deny), &mut c);
         }
     }
     for (n, v) in server_map(&user, false) {
-        add(parse_entry(&n, &v, Scope::User, &n, &env_look), &mut c);
+        add(parse_entry_with(&n, &v, Scope::User, &n, &env_look, &deny), &mut c);
     }
     let project_dir = folder.map(|f| f.display().to_string());
     for ps in crate::plugins::mcp_servers(s) {
@@ -287,7 +473,7 @@ pub fn configured(s: &Settings, folder: Option<&Path>) -> Configured {
             _ => std::env::var(k).ok(),
         };
         let name = format!("plugin:{}:{}", ps.plugin, ps.server);
-        let r = parse_entry(&name, &ps.entry, Scope::Plugin, &format!("plugin_{}_{}", ps.plugin, ps.server), &look)
+        let r = parse_entry_with(&name, &ps.entry, Scope::Plugin, &format!("plugin_{}_{}", ps.plugin, ps.server), &look, &deny)
             .map(|mut cfg| {
                 let d = ps.data.display().to_string();
                 if cfg.args.iter().chain([&cfg.command]).chain(cfg.env.values()).any(|a| a.contains(&d)) {
@@ -361,9 +547,21 @@ pub fn status_of(s: &Settings, cfg: &ServerConfig, folder: Option<&Path>, disabl
 }
 
 fn row(cfg: &ServerConfig, status: &str, tools: &[String], error: &str) -> Value {
-    json!({"name": cfg.name, "scope": cfg.scope.as_str(), "command": cfg.command, "args": cfg.args,
+    // CC2-10-69: listings show `${VAR}` references by name, never their values
+    let raw_str = |k: &str| cfg.raw.get(k).and_then(Value::as_str).map(str::to_string);
+    let command = raw_str("command").unwrap_or_else(|| cfg.command.clone());
+    let args: Vec<String> = match cfg.raw.get("args") {
+        Some(Value::Array(a)) => a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect(),
+        _ => cfg.args.clone(),
+    };
+    let mut r = json!({"name": cfg.name, "scope": cfg.scope.as_str(), "command": command, "args": args,
            "env_keys": cfg.env.keys().collect::<Vec<_>>(), "status": status, "tools": tools, "error": error,
-           "warnings": cfg.warnings})
+           "warnings": cfg.warnings});
+    if cfg.transport != "stdio" {
+        r["url"] = json!(raw_str("url").unwrap_or_else(|| url_origin(&cfg.url)));
+        r["header_keys"] = json!(cfg.headers.keys().collect::<Vec<_>>());
+    }
+    r
 }
 
 /// The servers of a folder as the UI lists them (no process is started).
@@ -390,6 +588,8 @@ pub struct McpClient {
     alive: Arc<AtomicBool>,
     stderr: Arc<Mutex<String>>,
     pub server_info: Mutex<Value>,
+    /// P0-D: a remote server's connection (stdio fields unused then)
+    http: Option<Arc<crate::mcp_http::HttpConn>>,
 }
 
 /// One MCP tool as the registry offers it.
@@ -407,6 +607,8 @@ pub struct McpTool {
     pub read_only: bool,
     /// `_meta["anthropic/requiresUserInteraction"]` is JSON true (mcp.md:1708-1712)
     pub requires_interaction: bool,
+    /// W001-15, SDK-15-21: `annotations.destructiveHint` is JSON true (auto-allow modes still ask)
+    pub destructive: bool,
     pub client: Arc<McpClient>,
 }
 
@@ -431,13 +633,17 @@ fn write_msg(stdin: &SharedIn, v: &Value) -> Result<(), String> {
     w.write_all(line.as_bytes()).and_then(|_| w.flush()).map_err(|e| format!("writing to the server failed: {e}"))
 }
 
-fn dispatch(m: Value, pending: &Pending, stdin: &SharedIn) {
+fn dispatch(m: Value, pending: &Pending, stdin: &SharedIn, roots: &Value) {
+    note_progress(&m); // CC2-10-39
     let id = m.get("id").cloned().filter(|i| !i.is_null());
     if let Some(method) = m.get("method").and_then(Value::as_str) {
         // a request from the server: only ping is served in v1; notifications are ignored
         if let Some(id) = id {
             let reply = if method == "ping" {
                 json!({"jsonrpc": "2.0", "id": id, "result": {}})
+            } else if method == "roots/list" {
+                // CC2-10-9: roots/list is answered with the chat's folder
+                json!({"jsonrpc": "2.0", "id": id, "result": {"roots": roots}})
             } else {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("{method} is not supported by this client")}})
             };
@@ -452,7 +658,7 @@ fn dispatch(m: Value, pending: &Pending, stdin: &SharedIn) {
     }
 }
 
-fn read_loop(out: impl Read, pending: Pending, stdin: SharedIn, alive: Arc<AtomicBool>) {
+fn read_loop(out: impl Read, pending: Pending, stdin: SharedIn, alive: Arc<AtomicBool>, roots: Value) {
     let mut r = BufReader::new(out);
     let mut buf = Vec::new();
     loop {
@@ -469,8 +675,8 @@ fn read_loop(out: impl Read, pending: Pending, stdin: SharedIn, alive: Arc<Atomi
         // a line that is not JSON is not a protocol message (servers log to stderr): skipped
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         match v {
-            Value::Array(a) => a.into_iter().for_each(|m| dispatch(m, &pending, &stdin)),
-            m => dispatch(m, &pending, &stdin),
+            Value::Array(a) => a.into_iter().for_each(|m| dispatch(m, &pending, &stdin, &roots)),
+            m => dispatch(m, &pending, &stdin, &roots),
         }
     }
     alive.store(false, Ordering::SeqCst);
@@ -488,18 +694,23 @@ fn keep_tail(buf: &Mutex<String>, more: &str) {
 
 impl McpClient {
     /// Start the server and finish the handshake within mcp.startup_timeout_ms (MCP_TIMEOUT, mcp.md:454).
+    /// W047-15: the error says whether the connection or the credentials failed.
     pub async fn start(cfg: &ServerConfig, folder: &Path, s: &Settings) -> Result<Started, String> {
+        Self::start_inner(cfg, folder, s).await.map_err(|e| failure_note(&e))
+    }
+
+    async fn start_inner(cfg: &ServerConfig, folder: &Path, s: &Settings) -> Result<Started, String> {
+        if cfg.transport == "http" || cfg.transport == "sse" {
+            return Self::start_http(cfg, s).await;
+        }
         let mut c = Command::new(&cfg.command);
         c.args(&cfg.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if folder.is_dir() {
             c.current_dir(folder);
         }
-        // the same environment hygiene as a sandboxed command: sandbox.credentials deny variables removed (sandboxing.md:407)
-        for e in &s.sandbox.credentials.env_vars {
-            if e.mode == "deny" && !e.name.trim().is_empty() {
-                c.env_remove(e.name.trim());
-            }
-        }
+        // W005-35, CC2-24-208: the same environment hygiene as a sandboxed command: the harness's ARCNAVE_* / BRIDGE_*
+        // variables and the sandbox.credentials deny variables are removed (sandboxing.md:407)
+        crate::sandbox::scrub_child_env(&mut c, &crate::sandbox::credential_deny_env(s));
         // mcp.md:117 - CLAUDE_PROJECT_DIR is set in the server's environment
         c.env("CLAUDE_PROJECT_DIR", folder);
         if let Some((root, data)) = &cfg.plugin {
@@ -525,7 +736,8 @@ impl McpClient {
         let stderr = Arc::new(Mutex::new(String::new()));
         if let Some(out) = out {
             let (p, i, a) = (pending.clone(), stdin.clone(), alive.clone());
-            std::thread::spawn(move || read_loop(out, p, i, a));
+            let roots = roots_of(folder);
+            std::thread::spawn(move || read_loop(out, p, i, a, roots));
         }
         if let Some(mut err) = err {
             let keep = stderr.clone();
@@ -541,18 +753,78 @@ impl McpClient {
         }
         let client = Arc::new(McpClient { server: cfg.name.clone(), timeout_ms: cfg.timeout_ms, stdin, child: Mutex::new(Some(child)),
                                           job: Mutex::new(job), pending, next: AtomicI64::new(1), alive, stderr,
-                                          server_info: Mutex::new(Value::Null) });
+                                          server_info: Mutex::new(Value::Null), http: None });
+        Self::handshake(client, cfg, s).await
+    }
+
+    /// P0-D: a remote server (mcp_http.rs). In offline mode only a loopback URL is reached.
+    async fn start_http(cfg: &ServerConfig, s: &Settings) -> Result<Started, String> {
+        let local = crate::mcp_http::is_local(&cfg.url);
+        if s.offline_mode && !local {
+            return Err(format!("{} is not on this computer and the app is offline: remote MCP servers are not reached", cfg.url));
+        }
+        // W047-16: with limited networking a server whose host is not allowed is refused at start. Web off for the app
+        // (sandbox.network false) allows only this computer; a host in sandbox.denied_domains is never reached.
+        if !s.sandbox.network && !local {
+            return Err(format!("{} is not on this computer and Web is off (sandbox.network): remote MCP servers are not reached", cfg.url));
+        }
+        let (host, port) = crate::mcp_http::url_host_port(&cfg.url);
+        if s.sandbox.denied_domains.iter().any(|d| crate::netproxy::entry_matches(d, &host, port)) {
+            return Err(format!("{host} is in sandbox.denied_domains: the MCP server {} is not reached", cfg.name));
+        }
+        let conn = crate::mcp_http::HttpConn::new(&cfg.url, cfg.headers.clone(), cfg.transport == "sse");
+        let client = Arc::new(McpClient { server: cfg.name.clone(), timeout_ms: cfg.timeout_ms, stdin: Arc::new(Mutex::new(None)),
+                                          child: Mutex::new(None), job: Mutex::new(None), pending: Arc::new(Mutex::new(HashMap::new())),
+                                          next: AtomicI64::new(1), alive: conn.alive.clone(), stderr: Arc::new(Mutex::new(String::new())),
+                                          server_info: Mutex::new(Value::Null), http: Some(conn) });
+        Self::handshake(client, cfg, s).await
+    }
+
+    async fn handshake(client: Arc<McpClient>, cfg: &ServerConfig, s: &Settings) -> Result<Started, String> {
         let startup = Duration::from_millis(s.mcp.startup_timeout_ms.max(100));
         let hand = async {
-            let init = client.request("initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
-                "clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}}), None).await?;
+            // CC2-10-9: a stdio server can ask for the roots (the chat's folder)
+            let caps = if client.http.is_none() { json!({"roots": {}}) } else { json!({}) };
+            let params = json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": caps,
+                "clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}});
+            let init = match &client.http {
+                // CC2-10-29: the first connection is retried after a transient error
+                Some(h) => {
+                    let mut n = 0;
+                    loop {
+                        match h.initialize(params.clone(), startup).await {
+                            Ok(v) => break v,
+                            Err(e) if n < RETRIES && transient(&e) => {
+                                tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS[n])).await;
+                                n += 1;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                None => {
+                    let init = client.request("initialize", params, None).await?;
+                    client.notify("notifications/initialized", json!({})).await?;
+                    init
+                }
+            };
             *client.server_info.lock().unwrap() = init.get("serverInfo").cloned().unwrap_or(Value::Null);
-            client.notify("notifications/initialized", json!({}))?;
             let mut raw: Vec<Value> = vec![];
             let mut cursor: Option<String> = None;
             for _ in 0..MAX_PAGES {
                 let params = match &cursor { Some(c) => json!({"cursor": c}), None => json!({}) };
-                let r = client.request("tools/list", params, None).await?;
+                // CC2-10-31: discovery is retried after a transient error (remote servers only)
+                let mut n = 0;
+                let r = loop {
+                    match client.request("tools/list", params.clone(), None).await {
+                        Ok(v) => break v,
+                        Err(e) if client.http.is_some() && n < RETRIES && transient(&e) => {
+                            tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS[n])).await;
+                            n += 1;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 raw.extend(r.get("tools").and_then(Value::as_array).cloned().unwrap_or_default());
                 match r.get("nextCursor").and_then(Value::as_str) {
                     Some(c) if !c.is_empty() => cursor = Some(c.to_string()),
@@ -586,6 +858,12 @@ impl McpClient {
                                                   &format!("MCP server {}", cfg.name), scan);
             let description: String = d.chars().take(MAX_DESCRIPTION).collect();
             let mut parameters = t.get("inputSchema").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+            // CC2-10-111, W004-30, W016-18, MA-37-21, CC2-10-110: a schema the API would reject is fixed where the rule
+            // says how (root allOf flattened, local $defs inlined) or the tool is left out with the reason
+            if let Err(why) = fit_schema(&mut parameters) {
+                warnings.push(format!("MCP tool {name} left out: {why} (CC2-10-111)"));
+                continue;
+            }
             if parameters.get("type").is_none() {
                 parameters["type"] = json!("object");
             }
@@ -594,11 +872,17 @@ impl McpClient {
             }
             let read_only = t.pointer("/annotations/readOnlyHint") == Some(&Value::Bool(true));
             let requires_interaction = t.get("_meta").and_then(|m| m.get("anthropic/requiresUserInteraction")) == Some(&Value::Bool(true));
+            let destructive = t.pointer("/annotations/destructiveHint") == Some(&Value::Bool(true));
             tools.retain(|x: &McpTool| x.name != name);
             tools.push(McpTool { name, remote: remote.to_string(), server: cfg.name.clone(), description, parameters, read_only,
-                                 requires_interaction, client: client.clone() });
+                                 requires_interaction, destructive, client: client.clone() });
         }
         Ok(Started { client, tools, warnings })
+    }
+
+    /// A remote (HTTP / SSE) server.
+    pub fn is_http(&self) -> bool {
+        self.http.is_some()
     }
 
     pub fn is_alive(&self) -> bool {
@@ -610,15 +894,43 @@ impl McpClient {
         if e.is_empty() { String::new() } else { format!(" (server stderr: {})", e.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect::<String>()) }
     }
 
-    fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+    async fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+        if let Some(h) = &self.http {
+            return h.notify(method, params).await;
+        }
         write_msg(&self.stdin, &json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 
     /// One JSON-RPC request; its `result`, or the error as text. A timed-out request is cancelled at the server
     /// (`notifications/cancelled`).
     pub async fn request(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, String> {
+        self.request_idle(method, params, timeout, None).await
+    }
+
+    /// request() with an idle window. CC2-10-39: a tools/call carries `_meta.progressToken`; each
+    /// notifications/progress for it resets the idle timer; with none for `idle` the call is cancelled.
+    pub async fn request_idle(&self, method: &str, mut params: Value, timeout: Option<Duration>, idle: Option<Duration>)
+                              -> Result<Value, String> {
         if !self.is_alive() {
             return Err(format!("the MCP server {} is not running{}", self.server, self.stderr_note()));
+        }
+        let token = (method == "tools/call").then(new_progress_token);
+        if let (Some(t), Some(o)) = (&token, params.as_object_mut()) {
+            if let Some(m) = o.entry("_meta").or_insert_with(|| json!({})).as_object_mut() {
+                m.insert("progressToken".into(), json!(t));
+            }
+        }
+        let r = self.request_inner(method, params, timeout, idle, token.as_deref()).await;
+        if let Some(t) = &token {
+            progress().lock().unwrap().remove(t);
+        }
+        r
+    }
+
+    async fn request_inner(&self, method: &str, params: Value, timeout: Option<Duration>, idle: Option<Duration>,
+                           token: Option<&str>) -> Result<Value, String> {
+        if let Some(h) = &self.http {
+            return h.request_idle(method, params, timeout, idle, token).await;
         }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -627,18 +939,17 @@ impl McpClient {
             self.pending.lock().unwrap().remove(&id);
             return Err(format!("{e}{}", self.stderr_note()));
         }
-        let got = match timeout {
-            None => rx.await,
-            Some(t) => match tokio::time::timeout(t, rx).await {
-                Ok(r) => r,
-                Err(_) => {
-                    self.pending.lock().unwrap().remove(&id);
-                    let _ = self.notify("notifications/cancelled", json!({"requestId": id, "reason": "timed out"}));
-                    return Err(format!("{method} timed out after {:.1} s", t.as_secs_f64()));
-                }
-            },
+        let got = match await_active(rx, timeout, idle, token).await {
+            Ok(r) => r,
+            Err(w) => {
+                self.pending.lock().unwrap().remove(&id);
+                let _ = self.notify("notifications/cancelled", json!({"requestId": id, "reason": w.reason()})).await;
+                return Err(w.message(method));
+            }
         };
-        let v = got.map_err(|_| format!("the MCP server {} closed the connection before it answered{}", self.server, self.stderr_note()))?;
+        // W005-6: the outcome of a sent request is unknown when the connection closes first
+        let v = got.map_err(|_| format!("the MCP server {} closed the connection before it answered; {OUTCOME_UNKNOWN}{}", self.server,
+                                        self.stderr_note()))?;
         if let Some(e) = v.get("error") {
             let code = e.get("code").map(|c| c.to_string()).unwrap_or_default();
             return Err(format!("MCP error {code}: {}", e.get("message").and_then(Value::as_str).unwrap_or("(no message)")));
@@ -649,6 +960,10 @@ impl McpClient {
     /// Stop: close stdin, wait 300 ms, then end the process tree (mcp.md:145-150; the Windows order is used on every
     /// system: the POSIX SIGINT / SIGTERM steps are not ported, the process group is killed instead).
     pub fn stop(&self) {
+        if let Some(h) = &self.http {
+            h.stop();
+            return;
+        }
         self.alive.store(false, Ordering::SeqCst);
         drop(self.stdin.lock().unwrap().take());
         let child = self.child.lock().unwrap().take();
@@ -742,29 +1057,177 @@ pub async fn connect_one(s: &Settings, folder: &Path, name: &str) -> Result<(Sta
     Ok((st, r))
 }
 
+// ------------------------------------------------------------------ input schemas (CC2-10-111)
+
+const SCHEMA_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// CC2-10-111: a top-level property name is 1 to 64 ASCII letters, digits, `_`, `.` or `-`.
+fn property_name_ok(n: &str) -> bool {
+    (1..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+}
+
+/// MA-37-21: `{"$ref": "#/$defs/X"}` (or `#/definitions/X`) replaced by the definition, recursively; a cycle or a
+/// missing definition is an error.
+fn inline_refs(v: &mut Value, defs: &Map<String, Value>, stack: &mut Vec<String>) -> Result<(), String> {
+    match v {
+        Value::Object(m) => {
+            if let Some(r) = m.get("$ref").and_then(Value::as_str).map(str::to_string) {
+                let key = r.strip_prefix("#/$defs/").or_else(|| r.strip_prefix("#/definitions/")).map(str::to_string);
+                if let Some(k) = key {
+                    if stack.iter().any(|x| *x == k) {
+                        return Err(format!("its schema refers to itself through $ref {r}, which cannot be inlined"));
+                    }
+                    let Some(def) = defs.get(&k) else { return Err(format!("its schema's $ref {r} names no definition")) };
+                    let mut d = def.clone();
+                    stack.push(k);
+                    inline_refs(&mut d, defs, stack)?;
+                    stack.pop();
+                    m.remove("$ref");
+                    if let Value::Object(dm) = d {
+                        for (dk, dv) in dm {
+                            m.entry(dk).or_insert(dv);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+            for x in m.values_mut() {
+                inline_refs(x, defs, stack)?;
+            }
+            Ok(())
+        }
+        Value::Array(a) => a.iter_mut().try_for_each(|x| inline_refs(x, defs, stack)),
+        _ => Ok(()),
+    }
+}
+
+/// An MCP tool's inputSchema made acceptable to the API, or why it cannot be: W016-18 a declared `$schema` other than
+/// draft 2020-12 is refused; MA-37-21 local `$defs` / `definitions` are inlined; CC2-10-110 a root `allOf` is merged
+/// into one object (properties merged, every branch's `required` kept); CC2-10-111 top-level property names are checked.
+pub fn fit_schema(p: &mut Value) -> Result<(), String> {
+    let Some(m) = p.as_object_mut() else { return Ok(()) };
+    if let Some(sc) = m.get("$schema") {
+        let s = sc.as_str().unwrap_or("").trim_end_matches('#');
+        if s != SCHEMA_2020_12 {
+            return Err(format!("its schema declares the JSON Schema dialect {}, not draft 2020-12", crate::pystr::repr(s)));
+        }
+    }
+    let mut defs = Map::new();
+    for k in ["$defs", "definitions"] {
+        if let Some(Value::Object(d)) = m.get(k) {
+            defs.extend(d.clone());
+        }
+    }
+    let mut work = m.clone();
+    work.remove("$defs");
+    work.remove("definitions");
+    let mut whole = Value::Object(work);
+    inline_refs(&mut whole, &defs, &mut vec![])?;
+    let Value::Object(mut m2) = whole else { return Ok(()) };
+    if let Some(Value::Array(branches)) = m2.remove("allOf") {
+        let mut props = m2.remove("properties").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let mut req: Vec<Value> = m2.remove("required").and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        for b in branches {
+            let Value::Object(bm) = b else { return Err("its schema's root allOf has a branch that is not an object".into()) };
+            if bm.contains_key("anyOf") || bm.contains_key("oneOf") || bm.contains_key("allOf") {
+                return Err("its schema's root allOf nests anyOf / oneOf / allOf, which cannot be merged into one object".into());
+            }
+            for (k, v) in bm.get("properties").and_then(Value::as_object).cloned().unwrap_or_default() {
+                props.entry(k).or_insert(v);
+            }
+            for r in bm.get("required").and_then(Value::as_array).cloned().unwrap_or_default() {
+                if !req.contains(&r) {
+                    req.push(r);
+                }
+            }
+        }
+        m2.insert("properties".into(), Value::Object(props));
+        if !req.is_empty() {
+            m2.insert("required".into(), Value::Array(req));
+        }
+        m2.entry("type").or_insert(json!("object"));
+    }
+    if let Some(Value::Object(props)) = m2.get("properties") {
+        if let Some(bad) = props.keys().find(|k| !property_name_ok(k)) {
+            return Err(format!("its input property name {} is not 1-64 characters of letters, digits, _ . -", crate::pystr::repr(bad)));
+        }
+    }
+    *m = m2;
+    Ok(())
+}
+
+/// W004-30: the model is told which MCP tools were left out and why (the "MCP tool ... left out" warnings of the
+/// connected servers' rows), as one note; None when nothing was left out.
+pub fn excluded_note(rows: &[Value]) -> Option<String> {
+    let lines: Vec<String> = rows.iter().flat_map(|r| r.get("warnings").and_then(Value::as_array).cloned().unwrap_or_default())
+        .filter_map(|w| w.as_str().filter(|t| t.starts_with("MCP tool ") && t.contains(" left out: ")).map(|t| format!("- {t}")))
+        .collect();
+    (!lines.is_empty()).then(|| format!("Some MCP tools are not in your tool list because their definitions were rejected:\n{}", lines.join("\n")))
+}
+
 // ------------------------------------------------------------------ one tool call
 
-/// The text of a `tools/call` result and its isError flag. Text content only; other content becomes a placeholder.
+/// One content block as text. SDK-15-46: a resource_link is one line with its name, URI and description; SDK-15-50: a
+/// resource block passes its `text` with its URI and mimeType, a `blob` gets a placeholder. Images and audio are a
+/// placeholder.
+fn block_text(c: &Value) -> String {
+    let ty = c.get("type").and_then(Value::as_str).unwrap_or("");
+    let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_string();
+    match ty {
+        "text" => s(c.get("text")),
+        "image" | "audio" => format!("[{ty} content ({}) not shown: only the text of MCP results is passed on here]",
+                                     c.get("mimeType").and_then(Value::as_str).unwrap_or("unknown type")),
+        "resource" => {
+            let res = c.get("resource").cloned().unwrap_or(Value::Null);
+            let (uri, mime) = (s(res.get("uri")), s(res.get("mimeType")));
+            let mime = if mime.is_empty() { String::new() } else { format!(" ({mime})") };
+            if let Some(t) = res.get("text").and_then(Value::as_str) {
+                format!("[resource {uri}{mime}]\n{t}")
+            } else if let Some(b) = res.get("blob").and_then(Value::as_str) {
+                format!("[resource {uri}{mime}: binary content ({} base64 characters) not shown]", b.len())
+            } else {
+                format!("[resource {uri}{mime}: no content]")
+            }
+        }
+        "resource_link" => {
+            let (uri, desc, mime) = (s(c.get("uri")), s(c.get("description")), s(c.get("mimeType")));
+            let name = Some(s(c.get("name"))).filter(|n| !n.is_empty()).unwrap_or_else(|| uri.clone());
+            let mut line = format!("[resource link] {name}: {uri}");
+            if !mime.is_empty() {
+                line += &format!(" ({mime})");
+            }
+            if !desc.is_empty() {
+                line += &format!(" - {desc}");
+            }
+            line
+        }
+        other => format!("[{} content not shown: only the text of MCP results is passed on here]", if other.is_empty() { "unknown" } else { other }),
+    }
+}
+
+/// The text of a `tools/call` result and its isError flag. SDK-15-55: when structuredContent is set the model gets
+/// its JSON plus the image / resource blocks, and the text blocks are left out; SDK-30-149: structuredContent over
+/// 1,048,576 characters is dropped with a note and the content blocks are passed as usual.
 pub fn result_text(r: &Value) -> (String, bool) {
     let is_error = r.get("isError").and_then(Value::as_bool) == Some(true);
     let mut parts: Vec<String> = vec![];
-    for c in r.get("content").and_then(Value::as_array).into_iter().flatten() {
-        let ty = c.get("type").and_then(Value::as_str).unwrap_or("");
-        parts.push(match ty {
-            "text" => c.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
-            "image" | "audio" => format!("[{ty} content ({}) not shown: only the text of MCP results is passed on here]",
-                                         c.get("mimeType").and_then(Value::as_str).unwrap_or("unknown type")),
-            "resource" => format!("[embedded resource {} not shown: only the text of MCP results is passed on here]",
-                                  c.pointer("/resource/uri").and_then(Value::as_str).unwrap_or("")),
-            "resource_link" => format!("[resource link {} not shown: only the text of MCP results is passed on here]",
-                                       c.get("uri").and_then(Value::as_str).unwrap_or("")),
-            other => format!("[{} content not shown: only the text of MCP results is passed on here]", if other.is_empty() { "unknown" } else { other }),
-        });
-    }
-    if parts.is_empty() {
-        if let Some(sc) = r.get("structuredContent").filter(|v| !v.is_null()) {
-            parts.push(py_dumps(sc));
+    let mut structured = false;
+    if let Some(sc) = r.get("structuredContent").filter(|v| !v.is_null()) {
+        let j = py_dumps(sc);
+        let n = j.chars().count();
+        if n > STRUCTURED_MAX {
+            parts.push(format!("[structuredContent omitted: its JSON is {n} characters, over the {STRUCTURED_MAX} limit \
+                                (structuredContentOmitted); the content blocks follow]"));
+        } else {
+            parts.push(j);
+            structured = true;
         }
+    }
+    for c in r.get("content").and_then(Value::as_array).into_iter().flatten() {
+        if structured && c.get("type").and_then(Value::as_str) == Some("text") {
+            continue;
+        }
+        parts.push(block_text(c));
     }
     (parts.join("\n"), is_error)
 }
@@ -798,11 +1261,15 @@ pub fn call_timeout(server_ms: Option<u64>, s: &Settings, deadline: Option<f64>)
 pub async fn run_tool(t: &McpTool, ctx: &ToolContext, args: Map<String, Value>) -> String {
     let deadline = ctx.state.lock().unwrap().wall_deadline;
     let timeout = call_timeout(t.client.timeout_ms, &ctx.settings, deadline);
-    let r = match t.client.request("tools/call", json!({"name": t.remote, "arguments": Value::Object(args)}), timeout).await {
+    // CC2-10-39, W003-43: an idle window when the server sets no timeout of its own
+    let idle = idle_timeout(t.client.is_http(), t.client.timeout_ms);
+    let r = match t.client.request_idle("tools/call", json!({"name": t.remote, "arguments": Value::Object(args)}), timeout, idle).await {
         Ok(r) => r,
-        Err(e) => return format!("[error] {} failed: {e}", t.name),
+        Err(e) => return format!("[error] {} failed: {}", t.name, crate::gates::redact_tokens(&e).0),
     };
     let (text, is_error) = result_text(&r);
+    // TOOLS-16-24, LOG2E-W33-04: credential tokens are redacted before the result enters the context
+    let text = crate::gates::redact_tokens(&text).0;
     // the result comes from outside the user's turn: cleaned like a fetched page or a project file
     let text = crate::gates::clean_untrusted(&text, &format!("MCP tool {}", t.name), ctx.settings.gates.injection_scan_enabled);
     if is_error {
@@ -843,6 +1310,11 @@ fn short_args(args: &Map<String, Value>) -> String {
 /// permission mode then decides as for any other tool (permrules.rs).
 pub fn needs_approval(reg: &crate::tools::ToolRegistry, name: &str, args: &Map<String, Value>) -> Option<String> {
     let t = reg.mcp_tool(name)?;
+    if t.destructive {
+        // W001-15, SDK-15-21: destructiveHint true - approvals::is_always_ask sees the prefix, so no auto-allow mode,
+        // allow rule or hook allow approves it without asking
+        return Some(format!("{}: MCP tool {} (server {}): {}", crate::approvals::DESTRUCTIVE_PREFIX, t.name, t.server, short_args(args)));
+    }
     (!t.read_only).then(|| format!("MCP tool {} (server {}): {}", t.name, t.server, short_args(args)))
 }
 
@@ -851,4 +1323,12 @@ pub fn needs_approval(reg: &crate::tools::ToolRegistry, name: &str, args: &Map<S
 pub fn must_ask(reg: &crate::tools::ToolRegistry, name: &str, args: &Map<String, Value>) -> Option<String> {
     let t = reg.mcp_tool(name)?;
     t.requires_interaction.then(|| format!("MCP tool {} (server {}) asks before every call: {}", t.name, t.server, short_args(args)))
+}
+
+/// CC2-10-9: the roots a stdio server gets for roots/list: the chat's folder as a file:// URI.
+pub fn roots_of(folder: &Path) -> Value {
+    let p = folder.to_string_lossy().replace(char::from(92), "/");
+    let uri = if p.starts_with('/') { format!("file://{p}") } else { format!("file:///{p}") };
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    json!([{"uri": uri, "name": name}])
 }

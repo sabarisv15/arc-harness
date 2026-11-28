@@ -207,6 +207,8 @@ pub struct Context {
     pub dropped_images: Vec<String>,
     /// Claude Code hooks (PreCompact runs before a summary: hooks.md:3485-3519)
     pub cmd_hooks: Option<Arc<crate::hooks::CommandHooks>>,
+    /// W039-20, SDK-30-291: the chat whose UI hears "compaction_started" before a summary is made
+    pub events_session: Option<String>,
     /// PreCompact stdout: extra instructions for the next summary (hooks.md:3517-3519)
     pub summary_extra: String,
     /// the text of the last summary (PostCompact's compact_summary, hooks.md:3532)
@@ -225,7 +227,7 @@ impl Context {
                instructions: instructions.into(),
                memory: memory.into(), messages: vec![], compactions: 0, masked: 0, cleared: 0, thrash: 0,
                clear_warned: false, anchor: None, settings, out_reserve: 0, force_compact: false, aux_usage: (0, 0, 0),
-               compact_warned: false, dropped_images: vec![], cmd_hooks: None, summary_extra: String::new(), last_summary: String::new(),
+               compact_warned: false, dropped_images: vec![], cmd_hooks: None, events_session: None, summary_extra: String::new(), last_summary: String::new(),
                project: String::new() }
     }
 
@@ -239,12 +241,14 @@ impl Context {
         if !self.instructions.is_empty() {
             out.push(json!({"role": "system", "content": crate::prompts::instructions_block(&self.instructions)}));
         }
-        // P3 memory.md:57: project instructions come after the user's own
-        if !self.project.is_empty() {
-            out.push(json!({"role": "system", "content": self.project}));
-        }
+        // P3 memory.md:57: project instructions come after the user's own. P0-B instruction-delivery (2026-11-27,
+        // CC1-06-57 / SDK-19-81 / APP-51-04): Claude Code sends CLAUDE.md "as a user message after the system prompt",
+        // never inside it; measured on Harness-Bench 2026-11-27 (same coding rule: system prompt only 46.0, also as a
+        // user note 61.5). normalize_messages merges this note into the first user turn.
+        let project_user = !self.project.is_empty();
         if !self.memory.is_empty() {
-            out.push(json!({"role": "system", "content": crate::prompts::memory_block(&self.memory)}));
+            let block = if self.settings.fixes.memory_tool { crate::prompts::memory_tool_block(&self.memory) } else { crate::prompts::memory_block(&self.memory) };
+            out.push(json!({"role": "system", "content": block}));
         }
         // 2026-11-16: the per-chat <environment> block (this chat's folder and scratch paths) goes in the conversation
         // as a user-role note, not in the system message. Source: Agent SDK docs (SDK-19-37: environment details
@@ -256,6 +260,9 @@ impl Context {
         // normalize_messages merges this note into the first user turn.
         if !self.env_tail.is_empty() {
             out.push(json!({"role": "user", "content": format!("[Harness note] {}", self.env_tail)}));
+        }
+        if project_user {
+            out.push(json!({"role": "user", "content": format!("[Harness note] {}", self.project)}));
         }
         out
     }
@@ -715,6 +722,12 @@ impl Context {
     pub async fn summarize_span(&mut self, llm: &LlmClient, lo: usize, hi: usize, keep_users: bool) -> Result<i64, String> {
         let hi = hi.min(self.messages.len());
         let lo = lo.min(hi);
+        if let Some(sid) = &self.events_session {
+            // W039-20, SDK-30-291: the UI is told before the summary call starts, not only after it
+            let mut d = serde_json::Map::new();
+            d.insert("messages".into(), json!(hi - lo));
+            crate::events::bus().emit(sid, "compaction_started", d);
+        }
         let head: Vec<Value> = self.messages[..lo].to_vec();
         let (older, tail) = (&self.messages[lo..hi], &self.messages[hi..]);
         let users: Vec<Value> = if keep_users { older.iter().filter(|m| is_typed_user(m)).cloned().collect() } else { vec![] };

@@ -221,3 +221,230 @@ async fn command_hooks_match_python() {
     assert!(err.starts_with("hook timed out after 1s"), "{err}");
     assert!(t0.elapsed() < Duration::from_secs(8));
 }
+
+#[test]
+fn token_countdown_is_opt_in() {
+    // P0-A W050-5 / GH1-20-77: no countdown note unless budget.token_countdown is on
+    let mut s = settings();
+    s.budget.max_wall_s = 0;
+    s.budget.max_steps = 0;
+    s.budget.max_total_tokens = 1000;
+    s.budget.budget_reminder_interval = 0.0;
+    let s0 = Arc::new(s.clone());
+    let mut h = Hooks::new(s0.clone(), HookState::new(&s0, "standard", None));
+    h.add_tokens(100);
+    assert!(h.before_step().is_none());
+    h.add_tokens(100);
+    assert!(h.before_step().is_none());
+    s.budget.token_countdown = true;
+    let s1 = Arc::new(s);
+    let mut h = Hooks::new(s1.clone(), HookState::new(&s1, "standard", None));
+    h.add_tokens(100);
+    assert!(h.before_step().is_none(), "no countdown before the first step's spend is known");
+    h.add_tokens(200);
+    let iv = h.before_step().expect("countdown");
+    assert_eq!(iv.name, "budget_countdown");
+    assert!(iv.note.contains("about 700 of 1000"), "{}", iv.note);
+}
+
+/// W005-35, CC2-24-208: a command hook does not see the harness's ARCNAVE_* / BRIDGE_* variables or the credentials
+/// deny variables; the safety screen (exec_hook) keeps its ARCNAVE_SAFETY_* settings.
+#[test]
+fn command_hook_env_is_scrubbed() {
+    std::env::set_var("ARCNAVE_HOOK_SCRUB_T", "secret-a");
+    std::env::set_var("BRIDGE_HOOK_SCRUB_T", "secret-b");
+    std::env::set_var("ARC_HOOK_DENY_T", "secret-c");
+    std::env::set_var("ARC_HOOK_KEEP_T", "kept");
+    let cmd = if cfg!(windows) {
+        "echo %ARCNAVE_HOOK_SCRUB_T% %BRIDGE_HOOK_SCRUB_T% %ARC_HOOK_DENY_T% %ARC_HOOK_KEEP_T%"
+    } else {
+        "echo $ARCNAVE_HOOK_SCRUB_T $BRIDGE_HOOK_SCRUB_T $ARC_HOOK_DENY_T $ARC_HOOK_KEEP_T"
+    };
+    let (code, out, _) = exec_hook_in(cmd, "", Duration::from_secs(10), None, &["ARC_HOOK_DENY_T".to_string()]);
+    assert_eq!(code, 0);
+    assert!(!out.contains("secret") && out.contains("kept"), "{out}");
+    let (_, out, _) = exec_hook(cmd, "", Duration::from_secs(10));
+    assert!(out.contains("secret-a"), "the safety screen keeps the full environment: {out}");
+}
+
+// ---------------------------------------------------------------- 2026-11-28 hook behaviours (rule ids per test)
+fn hk_dir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("arc-hk-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn hk_of(dir: &std::path::Path, entries: &[(&str, Option<&str>, Vec<Value>)]) -> CommandHooks {
+    let mut cfg: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (ev, m, hs) in entries {
+        let mut e = json!({"hooks": hs});
+        if let Some(m) = m {
+            e["matcher"] = json!(m);
+        }
+        cfg.entry(ev.to_string()).or_default().push(e);
+    }
+    let sid = format!("hk-{}", dir.file_name().unwrap().to_string_lossy());
+    CommandHooks::new(cfg, &sid, &dir.display().to_string(), "t.jsonl", &dir.join("data").display().to_string())
+}
+
+fn hc(c: &str) -> Value {
+    json!({"type": "command", "command": c})
+}
+
+fn tool_in() -> Map<String, Value> {
+    obj(&json!({"tool_input": {"cmd": "ls"}, "tool_use_id": "c1"}))
+}
+
+/// CC2-08-111, CC2-09-26, CC2-08-115, CC2-08-532, W004-35, W005-4, W033-21, W005-3, CC2-08-113
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hook_failures_give_user_notices() {
+    let d = hk_dir("notice");
+    // other exit code, plain stdout: "Failed with non-blocking status code: <first stderr line>"
+    let h = hk_of(&d, &[("PreToolUse", None, vec![hc("echo something broke 1>&2 & exit 1")])]);
+    let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
+    assert!(!r.blocked && r.failed, "{r:?}");
+    assert_eq!(r.notices, vec!["PreToolUse:bash hook error: Failed with non-blocking status code: something broke".to_string()]);
+    assert!(crate::events::bus().history(&h.session_id).iter().any(|e| e["type"] == "hook_message" && e["kind"] == "error"));
+    // exit 0 with unparsable JSON: the notice carries the parse message
+    let h = hk_of(&d, &[("PostToolUse", None, vec![hc("echo {bad}")])]);
+    let r = h.run("PostToolUse", Some("bash"), tool_in()).await;
+    assert!(r.failed && r.notices.len() == 1 && r.notices[0].starts_with("PostToolUse:bash hook error: Hook output is not valid JSON: "), "{r:?}");
+    // UserPromptSubmit timeout: cancelled, output discarded, the prompt goes on; the notice names hook and timeout
+    let mut t = hc("ping -n 5 127.0.0.1 >nul & echo late");
+    t["timeout"] = json!(1);
+    let h = hk_of(&d, &[("UserPromptSubmit", None, vec![t])]);
+    let r = h.run("UserPromptSubmit", None, obj(&json!({"prompt": "hi"}))).await;
+    assert!(!r.blocked && r.context.is_empty() && r.timed_out, "{r:?}");
+    assert!(r.notices[0].starts_with("UserPromptSubmit hook error: Hook \"ping") && r.notices[0].contains("did not respond before its timeout (1s)"), "{r:?}");
+    // W005-3: PreToolUse exit 127 - the check may not have run
+    let h = hk_of(&d, &[("PreToolUse", None, vec![hc("echo not found 1>&2 & exit 127")])]);
+    let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
+    assert!(!r.blocked && r.runs[0]["failed"].as_str().unwrap().contains("may not have run"), "{r:?}");
+    assert!(r.notices[0].contains("not found") && r.notices[0].contains("may not have run"), "{r:?}");
+    // CC2-08-113: Stop exit 2, empty stdout, missing-file stderr: non-blocking
+    let h = hk_of(&d, &[("Stop", None, vec![hc("echo /bin/sh: x.sh: No such file or directory 1>&2 & exit 2")])]);
+    let r = h.run("Stop", None, Map::new()).await;
+    assert!(!r.blocked && r.failed, "{r:?}");
+    assert_eq!(r.notices, vec!["Stop hook error: Failed with non-blocking status code: /bin/sh: x.sh: No such file or directory".to_string()]);
+    // ... but another Stop exit 2 still blocks
+    let h = hk_of(&d, &[("Stop", None, vec![hc("echo keep going 1>&2 & exit 2")])]);
+    assert!(h.run("Stop", None, Map::new()).await.blocked);
+}
+
+/// SDK-23-57: a PreToolUse timeout blocks the call unless another hook denied
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pretooluse_timeout_blocks_the_call() {
+    let d = hk_dir("pto");
+    let mut slow = hc("ping -n 5 127.0.0.1 >nul");
+    slow["timeout"] = json!(1);
+    let allow = hc("echo {\"hookSpecificOutput\": {\"permissionDecision\": \"allow\"}}");
+    let h = hk_of(&d, &[("PreToolUse", None, vec![slow.clone(), allow])]);
+    let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
+    assert!(r.blocked && !r.allow && r.reason.contains("did not respond before its timeout (1s)"), "{r:?}");
+    let deny = hc("echo {\"hookSpecificOutput\": {\"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"no\"}}");
+    let h = hk_of(&d, &[("PreToolUse", None, vec![slow, deny])]);
+    let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
+    assert!(r.blocked && r.reason == "no", "{r:?}");
+}
+
+/// CC2-09-18 dedupe, LOG-01-062 prompt timeout floor, LOG-01-311 once, SDK-30-186 effort
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dedupe_once_effort_and_prompt_floor() {
+    let d = hk_dir("dedupe");
+    let h = hk_of(&d, &[("PreToolUse", Some("bash"), vec![hc("exit 0")]), ("PreToolUse", None, vec![hc("exit 0"), hc("exit 0 ")])]);
+    assert_eq!(h.commands("PreToolUse", Some("bash")).len(), 2, "identical handlers run once");
+    let mut a1 = hc("cmd");
+    a1["args"] = json!(["/C", "exit", "0"]);
+    let mut a2 = hc("cmd");
+    a2["args"] = json!(["/C", "exit", "1"]);
+    let h = hk_of(&d, &[("PreToolUse", None, vec![a1.clone(), a1, a2])]);
+    assert_eq!(h.commands("PreToolUse", Some("bash")).len(), 2);
+    let ho = |v: Value| v.as_object().cloned().unwrap();
+    assert_eq!(handler_timeout("PreToolUse", &ho(json!({"type": "prompt", "prompt": "x", "timeout": 0.2}))), 1.0);
+    assert_eq!(handler_timeout("PreToolUse", &ho(json!({"type": "command", "command": "x", "timeout": 0.2}))), 0.2);
+    // once: removed after a success; a failing once handler stays
+    let mut ok = hc("echo ran");
+    ok["once"] = json!(true);
+    let mut bad = hc("exit 1");
+    bad["once"] = json!(true);
+    let h = hk_of(&d, &[("UserPromptSubmit", None, vec![ok, bad])]);
+    let p = || obj(&json!({"prompt": "hi"}));
+    assert_eq!(h.run("UserPromptSubmit", None, p()).await.runs.len(), 2);
+    let r = h.run("UserPromptSubmit", None, p()).await;
+    assert!(r.runs.len() == 1 && r.runs[0]["command"] == "exit 1", "{r:?}");
+    // effort {level}
+    assert!(h.payload("PreToolUse", Some("bash"), Map::new()).get("effort").is_none());
+    h.set_effort("high");
+    assert_eq!(h.payload("PreToolUse", Some("bash"), Map::new())["effort"], json!({"level": "high"}));
+}
+
+/// CC2-08-63, CC2-08-67, LOG2E-W20-04: exec form spawns `command` with `args`, no shell
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exec_form_hooks() {
+    let d = hk_dir("exec");
+    let mut e = hc("cmd");
+    e["args"] = json!(["/C", "exit", "3"]);
+    let h = hk_of(&d, &[("PreToolUse", None, vec![e])]);
+    let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
+    assert_eq!(r.runs[0]["exit"], 3, "{r:?}");
+    // placeholders are substituted into each argument as a plain string
+    let mut e = hc("cmd");
+    e["args"] = json!(["/C", "echo", "${CLAUDE_PROJECT_DIR}"]);
+    let h = hk_of(&d, &[("UserPromptSubmit", None, vec![e])]);
+    let r = h.run("UserPromptSubmit", None, obj(&json!({"prompt": "hi"}))).await;
+    assert_eq!(r.context, vec![d.display().to_string()], "{r:?}");
+    // an executable that is not on PATH: exit 127, the check may not have run (W005-3)
+    let mut e = hc("arc-no-such-exe-xyz");
+    e["args"] = json!([]);
+    let h = hk_of(&d, &[("PreToolUse", None, vec![e])]);
+    let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
+    assert!(r.runs[0]["exit"] == 127 && !r.blocked && r.notices[0].contains("may not have run"), "{r:?}");
+}
+
+/// CC2-08-64, GH2-22-20 asyncRewake; LOG-01-D028 close kills pending async hooks
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_rewake_and_close() {
+    let d = hk_dir("rewake");
+    let mut a = hc("echo rewake finding 1>&2 & exit 2");
+    a["asyncRewake"] = json!(true);
+    let h = hk_of(&d, &[("PostToolUse", None, vec![a])]);
+    let r = h.run("PostToolUse", Some("bash"), tool_in()).await;
+    assert!(!r.blocked && r.runs[0]["async"] == true);
+    let mut got = vec![];
+    for _ in 0..100 {
+        got.extend(h.take_async());
+        if !got.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(got, vec![("PostToolUse".to_string(), "rewake finding".to_string())]);
+    let mut a = hc("ping -n 3 127.0.0.1 >nul & echo late 1>&2 & exit 2");
+    a["asyncRewake"] = json!(true);
+    let h = hk_of(&d, &[("PostToolUse", None, vec![a])]);
+    let _ = h.run("PostToolUse", Some("bash"), tool_in()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.close();
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert!(h.take_async().is_empty(), "a closed session's async hook was killed before it reported");
+}
+
+/// W023-25: the user's stop kills a running hook's process tree
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupt_kills_running_hooks() {
+    let d = hk_dir("intr");
+    let h = Arc::new(hk_of(&d, &[("PreToolUse", None, vec![hc("ping -n 30 127.0.0.1 >nul")])]));
+    let h2 = h.clone();
+    let t0 = Instant::now();
+    let j = tokio::spawn(async move { h2.run("PreToolUse", Some("bash"), tool_in()).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    h.interrupt();
+    let r = j.await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(10), "killed, not waited for");
+    assert!(!r.blocked && !r.failed && r.runs[0]["cancelled"] == true && r.notices.is_empty(), "{r:?}");
+    // a hook started after the stop runs normally
+    let h = hk_of(&d, &[("PreToolUse", None, vec![hc("exit 0")])]);
+    h.interrupt();
+    assert_eq!(h.run("PreToolUse", Some("bash"), tool_in()).await.runs[0]["exit"], 0);
+}

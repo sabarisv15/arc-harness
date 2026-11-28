@@ -155,3 +155,40 @@ async fn queue_matches_python() {
     pq.run_one(py_ids[0].as_str(), &sem).await;
     assert_eq!(pq.get(&py_ids[0]).unwrap()["status"], "failed");
 }
+
+/// P3 2026-11-28: W047-33 a recurring job that fails for good pauses its schedule; CC2-27-22 at most 50 waiting per owner.
+#[tokio::test]
+async fn failed_schedule_pauses_and_waiting_jobs_are_capped() {
+    let d = tmp("qpause");
+    let q = Queue::open(&d.join("queue.sqlite").display().to_string()).unwrap();
+    q.register("boom", Arc::new(|_p: Value| Box::pin(async move { Err::<Value, String>("always fails".into()) }) as HandlerFuture));
+    let j = q.add("boom", &json!({"x": 1}), &Value::Null, &json!(60.0), "o").unwrap();
+    let sem = tokio::sync::Semaphore::new(1);
+    for _ in 0..3 {
+        q.db().execute("UPDATE jobs SET run_at=0 WHERE id=?", &[j.clone().into()]).unwrap();
+        q.run_one(&j, &sem).await;
+    }
+    let rows = q.db().query("SELECT status FROM jobs", &[]).unwrap();
+    assert_eq!(rows.len(), 1, "no next occurrence after the run failed for good");
+    for i in 0..49 {
+        q.add("boom", &json!({"i": i}), &json!(9.9e9), &Value::Null, "p").unwrap();
+    }
+    q.add("boom", &json!({}), &json!(9.9e9), &Value::Null, "p").unwrap();
+    let e = q.add("boom", &json!({}), &json!(9.9e9), &Value::Null, "p").unwrap_err();
+    assert!(e.contains("limit is 50"), "{e}");
+}
+
+/// P3 2026-11-28 APP-37-09: pause / resume / run now
+#[tokio::test]
+async fn pause_resume_and_run_now() {
+    let d = tmp("qpr");
+    let q = Queue::open(&d.join("queue.sqlite").display().to_string()).unwrap();
+    let j = q.add("x", &json!({}), &json!(9.9e9), &json!(60.0), "o").unwrap();
+    assert!(!q.set_paused(&j, Some("other"), true), "owner-checked");
+    assert!(q.set_paused(&j, Some("o"), true));
+    assert!(!q.run_now(&j, Some("o")), "a paused job does not run now");
+    assert!(q.set_paused(&j, Some("o"), false));
+    assert!(q.run_now(&j, Some("o")));
+    let ra = q.db().query("SELECT run_at FROM jobs WHERE id=?", &[j.clone().into()]).unwrap();
+    assert!(ra[0][0].as_f64().unwrap() < 9.0e9);
+}

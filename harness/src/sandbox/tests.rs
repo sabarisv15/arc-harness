@@ -39,7 +39,7 @@ fn p1_srt_extra_merges_settings_and_rules() {
     assert_eq!(x.allow_read, vec!["/mnt/e/extra"]);
     assert_eq!(x.allowed_domains, vec!["docs.rs"]);
     assert_eq!(x.denied_domains, vec!["evil.com", "*.bad.io"]);
-    assert_eq!(x.unset_env, vec!["GITHUB_TOKEN"]);
+    assert_eq!(x.unset_env, vec!["GITHUB_TOKEN", "NPM_TOKEN"]); // CC2-17-81: mask enforced as deny
     // Web off: allow rules add no host (offline rule); denials stay
     let x = srt_extra(&s, r"D:\proj", r"C:\Users\me", false);
     assert!(x.allowed_domains.is_empty() && x.denied_domains.len() == 2);
@@ -129,6 +129,8 @@ fn prepare_refuses_after_a_failed_test_and_bwrap_shape() {
     sb.ok = true;
     let p = sb.prepare("ls", &[]).unwrap();
     assert!(p.argv.contains(&"--unshare-net".to_string()) && p.argv.contains(&"--clearenv".to_string()));
+    let ai = p.argv.windows(3).any(|w| w[0] == "--setenv" && w[1] == "AI_AGENT" && w[2] == "arcnave");
+    assert!(ai, "W017-49: {:?}", p.argv);
     assert_eq!(&p.argv[p.argv.len() - 3..], &["/bin/sh".to_string(), "-lc".into(), "ls".into()]);
     sb.network = true; // web_domains ["*"]: the proxy is needed and not ported
     assert!(sb.prepare("ls", &[]).unwrap_err().0.contains("proxy"));
@@ -144,6 +146,8 @@ fn wsl_prepare_writes_command_and_settings() {
     let dir = p.cleanup.clone().unwrap();
     let script = std::fs::read_to_string(dir.join("cmd.sh")).unwrap();
     assert!(script.contains("export FOO='a b'\n") && !script.contains("BAD-NAME"));
+    assert!(script.contains("export AI_AGENT=arcnave\n"), "{script}"); // W017-49
+    assert!(p.argv.contains(&"--nproc=4096".to_string()), "{:?}", p.argv); // SDK-29-26
     assert!(script.ends_with("echo hi 'x'\n"));
     let conf: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
     let doms = conf["network"]["allowedDomains"].as_array().unwrap();
@@ -163,6 +167,24 @@ fn wsl_prepare_writes_command_and_settings() {
     // the switch is off by default: /tmp is not writable and nothing runs before srt
     assert!(!conf["filesystem"]["allowWrite"].as_array().unwrap().contains(&json!("/tmp")));
     assert!(!dir.join("tmpwrap.sh").exists() && !p.argv.iter().any(|a| a.ends_with("/tmpwrap.sh")));
+}
+
+/// sandbox.auto_allow_deletes applies only to the harness's own git workspaces, never to a folder the user opened.
+#[test]
+fn in_workspaces_is_true_only_under_the_workspaces_folder() {
+    let d = tmpdir("inws");
+    let mut s = (*settings(&d.join("data"))).clone();
+    let base = d.join("data").join("workspaces");
+    std::fs::create_dir_all(base.join("owner").join("t_1")).unwrap();
+    std::fs::create_dir_all(d.join("myfolder")).unwrap();
+    s.paths.workspaces_dir = base.to_string_lossy().into_owned();
+    let s = Arc::new(s);
+    let ws = Sandbox::new(s.clone(), &base.join("owner").join("t_1").to_string_lossy(), Some("native"), Some(false));
+    assert!(ws.in_workspaces());
+    let own = Sandbox::new(s.clone(), &d.join("myfolder").to_string_lossy(), Some("native"), Some(false));
+    assert!(!own.in_workspaces());
+    let side = Sandbox::new(s, &format!("{}2", base.to_string_lossy()), Some("native"), Some(false));
+    assert!(!side.in_workspaces());
 }
 
 /// Chat t_befcdb109e (2026-11-17): `cat > /tmp/fed.py` failed in the WSL sandbox ("Read-only file system"). With
@@ -281,4 +303,88 @@ fn requested_link_is_detected() {
     if made {
         assert!(sb.requested_is_link("/work/l"), "a dangling link is a link");
     }
+}
+
+#[test]
+fn pass_env_takes_only_named_set_plain_variables() {
+    let get = |k: &str| match k {
+        "HOME" => Some("/state/home".to_string()),
+        "GIT_CONFIG_GLOBAL" => Some("/state/gitconfig".to_string()),
+        "ARCNAVE_LLM_API_KEY" => Some("secret".to_string()),
+        "BAD-NAME" => Some("x".to_string()),
+        _ => None,
+    };
+    let got = pass_env(" HOME, GIT_CONFIG_GLOBAL ,NODE_PATH,ARCNAVE_LLM_API_KEY,BAD-NAME,,", get);
+    assert_eq!(got, vec![("HOME".to_string(), "/state/home".to_string()),
+                         ("GIT_CONFIG_GLOBAL".to_string(), "/state/gitconfig".to_string())]);
+    assert!(pass_env("", get).is_empty());
+}
+
+/// CC2-23-17, W005-12: `.claude/commands` is protected; an additional working directory keeps its protected paths
+/// write-denied while the folder itself is writable.
+#[test]
+fn added_directories_keep_protected_paths() {
+    assert!(PROTECTED_REL.contains(&".claude/commands"));
+    let d = tmpdir("addprot");
+    let wd = d.join("wd");
+    let extra = d.join("extra");
+    std::fs::create_dir_all(wd.join(".claude/commands")).unwrap();
+    std::fs::create_dir_all(extra.join(".claude/commands")).unwrap();
+    std::fs::create_dir_all(extra.join(".git/hooks")).unwrap();
+    assert!(protected_existing(&wd.to_string_lossy()).contains(&".claude/commands"));
+    let mut s = Settings::default();
+    s.permissions.additional_directories = vec![extra.to_string_lossy().into_owned()];
+    let x = srt_extra(&s, &wd.to_string_lossy(), r"C:\Users\me", false);
+    let w = x.allow_write.last().cloned().unwrap();
+    assert!(x.deny_write.contains(&format!("{w}/.claude/commands")), "{:?}", x.deny_write);
+    assert!(x.deny_write.contains(&format!("{w}/.git/hooks")), "{:?}", x.deny_write);
+    assert!(!x.deny_write.iter().any(|p| p.ends_with("/.mcp.json")), "absent paths are not listed: {:?}", x.deny_write);
+}
+
+/// W005-35, CC2-24-208: the child scrub removes ARCNAVE_* / BRIDGE_* and the named deny variables, nothing else.
+#[test]
+fn child_env_scrub_removes_harness_and_deny_vars() {
+    std::env::set_var("ARCNAVE_SBX_SCRUB_T", "a");
+    std::env::set_var("ARC_SBX_KEEP_T", "b");
+    let mut c = Command::new("x");
+    scrub_child_env(&mut c, &["GITHUB_TOKEN".to_string(), " ".to_string()]);
+    let removed: Vec<String> = c.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+    assert!(removed.contains(&"ARCNAVE_SBX_SCRUB_T".to_string()) && removed.contains(&"GITHUB_TOKEN".to_string()), "{removed:?}");
+    assert!(!removed.contains(&"ARC_SBX_KEEP_T".to_string()));
+    let mut s = Settings::default();
+    s.sandbox.credentials.env_vars = vec![crate::config::CredentialEntry { name: " NPM_TOKEN ".into(), ..Default::default() },
+                                          crate::config::CredentialEntry { name: "X".into(), mode: "mask".into(), ..Default::default() }];
+    assert_eq!(credential_deny_env(&s), vec!["NPM_TOKEN", "X"]); // CC2-17-81: mask enforced as deny
+    // CC2-17-84: invalid names are dropped; CC2-17-81: unknown modes stripped; each case warns
+    s.sandbox.credentials.env_vars.push(crate::config::CredentialEntry { name: "BAD-NAME".into(), ..Default::default() });
+    s.sandbox.credentials.env_vars.push(crate::config::CredentialEntry { name: "1X".into(), ..Default::default() });
+    s.sandbox.credentials.env_vars.push(crate::config::CredentialEntry { name: "Y".into(), mode: "extract".into(), ..Default::default() });
+    assert_eq!(credential_deny_env(&s), vec!["NPM_TOKEN", "X"]);
+    let w = credential_warnings(&s);
+    assert_eq!(w.len(), 4, "{w:?}");
+    assert!(w[0].contains("\"X\"") && w[0].contains("enforced as \"deny\""), "{w:?}");
+    assert!(w[1].contains("BAD-NAME") && w[2].contains("1X") && w[3].contains("unknown mode"), "{w:?}");
+}
+
+/// parity p32: dropping a running command's future (Stop) kills its process instead of leaving it to its timeout
+#[cfg(windows)]
+#[tokio::test]
+async fn dropped_command_future_kills_the_process() {
+    let pidf = std::env::temp_dir().join(format!("arc-drop-test-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&pidf);
+    let script = format!("import os,time\nopen(r'{}','w').write(str(os.getpid()))\ntime.sleep(60)\n", pidf.display());
+    let py = which("python").expect("python on PATH");
+    let argv = vec![py.to_string_lossy().into_owned(), "-c".into(), script];
+    let fut = run_program(argv, None, Duration::from_secs(120));
+    let _ = tokio::time::timeout(Duration::from_secs(4), fut).await; // dropped while running
+    let pid = std::fs::read_to_string(&pidf).expect("the command started");
+    let t0 = Instant::now();
+    let alive = |p: &str| {
+        let o = Command::new("tasklist").args(["/FI", &format!("PID eq {p}"), "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).contains(p)
+    };
+    while alive(pid.trim()) && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!alive(pid.trim()), "process {pid} still running after its future was dropped");
 }

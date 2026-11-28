@@ -137,3 +137,34 @@ fn p4_retention_sweep() {
     assert_eq!(sweep(&base, RETENTION_DAYS, None), 1);
     assert!(!old.dir().exists() && fresh.dir().join("index.json").is_file());
 }
+
+/// W003-17: no file is deleted after a write of the same restore failed; W016-35: a restore that had files to put
+/// back and restored none reports ok=false.
+#[test]
+fn p4_failed_write_keeps_deletions_and_reports_failure() {
+    let d = tdir("failwrite");
+    let (root, st) = (d.join("work"), Store::open(&d.join("ck"), "s1"));
+    let (a, new) = (root.join("a.txt"), root.join("new.txt"));
+    std::fs::write(&a, "v1").unwrap();
+    st.begin_turn("first");
+    st.track(&a);
+    st.track(&new);
+    std::fs::write(&new, "n").unwrap();
+    // a.txt becomes a folder, so writing it back fails
+    std::fs::remove_file(&a).unwrap();
+    std::fs::create_dir_all(a.join("x")).unwrap();
+    st.end_turn();
+    let r = st.restore(1, &root);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(new.exists(), "new.txt is not deleted after the failed write: {r}");
+    assert!(r["deleted"].as_array().unwrap().is_empty(), "{r}");
+    assert!(r["skipped"].to_string().contains("not deleted"), "{r}");
+    // the folder gone, the same restore works: a.txt written, new.txt deleted
+    std::fs::remove_dir_all(&a).unwrap();
+    let r = st.restore(1, &root);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(rd(&a).as_deref(), Some("v1"));
+    assert!(!new.exists(), "{r}");
+    // nothing left to restore is not a failure
+    assert_eq!(st.restore(1, &root)["ok"], true);
+}

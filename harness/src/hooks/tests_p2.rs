@@ -375,11 +375,11 @@ async fn p2_http_hooks() {
     let h = hooks_of(&d, &[("PreToolUse", None, vec![json!({"type": "http", "url": url, "onFailure": "block"})])]);
     let r = h.run("PreToolUse", Some("bash"), input()).await;
     assert!(r.blocked && r.reason.contains("status 500"), "{r:?}");
-    // a timeout cancels the hook (hooks.md:1085)
+    // a timeout cancels the hook (hooks.md:1085); SDK-23-57: on PreToolUse it blocks the call
     let (url, _) = http_stub(200, "{}", 3000).await;
     let h = hooks_of(&d, &[("PreToolUse", None, vec![json!({"type": "http", "url": url, "timeout": 1})])]);
     let r = h.run("PreToolUse", Some("bash"), input()).await;
-    assert!(r.timed_out && !r.blocked);
+    assert!(r.timed_out && r.blocked && r.reason.contains("did not respond before its timeout (1s)"), "{r:?}");
     // HTTP WorktreeCreate returns hookSpecificOutput.worktreePath (hooks.md:3410)
     let (url, _) = http_stub(200, "{\"hookSpecificOutput\": {\"hookEventName\": \"WorktreeCreate\", \"worktreePath\": \"C:\\\\wt\\\\x\"}}", 0).await;
     let h = hooks_of(&d, &[("WorktreeCreate", None, vec![json!({"type": "http", "url": url})])]);

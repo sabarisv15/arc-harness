@@ -604,7 +604,7 @@ fn split_depth(cmd: &str, depth: u32) -> Option<Vec<Seg>> {
 /// Environment variables an allow rule matches past (permissions.md:252 names NODE_ENV; permission-modes.md:269 LANG=C
 /// and NO_COLOR=1). The docs give no full list, so this one is kept to locale, colour and run-mode switches that cannot
 /// change which program runs.
-fn safe_env(name: &str) -> bool {
+pub(crate) fn safe_env(name: &str) -> bool {
     name.starts_with("LC_")
         || ["LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "TERM", "NODE_ENV", "CI",
             "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING", "PYTHONUTF8", "RUST_BACKTRACE", "RUST_LOG"]
@@ -1012,6 +1012,99 @@ pub fn accept_edits_bash(cmd: &str, roots: &[String], ctx: &PathCtx, ro: &dyn Fn
     any
 }
 
+/// P1 2026-11-28: the first `rm` / `rmdir` target of a command that is a recognised critical-path removal, if any
+/// (permissions.md / permission-modes.md "critical paths", ledger CC2-20-128, CC2-20-131, CC2-20-132, CC2-20-134).
+/// Looks inside command substitutions (split_cmd) and inline `sh` / `bash` / `zsh -c` scripts; flags a critical path
+/// (critical()), a glob or trailing slash right under an unguarded variable (`"$DIR"/*`, `"$1"/*`: an empty variable
+/// makes it the root), and a recursive removal whose target is only a command substitution (`rm -rf "$(pwd)"`).
+/// A `${DIR:?}` guard clears the variable forms (CC2-20-136). The check can miss commands (CC2-20-128).
+pub fn critical_rm_target(cmd: &str, roots: &[String], ctx: &PathCtx) -> Option<String> {
+    critical_rm_depth(cmd, roots, ctx, 0)
+}
+
+fn critical_rm_depth(cmd: &str, roots: &[String], ctx: &PathCtx, depth: u32) -> Option<String> {
+    let segs = split_cmd(cmd)?;
+    for s in &segs {
+        let (w, _) = strip_wrappers(&s.words, false);
+        let Some(prog) = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()) else { continue };
+        if matches!(prog.as_str(), "sh" | "bash" | "zsh" | "dash") && depth < 3 {
+            if let Some(i) = w.iter().position(|a| a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))) {
+                if let Some(script) = w.get(i + 1) {
+                    if let Some(t) = critical_rm_depth(script, roots, ctx, depth + 1) {
+                        return Some(t);
+                    }
+                }
+            }
+            continue;
+        }
+        if !matches!(prog.as_str(), "rm" | "rmdir") {
+            continue;
+        }
+        let mut recursive = prog == "rmdir";
+        let mut opts = true;
+        for a in &w[1..] {
+            if opts && a == "--" {
+                opts = false;
+                continue;
+            }
+            if opts && a.starts_with('-') && a.len() > 1 {
+                recursive |= a == "--recursive" || (!a.starts_with("--") && a.contains(['r', 'R']));
+                continue;
+            }
+            if let Some(t) = critical_rm_arg(a, recursive, roots, ctx) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn critical_rm_arg(a: &str, recursive: bool, roots: &[String], ctx: &PathCtx) -> Option<String> {
+    let t = a.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // only backslashes: Git Bash reads it as the drive root (CC2-20-132)
+    if t.chars().all(|c| c == '\\') {
+        return Some(a.to_string());
+    }
+    // a recursive removal of only command-substitution output (CC2-20-132)
+    let sub_only = (t.starts_with("$(") && t.ends_with(')')) || (t.len() > 1 && t.starts_with('`') && t.ends_with('`'));
+    if recursive && sub_only {
+        return Some(a.to_string());
+    }
+    if t.starts_with('$') {
+        // ${NAME:?} fails when the variable is empty or unset, so the path cannot become the root (CC2-20-136)
+        if t.starts_with("${") && t.split('}').next().is_some_and(|v| v.contains(":?")) {
+            return None;
+        }
+        let name_end = if t.starts_with("${") { t.find('}').map(|i| i + 1) } else {
+            Some(1 + t[1..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(t.len() - 1))
+        };
+        if let Some(e) = name_end {
+            let rest = &t[e..];
+            // "$DIR"/*, "$DIR"/, "$1"/* (CC2-20-132)
+            if rest == "/" || rest.starts_with("/*") || rest == "/." {
+                return Some(a.to_string());
+            }
+        }
+        return None;
+    }
+    // `<dir>/*` removes what the folder holds, so the folder is the target; other globs and expansions are not judged
+    let base = match t.strip_suffix("/*") {
+        Some(b) => b,
+        None => t.strip_suffix('/').unwrap_or(t),
+    };
+    if has_glob(base) {
+        return None;
+    }
+    // the root, top-level and drive folders, home and the working directory or a folder above them (CC2-20-131);
+    // `roots` (this chat's own scratchpad) are not critical, so cleaning them keeps working
+    let _ = roots;
+    let p = norm_path(if base.is_empty() { "/" } else { base }, ctx);
+    critical(&p, &[], ctx).then(|| a.to_string())
+}
+
 /// A session "always allow" key as a Claude Code rule (permissions.md:194, 210: the dialog saves `Bash(npm run *)`;
 /// :558 `WebFetch(domain:h)`); None for keys with no rule form.
 pub fn rule_for_key(key: &str) -> Option<String> {
@@ -1251,6 +1344,23 @@ mod tests {
             assert!(critical(p, &roots, &c), "{p}");
         }
         assert!(!critical("/d/proj/build", &roots, &c));
+    }
+
+    /// P1 2026-11-28: CC2-20-131/132/134/136 critical-path removals
+    #[test]
+    fn critical_rm_targets() {
+        let c = ctx();
+        let roots = vec!["/d/proj".to_string()];
+        let t = |cmd: &str| critical_rm_target(cmd, &roots, &c);
+        for cmd in ["rm -rf /", "rm -rf ~", "rm -rf /usr", "rm -r C:/Windows", "rmdir /d/proj", "rm -rf .", "rm -rf /work",
+                    "rm -rf /d/proj/*", "cd x && rm -rf \"$DIR\"/*", "rm -rf \"$1\"/", "rm -rf \"$(pwd)\"",
+                    "bash -c 'rm -rf ~/'", "echo $(rm -rf /)", "timeout 5 rm -rf ~", "rm -rf -- /c"] {
+            assert!(t(cmd).is_some(), "{cmd}");
+        }
+        for cmd in ["rm -rf build", "rm -rf /d/proj/build/*", "rm -f a.txt", "rm -rf \"${DIR:?}\"/*", "rm -rf *.tmp",
+                    "rm -rf /tmp/x", "ls /", "rm -f \"$(pwd)\"", "sh -c 'rm -rf \"$1\"' _ x"] {
+            assert!(t(cmd).is_none(), "{cmd}");
+        }
     }
 
     #[test]

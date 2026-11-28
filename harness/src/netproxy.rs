@@ -24,10 +24,47 @@ pub fn forwarder() -> &'static str {
     crate::pytext::py("netproxy.FORWARDER")
 }
 
-pub fn host_allowed(host: &str, domains: &[String]) -> bool {
-    let host = host.to_lowercase();
+/// An allowlist entry split into (host pattern, port). CC2-17-95: `host:port`, `[v6]` and `[v6]:port`; an unbracketed
+/// entry with more than one `:` is an IPv6 literal with no port.
+pub fn split_entry(d: &str) -> (String, Option<u16>) {
+    let d = d.trim().to_lowercase();
+    if let Some(r) = d.strip_prefix('[') {
+        let (h, rest) = r.split_once(']').unwrap_or((r, ""));
+        return (h.to_string(), rest.strip_prefix(':').and_then(|p| p.parse().ok()));
+    }
+    match d.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h.to_string(), p.parse().ok()),
+        _ => (d, None),
+    }
+}
+
+/// One entry against a host (and the port when known). `*` = any host; CC2-17-95: `*.example.com` = its subdomains,
+/// not the apex; a bare domain = itself and its subdomains (the Python harness's rule, kept); an entry with a port
+/// matches only a request to that port.
+pub fn entry_matches(d: &str, host: &str, port: Option<u16>) -> bool {
+    let host = host.trim_matches(['[', ']']).to_lowercase();
     let host = host.trim_end_matches('.');
-    domains.iter().any(|d| d == "*") || domains.iter().any(|d| host == d || host.ends_with(&format!(".{d}")))
+    let (pat, p) = split_entry(d);
+    if p.is_some() && p != port {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        return host.ends_with(&format!(".{suffix}"));
+    }
+    host == pat || host.ends_with(&format!(".{pat}"))
+}
+
+pub fn host_allowed(host: &str, domains: &[String]) -> bool {
+    domains.iter().any(|d| entry_matches(d, host, None))
+}
+
+/// The proxy's check for one request: an entry with its own port allows that port; an entry without one allows the
+/// proxy's ports (80 / 443).
+pub fn host_port_allowed(host: &str, port: u16, domains: &[String], default_ports: &[u16]) -> bool {
+    domains.iter().any(|d| entry_matches(d, host, Some(port)) && (split_entry(d).1.is_some() || default_ports.contains(&port)))
 }
 
 pub struct AllowlistProxy {
@@ -55,7 +92,11 @@ impl AllowlistProxy {
     /// owner's explicit override; "*" and domain suffixes never are.
     pub async fn resolve_target(&self, host: &str, port: u16) -> Result<IpAddr, String> {
         let h = host.trim_matches(['[', ']']).to_string();
-        if self.domains.contains(&h.to_lowercase()) {
+        let named = self.domains.iter().any(|d| {
+            let (pat, p) = split_entry(d);
+            pat == h.to_lowercase() && p.map_or(true, |p| p == port)
+        });
+        if named {
             if let Some(ip) = netguard::parse_ip(&h) {
                 return Ok(ip);
             }
@@ -111,7 +152,7 @@ impl AllowlistProxy {
             (u.hostname().unwrap_or_default(), u.port().unwrap_or(if u.scheme == "https" { 443 } else { 80 }))
         };
         let mut why = String::new();
-        if !self.ports.contains(&port) || !host_allowed(host.trim_matches(['[', ']']), &self.domains) {
+        if !host_port_allowed(host.trim_matches(['[', ']']), port, &self.domains, &self.ports) {
             why = format!("{host} is not on the sandbox network allowlist");
         }
         let header_lines: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
@@ -237,6 +278,26 @@ mod tests {
             assert_eq!(host_allowed(c["host"].as_str().unwrap(), &d), c["out"].as_bool().unwrap(), "{c}");
         }
         assert_eq!(forwarder(), g["forwarder"].as_str().unwrap());
+    }
+
+    /// CC2-17-95: `*.example.com` covers subdomains only; `host:port`, `[::1]` and `[::1]:443` entries.
+    #[test]
+    fn wildcard_and_port_entries() {
+        let d = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let w = d(&["*.example.com"]);
+        assert!(host_allowed("api.example.com", &w) && host_allowed("a.b.example.com", &w));
+        assert!(!host_allowed("example.com", &w) && !host_allowed("badexample.com", &w));
+        assert!(host_allowed("example.com", &d(&["*.example.com", "example.com"])));
+        let p = d(&["localhost:8080", "[::1]:443", "[fe80::1]", "10.0.0.5"]);
+        assert!(host_port_allowed("localhost", 8080, &p, &[80, 443]));
+        assert!(!host_port_allowed("localhost", 443, &p, &[80, 443]), "a ported entry allows only its port");
+        assert!(host_port_allowed("[::1]", 443, &p, &[80, 443]) && !host_port_allowed("::1", 80, &p, &[80, 443]));
+        assert!(host_port_allowed("fe80::1", 443, &p, &[80, 443]) && !host_port_allowed("fe80::1", 22, &p, &[80, 443]));
+        assert!(host_port_allowed("10.0.0.5", 80, &p, &[80, 443]));
+        assert!(!host_allowed("localhost", &p), "with no port known a ported entry does not match");
+        assert_eq!(split_entry("::1"), ("::1".to_string(), None));
+        assert_eq!(split_entry("[::1]:443"), ("::1".to_string(), Some(443)));
+        assert_eq!(split_entry("Host.Org:81"), ("host.org".to_string(), Some(81)));
     }
 
     async fn upstream() -> (u16, Arc<Mutex<Vec<String>>>) {

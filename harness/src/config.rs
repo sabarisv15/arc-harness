@@ -46,6 +46,30 @@ pub struct LlmConfig {
     /// larger images only add time to first token. 2026-11-26 measured on qwen3.8-flash (10 images, cached prompt):
     /// 2000 px 16.1 s, 1568 px 10.5 s to the first chunk, because the provider re-reads every image on every request.
     pub image_long_side_px: i64,
+    /// Most tokens one call may spend on thinking; 0 = no cap (the model's own choice, as before). Claude Code's
+    /// MAX_THINKING_TOKENS: "Fixed token budget for extended thinking. Claude Code caps it at one token below the
+    /// request's max output tokens and never below 1,024." Anthropic's extended-thinking page: "For complex tasks,
+    /// start with a larger budget of 16,000 tokens or more"; "Pushing the model to think beyond 32k tokens produces
+    /// long-running requests that can hit system timeouts". Used by the Model Studio template (`thinking_budget`,
+    /// checked live on qwen3.8-flash 2026-11-26: thinking stops at the budget and the answer follows). Bug from logs,
+    /// Terminal-Bench 2026-11-26: single calls of 499 s, 609 s and 1,020 s (24,549 to 34,770 thinking tokens) inside
+    /// 870 s and 2,328 s tasks, and a first call that thought for 750 of 870 s.
+    pub max_thinking_tokens: i64,
+    /// P0-A api-timeout (CC2-24-23 `API_FORCE_IDLE_TIMEOUT`, CC2-24-38): seconds a streamed reply may send no bytes
+    /// before it is cut; 0 = no idle cut ("off" for a slow gateway or a local model). Default 300 = Claude Code's
+    /// 5-minute body idle timeout.
+    pub stream_idle_s: i64,
+    /// P0-A api-timeout (CC1-21-10, CC2-24-179): a streamed request whose response headers have not arrived after this
+    /// many seconds is cut and sent again once; 0 = off (wait the whole timeout_s). Claude Code: 180 s on the direct
+    /// Anthropic API; off on gateways it does not know.
+    pub first_byte_timeout_s: i64,
+    /// P1 2026-11-28 model fallback chain (CC1-17-13, CC2-17-13, SDK-05-09/10, LOG-01c-170): `models:` row ids tried in
+    /// order (at most 3, distinct, not the primary) when the primary is overloaded, unavailable, not found or answers
+    /// a non-retryable server error, and when it refuses (BUILD-20-06, W045-34); empty = no other model
+    pub fallback_models: Vec<String>,
+    /// P1 2026-11-28 (CC2-17-18, W017-32, LOG2E-W37-03): the highest reasoning effort sent (none | minimal | low |
+    /// medium | high | xhigh | max); empty or "max" = no cap
+    pub max_effort: String,
 }
 
 impl Default for LlmConfig {
@@ -72,6 +96,11 @@ impl Default for LlmConfig {
             vision_temperature: None,
             image_max_tokens: 0,
             image_long_side_px: 0,
+            max_thinking_tokens: 0,
+            stream_idle_s: 300,
+            first_byte_timeout_s: 0,
+            fallback_models: vec![],
+            max_effort: String::new(),
         }
     }
 }
@@ -83,6 +112,8 @@ fn strs(v: &[&str]) -> Vec<String> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SandboxConfig {
+    /// P3 2026-11-28 (CC2-24-146): command substring -> how many times per chat a bash command containing it may run
+    pub script_caps: BTreeMap<String, i64>,
     pub backend: String,
     pub fail_closed: bool,
     pub network: bool,
@@ -102,6 +133,10 @@ pub struct SandboxConfig {
     /// Rust only (2026-11-18, owner "strict + log"): Claude Code's sandbox.failIfUnavailable. When the WSL sandbox
     /// probe fails, the chat stops with the reason instead of running bash on Windows unsandboxed.
     pub wsl_fail_if_unavailable: bool,
+    /// Rust only (2026-11-28, owner "Aama, neekku"): Claude Code's sandbox auto-allow mode for the delete gate
+    /// (sandboxing.md:185-197). A bash command that runs inside the WSL sandbox in a chat's own git workspace is not
+    /// asked for its rm / rmdir / shred / truncate / unlink (approvals::sandboxed_delete_ok).
+    pub auto_allow_deletes: bool,
     /// P1 2026-11-25, Claude Code's sandbox.filesystem (sandboxing.md:266-297; settings-reference.md:1470-1491 path
     /// prefixes). Merged into the WSL `srt` settings (Sandbox::wsl_prepare). Empty = today's lists only.
     pub filesystem: SandboxFilesystem,
@@ -193,9 +228,11 @@ impl Default for SandboxConfig {
                                     "*.github.com", "*.githubusercontent.com", "nodejs.org"]),
             wsl_private_tmp: false,
             wsl_fail_if_unavailable: false,
+            auto_allow_deletes: false,
             filesystem: SandboxFilesystem::default(),
             denied_domains: vec![],
             credentials: SandboxCredentials::default(),
+            script_caps: BTreeMap::new(),
         }
     }
 }
@@ -240,6 +277,8 @@ pub struct BudgetConfig {
     /// `maxTurns` (sub-agents, "Supported frontmatter fields"; tools-reference "To cap how many turns a subagent runs"):
     /// the subagent stops at the limit and its output comes back marked partial; the parent can resume it.
     pub subagent_max_steps: i64,
+    /// P0-A (W050-5): a note after each step with the tokens left of max_total_tokens. Off by default (GH1-20-77).
+    pub token_countdown: bool,
 }
 
 impl Default for BudgetConfig {
@@ -276,6 +315,7 @@ impl Default for BudgetConfig {
             parallel_read_only: false,
             subagent_spend_estimate_tokens: 115_000,
             subagent_max_steps: 0, // Agent SDK default: no limit; config.desktop.yaml sets it
+            token_countdown: false,
         }
     }
 }
@@ -524,10 +564,46 @@ pub struct FixesConfig {
     pub explicit_cache: bool,
     /// 2026-11-18 Claude Code's task-list reminder: a note after several tool calls without todo_write
     pub todo_reminder: bool,
+    /// P1 2026-11-28 (W045-13, BUILD-36-32): a progress-update reminder after 5 tool steps with no text for the user
+    pub progress_reminder: bool,
+    /// P1 2026-11-28 (CC1-01-29, CC1-05-33, SDK-19-66): a note on the next step when a file read earlier in the chat
+    /// changed on disk after that read (a command, another program or the user)
+    pub file_changed_reminder: bool,
     /// 2026-11-22 owner: "arcnave only tools ah remove paniru": the tools Claude Code has no counterpart for
     /// (pytext::ARCNAVE_ONLY_TOOLS) are not offered, tool_search goes with them (nothing is deferred any more), and
     /// harness texts that name them are reworded (pytext::cto_text). Off = the tools are back.
     pub claude_tools_only: bool,
+    /// 2026-11-26 bench5 (freon_72c06643: a value read on a web page went out with no source, in place of the run's own
+    /// result): two <grounding> lines, name the page a web fact comes from and keep a computed and a found value apart
+    /// (prompts.WEB_SOURCES_LINES, and api.WEB_SOURCES_NOTE in the per-message Web note; web search tool docs "Citations", research_lead_agent.md:147-148)
+    pub prompt_web_sources: bool,
+    /// 2026-11-26 bench5 (the injection warning on 21 of 93 fetches, set off by MediaWiki's "Upload file" menu link):
+    /// web_fetch warns the agent when the text that enters its context (the extraction answer) looks like an
+    /// instruction, not whenever the page it never sees does; the extraction call keeps the page-level warning
+    /// (Claude Code auto mode: the probe "screens the result before the agent sees it", ENG2-09-03)
+    pub fetch_scan_result: bool,
+    /// P1 2026-11-28 (SDK-32-197): grep's paging note gives the total before head_limit / offset and the limit and
+    /// offset applied
+    pub grep_totals: bool,
+    /// P1 2026-11-28 (ENG2-09-21, W001-51): the run ends and hands back to the user at the denial threshold
+    pub denial_stop: bool,
+    /// P1 2026-11-28 (LOG-01-120, SDK-30-292/293): a notice when a background job that no Monitor watches has ended
+    pub job_end_notice: bool,
+    /// P1 2026-11-28 (LOG-01-442, CC1-21-11, BUILD-21-06, BUILD-34-22): a stream cut after some text keeps the text,
+    /// marked incomplete, and the model is asked to continue from where it ended (at most 3 times)
+    pub keep_partial_stream: bool,
+    /// 2026-11-28 owner ("unwanted ah neraya info"): a short reply-style reminder at the end of every chat message
+    /// (prompts_p0b::REPLY_STYLE_NOTE). Anthropic, Prompting Claude Opus 5 "Response length and verbosity": in a long
+    /// system prompt pair the conciseness rule with a short reminder near the end; the long_conversation_reminder is
+    /// appended to the person's message (Opus 5.5 system prompt); measured here 2026-11-26 (bench5): per-message rules held
+    pub reply_style_note: bool,
+    /// 2026-11-28 owner ("complete system prompt rewrite ... gpt 6.2 astra mari"): the main chat uses
+    /// prompts_rw::SYSTEM, written in the GPT-6.2 Astra guidance layout, in place of bcf:prompts.SYSTEM + prompts_p0b
+    pub system_rewrite: bool,
+    /// 2026-11-28 owner ("claude la iruka mari implement paniru"): the model keeps the user's memory itself with the
+    /// `memory` tool (tools/memory.rs): a MEMORY.md index plus one file per memory, saved during the chat. Off = the
+    /// earlier design (a note after each run, a nightly merge into one 2,000-character MEMORY.md).
+    pub memory_tool: bool,
 }
 
 impl Default for FixesConfig {
@@ -543,7 +619,8 @@ impl Default for FixesConfig {
             picture_job: false, prompt_output_limit: false, prompt_claim_check: false, patch_in_place: false,
             container_paths: false, container_env_line: false, keep_services: false, bash_shell: false,
             time_capped_calls: false, full_trace: false, scan_check: false, budget_context_fixes: false,
-            defer_tools: false, explicit_cache: false, todo_reminder: false, claude_tools_only: false,
+            defer_tools: false, explicit_cache: false, todo_reminder: false, progress_reminder: false, file_changed_reminder: false, claude_tools_only: false,
+            prompt_web_sources: false, fetch_scan_result: false, grep_totals: false, denial_stop: false, job_end_notice: false, keep_partial_stream: false, reply_style_note: false, system_rewrite: false, memory_tool: false,
         }
     }
 }
@@ -606,6 +683,8 @@ pub struct Settings {
     pub web: WebConfig,
     /// Claude Code hook protocol entries, kept as JSON (hooks phase reads them).
     pub hooks: BTreeMap<String, Vec<Value>>,
+    /// P3 2026-11-28 (CC2-08-91, W030-5): every hook (config and plugins) is off without being removed
+    pub disable_all_hooks: bool,
     pub efforts: BTreeMap<String, EffortProfile>,
     pub host: String,
     pub port: i64,
@@ -618,6 +697,12 @@ pub struct Settings {
     pub models: Vec<ModelChoice>,
     /// the entry a chat runs on when it names none; empty = the `llm` section itself
     pub default_model: String,
+    /// P2 2026-11-28 (CC2-24-20, W017-18): the `models:` row for background work (chat titles, memory consolidation);
+    /// empty = the chat's own model
+    pub background_model: String,
+    /// P3 2026-11-28 (CC1-16-27, SDK-19-26): an output style: `<data_dir>/output-styles/<name>.md` (front matter
+    /// left out); its text goes with every main-chat request, not to subagents; empty = none
+    pub output_style: String,
     /// P3 (memory.md:57-64): load the chosen folder's CLAUDE.md / AGENTS.md / .claude/rules (project_memory.rs)
     pub project_memory: bool,
     /// P3 (memory.md:387-396): claude-md-or-agents-md (default) | claude-md-and-agents-md | claude-md | managed-only
@@ -674,9 +759,9 @@ impl Default for Settings {
             llm: LlmConfig::default(), sandbox: SandboxConfig::default(), budget: BudgetConfig::default(),
             paths: PathsConfig::default(), ingest: IngestConfig::default(), browser: BrowserConfig::default(),
             manim: ManimConfig::default(), gates: GatesConfig::default(), permissions: PermissionsConfig::default(),
-            fixes: FixesConfig::default(), web: WebConfig::default(), hooks: BTreeMap::new(), efforts: default_efforts(),
+            fixes: FixesConfig::default(), web: WebConfig::default(), hooks: BTreeMap::new(), disable_all_hooks: false, efforts: default_efforts(),
             host: "127.0.0.1".into(), port: 8080, offline_mode: true, api_token: String::new(),
-            workspace_files: false, models: vec![], default_model: String::new(),
+            workspace_files: false, models: vec![], default_model: String::new(), background_model: String::new(), output_style: String::new(),
             project_memory: true, instruction_files: "claude-md-or-agents-md".into(), skill_shell_execution: "bundled-only".into(),
             mcp: McpConfig::default(), plugins_enabled: true, disabled_plugins: vec![],
         }
@@ -1004,12 +1089,8 @@ fn permission_warnings(s: &Settings, warnings: &mut Vec<String>) {
     if crate::approvals::Mode::parse(m).is_none() {
         warnings.push(format!("config: permissions.default_mode {m:?} is not supported here (auto mode is not ported); running in default mode"));
     }
-    for e in s.sandbox.credentials.files.iter().chain(&s.sandbox.credentials.env_vars) {
-        if e.mode != "deny" {
-            warnings.push(format!("config: sandbox.credentials entry {} has mode {:?}; only \"deny\" is supported (mask is not ported), ignored",
-                                  if e.path.is_empty() { &e.name } else { &e.path }, e.mode));
-        }
-    }
+    // CC2-17-81 / CC2-17-84: a mask entry is enforced as deny, invalid env names are dropped (sandbox.rs)
+    warnings.extend(crate::sandbox::credential_warnings(s));
 }
 
 pub fn load_yaml_into(s: &mut Settings, text: &str, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
@@ -1115,6 +1196,9 @@ mod tests {
         let golden: Value = serde_json::from_str(include_str!("../tests/fixtures/python_golden.json")).unwrap();
         let mut mine = serde_json::to_value(Settings::default()).unwrap();
         mine.as_object_mut().unwrap().remove("paths");
+        mine.as_object_mut().unwrap().remove("background_model");
+        mine.as_object_mut().unwrap().remove("output_style");
+        mine.as_object_mut().unwrap().remove("disable_all_hooks");
         // Rust-only keys of the 2026-11-17 budget / context fixes (Python has no counterpart yet)
         mine["budget"].as_object_mut().unwrap().remove("subagent_spend_estimate_tokens");
         mine["budget"].as_object_mut().unwrap().remove("subagent_max_steps");
@@ -1122,12 +1206,19 @@ mod tests {
         mine["fixes"].as_object_mut().unwrap().remove("defer_tools");
         mine["fixes"].as_object_mut().unwrap().remove("explicit_cache");
         mine["fixes"].as_object_mut().unwrap().remove("todo_reminder");
+        mine["fixes"].as_object_mut().unwrap().remove("progress_reminder");
+        mine["fixes"].as_object_mut().unwrap().remove("file_changed_reminder");
         mine["fixes"].as_object_mut().unwrap().remove("claude_tools_only");
+        // Rust-only keys of 2026-11-26 (bench5: web sources, fetch warning on the result)
+        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool"] {
+            mine["fixes"].as_object_mut().unwrap().remove(k);
+        }
         // Rust-only key: a private /tmp per chat in the WSL sandbox
         mine["sandbox"].as_object_mut().unwrap().remove("wsl_private_tmp");
         mine["sandbox"].as_object_mut().unwrap().remove("wsl_fail_if_unavailable");
+        mine["sandbox"].as_object_mut().unwrap().remove("auto_allow_deletes");
         // Rust-only keys of P1 (2026-11-25 Claude Code permissions and sandbox settings)
-        for k in ["filesystem", "denied_domains", "credentials"] {
+        for k in ["filesystem", "denied_domains", "credentials", "script_caps"] {
             mine["sandbox"].as_object_mut().unwrap().remove(k);
         }
         mine.as_object_mut().unwrap().remove("permissions");
@@ -1144,6 +1235,14 @@ mod tests {
         }
         // Rust-only key of 2026-11-26 (per-model image size)
         mine["llm"].as_object_mut().unwrap().remove("image_long_side_px");
+        // Rust-only key of 2026-11-26 (thinking cap per model)
+        mine["llm"].as_object_mut().unwrap().remove("max_thinking_tokens");
+        // Rust-only keys of 2026-11-27 P0-A (stream idle / first-byte timeouts, token countdown)
+        mine["llm"].as_object_mut().unwrap().remove("stream_idle_s");
+        mine["llm"].as_object_mut().unwrap().remove("first_byte_timeout_s");
+        mine["llm"].as_object_mut().unwrap().remove("fallback_models");
+        mine["llm"].as_object_mut().unwrap().remove("max_effort");
+        mine["budget"].as_object_mut().unwrap().remove("token_countdown");
         assert_eq!(mine, golden["default_settings"]);
     }
 

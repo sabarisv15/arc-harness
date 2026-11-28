@@ -176,6 +176,11 @@ sandbox:
   # sandbox.failIfUnavailable. A failed WSL probe stops the chat with the reason (also in data\harness.log) instead of
   # running bash on Windows. Rust harness only; Python ignores it with a warning
   wsl_fail_if_unavailable: true
+  # 2026-11-28 (owner "Aama, neekku"; chats t_ea2bb6ebb7 `rm -rf _crops`, t_a7b81649dc `xargs rm`): Claude Code's sandbox
+  # auto-allow mode for deletes (sandboxing.md:185-197). A bash delete that runs inside the WSL sandbox in the chat's
+  # own workspace (git checkpoint per message) is not asked. Still asked: a folder the user opened, uploaded documents,
+  # send, critical paths, .git, git push / reset --hard, and anything that runs on Windows. Rust harness only
+  auto_allow_deletes: true
   fail_closed: true
   network: true                   # Web toggle may turn the internet on (owner's decision, 2026-10-28; needs offline_mode: false below).
   # Web on never shares the VM's network: bwrap always runs --unshare-net and the internet goes through the allowlist
@@ -243,8 +248,31 @@ budget:
 # Claude rows go through the T7 adapter on 127.0.0.1:18100 (tools/model-adapter/adapter.py; the app starts it with the
 # desktop key, apps/desktop/local.cjs). The Qwen Cloud rows use the Token Plan Singapore key (same settings as the
 # 2026-11-16..22 entries above); the key was refused ("Invalid API-key") on 2026-11-25 and needs renewing.
-default_model: claude-sonnet-5-5
+default_model: tess-4.5-26b-a3b-vm
 models:
+  # 2026-11-28 owner: "tess 4.5 26b a3b download pani switch panu qwen ku bathila" + "Yes, grow disk": arcnave-gpu
+  # boot disk 200 -> 260 GB; migtissera/Tess-4.5-26B-A3B (Inkling 2 Mini fine-tune, NVFP4/MXFP8, Apache 2.0) on
+  # vllm/vllm-openai:nightly in container tess (~/runtess.sh on the VM, the card's vLLM command: reasoning/tool parser
+  # inkling, DSpark 7), served as Tess-4.5-26B-A3B on the VM's 127.0.0.1:8000 = same tunnel :18000. deenarc-flash
+  # (Qwen) stopped, not removed: `sudo docker stop tess && sudo docker start deenarc-flash` and default_model
+  # qwen3.8-flash-next-vm to go back. Sampling = card benchmark values (1.0 / 0.95; no top_k given). Template inkling
+  # (Tess ships the base model's chat template family).
+  - id: tess-4.5-26b-a3b-vm
+    label: Tess 4.5 26B A3B (VM)
+    maker: Tess
+    note: Inkling 2 Mini fine-tune for coding and agent work, self-hosted on the GPU VM
+    llm: {base_url: "http://127.0.0.1:18000/v1", api_key_file: "", model: Tess-4.5-26B-A3B, template: inkling, temperature: 1.0, top_p: 0.95, top_k: 0, max_model_len: 262144}
+  # 2026-11-28 owner: "nvidia qwen nvfp4 vm on pani app la connect panu", "deenadayala mail": Spot GPU VM arcnave-gpu
+  # (vldeena2008@gmail.com, project-678508f1-9b5b-4497-925, europe-north1-b, RTX PRO 6000) serves Qwen3.8-Flash-Next
+  # (NVFP4) from container deenarc-flash on the VM's 127.0.0.1:8000 only, no key. The laptop reaches it through an SSH
+  # tunnel :18000 (gcloud's plink with ~/.ssh/google_compute_engine.ppk, HAI@<VM external IP>); nothing on the VM was
+  # changed. Sampling = the Flash-Next card's thinking values used for the earlier VM rows (1.0 / 0.95 / top_k 20).
+  # Was default_model: claude-sonnet-5-5.
+  - id: qwen3.8-flash-next-vm
+    label: Qwen 3.8 Flash-Next NVFP4 (VM)
+    maker: Qwen
+    note: Self-hosted on the GPU VM, 262K context
+    llm: {base_url: "http://127.0.0.1:18000/v1", api_key_file: "", model: Qwen3.8-Flash-Next, template: qwen, temperature: 1.0, top_p: 0.95, top_k: 20, max_model_len: 262144}
   - id: claude-opus-5-5
     label: Claude Opus 5.5
     maker: Anthropic
@@ -271,6 +299,14 @@ models:
     maker: DeepSeek
     note: Latest Flash (1017), quick and low cost, 1M context
     llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: deepseek-v4.1-flash-1017, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1048576, image_long_side_px: 1568}
+  # 2026-11-28 owner: a second DeepSeek 1017 key, TokenRouter free tier (key in ~/.arcnave/deepseek1017_api_key).
+  # api.tokenrouter.com/v1 /models lists "deepseek/deepseek-v4.1-flash-1017-free" (tags "Text": no image input);
+  # checked: chat, tool calls, streaming. Its context limit is not published; 1048576 kept from the Model Studio row.
+  - id: deepseek-v4.1-flash-1017-tokenrouter
+    label: DeepSeek V4.1 Flash (TokenRouter)
+    maker: DeepSeek
+    note: Latest Flash (1017) on the TokenRouter free key, text only
+    llm: {base_url: "https://api.tokenrouter.com/v1", api_key_file: "~/.arcnave/deepseek1017_api_key", model: deepseek/deepseek-v4.1-flash-1017-free, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1048576}
   - id: qwen3.8-flash
     label: Qwen 3.8 Flash
     maker: Qwen
@@ -348,6 +384,15 @@ fixes:
   # prompt_visual_explain / picture_job above and the Stop hook at the end of this file.
   claude_tools_only: true
   todo_reminder: true    # 2026-11-18 Claude Code's stale task-list reminder (after 6 calls without todo_write)
+  progress_reminder: true  # 2026-11-28 P1: a progress line asked for after 5 silent tool steps (W045-13, BUILD-36-32)
+  file_changed_reminder: true  # 2026-11-28 P1: note when a file read earlier changed on disk (CC1-01-29, CC1-05-33, SDK-19-66)
+  grep_totals: true  # 2026-11-28 P1: grep paging note gives the total and the head_limit / offset applied (SDK-32-197)
+  denial_stop: true  # 2026-11-28 P1: 3 blocked actions in a row (20 in a chat) end the run and hand back (ENG2-09-21)
+  job_end_notice: true  # 2026-11-28 P1: one notice when a background job ends, so the model does not poll (LOG-01-120)
+  keep_partial_stream: true  # 2026-11-28 P1: a reply cut mid-stream is kept and continued (LOG-01-442, CC1-21-11)
+  reply_style_note: true  # 2026-11-28 owner "unwanted ah neraya info": short reply-style reminder per message (Prompting Claude Opus 5)
+  system_rewrite: true  # 2026-11-28 owner: main chat system prompt rewritten in the GPT-6.2 Astra guide layout (src/prompts_rw.rs); false = old prompt
+  memory_tool: true  # 2026-11-28 owner "claude la iruka mari implement paniru": the model keeps memory itself (memory tool, MEMORY.md index + one file per memory, saved during the chat); false = the old note-after-run + nightly merge
   # L and B off (owner 2026-11-02): both come from Anthropic's long-running-agent post (TB-style tasks). In chat the
   # probe sat in history as the model's own tool call and the draft note came with "hi", so Qwen3.8-Flash-Next went on
   # probing python/packages for a greeting. Claude Code states the environment as text (NATIVE_WORKSPACE_LINE here).

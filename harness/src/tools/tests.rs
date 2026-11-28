@@ -286,6 +286,8 @@ fn every_tool_schema_matches_python() {
         if name == "run_subagent" {
             if let Some(p) = got.pointer_mut("/function/parameters/properties").and_then(Value::as_object_mut) {
                 p.remove("description");
+                // 2026-11-28 CC2-02-66, CC2-02-71: per-call model (Rust-only)
+                p.remove("model");
             }
         }
         if name == "make_picture" {
@@ -492,7 +494,9 @@ async fn monitor_and_powershell_run() {
     assert_eq!(rc, Some(0));
     let r = reg.call("Monitor", &e.ctx, json!({"command": "sleep 30"})).await;
     assert!(r.starts_with("Monitor job2 started."), "{r}");
-    assert_eq!(reg.call("TaskStop", &e.ctx, json!({"task_id": "job2"})).await, "[job job2 killed]");
+    let r = reg.call("TaskStop", &e.ctx, json!({"task_id": "job2"})).await;
+    // LOG-01-D122: the result names what it stopped
+    assert!(r.starts_with("[job job2 killed] Stopped command: ") && r.contains("sleep 30"), "{r}");
     assert_eq!(e.ctx.state.lock().unwrap().monitors.len(), 1, "the stopped watch is forgotten");
     let p = reg.call("PowerShell", &e.ctx, json!({"command": "Write-Output ('a' + 'b'); exit 0"})).await;
     assert!(p.starts_with("ab\n[exit 0 in "), "{p}");
@@ -525,4 +529,74 @@ async fn p4_file_tools_feed_checkpoints() {
     let r = ws.rewind_files("sess1", 1);
     assert!(!f.exists() && r["deleted"].as_array().unwrap().len() == 1, "{r}");
     assert_eq!(ws.prompt_of("sess1", 2).as_deref(), Some("change it"));
+}
+
+/// P1 2026-11-28 (CC1-01-29, CC1-05-33, SDK-19-66): a file read earlier and changed on disk afterwards is reported
+/// once per new content; the tool's own edit is not reported; a removed file is reported; the old read stays stale for edit.
+#[tokio::test]
+async fn changed_since_read_reports_outside_changes_once() {
+    let e = make_env("changed", false);
+    let reg = default_registry();
+    std::fs::write(Path::new(&e.wd).join("a.txt"), "one\n").unwrap();
+    std::fs::write(Path::new(&e.wd).join("b.txt"), "bee\n").unwrap();
+    assert!(reg.call("read", &e.ctx, json!({"path": "/work/a.txt"})).await.contains("1| one"));
+    assert!(reg.call("read", &e.ctx, json!({"path": "/work/b.txt"})).await.contains("1| bee"));
+    let mut noted = BTreeMap::new();
+    assert!(fs::changed_since_read(&e.ctx, &mut noted).await.is_empty());
+    // own edit: stamp follows, nothing reported
+    assert!(reg.call("edit", &e.ctx, json!({"path": "/work/b.txt", "old": "bee", "new": "bead"})).await.starts_with("edited"));
+    assert!(fs::changed_since_read(&e.ctx, &mut noted).await.is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(Path::new(&e.wd).join("a.txt"), "two\n").unwrap();
+    assert_eq!(fs::changed_since_read(&e.ctx, &mut noted).await, vec!["/work/a.txt".to_string()]);
+    assert!(fs::changed_since_read(&e.ctx, &mut noted).await.is_empty(), "reported once");
+    let ed = reg.call("edit", &e.ctx, json!({"path": "/work/a.txt", "old": "one", "new": "x"})).await;
+    assert!(ed.contains("changed since you read it"), "{ed}");
+    std::fs::remove_file(Path::new(&e.wd).join("b.txt")).unwrap();
+    assert_eq!(fs::changed_since_read(&e.ctx, &mut noted).await, vec!["/work/b.txt (removed)".to_string()]);
+}
+
+/// P1 2026-11-28 (SDK-32-197): with fixes.grep_totals the paging note gives the total and the limit / offset applied.
+#[tokio::test]
+async fn grep_paging_note_gives_totals() {
+    let e = make_env_with("greptot", false, |s| s.fixes.grep_totals = true);
+    for i in 0..5 {
+        std::fs::write(Path::new(&e.wd).join(format!("f{i}.txt")), "needle\n").unwrap();
+    }
+    let r = default_registry().call("grep", &e.ctx, json!({"pattern": "needle", "path": "/work", "head_limit": 2, "offset": 1})).await;
+    let all = default_registry().call("grep", &e.ctx, json!({"pattern": "needle", "path": "/work", "head_limit": 0})).await;
+    assert!(r.contains("[entries 2-3 of 5 shown (head_limit=2, offset=1); more exist: continue with offset=3"), "{r}
+---
+{all}");
+}
+
+/// LOG-01-223: a write to an existing directory says so; CC1-26-5 / CC1-26-6: a write or edit that adds a risky
+/// pattern gets a one-line reminder, once per (pattern, file) in a chat.
+#[tokio::test]
+async fn log_01_223_directory_write_and_cc1_26_5_security_reminder() {
+    let e = claude_env("secrem");
+    let reg = default_registry();
+    std::fs::create_dir_all(Path::new(&e.wd).join("sub")).unwrap();
+    let w = reg.call("write", &e.ctx, json!({"path": "/work/sub", "content": "x"})).await;
+    assert!(w.starts_with("[error] /work/sub is a directory"), "{w}");
+    let w = reg.call("write", &e.ctx, json!({"path": "/work/a.py", "content": "import os\nos.system(cmd)\nx = ast.literal_eval(s)\n"})).await;
+    assert!(w.contains("\nSecurity reminder: /work/a.py now uses os.system("), "{w}");
+    assert!(!w.contains("eval("), "literal_eval is not eval: {w}");
+    let r = reg.call("edit", &e.ctx, json!({"path": "/work/a.py", "old": "os.system(cmd)", "new": "os.system(cmd2)\nsubprocess.run(c, shell=True)"})).await;
+    assert!(r.contains("now uses shell=True") && !r.contains("os.system"), "once per pattern and file: {r}");
+    let y = reg.call("write", &e.ctx, json!({"path": "/work/b.py", "content": "yaml.load(f, Loader=yaml.SafeLoader)\n"})).await;
+    assert!(!y.contains("Security reminder"), "{y}");
+    let g = reg.call("write", &e.ctx, json!({"path": "/work/.github/workflows/ci.yml", "content": "on: push\n"})).await;
+    assert!(g.contains("now uses .github/workflows/"), "{g}");
+    assert!(crate::tools::fs::risky_hits("x.js", "el.innerHTML = s").contains(&".innerHTML ="));
+    assert!(crate::tools::fs::risky_hits("x.js", "if (el.innerHTML == s) {}").is_empty());
+}
+
+/// W005-29: tool_search names an MCP tool that is already in the tool list instead of "no match".
+#[tokio::test]
+async fn w005_29_tool_search_already_loaded() {
+    let e = claude_env("tsload");
+    let reg = default_registry();
+    let r = reg.call("tool_search", &e.ctx, json!({"query": "select:nothing_like_this"})).await;
+    assert!(r.starts_with("[no deferred tool matches"), "{r}");
 }

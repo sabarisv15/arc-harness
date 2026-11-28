@@ -38,10 +38,28 @@ impl Job {
     }
 }
 
+/// CC1-13-12 / CC1-15-41 / LOG-01-105: a command whose output file passes 5 GB is stopped with a note.
+pub const OUTPUT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// LOG-02a-063: the line a stopped command's output file ends with.
+pub const KILLED_LINE: &str = "\n[killed]\n";
+
+fn append(p: &Path, text: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(p) {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+fn file_len(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
 pub struct BackgroundJobs {
     pub jobs: BTreeMap<String, Job>,
     pub dir: PathBuf,
     pub n: u32,
+    /// output byte cap per job (OUTPUT_MAX_BYTES; tests set a small one)
+    pub out_cap: u64,
     poll_max_s: f64,
     keep: bool,
 }
@@ -49,6 +67,7 @@ pub struct BackgroundJobs {
 impl BackgroundJobs {
     pub fn new(s: &Settings, session_id: &str) -> Self {
         Self { jobs: BTreeMap::new(), dir: Path::new(&s.paths.data_dir).join("spill").join(session_id).join("jobs"), n: 0,
+               out_cap: OUTPUT_MAX_BYTES,
                poll_max_s: s.fixes.background_poll_max_s as f64,
                keep: s.fixes.keep_services && s.sandbox.backend == "unsafe" }
     }
@@ -71,8 +90,16 @@ impl BackgroundJobs {
                 let pid = proc.child.id();
                 self.jobs.insert(jid.clone(), Job { id: jid.clone(), cmd: cmd.into(), proc, out_path: out, started: now(),
                                                     offset: 0, killed: false });
+                // parity p17 (2026-11-28): the model started a server here and spent three calls finding that another
+                // command could not reach it. Claude Code's sandboxing docs ("A command fails to reach a server on
+                // localhost"): on Linux and WSL2 a sandboxed command's localhost is private to that command, and it
+                // can reach servers it started itself.
+                let private_lo = if sandbox.backend == "native" && sandbox.isolated && sandbox.isolation == "wsl" {
+                    " Its localhost is private to this job: another bash command cannot reach a server it starts, so to \
+                     test a server, start it and the client in one command."
+                } else { "" };
                 format!("started background job {jid} (pid {pid}). Poll it with bash(poll='{jid}', wait_s=...) and stop it \
-                         with bash(kill='{jid}'). {}", if self.keep { "It keeps running after this task ends." }
+                         with bash(kill='{jid}'). {}{private_lo}", if self.keep { "It keeps running after this task ends." }
                                                     else { "It is stopped automatically when this task ends." })
             }
             Err(e) => {
@@ -95,6 +122,7 @@ impl BackgroundJobs {
 
     /// Wait up to wait_s (capped by the poll window and the run's time limit) for the job to end or print.
     pub async fn poll(&mut self, jid: &str, wait_s: f64, hard_deadline: Option<f64>) -> (String, bool) {
+        self.enforce_cap();
         let known = self.known();
         let cap = self.poll_max_s;
         let Some(j) = self.jobs.get_mut(jid) else { return (format!("[error] unknown job id {jid}. Known: {known}"), false) };
@@ -121,15 +149,43 @@ impl BackgroundJobs {
         }
     }
 
+    /// LOG-01-120, SDK-30-292: jobs that have ended, as (id, command, exit code, output file), for the "job ended" notice.
+    pub fn ended(&mut self) -> Vec<(String, String, i32, String)> {
+        self.jobs.values_mut().filter_map(|j| j.poll().map(|rc| (j.id.clone(), j.cmd.clone(), rc, j.out_path.display().to_string())))
+            .collect()
+    }
+
     /// A job's output since the last look and its exit code once it has ended (Monitor); None for an unknown id.
     pub fn drain(&mut self, jid: &str) -> Option<(String, Option<i32>)> {
+        self.enforce_cap();
         let j = self.jobs.get_mut(jid)?;
         let mut out = Self::new_output(j);
         let rc = j.poll();
         if rc.is_some() {
             out += &Self::new_output(j);
         }
-        Some((out, rc))
+        Some((crate::gates::redact_tokens(&out).0, rc)) // TOOLS-16-24: Monitor lines too
+    }
+
+    /// CC1-13-12 / CC1-15-41 / LOG-01-105: every running job whose output (stdout file plus a separate stderr file)
+    /// has passed out_cap is stopped, and a note goes to its stderr (or its combined output file). Checked whenever a
+    /// job is looked at (poll, drain, a foreground wait, each bash call). Returns the ids stopped.
+    pub fn enforce_cap(&mut self) -> Vec<String> {
+        let cap = self.out_cap;
+        let mut stopped = vec![];
+        for j in self.jobs.values_mut() {
+            let err = j.out_path.with_extension("err");
+            if j.killed || file_len(&j.out_path) + file_len(&err) <= cap || j.poll().is_some() {
+                continue;
+            }
+            j.killed = true;
+            j.proc.kill();
+            let note = format!("\n[output passed the {} limit, so the command was stopped]\n", cap_text(cap));
+            append(if err.is_file() { &err } else { &j.out_path }, &note);
+            append(&j.out_path, KILLED_LINE); // LOG-02a-063
+            stopped.push(j.id.clone());
+        }
+        stopped
     }
 
     pub fn kill(&mut self, jid: &str) -> String {
@@ -140,6 +196,7 @@ impl BackgroundJobs {
         }
         j.killed = true;
         j.proc.kill();
+        append(&j.out_path, KILLED_LINE); // LOG-02a-063
         format!("[job {jid} killed]")
     }
 
@@ -150,6 +207,7 @@ impl BackgroundJobs {
             if j.poll().is_none() {
                 j.killed = true;
                 j.proc.kill();
+                append(&j.out_path, KILLED_LINE); // LOG-02a-063
                 n += 1;
             }
         }
@@ -266,15 +324,47 @@ fn spill_name(s: &Settings, p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// A finished command's output file, head + tail when over limit bytes.
-fn read_capped(p: &Path, limit: usize) -> String {
-    let Ok(data) = std::fs::read(p) else { return String::new() };
-    if data.len() <= limit {
+fn cap_text(cap: u64) -> String {
+    if cap >= 1 << 30 { format!("{} GB", cap >> 30) } else { format!("{cap} bytes") }
+}
+
+/// A finished command's output file, head + tail when over limit bytes. CC1-15-41 / LOG-01-105: only the head and the
+/// tail are read (seek), not the whole file. LOG-02a-066: neither cut falls inside a UTF-8 character; the head backs
+/// off to the start of a character and the tail starts at one.
+pub fn read_capped(p: &Path, limit: usize) -> String {
+    let Ok(mut f) = std::fs::File::open(p) else { return String::new() };
+    let total = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+    if total <= limit {
+        let mut data = vec![];
+        let _ = f.read_to_end(&mut data);
         return String::from_utf8_lossy(&data).into_owned();
     }
-    let head = &data[..limit / 2];
-    let tail = &data[data.len() - limit / 2..];
-    format!("{}\n...[truncated {} chars]...\n{}", String::from_utf8_lossy(head), data.len() - limit, String::from_utf8_lossy(tail))
+    let half = limit / 2;
+    let mut head = vec![0u8; half];
+    let _ = f.read_exact(&mut head);
+    let mut tail = vec![0u8; half];
+    if f.seek(SeekFrom::Start((total - half) as u64)).is_ok() {
+        let _ = f.read_exact(&mut tail);
+    }
+    let cont = |b: u8| b & 0xC0 == 0x80;
+    // head: a character the cut split is dropped whole
+    let mut h = head.len();
+    let mut i = h;
+    while i > 0 && h - i < 3 && cont(head[i - 1]) {
+        i -= 1;
+    }
+    if i > 0 {
+        let lead = head[i - 1];
+        let need = if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else if lead >= 0xC0 { 2 } else { 1 };
+        if h - (i - 1) < need {
+            h = i - 1;
+        }
+    }
+    // tail: skip continuation bytes at its start
+    let t = tail.iter().take(4).take_while(|b| cont(**b)).count();
+    let (head, tail) = (&head[..h], &tail[t..]);
+    format!("{}\n...[truncated {} chars]...\n{}", String::from_utf8_lossy(head), total - head.len() - tail.len(),
+            String::from_utf8_lossy(tail))
 }
 
 /// Run cmd; still running at timeout_s: it stays a background job. (result or None, job id)
@@ -304,6 +394,7 @@ async fn run_or_move(ctx: &ToolContext, cmd: &str, timeout_s: u64) -> Result<(Op
     loop {
         let code = {
             let mut jobs = ctx.jobs.lock().await;
+            jobs.enforce_cap(); // CC1-15-41
             match jobs.jobs.get_mut(&jid) {
                 Some(j) => j.poll(),
                 None => Some(-1),
@@ -339,6 +430,21 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     }
     let poll = arg_str(&a, "poll").unwrap_or_default();
     let kill = arg_str(&a, "kill").unwrap_or_default();
+    // CC2-24-146: a command that contains a capped substring runs at most that many times in this chat (substring
+    // matching; fan-out through xargs or find -exec is not detected)
+    if !cmd.is_empty() && !s.sandbox.script_caps.is_empty() {
+        let mut st = ctx.state.lock().unwrap();
+        for (sub, cap) in &s.sandbox.script_caps {
+            if !sub.is_empty() && cmd.contains(sub.as_str()) {
+                let n = st.script_runs.entry(sub.clone()).or_insert(0);
+                if *n >= *cap {
+                    return Ok(format!("[error] not run: commands containing {sub:?} may run {cap} time(s) in this chat (sandbox.script_caps), and that is used up."));
+                }
+                *n += 1;
+            }
+        }
+    }
+    ctx.jobs.lock().await.enforce_cap(); // CC1-13-12: background jobs over the output cap are stopped
     if bg || !poll.is_empty() || !kill.is_empty() {
         if !kill.is_empty() {
             return Ok(ctx.jobs.lock().await.kill(&kill));
@@ -346,7 +452,8 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         if !poll.is_empty() {
             let wait = arg_i64(&a, "wait_s").unwrap_or(10) as f64;
             let dl = ctx.state.lock().unwrap().wall_deadline;
-            return Ok(ctx.jobs.lock().await.poll(&poll, wait, dl).await.0);
+            // TOOLS-16-24: a background job's output is redacted like a foreground command's
+            return Ok(crate::gates::redact_tokens(&ctx.jobs.lock().await.poll(&poll, wait, dl).await.0).0);
         }
         if cmd.is_empty() {
             return Ok("[error] bash(run_in_background=true) needs cmd".into());
@@ -413,10 +520,19 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     let text = parts.join("\n");
     // exit 1 of grep, diff, test and the like is a valid result (same list as the doc's), every other non-zero exit a failure
     let failed = r.exit_code != 0 && !(r.exit_code == 1 && crate::hooks::benign_exit1(&cmd));
+    // P0-B untrusted-input-isolation (ENG2-09-03 "a probe scans tool outputs (file reads, web fetches, shell output,
+    // external tools) before they enter context"; CC2-20-104): shell output gets the same injection scan as read,
+    // web_fetch, web_search and MCP results
+    let scan = |t: String| {
+        // TOOLS-16-24, LOG2E-W33-04: credential tokens are redacted before the output enters the context
+        let t = crate::gates::redact_tokens(&t).0;
+        let r = crate::gates::scan_injection(&t, "bash output", ctx.settings.gates.injection_scan_enabled);
+        if r.blocked { r.redacted } else { t }
+    };
     if failed && ctx.settings.fixes.budget_context_fixes {
-        return Ok(failure_excerpt(&text));
+        return Ok(scan(failure_excerpt(&text)));
     }
-    Ok(text)
+    Ok(scan(text))
 }
 
 pub fn tools() -> Vec<Tool> {

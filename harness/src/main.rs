@@ -34,7 +34,7 @@ async fn main() {
     let cfg = args.get(1).filter(|_| split > 1).map(String::as_str);
     let text = args.get(split + 1..).map(|t| t.join(" ")).unwrap_or_default();
     let loaded = match cmd {
-        "config" | "health" | "ask" | "sandbox" | "tool" | "run" | "serve" => match load_settings(cfg) {
+        "config" | "health" | "ask" | "sandbox" | "tool" | "run" | "tb" | "serve" => match load_settings(cfg) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("{e}");
@@ -169,6 +169,108 @@ async fn main() {
                     std::process::exit(1)
                 }
             }
+        }
+        "tb" => {
+            // arc-harness tb [config.yaml] -- <workdir> <instruction-file> <out.json> [deadline_s] [effort]
+            // Port of bench/tb/tb_run.py (Python harness, removed 2026-11-22): one headless agent run INSIDE a
+            // Terminal-Bench task container (the container is the isolation: sandbox backend "unsafe"). The result
+            // JSON is written before the run starts and again at its end, so a run Harbor kills at the task timeout
+            // still leaves a record (bench diagnosis B6: "no record saved" in 4 TB trials); the trajectory is written
+            // as the run goes.
+            use arc_harness::approvals::{ApprovalGate, Mode};
+            use arc_harness::orchestrator::{OrchOpts, Orchestrator};
+            let p: Vec<&str> = text.split_whitespace().collect();
+            if p.len() < 3 {
+                eprintln!("usage: arc-harness tb [config.yaml] -- <workdir> <instruction-file> <out.json> [deadline_s] [effort]");
+                std::process::exit(2);
+            }
+            let (wd, ifile, out) = (p[0], p[1], p[2]);
+            let deadline: f64 = p.get(3).and_then(|x| x.parse().ok()).unwrap_or(0.0);
+            let effort = p.get(4).copied().unwrap_or("standard");
+            let instruction = match std::fs::read_to_string(ifile) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("{ifile}: {e}");
+                    std::process::exit(2)
+                }
+            };
+            let t0 = std::time::Instant::now();
+            let mut rec = json!({"llm_base_url": s.llm.base_url, "model": s.llm.model, "workdir": wd, "effort": effort,
+                                 "deadline_s": deadline, "stopped_by": "killed_before_end"});
+            let save = |rec: &serde_json::Value| {
+                let _ = std::fs::write(out, serde_json::to_string_pretty(rec).unwrap_or_default());
+            };
+            save(&rec);
+            let mut o = OrchOpts::new(s.clone(), wd);
+            o.effort = effort.into();
+            // headless: every approval is answered "allow" (ARCNAVE_AUTO_APPROVE), and ask_user is not offered: nobody
+            // answers it (Claude Code -p offers AskUserQuestion only with a permission host, CC2-08-591; TB 2.1
+            // configure-git-webserver asked, got no answer and configured an imagined server)
+            o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), arc_harness::events::bus().clone())));
+            // P0-D (TB 4.0 medical-claims-processing): the task's MCP servers, written by the Harbor agent into the
+            // user-scope file <data_dir>/mcp.json, are connected as a chat's are (api.rs chat_tools; mcp.md:847)
+            let mc = arc_harness::mcp::connect_folder(&s, std::path::Path::new(wd)).await;
+            for w in &mc.warnings {
+                eprintln!("[arc-harness] mcp: {w}");
+            }
+            rec["mcp"] = json!(mc.rows);
+            let mcp_names: Vec<String> = mc.tools.iter().map(|t| t.name.clone()).collect();
+            o.tools = Some(Arc::new(arc_harness::subagents::registry_with_subagents().with_mcp(mc.tools)));
+            // ARCNAVE_TB_DENY_TOOLS=a,b: tools a benchmark's rules switch off (Claude Code --disallowedTools: "removed
+            // from the model's context and cannot be used"). Harness-Bench's controlled profile disables skills,
+            // subagents and public web tools for every harness (its docker/README.md, "Harness OCI contract").
+            let deny: Vec<String> = std::env::var("ARCNAVE_TB_DENY_TOOLS").unwrap_or_default()
+                .split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+            o.tool_allowlist = Some(arc_harness::api::agent_tools(&s).into_iter().chain(mcp_names)
+                .filter(|t| t != "ask_user" && !deny.contains(t)).collect());
+            o.stream_content = false;
+            o.deadline_s = (deadline > 0.0).then_some(deadline);
+            match Orchestrator::new(o).await {
+                Ok(mut orch) => {
+                    // Web follows the container's network: a chat sets it per message, a headless run has no toggle,
+                    // so web_fetch answered "Web is off" although the task has internet (TB 2.1 raman-fitting)
+                    let net = orch.tctx.sandbox.read().await.network;
+                    orch.tctx.state.lock().unwrap().web = Some(net);
+                    rec["trajectory"] = json!(orch.traj.path.display().to_string());
+                    rec["session"] = json!(orch.session_id.clone());
+                    save(&rec);
+                    match orch.run(&instruction).await {
+                        Ok(r) => {
+                            let tail: String = { let c: Vec<char> = r.final_text.chars().collect(); c[c.len().saturating_sub(2000)..].iter().collect() };
+                            for (k, v) in [("steps", json!(r.steps)), ("tool_calls", json!(r.tool_calls)), ("interventions", json!(r.interventions)),
+                                           ("prompt_tokens", json!(r.prompt_tokens)), ("completion_tokens", json!(r.completion_tokens)),
+                                           ("cached_tokens", json!(r.cached_tokens)), ("reasoning_tokens", json!(r.reasoning_tokens)),
+                                           ("stopped_by", json!(r.stopped_by)), ("final", json!(tail))] {
+                                rec[k] = v;
+                            }
+                        }
+                        Err(e) => {
+                            rec["stopped_by"] = json!("error");
+                            rec["error"] = json!(e.chars().take(2000).collect::<String>());
+                        }
+                    }
+                    orch.close();
+                }
+                Err(e) => {
+                    rec["stopped_by"] = json!("error");
+                    rec["error"] = json!(format!("SandboxUnavailable: {e}"));
+                }
+            }
+            rec["wall_s"] = json!((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+            // context-overflow detection: the model server answers HTTP 400 when prompt + max_tokens > its window
+            let mut blob = rec.to_string();
+            if let Some(tp) = rec["trajectory"].as_str() {
+                blob.push_str(&String::from_utf8_lossy(&std::fs::read(tp).unwrap_or_default()));
+            }
+            let h400 = blob.contains("HTTP 400");
+            rec["http_400"] = json!(h400);
+            rec["context_overflow"] = json!(h400 && ["maximum context length", "max_model_len", "context length", "too long"].iter().any(|k| blob.contains(k)));
+            save(&rec);
+            let mut short = serde_json::Map::new();
+            for k in ["steps", "tool_calls", "prompt_tokens", "completion_tokens", "wall_s", "stopped_by", "error", "http_400", "context_overflow"] {
+                short.insert(k.into(), rec[k].clone());
+            }
+            println!("{}", serde_json::Value::Object(short));
         }
         "serve" => {
             if let Err(e) = arc_harness::api::serve(s.clone()).await {

@@ -475,6 +475,9 @@ impl SkillRegistry {
         Value::Array(self.skills.iter().map(|s| serde_json::json!({"name": s.name, "description": s.description,
             "argument_hint": s.argument_hint, "user_invocable": s.user_invocable,
             "model_invocable": !s.disable_model_invocation,
+            // LOG2E-W36-03, LOG-01-B131: what this skill's listing line costs in context on every turn
+            "listing_tokens": if s.disable_model_invocation { 0 } else {
+                crate::llm::estimate_tokens(&crate::prompts::skills_index_block_within(&[s], usize::MAX)) },
             "source": match s.source { SkillSource::Bundled => "bundled", SkillSource::Folder => "folder", SkillSource::Command => "command",
                                        SkillSource::Plugin => "plugin" }}))
             .collect())

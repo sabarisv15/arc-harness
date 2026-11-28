@@ -1,0 +1,45 @@
+# SearXNG settings for the harness web_search tool (2026-11-10). Private instance on 127.0.0.1 only.
+# - formats html + json: the tool reads /search?format=json (docs.searxng.org dev/search_api)
+# - limiter off and no valkey: the limiter is for public instances (docs admin/searx.limiter); nothing outside this
+#   PC can reach 127.0.0.1
+# - autocomplete off: no keystrokes sent anywhere
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "arcnave-search"
+
+search:
+  safe_search: 2
+  autocomplete: ""
+  formats:
+    - html
+    - json
+
+server:
+  secret_key: "__SECRET__"
+  bind_address: "127.0.0.1"
+  port: 8888
+  limiter: false
+  public_instance: false
+  image_proxy: false
+
+# 2026-11-13: more web engines (docs.searxng.org admin/settings/settings_engines: an engine is turned on by name with
+# disabled: false). Reproduced on the GAIA VM: with only the default brave, duckduckgo and google cse, 16 searches at
+# once got 429 / CAPTCHA and every search came back empty by round 6; with these on, 0 of 96 searches were empty
+# (bing and yahoo kept answering). The extra engines spread the load; each still fails on its own when blocked.
+engines:
+  - name: bing
+    disabled: false
+  - name: google
+    disabled: false
+  - name: qwant
+    disabled: false
+  - name: yahoo
+    disabled: false
+  - name: mojeek
+    disabled: false
+    inactive: false
+  - name: startpage
+    disabled: false
+    inactive: false

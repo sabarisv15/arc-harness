@@ -186,8 +186,22 @@ fn run_task_stop<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<
         if id.is_empty() {
             return Ok("[error] TaskStop needs task_id: the id of a background job or monitor, e.g. 'job1'.".into());
         }
-        ctx.state.lock().unwrap().monitors.retain(|m| m.0 != id);
-        Ok(ctx.jobs.lock().await.kill(&id))
+        let watched = {
+            let mut st = ctx.state.lock().unwrap();
+            let w = st.monitors.iter().find(|m| m.0 == id).map(|m| m.1.clone());
+            st.monitors.retain(|m| m.0 != id);
+            w
+        };
+        let mut jobs = ctx.jobs.lock().await;
+        let cmd = jobs.jobs.get(&id).map(|j| j.cmd.clone());
+        let out = jobs.kill(&id);
+        // LOG-01-D122: the result names the command (or monitor) it stopped
+        let short = |t: &str| t.chars().take(200).collect::<String>();
+        Ok(match (cmd, watched) {
+            (Some(c), w) if !out.starts_with("[error]") => format!("{out} Stopped command: {}{}", short(&c),
+                w.map(|w| format!(" (monitor: {})", short(&w))).unwrap_or_default()),
+            _ => out,
+        })
     })
 }
 
@@ -336,7 +350,7 @@ async fn switch_folder(ctx: &ToolContext, folder: &str) -> Result<(), String> {
 
 /// The chat's command hooks, for the worktree events (configured hooks only; hooks.md:3347-3483).
 fn worktree_hooks(ctx: &ToolContext, root: &str) -> crate::hooks::CommandHooks {
-    let h = crate::hooks::CommandHooks::new(ctx.settings.hooks.clone(), &ctx.session_id, root, "", &ctx.settings.paths.data_dir);
+    let h = crate::hooks::CommandHooks::new(if ctx.settings.disable_all_hooks { Default::default() } else { ctx.settings.hooks.clone() }, &ctx.session_id, root, "", &ctx.settings.paths.data_dir);
     if let Some(a) = &ctx.approvals {
         let plan = ctx.state.lock().unwrap().plan_mode;
         h.set_mode(crate::orchestrator::mode_name(a.mode, plan));
@@ -383,6 +397,19 @@ fn run_enter_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFu
         }
         let base = std::path::Path::new(&root).join(".claude").join("worktrees");
         let given = arg_str(&a, "path").unwrap_or_default();
+        // CC2-07-53: refused when .claude, .claude/worktrees or the worktree folder is a symlink (it could make files
+        // outside the repository)
+        {
+            let gn = given.replace('\\', "/");
+            let given_name = gn.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+            let mut check = vec![std::path::Path::new(&root).join(".claude"), base.clone()];
+            if !given_name.is_empty() {
+                check.push(base.join(&given_name));
+            }
+            if let Some(l) = check.iter().find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())) {
+                return Ok(format!("[error] {} is a symbolic link, so no worktree is made there. Remove the link first.", l.display()));
+            }
+        }
         let (wt, made) = if !given.is_empty() {
             let name = given.replace('\\', "/");
             let name = name.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();

@@ -50,6 +50,18 @@ fn any_delete_word() -> &'static Regex {
 const YES: [&str; 9] = ["yes", "y", "approve", "approved", "allow", "ok", "true", "1", "always"];
 const DELETE_PROGRAMS: [&str; 5] = ["rm", "rmdir", "shred", "truncate", "unlink"];
 const ALWAYS_PREFIX: [(&str, &str); 2] = [("delete_upload", "deletes uploaded documents"), ("send", "send")];
+/// W001-15, SDK-15-21: the action text of an MCP call whose tool sets `destructiveHint: true` (mcp::needs_approval)
+/// starts with this; such a call is always asked, like a gates.always_ask action.
+pub const DESTRUCTIVE_PREFIX: &str = "destructive MCP tool";
+/// ENG2-12-15, CC2-20-114: "use bypass only in isolated environments ... where the host cannot be damaged".
+pub const BYPASS_NOT_ISOLATED: &str = "bypassPermissions is off for this chat: commands run in Git Bash on this computer, \
+not in the WSL sandbox, so the host is not isolated. Running in default mode (every risky action asks) (ENG2-12-15).";
+
+/// ENG2-12-15, CC2-20-114: false when commands run directly on the host: the native backend without the WSL
+/// isolation (its probe failed or sandbox.native_isolation is not "wsl").
+pub fn bypass_safe(backend: &str, isolated: bool, isolation: &str) -> bool {
+    !(backend == "native" && !(isolated && isolation == "wsl"))
+}
 
 fn fm(rx: &FRegex, s: &str) -> bool {
     rx.is_match(s).unwrap_or(false)
@@ -75,16 +87,35 @@ fn always_category(cmd: &str, g: &GatesConfig) -> Option<&'static str> {
 
 /// True for an action text made by needs_approval for a gates.always_ask category.
 pub fn is_always_ask(action: &str, g: &GatesConfig) -> bool {
+    action.starts_with(&format!("{DESTRUCTIVE_PREFIX}:")) ||
     ALWAYS_PREFIX.iter().any(|(c, p)| g.always_ask.iter().any(|a| a == c) && action.starts_with(&format!("{p}:")))
 }
 
-/// A confirm is approved only by true or an explicit yes.
+/// A confirm is approved only by true or an explicit yes. CC2-19-4, LOG-01-326: the answer may also be
+/// `{approved, comment}`, Yes or No with the user's note.
 pub fn approved(ans: &Value) -> bool {
     match ans {
         Value::Bool(b) => *b,
         Value::String(s) => YES.contains(&s.trim().to_lowercase().as_str()),
+        Value::Object(m) => m.get("approved").is_some_and(approved),
         _ => false,
     }
+}
+
+/// CC2-19-5, SDK-12-19: the note the user attached to a Yes or No (`{approved, comment}`), if any.
+pub fn answer_comment(ans: &Value) -> Option<String> {
+    let c = ans.as_object()?.get("comment")?.as_str()?.trim();
+    (!c.is_empty()).then(|| c.chars().take(2000).collect())
+}
+
+/// The answer to one confirm prompt.
+#[derive(Debug, Clone, Default)]
+pub struct Answer {
+    pub ok: bool,
+    /// CC2-19-5: the user's note on Yes or No
+    pub comment: Option<String>,
+    /// someone answered the prompt (not bypass / dontAsk, not the timeout); W010-9: a bare No from the user stops the turn
+    pub by_user: bool,
 }
 
 /// The deletes Python's word regex did not see (fix A11): any subcommand whose program is a delete program.
@@ -157,6 +188,28 @@ pub fn deletes_only_in_scratch(cmd: &str, scratch: &str) -> bool {
         }
     }
     deleted
+}
+
+/// 2026-11-28 (owner "Aama, neekku"; chats t_ea2bb6ebb7 `rm -rf _crops`, t_a7b81649dc `find . | xargs rm -v`): true
+/// when `why` (from needs_approval) is only the delete gate, so a command that runs inside the sandbox need not ask.
+/// Claude Code's sandbox auto-allow mode: "approves a command automatically, with no prompt, when the command runs
+/// inside the sandbox" (sandboxing.md:187), and "Bash commands that modify files within the sandbox boundaries execute
+/// without prompting" (:211). The caller checks that the command runs in the sandbox; critical-path removals, ask
+/// rules and MCP must-ask still prompt there (:193-195). Kept to deletes: a gates.always_ask action (uploaded
+/// documents, send), any other word of the destructive list (git push, git reset --hard, kill -9, chmod 777, dd, mkfs,
+/// systemctl, mail) and a command that names .git (the workspace's checkpoints) still ask.
+pub fn sandboxed_delete_ok(why: &str, cmd: &str, g: &GatesConfig) -> bool {
+    if is_always_ask(why, g) || !(why.starts_with("destructive command:") || why.starts_with("deletes files:")) {
+        return false;
+    }
+    if cmd.contains(".git") {
+        return false;
+    }
+    destructive().find_iter(cmd).all(|m| {
+        let w = m.as_str().split_whitespace().next().unwrap_or("").to_lowercase();
+        // curl / wget / ssh / scp: the network category, decided by the allowlist proxy, not by this gate
+        ["rm", "rmdir", "shred", "truncate", "curl", "wget", "ssh", "scp"].contains(&w.as_str())
+    })
 }
 
 fn arg_text(a: &Map<String, Value>, k: &str) -> String {
@@ -292,6 +345,8 @@ pub struct ApprovalGate {
     /// P1: the "always" answers of each chat as Claude Code rule strings (`Bash(npm run *)`, `WebFetch(domain:h)`,
     /// `Edit`), session-only like Claude Code's session rules (permissions.md:29, 412)
     session_rules: Mutex<HashMap<String, Vec<String>>>,
+    /// ENG2-12-15: chats (root sessions) whose shell is not isolated; bypassPermissions runs as default there
+    unisolated: Mutex<HashSet<String>>,
 }
 
 fn rid() -> String {
@@ -304,11 +359,31 @@ impl ApprovalGate {
                                   else { Mode::Default });
         Self { mode, timeout, gates, bus, pending: Mutex::new(HashMap::new()), parent: Mutex::new(HashMap::new()),
                always: Mutex::new(HashSet::new()),
-               session_rules: Mutex::new(HashMap::new()) }
+               session_rules: Mutex::new(HashMap::new()), unisolated: Mutex::new(HashSet::new()) }
     }
 
     pub fn needs_approval(&self, tool: &str, args: &Map<String, Value>) -> Option<String> {
         needs_approval(tool, args, &self.gates)
+    }
+
+    /// ENG2-12-15, CC2-20-114: record whether this chat's shell is isolated (`bypass_safe`). In bypassPermissions
+    /// an unisolated chat falls back to default mode; the warning is returned the first time, for the user.
+    pub fn note_isolation(&self, session: &str, safe: bool) -> Option<&'static str> {
+        let root = self.root(session);
+        let mut u = self.unisolated.lock().unwrap();
+        if safe {
+            u.remove(&root);
+            return None;
+        }
+        (self.mode == Mode::BypassPermissions && u.insert(root)).then_some(BYPASS_NOT_ISOLATED)
+    }
+
+    /// The mode that applies to this chat: bypassPermissions becomes default where the shell is not isolated.
+    pub fn mode_for(&self, session: &str) -> Mode {
+        if self.mode == Mode::BypassPermissions && self.unisolated.lock().unwrap().contains(&self.root(session)) {
+            return Mode::Default;
+        }
+        self.mode
     }
 
     /// A subagent's approval events are also emitted on the session the user is watching.
@@ -365,25 +440,51 @@ impl ApprovalGate {
     }
 
     async fn wait(&self, id: &str, rx: oneshot::Receiver<Value>, on_timeout: Value) -> Value {
+        self.wait_opt(id, rx).await.unwrap_or(on_timeout)
+    }
+
+    /// None on the timeout or a dropped request.
+    async fn wait_opt(&self, id: &str, rx: oneshot::Receiver<Value>) -> Option<Value> {
         let ans = match self.timeout {
-            Some(t) => tokio::time::timeout(t, rx).await.ok().and_then(|r| r.ok()).unwrap_or(on_timeout.clone()),
-            None => rx.await.unwrap_or(on_timeout.clone()),
+            Some(t) => tokio::time::timeout(t, rx).await.ok().and_then(|r| r.ok()),
+            None => rx.await.ok(),
         };
         self.pending.lock().unwrap().remove(id);
         ans
     }
 
+    /// The kind ("confirm" or "question") of waiting request `rid`.
+    pub fn kind_of(&self, rid: &str) -> Option<&'static str> {
+        self.pending.lock().unwrap().get(rid).map(|p| p.kind)
+    }
+
     /// always_keys: what "always" would allow (kinds such as "edit", or bash command-prefix keys).
     pub async fn confirm(&self, session: &str, action: &str, details: &str, force: bool,
                          always_keys: Option<Vec<String>>) -> bool {
-        if self.mode == Mode::BypassPermissions && !force && !is_always_ask(action, &self.gates) {
+        self.confirm_with(session, action, details, force, always_keys, false).await.ok
+    }
+
+    /// `confirm` with the user's note and whether a person answered (CC2-19-5, W010-9). The request carries
+    /// `comment_ok` so the UI offers the note only where the caller passes it on (CC2-19-4).
+    pub async fn confirm_noted(&self, session: &str, action: &str, details: &str, force: bool,
+                               always_keys: Option<Vec<String>>) -> Answer {
+        self.confirm_with(session, action, details, force, always_keys, true).await
+    }
+
+    async fn confirm_with(&self, session: &str, action: &str, details: &str, force: bool,
+                          always_keys: Option<Vec<String>>, noted: bool) -> Answer {
+        let mode = self.mode_for(session); // ENG2-12-15
+        if mode == Mode::BypassPermissions && !force && !is_always_ask(action, &self.gates) {
             self.bus.emit(session, "approval_auto", crate::data!("action" => action, "details" => details, "approved" => true));
-            return true;
+            return Answer { ok: true, ..Default::default() };
         }
-        if self.mode == Mode::DontAsk {
+        if mode == Mode::DontAsk {
             self.bus.emit(session, "approval_auto", crate::data!("action" => action, "details" => details, "approved" => false));
-            return false;
+            return Answer::default();
         }
+        // LOG2E-W32-08: invisible / bidi characters are shown as ⟨U+XXXX⟩ in what the user approves
+        let (action, details) = (crate::gates::show_invisible(action), crate::gates::show_invisible(details));
+        let (action, details) = (action.as_str(), details.as_str());
         let (id, rx) = self.register(session, "confirm");
         // Fix SA-S1 (security audit 2026-11-25): a sub-agent's request looked like the main chat's. Claude Code
         // sub-agents: the prompt shows "in your main session and names the subagent that is asking".
@@ -393,14 +494,21 @@ impl ApprovalGate {
         if root != session {
             d.insert("subagent".into(), json!(session));
         }
+        if noted {
+            d.insert("comment_ok".into(), json!(true));
+        }
         if let Some(k) = &always_keys {
             d.insert("allow_always".into(), json!(true));
             d.insert("always_keys".into(), json!(k));
         }
         self.emit(session, "approval_request", d);
-        let ans = self.wait(&id, rx, json!(false)).await;
+        let got = self.wait_opt(&id, rx).await;
+        let by_user = got.is_some();
+        let ans = got.unwrap_or(json!(false));
         let ok = approved(&ans);
-        if ok && ans.as_str().map(|s| s.trim().to_lowercase() == "always").unwrap_or(false) {
+        let comment = answer_comment(&ans);
+        let plain = ans.as_object().and_then(|m| m.get("approved")).unwrap_or(&ans);
+        if ok && plain.as_str().map(|s| s.trim().to_lowercase() == "always").unwrap_or(false) {
             if let Some(keys) = always_keys {
                 let root = self.root(session);
                 let mut a = self.always.lock().unwrap();
@@ -416,8 +524,12 @@ impl ApprovalGate {
                 }
             }
         }
-        self.emit(session, "approval_result", crate::data!("request_id" => id, "approved" => ok));
-        ok
+        let mut r = crate::data!("request_id" => id, "approved" => ok);
+        if let Some(c) = &comment {
+            r.insert("comment".into(), json!(c));
+        }
+        self.emit(session, "approval_result", r);
+        Answer { ok, comment, by_user }
     }
 
     /// One question; any answer text is accepted. None when nobody can answer (not interactive) or on the timeout.
@@ -427,6 +539,8 @@ impl ApprovalGate {
             return None;
         }
         let (id, rx) = self.register(session, "question");
+        // LOG2E-W32-08: invisible / bidi characters made visible in what the user reads
+        let (question, details) = (crate::gates::show_invisible(question), crate::gates::show_invisible(details));
         let mut d = crate::data!("request_id" => id, "action" => question, "details" => details, "options" => options,
                                  "kind" => "question");
         if multi_select {
@@ -647,5 +761,81 @@ mod tests {
                    format!("cd {sp} && ls")] {
             assert!(!deletes_only_in_scratch(&no, sc), "{no}");
         }
+    }
+
+    /// sandbox.auto_allow_deletes: only the delete gate is lifted for a sandboxed command.
+    #[test]
+    fn sandboxed_delete_ok_lifts_only_the_delete_gate() {
+        let g = GatesConfig::default();
+        let why = |c: &str| needs_approval("bash", &args(c), &g).unwrap_or_else(|| panic!("no prompt for {c}"));
+        // the reproduced prompts (t_ea2bb6ebb7, t_a7b81649dc, t_ee0f5a5562 form) and close variants
+        for ok in ["cd /d/arcnave/data/harness/workspaces/owner/t_ea2bb6ebb7 && rm -rf _crops",
+                   "ls -b && find . -maxdepth 1 -name '*shot*' -print0 | xargs -0 -r rm -v && ls",
+                   "python - <<'PY'\nimport os\nos.remove('a.png')\nPY", "rmdir old", "truncate -s 0 log.txt"] {
+            assert!(sandboxed_delete_ok(&why(ok), ok, &g), "{ok}");
+        }
+        // the desktop's gates (delete, send): a download next to the delete is the proxy's business, not this gate's;
+        // with the network category on, the same command is a network prompt and still asks
+        let (dl, mut gd) = ("curl -sO https://pypi.org/x && rm -f x", GatesConfig::default());
+        gd.require_approval_for = vec!["delete".into(), "send".into()];
+        assert!(sandboxed_delete_ok(&needs_approval("bash", &args(dl), &gd).unwrap(), dl, &gd));
+        gd.require_approval_for.push("network".into());
+        assert!(!sandboxed_delete_ok(&needs_approval("bash", &args(dl), &gd).unwrap(), dl, &gd));
+        // still asked: uploaded documents, send, the other destructive words, the checkpoints
+        for no in ["rm -f docs/a.pdf", "rm -rf uploads/x", "mail -s hi a@b.c < x", "rm -f a && git push origin main",
+                   "git reset --hard HEAD~1", "rm -f a; kill -9 1", "chmod 777 x && rm y", "rm -rf .git", "rm -f .git/index",
+                   "dd if=x of=y"] {
+            assert!(!sandboxed_delete_ok(&why(no), no, &g), "{no}");
+        }
+        assert!(!sandboxed_delete_ok("Run a command on your computer: rm x", "rm x", &g));
+    }
+
+    #[tokio::test]
+    async fn eng2_12_15_bypass_falls_back_when_not_isolated_and_destructive_always_asks() {
+        assert!(!bypass_safe("native", false, "wsl") && !bypass_safe("native", true, "") && bypass_safe("native", true, "wsl"));
+        assert!(bypass_safe("bwrap", false, "") && bypass_safe("unsafe", false, ""));
+        let bus = EventBus::new(100);
+        let g = ApprovalGate::new(Some(Mode::BypassPermissions), Some(Duration::from_millis(50)), GatesConfig::default(), bus.clone());
+        assert_eq!(g.note_isolation("s1", false), Some(BYPASS_NOT_ISOLATED));
+        assert_eq!(g.note_isolation("s1", false), None, "warned once");
+        assert_eq!(g.mode_for("s1"), Mode::Default);
+        assert_eq!(g.mode_for("s2"), Mode::BypassPermissions);
+        assert!(!g.confirm("s1", "x", "", false, None).await, "asks (no answer -> timeout -> no)");
+        assert!(g.confirm("s2", "x", "", false, None).await);
+        assert!(!g.confirm("s2", &format!("{DESTRUCTIVE_PREFIX}: MCP tool t"), "", false, None).await);
+        assert!(is_always_ask(&format!("{DESTRUCTIVE_PREFIX}: MCP tool t"), &GatesConfig::default()));
+        let d = ApprovalGate::new(Some(Mode::Default), None, GatesConfig::default(), bus);
+        assert_eq!(d.note_isolation("s1", false), None);
+    }
+
+    #[tokio::test]
+    async fn cc2_19_5_comment_on_yes_and_no_and_invisible_shown() {
+        let bus = EventBus::new(100);
+        let gate = Arc::new(ApprovalGate::new(Some(Mode::Default), None, GatesConfig::default(), bus.clone()));
+        for (ans, ok, note) in [(json!({"approved": false, "comment": " use trash instead "}), false, Some("use trash instead")),
+                                (json!({"approved": true, "comment": "only the logs"}), true, Some("only the logs")),
+                                (json!({"approved": false}), false, None)] {
+            let g2 = gate.clone();
+            let t = tokio::spawn(async move { g2.confirm_noted("chat", "destructive command: rm\u{202e}x", "rm a\u{200b}b", false, None).await });
+            let rid = loop {
+                if let Some(r) = gate.pending_for("chat").first().cloned() {
+                    break r;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(gate.kind_of(&rid), Some("confirm"));
+            assert!(gate.resolve(&rid, ans, Some("chat")));
+            let a = t.await.unwrap();
+            assert_eq!((a.ok, a.comment.as_deref(), a.by_user), (ok, note, true));
+        }
+        let req = bus.history("chat").into_iter().find(|e| e["type"] == "approval_request").unwrap();
+        assert_eq!(req["details"], "rm a⟨U+200B⟩b");
+        assert!(req["action"].as_str().unwrap().contains("⟨U+202E⟩"));
+        assert_eq!(req["comment_ok"], true);
+        assert!(approved(&json!({"approved": "always"})));
+        assert_eq!(answer_comment(&json!({"approved": true, "comment": "  "})), None);
+        // dontAsk: nobody answered
+        let d = ApprovalGate::new(Some(Mode::DontAsk), None, GatesConfig::default(), bus);
+        assert!(!d.confirm_noted("s", "x", "", false, None).await.by_user);
     }
 }
