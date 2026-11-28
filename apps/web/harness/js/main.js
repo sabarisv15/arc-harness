@@ -1577,11 +1577,16 @@ function renderOverview(box, go) {
     const finished = todoRun.status !== 'running';
     const done = finished ? todoRun.todos.length : todoRun.todos.filter((t) => t.status === 'completed').length;
     const list = el('ol', 'plan-list ov-plan'); list.hidden = !ovPlanOpen; list.dataset.key = 'plan';
-    const r = row(work, 'list', 'Plan', `${done}/${todoRun.todos.length}`, () => { ovPlanOpen = !ovPlanOpen; r.classList.toggle('open', ovPlanOpen); list.hidden = !ovPlanOpen; });
-    r.classList.toggle('open', ovPlanOpen);
     // no item marked in_progress while the run works: the first unfinished one is in hand (as the docked list shows)
     let nowIdx = todoRun.todos.findIndex((t) => t.status === 'in_progress');
     if (nowIdx < 0) nowIdx = todoRun.todos.findIndex((t) => t.status !== 'completed');
+    // 2026-11-28 UI audit: while a run worked, the docked list above the composer said "Tasks 5/8" (the step in hand)
+    // and this row said "Plan 4/8" (the steps finished) on the same screen. One name and one number now: the docked
+    // list's (runview.js renderTodos: step k of n while it works, n/n when it ends).
+    const total = todoRun.todos.length;
+    const shown = finished ? total : nowIdx >= 0 ? nowIdx + 1 : Math.min(done + 1, total);
+    const r = row(work, 'list', 'Tasks', `${shown}/${total}`, () => { ovPlanOpen = !ovPlanOpen; r.classList.toggle('open', ovPlanOpen); list.hidden = !ovPlanOpen; });
+    r.classList.toggle('open', ovPlanOpen);
     for (const [i, t] of todoRun.todos.entries()) {
       const st = t.status === 'completed' || finished ? 'done' : i === nowIdx ? 'now' : 'todo';
       const li = el('li', 'plan-item ' + st), mark = el('span', 'plan-mark');

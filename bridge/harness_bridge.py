@@ -1137,8 +1137,11 @@ def mem_change(old_line: str | None, new_line: str | None) -> bool:
 
 def mem_payload() -> dict:
     items = mem_items()
+    # 2026-11-28: with the harness's memory tool a chat loads the first 200 lines of MEMORY.md, not 2,000 characters
+    # (Claude Code auto memory: "the first 200 lines or 25KB"); the Memory dialog's meter shows the limit that applies
     return {"enabled": mem_enabled(), "items": [{k: v for k, v in i.items() if k != "_line"} for i in items],
-            "chars": sum(len(i["_line"]) + 1 for i in items), "limit": 2000}
+            "chars": sum(len(i["_line"]) + 1 for i in items), "limit": 2000,
+            "tool": _memory_tool is True, "lines": len(items), "line_limit": 200}
 
 
 def mem_add(text: str) -> dict:

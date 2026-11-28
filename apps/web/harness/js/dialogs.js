@@ -44,15 +44,21 @@ export async function openMemory() {
   const addBtn = el('button', 'an-btn an-btn--primary', 'Add'); addBtn.type = 'submit';
   add.append(inp, addBtn);
   const foot = el('p', 'dlg-note');
-  foot.append(icon('info', { size: 14 }), el('span', '', 'You can also say “remember that …” in a chat. Things you tell it are kept as your claims, not checked facts.'));
+  const footText = el('span', '', 'You can also say “remember that …” in a chat. Things you tell it are kept as your claims, not checked facts.');
+  foot.append(icon('info', { size: 14 }), footText);
   body.append(top, list, add, foot);
 
   const render = () => {
     sw.checked = data.enabled;
-    const pct = Math.min(100, Math.round(100 * data.chars / data.limit));
+    // 2026-11-28 UI audit: with the harness's memory tool the limit is 200 lines of the index, not 2,000 characters,
+    // and a chat can change or remove a memory too (Claude help 11817273: "Tell Claude what you'd like it to
+    // remember, change, or forget, and the update applies to your next conversation")
+    const used = data.tool ? data.lines : data.chars, limit = data.tool ? data.line_limit : data.limit;
+    const pct = Math.min(100, Math.round(100 * used / limit));
     meter.textContent = '';
     const bar = el('span', 'mem-bar'); const fill = el('span'); fill.style.width = pct + '%'; if (pct > 90) fill.classList.add('hot'); bar.appendChild(fill);
-    meter.append(bar, el('span', 'mem-count', `${data.chars} / ${data.limit} characters`));
+    meter.append(bar, el('span', 'mem-count', data.tool ? `${used} / ${limit} memories` : `${used} / ${limit} characters`));
+    if (data.tool) footText.textContent = 'You can also tell Arcnave in a chat to remember, change or forget something; it applies from your next chat.';
     list.textContent = '';
     list.classList.toggle('off', !data.enabled);
     if (!data.items.length) list.appendChild(el('li', 'mem-empty', 'Nothing saved yet.'));
@@ -263,10 +269,14 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     });
     t.disabled = true;
     row('bookMarked', 'Use memory', 'Add what Arcnave remembers about you to every new chat.', t);
-    api('/api/memory').then((m) => { t.checked = m.enabled; t.disabled = false; }).catch(() => {});
     const open = el('button', 'an-btn an-btn--secondary an-btn--sm', 'Manage'); open.type = 'button';
     open.addEventListener('click', () => { d.close(); openMemory(); });
-    row('pencil', 'Saved memories', 'See, edit or delete what is kept. You can also say “remember that …” in a chat.', open);
+    const saved = row('pencil', 'Saved memories', 'See, edit or delete what is kept. You can also say “remember that …” in a chat.', open);
+    api('/api/memory').then((m) => {
+      t.checked = m.enabled; t.disabled = false;
+      const help = m.tool && saved && saved.querySelector('.set-help, .set-desc, p');
+      if (help) help.textContent = 'See, edit or delete what is kept. You can also tell Arcnave in a chat to remember, change or forget something.';
+    }).catch(() => {});
   }
 
   function permissions() {
@@ -288,7 +298,9 @@ export function openSettings({ onChange, section = 'general' } = {}) {
   function about() {
     head('About');
     row('info', 'Arcnave', 'The Super Intelligent Library: textbook-grounded learning that runs on your own machines.', el('span', 'set-badge', desk ? 'Desktop' : 'Web'));
-    row('shieldCheck', 'Offline by design', 'Answers come from the harness and model you run. Nothing is sent to a cloud AI service.', el('span'));
+    // 2026-11-28 UI audit: this said "Nothing is sent to a cloud AI service", which is false whenever a hosted model is
+    // picked in the model menu (config.desktop.yaml `models:` has hosted rows) or Web search is on
+    row('shieldCheck', 'Where your data goes', 'Chats, files and memory are kept on this computer. Your messages go to the model you pick in the model menu: a hosted model receives them, a model on your own machine keeps them here. Web search, when on, sends the search words out.', el('span'));
   }
 
   go(SECTIONS.some(([k]) => k === section) ? section : 'general');

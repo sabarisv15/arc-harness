@@ -2,6 +2,27 @@
 
 One page, rewritten (not appended) when things change. History: `apps\docs`.
 
+**2026-11-28 evening UI audit round 2: Settings and the running state — 3 fixes in the working tree, NOT in the
+installed app, not committed** (owner: "UI audit continue panu, settings and running state paaru"). Test bridge
+:47936 + test harness :47935 at 1280x800, model Tess-4.5 on the VM; three real runs (files + table, 4 slow steps, a
+`sleep 40` stopped half way). Fixed and re-checked on the test UI:
+- The task count disagreed on one screen while a run worked: the docked list said "Tasks 5/8" (the step in hand), the
+  Details row said "Plan 4/8" (steps finished). The Details row now uses the docked list's name and number
+  (`main.js`); measured 1/3, 2/3, 3/3 on both during a run.
+- Settings > Memory and the Memory dialog still described the old design ("say remember that ...", a 2,000-character
+  meter). With the harness's memory tool they now say you can ask in a chat to remember, change or forget, and the
+  meter counts memories out of the 200 index lines (`dialogs.js`; bridge `/api/memory` adds `tool`, `lines`,
+  `line_limit`).
+- Settings > About said "Nothing is sent to a cloud AI service", false with a hosted model row or Web search on. It
+  now says where chats and files are kept and that messages go to the model picked (`dialogs.js`).
+- Checked and fine: Settings General / Instructions / Keyboard shortcuts / Permissions, Ctrl+, opens Settings; the
+  docked task list (current step highlighted, folds), the working line with time and tokens, text between tool
+  groups, the "Step 8 of 8" jump pill when scrolled up, file cards, Stop ("Stopped 21s · 1 step", "You stopped this
+  answer", composer back to Reply).
+- Seen, not changed: a second task list in the same chat keeps the first one's finished rows ("5/8"; the harness
+  keeps one list per chat like Claude Code, decided 2026-11-25); the chat title stayed the raw first message with
+  this model; About's first line still says "textbook-grounded learning" although the app is general purpose.
+
 **2026-11-28 18:10 app rebuilt and reinstalled with the memory tool and the UI audit fixes** (owner: "rebuild the app
 with all fixes", then "Ippo close panni install pannu"). Harness tests 317/317 on the source as it stood, release
 build copied to `tools\arc-harness\arc-harness.exe` (sha1 a40a63bc; old kept as `arc-harness.old-20261128-memtool.exe`),
