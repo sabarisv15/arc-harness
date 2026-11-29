@@ -5,9 +5,9 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
 
 ## Where things stand
 - **Git:** branch `security-audit-20261125`; the 2026-11-29 evening fixes are committed on top of 73b25e4 (the 11-29
-  morning and afternoon work) and pushed to github.com/sabarisv15/arc-harness. The two ~17:00 and ~18:00 sections
-  below are NOT committed. Not in git: `.claude\` (launch.json, worktrees) and the test kit in
-  `D:\Testing arcnaves\reply-tests`.
+  morning and afternoon work); the ~17:00 and ~18:00 sections below are commit 066a0e7 on top (owner: "commit pannu
+  push pannu"). All pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json, worktrees) and
+  the test kit in `D:\Testing arcnaves\reply-tests`.
 - **Installed app:** 2026-11-29 ~18:16 (owner: "Install pannu", ran the installer and approved UAC himself; runs started
   from this session are cancelled at UAC, exit 1223): both sections below. 44 UI modules parsed as ESM, `npm run dist`
   (old installers kept as `...before-pagedesign-20261129.exe` and `...before-noclaude-20261129.exe`), harness exe
