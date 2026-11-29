@@ -78,10 +78,10 @@ async fn view_pages_matches_python() {
     let reg = default_registry();
     assert_eq!(reg.get("view_pages").unwrap().schema(&s, None), g["schema"]);
     for c in g["calls"].as_array().unwrap() {
-        ctx.state.lock().unwrap().attach_images.clear();
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attach_images.clear();
         let got = reg.call("view_pages", &ctx, c["args"].clone()).await.replace(&wds, "<WD>");
         assert_eq!(got, c["result"].as_str().unwrap(), "{}", c["args"]);
-        let att: Vec<Value> = ctx.state.lock().unwrap().attach_images.iter().map(|a| {
+        let att: Vec<Value> = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attach_images.iter().map(|a| {
             let (w, h) = docs::image_size(&a.data);
             json!({"mime": a.mime, "label": a.label, "tokens": a.tokens, "size": [w, h]})
         }).collect();

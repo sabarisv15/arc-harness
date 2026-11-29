@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcnave theme sheet</title>
+<!-- The theme sheet, drawn from the app's real CSS (THEME.md explains it). Same files, same order as harness/index.html
+     (2026-11-29 audit T11: it loaded only four of them, so the page patterns below showed unstyled). -->
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="logo.css">
+<link rel="stylesheet" href="base.css">
+<link rel="stylesheet" href="../vendor/katex/katex.min.css">
+<link rel="stylesheet" href="../widgets-brand.css">
+<link rel="stylesheet" href="../harness/theme.css">
+<link rel="stylesheet" href="../harness/harness.css">
+<link rel="stylesheet" href="../harness/comet.css">
+<link rel="stylesheet" href="../harness/premium.css">
+<link rel="stylesheet" href="../harness/parity.css">
+<link rel="stylesheet" href="../harness/browserpane.css">
+<link rel="stylesheet" href="../harness/composer-tidy.css">
+<style>
+  /* the app's sheets fix the body to the window (harness.css: height 100%, overflow hidden); this page scrolls */
+  html, body { height: auto; }
+  body { margin: 0; overflow: auto; background: var(--color-bg); color: var(--color-text); font-family: var(--font-ui); }
+  main { max-width: 1040px; margin: 0 auto; padding: var(--space-7) 16px 64px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
+  h1 { margin: 0; font-size: var(--text-h1); line-height: var(--text-h1-line); font-weight: 500; }
+  .lead { margin: var(--space-2) 0 0; font-size: var(--text-ui); color: var(--color-muted); max-width: 640px; }
+  .sw { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+  .sw-chip { border-radius: var(--radius-card); overflow: hidden; background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-line); }
+  .sw-chip i { display: block; height: 56px; border-bottom: 1px solid var(--color-line); }
+  .sw-chip b { display: block; padding: 8px 10px 0; font-size: var(--text-label); font-weight: 500; }
+  .sw-chip code { display: block; padding: 2px 10px 10px; font: var(--text-caption)/1.4 var(--font-mono); color: var(--color-muted); }
+  .type { display: flex; flex-direction: column; gap: 6px; }
+  .type div { display: flex; align-items: baseline; gap: var(--space-4); padding: 6px 0; border-bottom: 1px solid var(--color-line); }
+  .type code { width: 170px; flex: none; font: var(--text-caption)/1.4 var(--font-mono); color: var(--color-muted); }
+  .rad { display: flex; flex-wrap: wrap; gap: var(--space-4); }
+  .rad div { width: 96px; text-align: center; font: var(--text-caption)/1.4 var(--font-mono); color: var(--color-muted); }
+  .rad span { display: block; height: 64px; margin-bottom: 6px; background: var(--color-soft); box-shadow: inset 0 0 0 1px var(--color-line-strong); }
+  .demo { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+  .btn { height: var(--size-button-sm); padding: 0 14px; border: 0; border-radius: var(--radius-control); font: inherit; font-size: var(--text-ui); cursor: pointer; }
+  .btn.p { background: var(--color-primary); color: var(--color-on-primary); }
+  .btn.s { background: var(--color-raised); color: var(--color-text); box-shadow: inset 0 0 0 1px var(--color-line-strong); }
+  a { color: var(--color-link); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Arcnave theme sheet</h1>
+      <p class="lead">These are the colours, type, radii and page patterns of the desktop app, drawn from <code>harness/theme.css</code> over the brand's <code>tokens.css</code>. The rules are in THEME.md.</p>
+    </div>
+    <button class="btn s" type="button" id="mode">Dark</button>
+  </header>
+
+  <h2 class="pg-section">Surfaces and text</h2>
+  <div class="sw" data-sw="--color-bg --color-raised --color-sidebar --color-soft --c-bubble --color-text --color-text-2 --color-muted --color-placeholder --color-line --color-line-strong --color-field"></div>
+
+  <h2 class="pg-section">Accent and actions</h2>
+  <div class="sw" data-sw="--color-brand --color-on-brand --color-link --color-focus --color-selected --color-selection --color-primary --color-logo-leaf --color-logo-ink"></div>
+
+  <h2 class="pg-section">Status (always with an icon and a word)</h2>
+  <div class="sw" data-sw="--color-ok --color-ok-bg --color-warn --color-warn-bg --color-err --color-err-bg --color-info --color-info-bg"></div>
+
+  <h2 class="pg-section">Type (Inter)</h2>
+  <div class="type" data-type="--text-micro --text-caption --text-label --text-ui --text-body --text-answer --text-h3 --text-h2 --text-h1 --text-greeting"></div>
+
+  <h2 class="pg-section">Corner radius</h2>
+  <div class="rad" data-rad="--radius-badge --radius-control --radius-code --radius-card --radius-dialog --radius-surface-card --radius-surface-sheet --radius-pill"></div>
+
+  <div class="pg-sec-row"><h2 class="pg-section">Page pattern: a section with an action</h2><button class="btn s" type="button">+ Add</button></div>
+  <div class="pg-grid">
+    <div class="pg-card"><span class="pg-card-open"><span class="pg-tile">✎</span><span class="pg-card-text"><span class="pg-card-name">A card</span><span class="pg-card-sub">One line that says what it is</span></span></span></div>
+    <div class="pg-card"><span class="pg-card-open"><span class="pg-tile">⌁</span><span class="pg-card-text"><span class="pg-card-name">Another card</span><span class="pg-card-sub">Tile, name, one line</span></span></span></div>
+  </div>
+  <h2 class="pg-section">Page pattern: an empty section</h2>
+  <div class="pg-grid"><p class="pg-note">None yet. One full-width quiet box says what will appear here and how to add it.</p></div>
+
+  <h2 class="pg-section">Controls</h2>
+  <div class="demo">
+    <button class="btn p" type="button">Primary</button>
+    <button class="btn s" type="button">Secondary</button>
+    <input class="an-toggle" type="checkbox" checked aria-label="On">
+    <input class="an-toggle" type="checkbox" aria-label="Off">
+    <a href="#">A link</a>
+  </div>
+</main>
+<script>
+  const cs = () => getComputedStyle(document.documentElement);
+  function draw() {
+    for (const box of document.querySelectorAll('[data-sw]')) {
+      box.textContent = '';
+      for (const t of box.dataset.sw.split(' ')) {
+        const c = document.createElement('div'); c.className = 'sw-chip';
+        const i = document.createElement('i'); i.style.background = `var(${t})`;
+        const b = document.createElement('b'); b.textContent = t.replace(/^--(color-|c-)?/, '');
+        const v = document.createElement('code'); v.textContent = `${t}: ${cs().getPropertyValue(t).trim()}`;
+        c.append(i, b, v); box.appendChild(c);
+      }
+    }
+    for (const box of document.querySelectorAll('[data-type]')) {
+      box.textContent = '';
+      for (const t of box.dataset.type.split(' ')) {
+        const d = document.createElement('div');
+        const k = document.createElement('code'); k.textContent = `${t} · ${cs().getPropertyValue(t).trim()}`;
+        const s = document.createElement('span'); s.style.fontSize = `var(${t})`; s.textContent = 'Arcnave answers from your book · புத்தகம்';
+        d.append(k, s); box.appendChild(d);
+      }
+    }
+    for (const box of document.querySelectorAll('[data-rad]')) {
+      box.textContent = '';
+      for (const t of box.dataset.rad.split(' ')) {
+        const d = document.createElement('div'); const s = document.createElement('span'); s.style.borderRadius = `var(${t})`;
+        d.append(s, `${t.replace('--radius-', '')} ${cs().getPropertyValue(t).trim()}`); box.appendChild(d);
+      }
+    }
+  }
+  document.getElementById('mode').addEventListener('click', (e) => {
+    const dark = document.documentElement.dataset.theme !== 'dark';
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    e.target.textContent = dark ? 'Light' : 'Dark';
+    draw();
+  });
+  draw();
+</script>
+</body>
+</html>

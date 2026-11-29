@@ -295,6 +295,15 @@ fn every_tool_schema_matches_python() {
             if let Some(d) = got.pointer_mut("/function/description") {
                 *d = Value::String(d.as_str().unwrap().replace(" in the background, only when the user asks for a picture or says the explanation was not clear (a concept doubt or a real-life example alone is no reason): ", " in the background: "));
             }
+            // 2026-11-29: lang "tanglish" for Tamil typed in English letters (Rust-only; owner rule Tanglish gets Tanglish)
+            if let Some(l) = got.pointer_mut("/function/parameters/properties/lang") {
+                *l = serde_json::json!({"type": "string", "enum": ["ta", "en"], "description": "ta for a Tamil or Tanglish question, else en"});
+            }
+            // 2026-11-29: the plan names its one claim first (Rust-only wording, external.rs PIC_PLAN_DESC)
+            if let Some(d) = got.pointer_mut("/function/parameters/properties/plan/description") {
+                assert_eq!(d.as_str(), Some(crate::tools::external::PIC_PLAN_DESC));
+                *d = Value::String(crate::tools::external::PIC_PLAN_DESC_OLD.into());
+            }
         }
         if name == "run_subagent" {
             // 2026-11-20 ENG1-07-17: one subagent per independent part (Rust-only wording)
@@ -363,13 +372,13 @@ async fn read_allow_large_is_sized_to_the_context_room() {
     // the window is not known yet: allow_large changes nothing
     let unk = reg.call("read", &e.ctx, json!({"path": "/work/big.txt", "allow_large": true})).await;
     assert!(unk.contains("over the 256 KB limit"), "{}", &unk[..200]);
-    e.ctx.state.lock().unwrap().context_room = Some(900_000);
+    e.ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).context_room = Some(900_000);
     let all = reg.call("read", &e.ctx, json!({"path": "/work/big.txt", "allow_large": true})).await;
     assert!(all.contains("line 8999 ") && all.contains("[lines 1-9000 of 9000]") && !all.contains("output capped"), "{}", &all[all.len() - 200..]);
     let rng = reg.call("read", &e.ctx, json!({"path": "/work/big.txt", "offset": 2, "limit": 8000, "allow_large": true})).await;
     assert!(rng.contains("line 8000 ") && rng.contains("[lines 2-8001 of 9000"), "{}", &rng[rng.len() - 200..]);
     // little room left: the usual limits apply again
-    e.ctx.state.lock().unwrap().context_room = Some(10_000);
+    e.ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).context_room = Some(10_000);
     let small = reg.call("read", &e.ctx, json!({"path": "/work/big.txt", "allow_large": true})).await;
     assert!(small.contains("over the 256 KB limit"), "{}", &small[..200]);
     // the parameter is offered only with the fixes on
@@ -396,7 +405,7 @@ async fn task_tools_keep_the_list_and_mirror_it_into_todos() {
     // Claude Code repairs id / task_id to taskId; a numeric id works too
     let r = reg.call("TaskUpdate", &e.ctx, json!({"task_id": 1, "status": "in_progress"})).await;
     assert!(r.starts_with("Task updated: #1 [>] Read the statement (0/2 done)."), "{r}");
-    let todos = e.ctx.state.lock().unwrap().todos.clone();
+    let todos = e.ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).todos.clone();
     assert_eq!(todos, vec![json!({"content": "Reading the statement", "status": "in_progress"}), json!({"content": "Write the summary", "status": "pending"})]);
     let r = reg.call("TaskUpdate", &e.ctx, json!({"taskId": "#1", "status": "completed"})).await;
     assert!(r.contains("#1 [x] Read the statement (1/2 done)"), "{r}");
@@ -459,7 +468,7 @@ async fn plan_mode_refuses_file_changes() {
     // nobody to approve: the plan is not approved and plan mode stays on
     let x = reg.call("ExitPlanMode", &e.ctx, json!({"plan": "1. change x"})).await;
     assert!(x.starts_with("[denied]"), "{x}");
-    assert!(e.ctx.state.lock().unwrap().plan_mode);
+    assert!(e.ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode);
     assert!(reg.call("ExitPlanMode", &e.ctx, json!({"plan": " "})).await.starts_with("[error] ExitPlanMode needs plan"));
 }
 
@@ -487,7 +496,7 @@ async fn monitor_and_powershell_run() {
     let reg = default_registry();
     let r = reg.call("Monitor", &e.ctx, json!({"command": "echo first; sleep 1; echo second", "description": "two lines", "timeout_ms": 60000})).await;
     assert!(r.starts_with("Monitor job1 started."), "{r}");
-    assert_eq!(e.ctx.state.lock().unwrap().monitors.len(), 1);
+    assert_eq!(e.ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors.len(), 1);
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     let (out, rc) = e.ctx.jobs.lock().await.drain("job1").unwrap();
     assert!(out.contains("first") && out.contains("second"), "{out}");
@@ -497,7 +506,7 @@ async fn monitor_and_powershell_run() {
     let r = reg.call("TaskStop", &e.ctx, json!({"task_id": "job2"})).await;
     // LOG-01-D122: the result names what it stopped
     assert!(r.starts_with("[job job2 killed] Stopped command: ") && r.contains("sleep 30"), "{r}");
-    assert_eq!(e.ctx.state.lock().unwrap().monitors.len(), 1, "the stopped watch is forgotten");
+    assert_eq!(e.ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors.len(), 1, "the stopped watch is forgotten");
     let p = reg.call("PowerShell", &e.ctx, json!({"command": "Write-Output ('a' + 'b'); exit 0"})).await;
     assert!(p.starts_with("ab\n[exit 0 in "), "{p}");
     let f = reg.call("PowerShell", &e.ctx, json!({"command": "Write-Output oops; exit 5"})).await;
@@ -511,7 +520,7 @@ async fn p4_file_tools_feed_checkpoints() {
     let e = make_env("p4ck", false);
     let reg = default_registry();
     let ws = crate::workspace::AnyWorkspace::Folder(crate::workspace::FolderWorkspace::new(&e.wd).with_checkpoints(Path::new(&e.data)));
-    e.ctx.state.lock().unwrap().checkpoints = ws.tool_store("sess1");
+    e.ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).checkpoints = ws.tool_store("sess1");
     let f = Path::new(&e.wd).join("p4new.txt");
     assert_eq!(ws.checkpoint_prompt("sess1", "make a file"), 1);
     let w = reg.call("write", &e.ctx, json!({"path": "/work/p4new.txt", "content": "hello"})).await;

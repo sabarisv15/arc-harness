@@ -7,7 +7,7 @@
 import { el, iconBtn, fileKind, fmtBytes, menu, debounce, toast as toastMsg } from './util.js';
 import { icon } from './icons.js';
 import { api } from './api.js';
-import { designSystemDialog } from './dialogs.js';
+import { confirmDialog } from './dialogs.js';   // 2026-11-29 audit X6: the app's alert dialog for deletes
 
 /** "13m ago", "20h ago", "3 days ago", then "Nov 6" (Claude's Recents and artifact cards). */
 export function agoLong(ts) {
@@ -64,7 +64,7 @@ function artCard(a, ctx, onChange) {
       } },
       '-',
       { label: 'Delete', icon: 'trash', danger: true, onClick: async () => {
-        if (!confirm(`Delete ${name}? The file is removed from its chat's folder.`)) return;
+        if (!await confirmDialog({ title: `Delete ${name}?`, text: "The file is removed from its chat's folder." })) return;   // audit X6 (APG Alert Dialog)
         try { await api(`/api/artifacts?thread_id=${encodeURIComponent(a.thread_id)}&path=${encodeURIComponent(a.path)}`, { method: 'DELETE' }); onChange(); } catch (er) { toastMsg(er.message); }
       } },
     ], { align: 'end' }); });
@@ -114,6 +114,15 @@ function primaryBtn(label, onClick) {
   const b = el('button', 'pg-primary', label); b.type = 'button';
   b.addEventListener('click', onClick);
   return b;
+}
+
+/** A connector's mark: its service's icon on a tinted tile (Gmail, Google Drive, GitHub), a plug for the rest. */
+const CON_MARKS = { gmail: ['mail', 'terracotta'], 'google-drive': ['hardDrive', 'sky'], github: ['github', 'ink'], plugin: ['wrench', 'jamun'] };
+function conMark(name) {
+  const [ic, tint] = CON_MARKS[name] || ['plug', 'green'];
+  const m = el('span', `con-mark con-mark-${tint}`); m.setAttribute('aria-hidden', 'true');
+  m.appendChild(icon(ic, { size: 18 }));
+  return m;
 }
 
 function emptyState(ic, title, text, action) {
@@ -213,8 +222,17 @@ export class Pages {
       const open = el('button', 'pg-card-open'); open.type = 'button';
       const tile = el('span', 'pg-tile'); tile.appendChild(icon('briefcase', { size: 17 }));
       const text = el('span', 'pg-card-text');
-      text.append(el('span', 'pg-card-name', pr.name), el('span', 'pg-card-sub', pr.description || (n ? `${n} chat${n > 1 ? 's' : ''}` : 'No chats yet')));
-      if (pr.starred && !pr.archived) { const st = icon('star', { size: 13 }); st.classList.add('pg-star'); text.appendChild(st); }
+      // 2026-11-29 owner ("project la bookmark star symbol thapa place aairuku"): the star sat on a third line under
+      // "No chats yet"; it marks the project, so it goes right after the name, on the name's line (Claude's starred
+      // project shows its star beside the name)
+      const nameRow = el('span', 'pg-card-namerow');
+      nameRow.appendChild(el('span', 'pg-card-name', pr.name));
+      if (pr.starred && !pr.archived) {
+        const st = icon('star', { size: 13 }); st.classList.add('pg-star');
+        st.setAttribute('role', 'img'); st.setAttribute('aria-label', 'Starred');
+        nameRow.appendChild(st);
+      }
+      text.append(nameRow, el('span', 'pg-card-sub', pr.description || (n ? `${n} chat${n > 1 ? 's' : ''}` : 'No chats yet')));
       open.append(tile, text);
       open.addEventListener('click', () => c.onProject(pr.id));
       const more = iconBtn('more', 'Project options', { size: 17, cls: 'ib pg-card-more' });
@@ -319,44 +337,10 @@ export class Pages {
       link('bookMarked', 'Memory', 'What Arcnave remembers about you and your work', () => c.onMemory()));
     own.append(link('calendarClock', 'Scheduled tasks', 'Tasks Arcnave runs on its own on a schedule', () => c.go('#/scheduled')),
       link('plug', 'Connectors', 'Tools from other apps and services (MCP)', () => c.go('#/connectors')));
-    const skHead = el('div', 'pg-sec-row');
-    const upZip = el('input'); upZip.type = 'file'; upZip.accept = '.zip,.skill,application/zip'; upZip.hidden = true;
-    const addSk = el('button', 'an-btn an-btn--secondary an-btn--sm'); addSk.type = 'button'; addSk.append(icon('plus', { size: 14 }), el('span', '', 'Add skill'));
-    addSk.addEventListener('click', () => menu(addSk, [
-      { label: 'Upload a skill (.zip)', icon: 'upload', hint: 'A folder with a SKILL.md, zipped', onClick: () => upZip.click() },
-      { label: 'Create with Arcnave', icon: 'sparkles', hint: 'Describe it; the skill-creator skill builds it', onClick: () => c.onTrySkill('skill-creator') },
-    ], { align: 'end' }));
-    upZip.addEventListener('change', async () => {
-      const f = upZip.files[0]; upZip.value = '';
-      if (!f) return;
-      try { await api('/api/skills/install', { method: 'POST', raw: true, body: f, headers: { 'Content-Type': 'application/zip' } }); toastMsg(`${f.name} installed`); this.refresh(); }
-      catch (e) { toastMsg('Could not install: ' + e.message); }
-    });
-    skHead.append(el('h2', 'pg-section', 'Skills'), addSk, upZip);
-    // design systems (ha-17153992.txt:61)
-    const dsHead = el('div', 'pg-sec-row');
-    const addDs = el('button', 'an-btn an-btn--secondary an-btn--sm'); addDs.type = 'button'; addDs.append(icon('plus', { size: 14 }), el('span', '', 'New design system'));
-    addDs.addEventListener('click', async () => { if (await designSystemDialog()) this.refresh(); });
-    dsHead.append(el('h2', 'pg-section', 'Design systems'), addDs);
-    const dsGrid = el('div', 'pg-grid');
-    api('/api/design-systems').then((r) => {
-      for (const dsr of r.design_systems || []) {
-        const card = el('div', 'pg-card');
-        const open = el('button', 'pg-card-open'); open.type = 'button';
-        const sw = el('span', 'ds-swatch');
-        for (const k of ['primary', 'accent', 'surface', 'text']) { const c = el('span'); c.style.background = (dsr.colors || {})[k] || 'transparent'; sw.appendChild(c); }
-        const text = el('span', 'pg-card-text');
-        text.append(el('span', 'pg-card-name', dsr.name), el('span', 'pg-card-sub', [dsr.default ? 'Default' : '', (dsr.fonts || {}).heading].filter(Boolean).join(' · ') || 'Design system'));
-        open.append(sw, text);
-        open.addEventListener('click', async () => { if (await designSystemDialog(dsr)) this.refresh(); });
-        const del = iconBtn('trash', `Delete ${dsr.name}`, { size: 15 });
-        del.addEventListener('click', async () => { if (!confirm(`Delete the design system ${dsr.name}?`)) return; await api(`/api/design-systems/${dsr.id}`, { method: 'DELETE' }); this.refresh(); });
-        card.append(open, del);
-        dsGrid.appendChild(card);
-      }
-      if (!(r.design_systems || []).length) dsGrid.appendChild(el('p', 'pg-note', 'None yet. A design system gives pages, dashboards and decks your colours and fonts.'));
-    }).catch(() => {});
-    body.append(el('h2', 'pg-section', 'Yours'), own, dsHead, dsGrid);   // 2026-11-28 audit: skHead goes right above the skills grid, below Workflows (bug in code: the header sat over the Workflows section)
+    // 2026-11-29 owner: "design system option vendam" and "skills visibility settings kula kondu po customize la vendam":
+    // Customize keeps what is yours (instructions, memory, scheduled tasks, connectors) and recorded workflows; skills
+    // are turned on and off in Settings > Skills (dialogs.js), and there are no design systems.
+    body.append(el('h2', 'pg-section', 'Yours'), own);
     // recorded browser workflows (Claude in Chrome: record a workflow, then ask Claude to run it; ha-12012173:85-112)
     const wb = window.arcnaveDesktop && window.arcnaveDesktop.browser;
     if (wb && wb.workflows) {
@@ -378,7 +362,7 @@ export class Pages {
           const more = iconBtn('more', 'Workflow options', { size: 16 });
           more.addEventListener('click', () => menu(more, [
             { label: 'Rename…', icon: 'pencil', onClick: async () => { const n = prompt('Name', w.name); if (n) { await wb.renameWorkflow(w.id, n); paintWf(); } } },
-            { label: 'Delete', icon: 'trash', danger: true, onClick: async () => { if (confirm(`Delete the workflow ${w.name}?`)) { await wb.deleteWorkflow(w.id); paintWf(); } } },
+            { label: 'Delete', icon: 'trash', danger: true, onClick: async () => { if (await confirmDialog({ title: `Delete the workflow ${w.name}?`, text: 'Its recorded steps are removed.' })) { await wb.deleteWorkflow(w.id); paintWf(); } } },   // audit X6
           ], { align: 'end' }));
           card.append(tile, text, run, more);
           wfGrid.appendChild(card);
@@ -387,49 +371,6 @@ export class Pages {
       paintWf();
       body.append(wfHead, wfGrid);
     }
-    const skills = el('div', 'pg-grid');
-    skills.appendChild(el('p', 'pg-note', 'Loading…'));
-    body.append(skHead, skills);
-    api('/api/skills').then((d) => {
-      if (this.name !== 'customize') return;
-      skills.textContent = '';
-      const rows = d.skills || [];
-      if (!rows.length) { skills.appendChild(el('p', 'pg-note', 'No skills are installed.')); return; }
-      for (const s of rows) {
-        const card = el('div', 'pg-card pg-skill');
-        const tile = el('span', 'pg-tile'); tile.appendChild(icon('wrench', { size: 17 }));
-        const text = el('span', 'pg-card-text');
-        // nature theme 2026-11-25: a readable name ('skill-creator' -> 'Skill creator', 'pdf' -> 'PDF'); the id still runs it
-        const nice = /^(pdf|docx|pptx|xlsx)$/.test(s.name) ? s.name.toUpperCase() : s.name.replace(/[-_]+/g, ' ').replace(/^./, (m) => m.toUpperCase());
-        text.append(el('span', 'pg-card-name', nice), el('span', 'pg-card-sub pg-clamp', s.description || 'A skill Arcnave can load when a task needs it.'));
-        if (s.description) text.dataset.tip = s.description;   // the app's own tooltip, not the OS one
-        const tryBtn = el('button', 'pg-try'); tryBtn.type = 'button';
-        tryBtn.append(icon('messageSquare', { size: 14 }), el('span', '', 'Try'));
-        tryBtn.setAttribute('aria-label', `Try the ${s.name} skill in a new chat`);
-        tryBtn.addEventListener('click', () => c.onTrySkill(s.name));
-        tryBtn.disabled = s.enabled === false;
-        if (s.source === 'user') text.appendChild(el('span', 'pg-badge', 'Yours'));
-        card.classList.toggle('is-off', s.enabled === false);
-        const sw = el('input', 'an-toggle pg-skill-sw'); sw.type = 'checkbox'; sw.checked = s.enabled !== false;
-        sw.setAttribute('aria-label', `Use the ${s.name} skill`);
-        sw.dataset.tip = 'On: Arcnave can use this skill. Off: it is not loaded in new chats.';
-        sw.hidden = s.enabled === undefined;   // an older harness has no switch
-        sw.addEventListener('change', async () => {
-          try { await api(`/api/skills/${encodeURIComponent(s.name)}/enabled`, { method: 'POST', body: { enabled: sw.checked } }); card.classList.toggle('is-off', !sw.checked); tryBtn.disabled = !sw.checked; }
-          catch (e) { sw.checked = !sw.checked; toastMsg(e.message); }
-        });
-        const more = iconBtn('more', 'Skill options', { size: 16 });
-        more.addEventListener('click', () => menu(more, [
-          { label: 'View files', icon: 'fileText', onClick: () => this.skillFiles(s.name) },
-          ...(s.source === 'user' ? ['-', { label: 'Delete skill', icon: 'trash', danger: true, onClick: async () => {
-            if (!confirm(`Delete the ${s.name} skill?`)) return;
-            try { await api(`/api/skills/${encodeURIComponent(s.name)}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); }
-          } }] : []),
-        ], { align: 'end' }));
-        card.append(tile, text, sw, tryBtn, more);
-        skills.appendChild(card);
-      }
-    }, (e) => { if (this.name !== 'customize') return; skills.textContent = ''; skills.appendChild(el('p', 'pg-note', 'Could not load the skills: ' + e.message)); });
   }
 
   // ------------------------------------------------------------------ one project (Claude's project page: its chats on the
@@ -442,8 +383,8 @@ export class Pages {
     if (this.name !== 'project' || this.arg !== pid) return;
     this.inner.textContent = '';
     const pr = d.project;
-    const back = el('a', 'pg-back'); back.href = '#/projects'; back.append(icon('arrowLeft', { size: 15 }), el('span', '', 'All projects'));
-    this.inner.appendChild(back);
+    // the way back is in the window bar, where a chat's back arrow is (main.js setPageBack)
+    if (c.setPageBack) c.setPageBack('All projects', '#/projects');
     const more = iconBtn('more', 'Project options', { size: 18 });
     more.addEventListener('click', () => menu(more, [
       { label: 'Edit details…', icon: 'pencil', onClick: () => c.onEditProject(pid) },
@@ -452,18 +393,23 @@ export class Pages {
       '-',
       { label: 'Delete project…', icon: 'trash', danger: true, onClick: () => c.onDeleteProject(pid) },
     ], { align: 'end' }));
-    const newChat = primaryBtn('New chat', () => c.onNewChatIn(pid));
-    if (pr.archived) { newChat.disabled = true; newChat.title = 'Unarchive this project to start new chats in it'; }   // 2026-11-28 audit: the note says unarchive first, but the button still worked (bug in code)
-    this.head(pr.name, newChat, more);
+    // 2026-11-29 owner: no "New chat" button; the project's own message box is on this page (main.js onNewChatIn)
+    this.head(pr.name, more);
     if (pr.description) this.inner.appendChild(el('p', 'pg-desc', pr.description));
     if (pr.archived) this.inner.appendChild(el('p', 'pg-note', 'This project is archived. Unarchive it from ⋯ to start new chats in it.'));
     const cols = el('div', 'pj-cols');
     const left = el('div', 'pj-main'), right = el('aside', 'pj-side');
     cols.append(left, right);
     this.inner.appendChild(cols);
-    // chats
+    // the box: a message sent here starts a chat in the project (2026-11-28 audit: never in an archived project)
+    if (!pr.archived && c.mountProjectComposer) {
+      const box = el('div', 'pj-composer hero-composer');   // the home page's box styles (comet.css .hero-composer)
+      left.appendChild(box);
+      c.mountProjectComposer(pid, pr.folder || null, box);
+    }
+    // chats, under the box
     left.appendChild(el('h2', 'pg-section', 'Chats'));
-    if (!d.chats.length) left.appendChild(el('p', 'pg-note', 'No chats yet. Start one, or move a chat here from its menu.'));
+    if (!d.chats.length) left.appendChild(el('p', 'pg-note', 'No chats yet. Ask something in the box above to start one, or move a chat here from its menu.'));
     const ul = el('ul', 'pg-rows');
     for (const t of d.chats) {
       const li = el('li', 'pg-row');
@@ -496,7 +442,7 @@ export class Pages {
     addF.addEventListener('click', () => menu(addF, [
       { label: 'Upload files', icon: 'upload', onClick: () => picker.click() },
       { label: 'Add text content', icon: 'fileText', onClick: async () => {
-        const text = await c.promptText('Add text content', 'Paste notes, a syllabus or any text the chats should know.');
+        const text = await c.promptText('Add text content', 'Paste notes or any text the chats should know.');
         if (!text) return;
         try { await api(`/api/projects/${pid}/text`, { method: 'POST', body: { title: 'Notes ' + new Date().toISOString().slice(0, 10), text } }); this.refresh(); } catch (e) { toastMsg(e.message); }
       } },
@@ -511,7 +457,7 @@ export class Pages {
     knHead.append(el('h3', '', 'Files'), addF, picker);
     kn.appendChild(knHead);
     if (pr.folder && !pr.managed_folder) kn.appendChild(el('p', 'pj-card-text', 'Folder: ' + pr.folder));
-    if (!d.files.length) kn.appendChild(el('p', 'pj-card-text', 'Add files, notes or a syllabus. Every chat in the project can read them.'));
+    if (!d.files.length) kn.appendChild(el('p', 'pj-card-text', 'Add files or notes. Every chat in the project can read them.'));
     const fl = el('ul', 'pj-files');
     for (const f of d.files.slice(0, 100)) {
       const li = el('li', 'pj-file');
@@ -570,7 +516,7 @@ export class Pages {
       more.addEventListener('click', () => menu(more, [
         { label: 'Edit…', icon: 'pencil', onClick: async () => { if (await c.onSchedule(s)) this.refresh(); } },
         '-',
-        { label: 'Delete', icon: 'trash', danger: true, onClick: async () => { if (!confirm(`Delete the scheduled task ${s.name}?`)) return; try { await api(`/api/schedules/${s.id}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); } } },
+        { label: 'Delete', icon: 'trash', danger: true, onClick: async () => { if (!await confirmDialog({ title: `Delete the scheduled task ${s.name}?`, text: 'It will not run again.' })) return; /* audit X6 */ try { await api(`/api/schedules/${s.id}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); } } },
       ], { align: 'end' }));
       acts.append(run, pause, more);
       head.append(icon('calendarClock', { size: 18 }), title, acts);
@@ -591,99 +537,196 @@ export class Pages {
   }
 
   // ------------------------------------------------------------------ Connectors (ha-11176164: add a custom connector by
-  // address or a local program, turn it off, remove it; ha-11725091 local MCP servers) and plugins
+  // address or a local program, turn it off, remove it; ha-11725091 local MCP servers) and plugins.
+  // 2026-11-29 owner ("connector page paru oru premium UI mari ila ... gmail, gdrive, github nu 3 connector matum pothum"):
+  // the directory is Gmail, Google Drive and GitHub (harness manage.rs MCP_DIRECTORY) as three cards with their own mark;
+  // "Connect" asks only for what that service needs (Google: the OAuth client ID and secret, then sign-in starts; GitHub:
+  // a token). The user's connectors are rows under it; a custom one is still added by address or command.
   async connectors() {
-    const add = primaryBtn('Add connector', () => this.connectorForm());
-    this.head('Connectors', add);
-    const body = el('div', 'pg-body');
+    const custom = el('button', 'an-btn an-btn--secondary con-custom'); custom.type = 'button';
+    custom.append(icon('plus', { size: 15 }), el('span', '', 'Custom connector'));
+    custom.addEventListener('click', () => this.connectorForm());
+    this.head('Connectors', custom);
+    const body = el('div', 'pg-body con-page');
     this.inner.appendChild(body);
-    body.appendChild(el('p', 'pg-desc', 'Connectors give Arcnave tools from other apps and services through MCP. A local connector runs a program on this computer; a remote one is a web address. Each can be turned off for one chat in the + menu.'));
-    const list = el('div', 'con-list');
-    body.appendChild(list);
-    const dirBox = el('div', 'con-dir');
-    list.appendChild(el('p', 'pg-note', 'Loading…'));
-    const d = await api('/api/connectors').catch((e) => ({ servers: [], error: e.message }));
+    body.appendChild(el('p', 'pg-desc', 'Let Arcnave read and act in your email, files and code. Each connector can be turned off for one chat from the + menu.'));
+    const avail = el('section', 'con-sec');
+    const mine = el('section', 'con-sec');
+    body.append(avail, mine);
+    avail.appendChild(el('p', 'pg-note', 'Loading…'));
+    const [d, dir] = await Promise.all([
+      api('/api/connectors').catch((e) => ({ servers: [], error: e.message })),
+      api('/api/connectors-directory').catch(() => ({ servers: [] })),
+    ]);
     if (this.name !== 'connectors') return;
-    list.textContent = '';
-    if (d.error && !(d.servers || []).length) list.appendChild(el('p', 'pg-note', d.error));
-    if (!(d.servers || []).length && !d.error) list.appendChild(emptyState('plug', 'No connectors yet', 'Add one with its address or the command that starts it.', primaryBtn('Add connector', () => this.connectorForm())));
-    for (const s of d.servers || []) {
-      const row = el('div', 'con-row');
-      const t = el('div', 'con-text');
-      t.append(el('strong', '', s.name), el('span', 'set-help', s.url || [s.command, ...(s.args || [])].join(' ')));
-      // sign-in for remote connectors (OAuth, mcp.md:1055-1258): Sign in when the service asks, Sign out when signed in
-      const auth = s.auth || {};
-      let authBtn = null;
-      if (s.url && (auth.needs_auth || s.status === 'needs_auth' || s.oauth)) {
-        authBtn = el('button', 'an-btn an-btn--sm ' + (auth.signed_in ? 'an-btn--secondary' : 'an-btn--primary'), auth.signed_in ? 'Sign out' : 'Sign in');
-        authBtn.type = 'button';
-        authBtn.addEventListener('click', async () => {
-          try {
-            if (auth.signed_in) { await api(`/api/connectors/${encodeURIComponent(s.name)}/logout`, { method: 'POST' }); toastMsg('Signed out'); this.refresh(); return; }
-            const r = await api(`/api/connectors/${encodeURIComponent(s.name)}/auth/start`, { method: 'POST' });
-            window.open(r.authorize_url, '_blank', 'noopener');
-            toastMsg('Finish signing in in your browser, then come back.');
-            const until = Date.now() + 600000;
-            const poll = async () => { if (this.name !== 'connectors' || Date.now() > until) return;
-              const d2 = await api('/api/connectors').catch(() => null);
-              const row = d2 && (d2.servers || []).find((x) => x.name === s.name);
-              if (row && row.auth && row.auth.signed_in) { toastMsg(`${s.name}: signed in`); this.refresh(); } else setTimeout(poll, 2500); };
-            setTimeout(poll, 2500);
-          } catch (er) { toastMsg(er.message); }
-        });
-      }
-      if (s.error) t.appendChild(el('span', 'con-err', s.error));
-      if (auth.needs_auth || s.status === 'needs_auth') t.appendChild(el('span', 'con-err', 'Needs you to sign in'));
-      else if ((s.tool_count ?? s.tools) != null) t.appendChild(el('span', 'set-help', `${s.tool_count ?? s.tools} tools${s.scope === 'project' ? ' · from a project folder' : ''}${s.status ? ' · ' + s.status : ''}`));
-      const sw = el('input', 'an-toggle'); sw.type = 'checkbox'; sw.checked = s.enabled !== false;
-      sw.setAttribute('aria-label', `Use ${s.name}`);
-      sw.addEventListener('change', async () => { try { await api(`/api/connectors/${encodeURIComponent(s.name)}/enabled`, { method: 'POST', body: { enabled: sw.checked } }); } catch (e) { sw.checked = !sw.checked; toastMsg(e.message); } });
-      const more = iconBtn('more', 'Connector options', { size: 17 });
-      more.addEventListener('click', () => menu(more, [
-        { label: 'Edit…', icon: 'pencil', onClick: () => this.connectorForm(s) },
-        { label: 'Remove', icon: 'trash', danger: true, onClick: async () => { try { await api(`/api/connectors/${encodeURIComponent(s.name)}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); } } },
-      ], { align: 'end' }));
-      row.append(icon('plug', { size: 18 }), t, ...(authBtn ? [authBtn] : []), sw, more);
-      list.appendChild(row);
-    }
-    // the directory (ha-11176164:6-29): servers named in the docs, added with one click
-    const dir = await api('/api/connectors-directory').catch(() => ({ servers: [] }));
-    if (this.name === 'connectors' && (dir.servers || []).length) {
-      body.appendChild(el('h2', 'pg-section', 'Directory'));
-      const have = new Set((d.servers || []).map((x) => x.name));
+    avail.textContent = '';
+    const servers = d.servers || [];
+    // ---- the directory: one card per service
+    if ((dir.servers || []).length) {
+      avail.appendChild(el('h2', 'pg-section', 'Connect your apps'));
+      const grid = el('div', 'con-grid');
       for (const c of dir.servers) {
-        const row = el('div', 'con-row');
-        const t = el('div', 'con-text');
-        const name = el('strong', '', c.title || c.name);
-        t.append(name, el('span', 'set-help', c.description || c.url));
-        if (c.interactive) t.appendChild(el('span', 'pg-badge', 'Interactive'));
-        // 2026-11-28 audit: also the harness's own `added` (same address under another name; manage.rs mcp_directory)
-        const added = have.has(c.name) || c.added === true;
-        const add = el('button', 'an-btn an-btn--sm ' + (added ? 'an-btn--secondary' : 'an-btn--primary'), added ? 'Added' : 'Add');
-        add.type = 'button'; add.disabled = added;
-        add.addEventListener('click', async () => {
-          try {
-            await api(`/api/connectors/${encodeURIComponent(c.name)}`, { method: 'PUT', body: { url: c.url, ...(c.transport === 'sse' ? { type: 'sse' } : {}) } });
-            toastMsg(c.auth === 'header' ? `${c.title || c.name} added. It needs a token: Edit and add the Authorization header.` : `${c.title || c.name} added. Press Sign in to connect it.`);
-            this.refresh();
-          } catch (er) { toastMsg(er.message); }
-        });
-        row.append(icon('plug', { size: 18 }), t, add);
-        body.appendChild(row);
+        const added = servers.some((x) => x.name === c.name) || c.added === true;
+        const card = el('div', 'con-card' + (added ? ' is-added' : ''));
+        const top = el('div', 'con-card-top');
+        top.append(conMark(c.name), el('span', 'con-card-name', c.title || c.name));
+        if (added) { const ok = el('span', 'con-card-on'); ok.append(icon('check', { size: 13 }), el('span', '', 'Added')); top.appendChild(ok); }
+        card.append(top, el('p', 'con-card-desc', c.description || ''));
+        const foot = el('div', 'con-card-foot');
+        foot.appendChild(el('span', 'con-card-how', c.auth === 'oauth_client' ? 'Google sign-in' : c.auth === 'header' ? 'Access token' : 'Sign in'));
+        if (!added) {
+          const go = el('button', 'an-btn an-btn--sm an-btn--primary', 'Connect'); go.type = 'button';
+          go.addEventListener('click', () => this.connectService(c, dir.redirect_uri || ''));
+          foot.appendChild(go);
+        }
+        card.appendChild(foot);
+        grid.appendChild(card);
       }
+      avail.appendChild(grid);
+    }
+    // ---- the user's connectors
+    if (d.error && !servers.length) mine.appendChild(el('p', 'pg-note', d.error));
+    if (servers.length) {
+      mine.appendChild(el('h2', 'pg-section', 'Your connectors'));
+      const list = el('div', 'con-list');
+      mine.appendChild(list);
+      for (const s of servers) list.appendChild(this.connectorRow(s, dir.servers || []));
     }
     // plugins (Claude Cowork plugins bundle skills, connectors and commands; ha-16761823:34)
     const pl = await api('/api/plugins').catch(() => ({ plugins: [] }));
     if (this.name !== 'connectors' || !(pl.plugins || []).length) return;
-    body.appendChild(el('h2', 'pg-section', 'Plugins'));
+    const ps = el('section', 'con-sec');
+    ps.appendChild(el('h2', 'pg-section', 'Plugins'));
+    const plist = el('div', 'con-list');
     for (const p of pl.plugins) {
       const row = el('div', 'con-row');
       const t = el('div', 'con-text'); t.append(el('strong', '', p.name), el('span', 'set-help', p.description || ''));
       const sw = el('input', 'an-toggle'); sw.type = 'checkbox'; sw.checked = p.enabled !== false;
+      sw.setAttribute('aria-label', `Use ${p.name}`);
       sw.addEventListener('change', async () => { try { await api(`/api/plugins/${encodeURIComponent(p.name)}/enabled`, { method: 'POST', body: { enabled: sw.checked } }); } catch (e) { sw.checked = !sw.checked; toastMsg(e.message); } });
-      row.append(icon('wrench', { size: 18 }), t, sw);
-      body.appendChild(row);
+      row.append(conMark('plugin'), t, sw);
+      plist.appendChild(row);
     }
+    ps.appendChild(plist);
+    body.appendChild(ps);
+  }
+
+  /** One of the user's connectors: its mark, name, state line, Sign in when the service asks, the switch and a menu. */
+  connectorRow(s, dir) {
+    const row = el('div', 'con-row');
+    const known = dir.find((c) => c.name === s.name || (s.url && c.url === s.url));
+    const t = el('div', 'con-text');
+    t.append(el('strong', '', known ? known.title : s.name));
+    const auth = s.auth || {};
+    const state = el('span', 'con-state');
+    const needs = auth.needs_auth || s.status === 'needs_auth';
+    const n = s.tool_count ?? s.tools;
+    if (s.error && !needs) { state.classList.add('is-err'); state.textContent = s.error; }
+    else if (needs) { state.classList.add('is-warn'); state.textContent = 'Needs you to sign in'; }
+    else if (auth.signed_in) state.textContent = n ? `Signed in · ${n} tools` : 'Signed in · ready in your next chat';
+    else state.textContent = n != null && n !== 0 ? `${n} tools${s.scope === 'project' ? ' · from a project folder' : ''}` : (s.url || [s.command, ...(s.args || [])].join(' '));
+    t.appendChild(state);
+    let authBtn = null;
+    if (s.url && (needs || s.oauth)) {
+      authBtn = el('button', 'an-btn an-btn--sm ' + (auth.signed_in ? 'an-btn--secondary' : 'an-btn--primary'), auth.signed_in ? 'Sign out' : 'Sign in');
+      authBtn.type = 'button';
+      authBtn.addEventListener('click', async () => {
+        try {
+          if (auth.signed_in) { await api(`/api/connectors/${encodeURIComponent(s.name)}/logout`, { method: 'POST' }); toastMsg('Signed out'); this.refresh(); return; }
+          await this.signIn(s.name);
+        } catch (er) { toastMsg(er.message); }
+      });
+    }
+    const sw = el('input', 'an-toggle'); sw.type = 'checkbox'; sw.checked = s.enabled !== false;
+    sw.setAttribute('aria-label', `Use ${s.name}`);
+    sw.addEventListener('change', async () => { try { await api(`/api/connectors/${encodeURIComponent(s.name)}/enabled`, { method: 'POST', body: { enabled: sw.checked } }); } catch (e) { sw.checked = !sw.checked; toastMsg(e.message); } });
+    const more = iconBtn('more', 'Connector options', { size: 17 });
+    more.setAttribute('aria-haspopup', 'menu');
+    more.addEventListener('click', () => menu(more, [
+      { label: 'Edit…', icon: 'pencil', onClick: () => (known ? this.connectService(known, '', s) : this.connectorForm(s)) },
+      { label: 'Remove', icon: 'trash', danger: true, onClick: async () => { try { await api(`/api/connectors/${encodeURIComponent(s.name)}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); } } },
+    ], { align: 'end' }));
+    row.append(conMark(known ? known.name : 'custom'), t, ...(authBtn ? [authBtn] : []), sw, more);
+    return row;
+  }
+
+  /** OAuth sign-in in the browser (mcp.md:1055-1258), then the page follows until it is done. */
+  async signIn(name) {
+    const r = await api(`/api/connectors/${encodeURIComponent(name)}/auth/start`, { method: 'POST' });
+    window.open(r.authorize_url, '_blank', 'noopener');
+    toastMsg('Finish signing in in your browser, then come back.');
+    const until = Date.now() + 600000;
+    const poll = async () => {
+      if (this.name !== 'connectors' || Date.now() > until) return;
+      const d2 = await api('/api/connectors').catch(() => null);
+      const row = d2 && (d2.servers || []).find((x) => x.name === name);
+      if (row && row.auth && row.auth.signed_in) { toastMsg(`${name}: signed in`); this.refresh(); } else setTimeout(poll, 2500);
+    };
+    setTimeout(poll, 2500);
+  }
+
+  /** Connect a directory service: Google asks for the OAuth client (Google Workspace MCP guide: your own OAuth client ID
+   *  and secret, no dynamic registration), GitHub for a token (mcp.md:1004-1009). `s` = the saved connector, to edit. */
+  connectService(c, redirect, s = null) {
+    const google = c.auth === 'oauth_client';
+    const d = el('dialog', 'dlg con-dlg');
+    const f = el('form', 'pj-form con-form');
+    const head = el('div', 'con-dlg-head');
+    head.append(conMark(c.name), el('h2', 'dlg-title', `${s ? 'Edit' : 'Connect'} ${c.title || c.name}`));
+    const lab = (t, input, help) => { const w = el('label', 'pj-field'); w.append(el('span', 'pj-label', t), input); if (help) w.appendChild(el('span', 'pj-help', help)); return w; };
+    const steps = el('ol', 'con-steps');
+    const link = (text, href) => { const a = el('a', 'con-link', text); a.href = href; a.target = '_blank'; a.rel = 'noopener'; return a; };
+    const fields = [];
+    if (google) {
+      const li1 = el('li'); li1.append('In Google Cloud, turn on the ', el('strong', '', c.title), ' API and its MCP service. ', link('Google’s guide', c.setup_url || 'https://developers.google.com/workspace/guides/configure-mcp-servers'));
+      const li2 = el('li'); li2.append('Create an OAuth client (Web application) and add this redirect URI:');
+      const uri = el('div', 'con-copy');
+      const code = el('code', '', redirect || '(open the Connectors page again to see it)');
+      const cp = iconBtn('copy', 'Copy the redirect URI', { size: 15 });
+      cp.addEventListener('click', async () => { try { await navigator.clipboard.writeText(redirect); toastMsg('Copied'); } catch { toastMsg('Could not copy'); } });
+      uri.append(code, cp);
+      li2.appendChild(uri);
+      const li3 = el('li', '', 'Paste its client ID and secret here. Arcnave then opens Google to sign in.');
+      steps.append(li1, li2, li3);
+      const id = el('input', 'an-input'); id.placeholder = '1234…apps.googleusercontent.com'; id.required = true; id.autocomplete = 'off';
+      id.value = (s && s.oauth_client_id) || '';
+      const sec = el('input', 'an-input'); sec.type = 'password'; sec.placeholder = s ? 'Saved: type it again to change it' : 'GOCSPX-…'; sec.required = !s; sec.autocomplete = 'off';
+      fields.push(lab('Client ID', id), lab('Client secret', sec, 'Kept only on this computer, with the sign-in; never in a settings file.'));
+      f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const body = { url: c.url, oauth: { clientId: id.value.trim() } };
+        if (sec.value.trim()) body.client_secret = sec.value.trim();
+        try {
+          await api(`/api/connectors/${encodeURIComponent(c.name)}`, { method: 'PUT', body });
+          d.close(); this.refresh();
+          await this.signIn(c.name);
+        } catch (er) { toastMsg(er.message); }
+      });
+    } else {
+      const li1 = el('li'); li1.append('Create a personal access token on GitHub. ', link('Open GitHub tokens', c.setup_url || 'https://github.com/settings/personal-access-tokens'));
+      const li2 = el('li', '', 'Give it the repositories and permissions Arcnave may use, then paste it here.');
+      steps.append(li1, li2);
+      const tok = el('input', 'an-input'); tok.type = 'password'; tok.placeholder = s ? 'Saved: type it again to change it' : 'github_pat_…'; tok.required = true; tok.autocomplete = 'off';
+      fields.push(lab('Access token', tok, 'Sent only to GitHub, as the Authorization header.'));
+      f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try {
+          await api(`/api/connectors/${encodeURIComponent(c.name)}`, { method: 'PUT', body: { url: c.url, headers: { Authorization: `Bearer ${tok.value.trim()}` } } });
+          d.close(); this.refresh(); toastMsg(`${c.title} connected. It is ready in your next chat.`);
+        } catch (er) { toastMsg(er.message); }
+      });
+    }
+    const bar = el('div', 'dlg-bar');
+    const no = el('button', 'an-btn an-btn--secondary', 'Cancel'); no.type = 'button';
+    const yes = el('button', 'an-btn an-btn--primary', google ? 'Save and sign in' : 'Connect'); yes.type = 'submit';
+    bar.append(no, yes);
+    f.append(head, el('p', 'con-dlg-desc', c.description || ''), steps, ...fields, bar);
+    d.appendChild(f);
+    no.addEventListener('click', () => d.close());
+    d.addEventListener('close', () => d.remove());
+    document.body.appendChild(d);
+    d.showModal();
+    const first = f.querySelector('input'); if (first) first.focus();
   }
 
   connectorForm(s = null) {
@@ -732,33 +775,6 @@ export class Pages {
     document.body.appendChild(d);
     d.showModal();
     (s ? (kind.value === 'url' ? url : cmd) : name).focus();
-  }
-
-  /** A skill's files, read only (Claude: skill details and its files, ha-12512180:82-86). */
-  async skillFiles(name) {
-    const d = el('dialog', 'dlg dlg-wide');
-    const head = el('div', 'dlg-head'); const x = iconBtn('x', 'Close', { size: 18 }); x.addEventListener('click', () => d.close());
-    head.append(el('h2', 'dlg-title', name), x);
-    const bodyEl = el('div', 'dlg-body sk-files');
-    const list = el('ul', 'sk-list'), view = el('pre', 'sk-view');
-    bodyEl.append(list, view);
-    d.append(head, bodyEl);
-    d.addEventListener('close', () => d.remove());
-    document.body.appendChild(d); d.showModal();
-    let files = [];
-    try { files = (await api(`/api/skills/${encodeURIComponent(name)}/files`)).files || []; } catch (e) { view.textContent = e.message; return; }
-    const show = async (f) => {
-      list.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.p === f));
-      try { const r = await api(`/api/skills/${encodeURIComponent(name)}/file?path=${encodeURIComponent(f)}`); view.textContent = r.text ?? r.content ?? ''; } catch (e) { view.textContent = e.message; }
-    };
-    for (const f of files) {
-      const p = typeof f === 'string' ? f : f.path;
-      const b = el('button', 'sk-file', p); b.type = 'button'; b.dataset.p = p;
-      b.addEventListener('click', () => show(p));
-      const li = el('li'); li.appendChild(b); list.appendChild(li);
-    }
-    const first = files.map((f) => (typeof f === 'string' ? f : f.path)).find((p) => /SKILL\.md$/i.test(p)) || (files[0] && (files[0].path || files[0]));
-    if (first) show(first);
   }
 }
 

@@ -36,7 +36,7 @@ fn run_todo<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
             return Ok("[error] todos is empty; send the whole list, each item with content and status.".into());
         }
         let kept: Vec<Value> = clean.iter().take(30).cloned().collect();
-        ctx.state.lock().unwrap().todos = kept.clone();
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).todos = kept.clone();
         if let Some(b) = &ctx.events {
             b.emit(&ctx.session_id, "todo", crate::data!("todos" => kept.clone()));
         }
@@ -198,7 +198,7 @@ fn run_confirm<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a
         let action = arg_str(&a, "action").unwrap_or_default();
         let details = arg_str(&a, "details").unwrap_or_default();
         let ok = gate.confirm(&ctx.session_id, &action, &details, false, None).await;
-        ctx.state.lock().unwrap().approvals.push(json!({"action": action, "approved": ok}));
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).approvals.push(json!({"action": action, "approved": ok}));
         Ok(if ok { "[approved] you may proceed with exactly this action".into() }
            else { "[denied] do not perform this action; choose an alternative or finish".into() })
     })
@@ -284,7 +284,7 @@ async fn render_body(ctx: &ToolContext, sk: &crate::skills::Skill, args: Option<
         _ => format!("/work/.skills/{}", sk.dir_name()),
     };
     let project_dir = if native { sb.bash_path(None) } else { "/work".to_string() };
-    let effort = effort_level(&ctx.state.lock().unwrap().effort_name.clone()).to_string();
+    let effort = effort_level(&ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).effort_name.clone()).to_string();
     // P5 plugins-reference.md:567: a plugin skill's text also gets ${CLAUDE_PLUGIN_ROOT} (the Git Bash form on the
     // native backend; the host path elsewhere)
     let plugin_root = sk.plugin_root.as_ref().map(|r| if native { sb.bash_path(Some(&r.display().to_string())) } else { r.display().to_string() })
@@ -336,7 +336,7 @@ async fn render_body(ctx: &ToolContext, sk: &crate::skills::Skill, args: Option<
         out.push_str(rest);
     }
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.skill_allow.extend(allow);
         st.skill_deny.extend(sk.disallowed_tools.iter().map(|r| substitute_vars(r, &vars)));
     }
@@ -390,7 +390,7 @@ pub async fn load_into_args(ctx: &ToolContext, name: &str, args: Option<&str>) -
         return run_forked(ctx, sk, args).await;
     }
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !st.skills_loaded.insert(name.to_string()) {
             return String::new();
         }
@@ -399,7 +399,7 @@ pub async fn load_into_args(ctx: &ToolContext, name: &str, args: Option<&str>) -
         Ok(t) => t,
         Err(e) => {
             // skills.md:797: the whole invocation is aborted; nothing of the skill reaches the model
-            ctx.state.lock().unwrap().skills_loaded.remove(name);
+            ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skills_loaded.remove(name);
             return format!("[error] skill {name} was not loaded: {e}");
         }
     };
@@ -408,7 +408,7 @@ pub async fn load_into_args(ctx: &ToolContext, name: &str, args: Option<&str>) -
     while !todo.is_empty() {
         let dn = todo.remove(0);
         let Some(dep) = reg.get(&dn) else { continue };
-        if !ctx.state.lock().unwrap().skills_loaded.insert(dn.clone()) {
+        if !ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skills_loaded.insert(dn.clone()) {
             continue;
         }
         match one(ctx, &dn, name, None).await {
@@ -454,12 +454,12 @@ fn run_skill<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> 
             return Ok(format!("[error] unknown skill '{name}'. Available: {}", reg.names().join(", ")));
         };
         // skills.md:602: Claude cannot run a disable-model-invocation skill unless this message has /name
-        let task = ctx.state.lock().unwrap().user_task.clone();
+        let task = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_task.clone();
         if sk.disable_model_invocation && !user_named(&task, &name) {
             return Ok(format!("[error] skill '{name}' runs only when the user asks for it, so it was not loaded. If the user \
                                wants it, tell them to type /{name}."));
         }
-        if sk.context != "fork" && ctx.state.lock().unwrap().skills_loaded.contains(&name) {
+        if sk.context != "fork" && ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skills_loaded.contains(&name) {
             return Ok(format!("[skill {name} is already loaded in this chat; its instructions are above and its scripts are in \
                                /work/.skills/{name}/]"));
         }
@@ -537,7 +537,7 @@ fn run_tool_search<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutur
             None => vec![],
         };
         // M3: an app-only MCP tool is not in the model's list
-        let mcp_names: Vec<String> = ctx.mcp_tools.lock().unwrap().iter().filter(|t| t.model_visible()).map(|t| t.name.clone()).collect();
+        let mcp_names: Vec<String> = ctx.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|t| t.model_visible()).map(|t| t.name.clone()).collect();
         let new = found;
         let mut already: Vec<String> = vec![];
         for a in &asked {

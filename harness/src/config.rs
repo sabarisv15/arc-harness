@@ -1092,7 +1092,7 @@ pub fn load_settings_with(path: Option<&str>, env: &dyn Env) -> Result<Loaded, C
 fn permission_warnings(s: &Settings, warnings: &mut Vec<String>) {
     let m = s.permissions.default_mode.as_str();
     if crate::approvals::Mode::parse(m).is_none() {
-        warnings.push(format!("config: permissions.default_mode {m:?} is not supported here (auto mode is not ported); running in default mode"));
+        warnings.push(format!("config: permissions.default_mode {m:?} is not a permission mode here; running in default mode"));
     }
     // CC2-17-81 / CC2-17-84: a mask entry is enforced as deny, invalid env names are dropped (sandbox.rs)
     warnings.extend(crate::sandbox::credential_warnings(s));
@@ -1289,7 +1289,10 @@ mod tests {
         // a plain on/off sandbox.network still loads; defaults are today's behaviour (no rules, default mode)
         let l = load_text("offline_mode: false\nsandbox:\n  network: true\npermissions:\n  default_mode: auto\n", &env(&[]), "p1b").unwrap();
         assert!(l.settings.sandbox.network);
-        assert!(l.warnings.iter().any(|w| w.contains("auto")), "{:?}", l.warnings);
+        // 2026-11-29: auto mode is ported (automode.rs), so `auto` loads without a warning; an unknown value still warns
+        assert!(!l.warnings.iter().any(|w| w.contains("default_mode")), "{:?}", l.warnings);
+        let l = load_text("permissions:\n  default_mode: yolo\n", &env(&[]), "p1c").unwrap();
+        assert!(l.warnings.iter().any(|w| w.contains("yolo")), "{:?}", l.warnings);
         let d = Settings::default();
         assert!(d.permissions.allow.is_empty() && d.permissions.deny.is_empty() && d.permissions.default_mode == "default");
     }

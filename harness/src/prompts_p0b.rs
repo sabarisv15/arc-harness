@@ -25,11 +25,33 @@
 //!   appended to the person's message), OpenAI GPT-6 Astra guide (no unsolicited warnings or disclaimers, no
 //!   concluding summaries, paragraphs by default, no nested lists) and GPT-6.2 Astra guide (main point first, describe
 //!   the content wanted rather than only "be concise", so needed parts are not trimmed).
+//! 2026-11-29 owner ("chat plain ah iruku, bold ila para parava iruku numberings bullets aprm mukiamana words bold
+//!   highlight mari ... ethume ila"): "format as little as clarity allows" made every answer plain paragraphs. Now
+//!   scannable by default (FINAL_ANSWER in prompts_rw.rs and REPLY_STYLE_NOTE): Anthropic's Claude Code output styles
+//!   set the reply format in the prompt (cookbook chief_of_staff_agent/.claude/output-styles/executive.md: "Use bullet
+//!   points", "Bold key numbers", numbered next steps), and the same line is repeated near the question because
+//!   DeepSeek / Qwen followed the per-message note, not the long system prompt (bench5, 2026-11-26).
+//!   Emoji as signposts (owner: "interactive emojis, seikram purinjukra mari"): Claude's own prompt uses emoji only
+//!   when the person asks for them (Claude Opus 5.5 system prompt, formatting); here the product owner asked, so it is
+//!   the app's style, kept to one per heading or key line and away from code, tables, files and serious topics.
+//! 2026-11-29 afternoon (owner: "ellathukume ore mari behave panuthu"): the note made every answer the same study-note
+//!   shape (takeaway + emoji headings on sums, riddles, a code fix, "exam-la fail aaiten"). It now names the shape per
+//!   kind of message: Claude Opus 5.5 system prompt <lists_and_bullets> (prose for casual and simple questions,
+//!   formatting only when needed, "matches its effort to the ask", no bullets when declining) and Anthropic prompting
+//!   best practices "Control the format of responses"; the study look stays for explanations. "Tanglish ... no Tamil
+//!   script": a Tanglish sum came back in Tamil script on Haiku 5.5 (case m01).
 
 /// The per-message reply-style reminder (fixes.reply_style_note), added after the Web note in api.rs.
-pub const REPLY_STYLE_NOTE: &str = "[Reply style: answer what was asked, the answer first, then only the detail \
-needed to understand or use it. No extra facts, examples, warnings, tables, summaries or offers that were not asked \
-for. A greeting gets one short line. Match the user's language and script: Tanglish gets Tanglish.]";
+pub const REPLY_STYLE_NOTE: &str = "[Reply style: shape the answer for this kind of message, answer first. \
+Greeting or thanks: one short line. A fact, sum, riddle, translation or yes/no: the answer in the first sentence and at \
+most one line of working; no heading, takeaway line or emoji. Feelings or a personal worry: warm plain paragraphs, no \
+headings or emoji. Creative writing: only the piece. Code: the code and one or two sentences. How-to: numbered steps. \
+Explaining a concept: a \"> 💡\" takeaway line, a short explanation with one everyday example, **bold** key words, \
+emoji headings only when it has three or more parts. Comparison: the recommendation first, then a short table. What \
+something is or is for: what it is, what it is used for, key facts and figures, limits, sources. No extra facts, \
+warnings, notes on well-known facts, summaries or offers that were not asked for. A format the user asks for wins; no \
+bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
+English letters, no Tamil script.]";
 
 pub const P0B_EDITS: &[(&str, &str, &str)] = &[
     ("CRISIS", r#"

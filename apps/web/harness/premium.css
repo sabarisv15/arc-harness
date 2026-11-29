@@ -12,19 +12,19 @@
 .activity.live > .act-head, .turn-ai.live > .activity > .act-head { position: static; bottom: auto; box-shadow: none; background: transparent; }
 
 .jump.has-text, .jump.has-text:hover { width: auto; max-width: min(460px, calc(100% - 32px)); height: 36px; padding: 0 14px 0 10px;
-  gap: 8px; display: inline-flex; align-items: center; border-radius: 999px; font: 500 13px/1 var(--font-ui); color: var(--color-text); }
+  gap: 8px; display: inline-flex; align-items: center; border-radius: var(--radius-pill); font: 500 13px/1 var(--font-ui); color: var(--color-text); }
 .jump .jump-text { display: none; }
 .jump.has-text .jump-text { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .jump.has-text svg { flex: none; }
 
 /* B2: Settings choices are a segmented radio group (dialogs.js; WAI-ARIA APG radio group), not the OS's <select> */
-.set-seg { display: inline-grid; grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: 10px; background: var(--color-hover); flex: none; }
-.set-seg-btn { height: 30px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent; color: var(--color-text-2);
+.set-seg { display: inline-grid; grid-auto-flow: column; gap: 2px; padding: 3px; border-radius: var(--radius-code); background: var(--color-hover); flex: none; }
+.set-seg-btn { height: 30px; padding: 0 12px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-text-2);
   font: 500 13.5px/1 var(--font-ui); cursor: pointer; transition: background-color 140ms, color 140ms; }
 .set-seg-btn:hover { color: var(--color-text); }
 .set-seg-btn[aria-checked="true"] { background: var(--color-raised); color: var(--color-text); font-weight: 600;
   box-shadow: 0 0 0 1px var(--color-line-strong), 0 1px 3px rgba(0, 0, 0, .08); }
-.set-seg-btn:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 1px; }
+.set-seg-btn:focus-visible { outline: var(--focus-ring); outline-offset: 1px; }
 /* any native select left anywhere still gets readable options in both themes (MDN: <option> colours) */
 select option { background: var(--color-raised); color: var(--color-text); }
 
@@ -39,7 +39,7 @@ select option { background: var(--color-raised); color: var(--color-text); }
 /* ================================================================ Phase 4: find, questions, export */
 /* Ctrl+F find bar (ChatGPT find in chat); matches painted with the CSS Custom Highlight API (MDN ::highlight) */
 .findbar { position: absolute; top: 58px; right: 20px; z-index: 30; display: flex; align-items: center; gap: 6px; height: 40px;
-  padding: 0 6px 0 12px; border-radius: 12px; background: var(--color-raised); color: var(--color-text-2); box-shadow: var(--c-popover, var(--shadow-3));
+  padding: 0 6px 0 12px; border-radius: var(--radius-card); background: var(--color-raised); color: var(--color-text-2); box-shadow: var(--c-popover, var(--shadow-3));
   animation: cm-rise 160ms ease-out both; }
 .findbar-input { width: 200px; height: 30px; border: 0; outline: 0; background: transparent; color: var(--color-text); font: 400 14px var(--font-ui); }
 .findbar-count { min-width: 64px; font: 400 12.5px var(--font-ui); color: var(--color-muted); text-align: right; font-variant-numeric: tabular-nums; }
@@ -53,12 +53,15 @@ select option { background: var(--color-raised); color: var(--color-text); }
 /* ================================================================ Phase 6: accessibility */
 .sr-only { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 /* a visible keyboard focus ring on every control (WCAG 2.2 SC 2.4.7 / 2.4.13) */
-:is(button, [role="button"], [role="radio"], [role="option"], a):focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+/* 2026-11-29 audit T4: one ring for the whole app, from theme.css --focus-ring (teal, 5.2:1 light / 6.28:1 dark, so
+   >= 3:1 per SC 1.4.11). A control inside a clipped list sets --focus-offset: -2px to draw it inside (SC 2.4.11). */
+:is(button, [role="button"], [role="radio"], [role="option"], [role^="menuitem"], [role="tab"], a):focus-visible {
+  outline: var(--focus-ring); outline-offset: var(--focus-offset, 2px); }
 
 /* ================================================================ Phase 3: answer actions */
 /* select text in an answer -> "Ask about this" (Claude quote reply, Perplexity highlight-to-ask) */
 .quote-ask { position: fixed; z-index: 60; display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 0;
-  border-radius: 10px; background: var(--color-inverse-bg, #111); color: var(--color-inverse-text, #fff); font: 500 13px/1 var(--font-ui);
+  border-radius: var(--radius-code); background: var(--color-inverse-bg, #111); color: var(--color-inverse-text, #fff); font: 500 13px/1 var(--font-ui);
   box-shadow: var(--shadow-3); cursor: pointer; animation: cm-rise 140ms ease-out both; }
 .quote-ask:hover { filter: brightness(1.1); }
 
@@ -77,8 +80,8 @@ select option { background: var(--color-raised); color: var(--color-text); }
 .ver-nav .ib:disabled { opacity: .35; cursor: default; }
 .ver-label { min-width: 34px; text-align: center; font: 500 12.5px var(--font-ui); font-variant-numeric: tabular-nums; }
 /* audit B9: loading placeholders instead of wrong words */
-.tb-title-text.is-loading { display: inline-block; width: 160px; height: 14px; border-radius: 6px; background: var(--color-hover); }
-.cm-name:empty { display: inline-block; width: 64px; height: 12px; border-radius: 5px; background: var(--color-hover); vertical-align: middle; }
+.tb-title-text.is-loading { display: inline-block; width: 160px; height: 14px; border-radius: var(--radius-badge); background: var(--color-hover); }
+.cm-name:empty { display: inline-block; width: 64px; height: 12px; border-radius: var(--radius-check); background: var(--color-hover); vertical-align: middle; }
 
 
 /* ================================================================ Model picker v5 (2026-11-25, owner: "perp")
@@ -86,10 +89,10 @@ select option { background: var(--color-raised); color: var(--color-text); }
    hairline shadow; 26 px slider, fill starting as a 24 px circle, 18 px thumb, stop dots on hover; 12 px text; 36 px rows.
    Open/close: scale .95 + fade, 150 ms cubic-bezier(.16,1,.3,1) / (.7,0,.84,0). Fill and thumb glide 300 ms
    cubic-bezier(.2,.8,.2,1). Our brand green, our sea-wave dot field (canvas, composer.js), our maker logos. */
-.model-menu.mm5 { --mm5-strong: color-mix(in srgb, var(--color-brand) 82%, #000); --mm5-ink: rgba(20, 30, 28, .92);
+.model-menu.mm5 { --mm5-strong: color-mix(in srgb, var(--color-brand) 82%, #000);
   /* 2026-11-28 UI audit: at a fixed 270 px a long model name was cut in its own menu ("Qwen 3.8 Flash-Next N"); the
      menu now grows with its longest row, up to 380 px */
-  width: max-content; min-width: 270px; max-width: min(380px, calc(100vw - 16px)); padding: 0; border: 0; border-radius: 12px; overflow: hidden auto;
+  width: max-content; min-width: 270px; max-width: min(380px, calc(100vw - 16px)); padding: 0; border: 0; border-radius: var(--radius-card); overflow: hidden auto;
   background: var(--color-raised);
   box-shadow: 0 0 0 .5px rgba(11, 40, 32, .1), 0 1px 0 rgba(11, 40, 32, .02), 0 1px 2px rgba(11, 40, 32, .02),
               0 2px 6px -2px rgba(11, 40, 32, .08), 0 6px 20px -5px rgba(11, 40, 32, .12);
@@ -121,11 +124,11 @@ select option { background: var(--color-raised); color: var(--color-text); }
 .mm5-logo { flex: none; display: block; }
 
 /* slider */
-.mm5-bar { --pos: 0; position: relative; height: 26px; border-radius: 999px; cursor: pointer; touch-action: none; outline: 0;
+.mm5-bar { --pos: 0; position: relative; height: 26px; border-radius: var(--radius-pill); cursor: pointer; touch-action: none; outline: 0;
   background: color-mix(in srgb, var(--color-brand) 11%, transparent);
   box-shadow: inset 0 1px 2px rgba(11, 40, 32, .08), inset 0 0 0 1px color-mix(in srgb, var(--color-brand) 14%, transparent); }
-.mm5-bar:focus-visible { box-shadow: inset 0 1px 2px rgba(11, 40, 32, .08), 0 0 0 2px var(--color-raised), 0 0 0 4px color-mix(in srgb, var(--color-brand) 55%, transparent); }
-.mm5-fill { position: absolute; top: 1px; bottom: 1px; left: 1px; border-radius: 999px; overflow: hidden;
+.mm5-bar:focus-visible { box-shadow: inset 0 1px 2px rgba(11, 40, 32, .08), 0 0 0 2px var(--color-raised), 0 0 0 4px var(--color-focus); }   /* was brand 55%: < 3:1 (SC 1.4.11) */
+.mm5-fill { position: absolute; top: 1px; bottom: 1px; left: 1px; border-radius: var(--radius-pill); overflow: hidden;
   width: calc(24px + (100% - 26px) * var(--pos)); background: var(--mm5-strong);
   box-shadow: inset 0 0 6px rgba(255, 255, 255, .4); transition: width 300ms cubic-bezier(.2, .8, .2, 1); }
 /* the sea: fades in from the left, stops short of the thumb */
@@ -157,10 +160,12 @@ select option { background: var(--color-raised); color: var(--color-text); }
 /* rows */
 .mm5-sep { height: 1px; margin: 4px 8px; background: var(--color-line); }
 .mm5.on-custom .mm5-in > .mm5-sep { display: none; }
-.mm5-item { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 0 8px; border: 0; border-radius: 8px;
+.mm5-item { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 0 8px; border: 0; border-radius: var(--radius-control);
   background: transparent; color: var(--color-text-2); font: 400 14px/20px var(--font-ui); text-align: left; cursor: pointer;
   transition: background-color 120ms; }
-.mm5-item:hover, .mm5-item:focus-visible, .mm5-subrow[aria-expanded="true"] { background: var(--color-hover); color: var(--color-text); outline: 0; }
+.mm5-item:hover, .mm5-subrow[aria-expanded="true"] { background: var(--color-hover); color: var(--color-text); outline: 0; }
+/* keyboard focus = the hover fill plus the theme ring inside the row: focus no longer looks like hover (SC 2.4.7) */
+.mm5-item:focus-visible { background: var(--color-hover); color: var(--color-text); --focus-offset: -2px; outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 .mm5-item-label { flex: none; }
 .mm5-item-val { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; min-width: 0; color: var(--color-muted);
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -173,7 +178,7 @@ select option { background: var(--color-raised); color: var(--color-text); }
 .mm5-subrow { color: var(--color-text); }
 .mm5-cbody { padding-bottom: 0; }
 .mm5-cbody > .mm5-sep:first-child { margin-top: 4px; }
-.mm5-empty { padding: 8px 10px; font-size: 13px; color: var(--color-muted); }
+.mm5-empty { padding: 8px 10px; font-size: var(--text-label); color: var(--color-muted); }
 
 /* side menu */
 .model-menu.mm5.mm5-side { width: 264px; max-height: min(420px, calc(100vh - 16px)); transform: none; }
@@ -206,7 +211,7 @@ select option { background: var(--color-raised); color: var(--color-text); }
 .plan-dock { max-width: var(--col); margin: 0 auto; padding: 0 14px; position: relative; z-index: 0; }
 .plan-dock:empty { display: none; }
 .plan-card.is-docked, .activity > .plan-card.is-docked { position: relative; max-width: none; margin: 0 0 -18px; padding-bottom: 18px;
-  border: 1px solid var(--color-line); border-bottom: 0; border-radius: 16px 16px 0 0; background: var(--color-raised, var(--color-bg));
+  border: 1px solid var(--color-line); border-bottom: 0; border-radius: var(--radius-dialog) var(--radius-dialog) 0 0; background: var(--color-raised, var(--color-bg));
   box-shadow: 0 -6px 18px -10px rgba(0, 0, 0, .14); overflow: hidden; transform-origin: 50% 100%;
   animation: pd-rise 420ms cubic-bezier(.22, 1.2, .36, 1) both; }
 .plan-card.is-docked.leaving { animation: pd-sink 240ms cubic-bezier(.4, 0, 1, 1) both; }
@@ -220,20 +225,20 @@ select option { background: var(--color-raised); color: var(--color-text); }
 .plan-head { display: flex; align-items: center; gap: 10px; width: 100%; height: 38px; padding: 0 14px 0 16px; border: 0; background: none;
   cursor: pointer; font: 500 13px/1 var(--font-ui); color: var(--color-text-2); text-align: left; }
 .plan-head:hover { color: var(--color-text); }
-.plan-head-n { flex: none; min-width: 30px; height: 20px; padding: 0 7px; border-radius: 999px; display: grid; place-items: center;
-  background: var(--color-hover); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--color-text); }
+.plan-head-n { flex: none; min-width: 30px; height: 20px; padding: 0 7px; border-radius: var(--radius-pill); display: grid; place-items: center;
+  background: var(--color-hover); font-variant-numeric: tabular-nums; font-size: var(--text-caption); color: var(--color-text); }
 .plan-head-t { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .plan-head-chev { flex: none; color: var(--color-muted); transition: transform 220ms var(--cm-ease, ease); }
 .plan-card.is-folded .plan-head-chev { transform: rotate(180deg); }
 .plan-card.is-docked .plan-list { padding: 0 16px 10px; gap: 2px; max-height: 30vh; overflow-y: auto;
   transition: max-height 260ms var(--cm-ease, ease), opacity 200ms, padding 260ms; }
 .plan-card.is-docked.is-folded .plan-list { max-height: 0; opacity: 0; padding-bottom: 0; overflow: hidden; }
-.plan-card.is-docked .plan-item { padding: 4px 0; font-size: 14px; line-height: 21px; }
+.plan-card.is-docked .plan-item { padding: 4px 0; font-size: var(--text-ui); line-height: 21px; }
 
 /* a different motion for each change: a new row fades up, the step taken up slides in from the left with a soft
    highlight, a finished step's tick pops and its words settle to muted */
 .plan-item.fx-new { animation: pd-new 320ms var(--cm-ease, ease) both; }
-.plan-item.fx-now { animation: pd-now 520ms cubic-bezier(.22, 1, .36, 1) both; border-radius: 8px; }
+.plan-item.fx-now { animation: pd-now 520ms cubic-bezier(.22, 1, .36, 1) both; border-radius: var(--radius-control); }
 .plan-item.fx-done .plan-mark { animation: pd-tick 420ms cubic-bezier(.34, 1.8, .64, 1) both; }
 .plan-item.fx-done .plan-text { animation: pd-settle 500ms ease both; }
 @keyframes pd-new { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
@@ -246,7 +251,7 @@ select option { background: var(--color-raised); color: var(--color-text); }
 /* even rows in an opened step group: a thinking block had no vertical padding (cramped lines between 40 px tool rows);
    it now gets the same row rhythm, and two thinking blocks side by side read as one note (no rule between them) */
 .tl-group .tl-item.tl-k-thinking { padding-top: 10px; padding-bottom: 10px; }
-.tl-group .tl-item.tl-k-thinking .tl-thinking { font-size: 13.5px; line-height: 21px; padding: 0; }
+.tl-group .tl-item.tl-k-thinking .tl-thinking { font-size: var(--text-label); line-height: 21px; padding: 0; }
 .tl-group.open > .timeline > .tl-k-thinking + .tl-k-thinking { border-top: 0; padding-top: 0; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -287,13 +292,15 @@ select option { background: var(--color-raised); color: var(--color-text); }
    so it covers it), past the corner's curve: the panel's sides are one straight edge, and the rows end 8 px above the
    box. */
 .dock-shell.has-plan .plan-dock { position: relative; z-index: 0; margin: 0 -8px -24px; padding: 0 8px 26px; background: var(--pd-tint);
-  border: 0; border-radius: 24px 24px 0 0; }
+  border: 0; border-radius: var(--radius-surface-sheet) var(--radius-surface-sheet) 0 0; }
 /* the white box sits on the panel: a teal hairline, the 8 px tint ring that continues the panel, a soft glow under it */
 .dock-shell.has-plan .composer-card { border-color: var(--pd-edge);
   box-shadow: 0 0 0 8px var(--pd-tint), 0 18px 30px -14px color-mix(in srgb, var(--pd-cool) 42%, transparent);
   transition: box-shadow 320ms var(--c-ease-out), border-color 320ms var(--c-ease-out); }
-.dock-shell.has-plan .composer-card:focus-within { border-color: color-mix(in srgb, var(--pd-mark) 62%, transparent);
-  box-shadow: 0 0 0 8px var(--pd-tint), 0 18px 30px -14px color-mix(in srgb, var(--pd-cool) 50%, transparent); }
+/* :root[data-theme] so it still wins over comet.css's composer focus rule (0,6,0); the focus token ring first
+   (WCAG 2.2 SC 2.4.7 / 1.4.11, see theme.css --c-composer-shadow-focus) */
+:root[data-theme] .dock-shell.has-plan .composer-card:focus-within { border-color: color-mix(in srgb, var(--pd-mark) 62%, transparent);
+  box-shadow: var(--c-composer-shadow-focus), 0 0 0 8px var(--pd-tint), 0 18px 30px -14px color-mix(in srgb, var(--pd-cool) 50%, transparent); }
 /* the working edge that runs round the box while it answers: the panel's teal, not green and blue */
 .dock-shell.has-plan .composer.is-busy .composer-card::before {
   background: conic-gradient(from var(--cm-spin), transparent 0 55%, var(--pd-mark) 72%, color-mix(in srgb, var(--pd-mark) 40%, #fff) 84%, transparent 95%); }
@@ -312,11 +319,11 @@ select option { background: var(--color-raised); color: var(--color-text); }
 /* 2026-11-28 (owner: "tasks thapa highlight aaguthu"): comet.css paints a grey hover band on .plan-head; in the panel it
    showed as a square dark strip poking out of the rounded top. Hover changes the words only. */
 .plan-card.is-docked .plan-head:hover { color: var(--pd-ink); background: transparent; }
-.plan-card.is-docked .plan-head:focus-visible { outline: 2px solid var(--pd-mark); outline-offset: -3px; border-radius: 12px; }
+.plan-card.is-docked .plan-head:focus-visible { outline: 2px solid var(--pd-mark); outline-offset: -3px; border-radius: var(--radius-card); }
 .plan-card.is-docked .plan-head-chev { order: -1; color: inherit; transform: rotate(0); }
 .plan-card.is-docked.is-folded .plan-head-chev { transform: rotate(-90deg); }
 .plan-card.is-docked .plan-head-n { order: 2; min-width: 0; height: auto; padding: 0; border-radius: 0; background: none; color: inherit;
-  font-size: 12.5px; font-weight: 500; }
+  font-size: var(--text-label); font-weight: 500; }
 /* the label's moving light band, in the panel's own two tones */
 .plan-card.is-docked .plan-head-t.shimmer { background-image: linear-gradient(90deg, var(--pd-soft) 0%, var(--pd-soft) 40%, var(--pd-ink) 50%,
   var(--pd-soft) 60%, var(--pd-soft) 100%); }
@@ -324,10 +331,10 @@ select option { background: var(--color-raised); color: var(--color-text); }
 
 .plan-card.is-docked .plan-list { padding: 0 14px 2px 12px; gap: 0; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--pd-cool) 30%, transparent) transparent; }
 .plan-card.is-docked.is-folded .plan-list { padding-bottom: 0; }
-.plan-card.is-docked .plan-item { gap: 10px; padding: 4px 0; font-size: 14px; line-height: 21px; color: var(--pd-ink); }
+.plan-card.is-docked .plan-item { gap: 10px; padding: 4px 0; font-size: var(--text-ui); line-height: 21px; color: var(--pd-ink); }
 .plan-card.is-docked .plan-item.now .plan-text { color: var(--color-text); font-weight: 500; }
 /* the step in hand stands out from the rest: a soft band of the panel's own teal behind its row */
-.plan-card.is-docked .plan-item.now { margin: 1px -6px; padding: 4px 6px; border-radius: 8px;
+.plan-card.is-docked .plan-item.now { margin: 1px -6px; padding: 4px 6px; border-radius: var(--radius-control);
   background: color-mix(in srgb, var(--pd-cool) 11%, transparent); }
 .plan-card.is-docked .plan-mark { width: 16px; height: 16px; margin: 2.5px 0 0; border: 1.5px solid color-mix(in srgb, var(--pd-mark) 45%, transparent); }
 .plan-card.is-docked .plan-item.now .plan-mark { border: 0; color: var(--pd-mark); }

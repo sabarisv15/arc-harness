@@ -300,7 +300,7 @@ export function receiptLine(r) {
 }
 
 const PHASE_LABEL = {
-  starting: 'Starting', screening: 'Checking your message', reading_files: 'Reading your files', searching_book: 'Searching your books',
+  starting: 'Starting', screening: 'Checking your message', reading_files: 'Reading your files', searching_book: 'Searching the library',
   thinking: 'Thinking', planning: 'Planning', working: 'Working', answering: 'Writing the answer', finalizing: 'Finishing up',
 };
 const PHASE_MARK = {
@@ -377,6 +377,7 @@ export class RunView {
     this.sourcesEl = el('section', 'sources');
     this.answerEl = el('div', 'answer');
     this.answer = new AnswerView(this.answerEl, { onCite: (n, anchor, how) => this.ctx.onCite(this, n, anchor, how) });
+    this.pictureEl = el('div', 'pic-live'); this.pictureEl.hidden = true;
     this.filesEl = el('section', 'made-files');
     this.noteEl = el('div', 'turn-note');
     this.actionsEl = el('div', 'turn-actions ai-actions');
@@ -385,8 +386,8 @@ export class RunView {
     // the plan sits at the end of the steps, just above the live line (Claude's task list stays pinned there while
     // it works: steps and notes come in above it, the live line under it); comet.css orders them while live
     this.actEl.appendChild(this.todoEl);
-    this.el.append(this.actEl, this.approvalEl, this.sourcesEl, this.answerEl, this.filesEl, this.noteEl, this.actionsEl, this.liveEl);
-    if (this.live) this.timer = setInterval(() => { this.renderHead(); this.tickStep(); }, 1000);
+    this.el.append(this.actEl, this.approvalEl, this.sourcesEl, this.answerEl, this.pictureEl, this.filesEl, this.noteEl, this.actionsEl, this.liveEl);
+    if (this.live) this.timer = setInterval(() => { this.renderHead(); this.tickStep(); this.renderPicture(); }, 1000);
     this.renderNow();
   }
 
@@ -542,9 +543,47 @@ export class RunView {
     this.renderApproval();
     this.renderSources();
     this.renderAnswer();
+    this.renderPicture();
     this.renderFiles();
     this.renderNote();
     this.renderActions();
+  }
+
+  /** 2026-11-29 owner ("ipa picture load aagrapa live widget varanum ethume kaatala loading creating mari"): while the
+   *  picture is drawn in the background a live card sits under the answer, where the picture will appear: a sketch
+   *  that draws itself, what the job is doing now (planning, drawing with its token count, checking it in a browser,
+   *  fixing a detail) and the time so far. Claude shows an artifact while it is being written, and ChatGPT a "Creating
+   *  image" placeholder in the picture's place; the picture then replaces the card (it arrives in the answer text). */
+  renderPicture() {
+    const p = this.run.picture;
+    const on = !!p && p.status === 'running' && this.run.status === 'running';
+    this.pictureEl.hidden = !on;
+    if (!on) { if (this.pictureEl.firstChild) this.pictureEl.textContent = ''; return; }
+    if (!this.pictureEl.firstChild) {
+      const art = el('div', 'pic-live-art'); art.setAttribute('aria-hidden', 'true');
+      art.innerHTML = '<svg viewBox="0 0 240 120" preserveAspectRatio="xMidYMid meet">'
+        + '<rect class="pl-frame" x="6" y="6" width="228" height="108" rx="10"/>'
+        + '<path class="pl-s pl-s1" d="M24 92 C 60 30, 96 30, 120 64 S 182 100, 216 34"/>'
+        + '<circle class="pl-s pl-s2" cx="58" cy="44" r="14"/>'
+        + '<path class="pl-s pl-s3" d="M150 86 h52 M150 96 h36"/>'
+        + '<path class="pl-s pl-s4" d="M160 30 l14 14 l22 -24"/></svg>';
+      const head = el('div', 'pic-live-head');
+      head.append(icon('image', { size: 16 }), el('span', 'pic-live-title', 'Creating your picture'), el('span', 'pic-live-time'));
+      const bar = el('div', 'pic-live-bar'); bar.appendChild(el('span'));
+      this.pictureEl.append(art, el('div', 'pic-live-text', ''), bar);
+      this.pictureEl.querySelector('.pic-live-text').before(head);
+      this.pictureEl.setAttribute('role', 'status');
+    }
+    const n = p.tokens || 0, tok = n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+    const what = p.round > 0 && p.phase !== 'checking' ? `Fixing a detail it found (try ${p.round + 1})`
+      : p.phase === 'checking' ? 'Checking it in a browser'
+      : p.phase === 'drawing' ? `Drawing · ${tok} tokens`
+      : 'Planning the picture';
+    const t = this.pictureEl.querySelector('.pic-live-text');
+    if (t.textContent !== what) t.textContent = what;
+    const secs = Math.max(0, Math.round(Date.now() / 1000 - (p.start || Date.now() / 1000)));
+    this.pictureEl.querySelector('.pic-live-time').textContent = secs ? `${secs}s` : '';
+    this.pictureEl.dataset.phase = p.phase || 'thinking';
   }
 
 
@@ -1263,14 +1302,14 @@ export class RunView {
         card.appendChild(pic);
       } else if (/\.(mp4|webm)$/i.test(f.path)) {
         // ARCNAVE: an explainer video the agent rendered (render_animation, Manim). Plays in the answer like a GIF:
-        // muted, looping, inline, with controls; paused for reduced-motion users. Labelled as not from the textbook
+        // muted, looping, inline, with controls; paused for reduced-motion users. Labelled as not from the sources
         // (CLAUDE.md "label what is not from the book").
         const box = el('div', 'file-video');
         const v = el('video');
         v.src = f.url; v.controls = true; v.muted = true; v.loop = true; v.playsInline = true; v.preload = 'metadata';
         v.setAttribute('aria-label', `Explainer video ${name}`);
         if (!matchMedia('(prefers-reduced-motion: reduce)').matches) v.autoplay = true;
-        box.append(v, el('div', 'file-video-label', 'Animated by Arcnave · not from your textbook'));
+        box.append(v, el('div', 'file-video-label', 'Animated by Arcnave · not from your sources'));
         card.classList.add('has-video');
         card.appendChild(box);
       }
@@ -1498,7 +1537,17 @@ function timeTag(cls, ts, turnEl) {
   };
   t.textContent = words();
   t.dataset.tip = d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
-  if (turnEl) turnEl.addEventListener('pointerenter', () => { t.textContent = words(); });
+  // 2026-11-29 audit U4 (bug in code): renderActions draws a new tag each time, and each one added another listener to
+  // the turn that was never removed. MDN addEventListener: a new anonymous function is a new listener, so they piled
+  // up. Now the turn holds one listener (added once) that refreshes the tag drawn last for that class.
+  if (turnEl) {
+    const tags = turnEl._timeTags || (turnEl._timeTags = {});
+    tags[cls] = () => { t.textContent = words(); };
+    if (!turnEl._timeHooked) {
+      turnEl._timeHooked = true;
+      turnEl.addEventListener('pointerenter', () => { for (const f of Object.values(turnEl._timeTags)) f(); });
+    }
+  }
   return t;
 }
 

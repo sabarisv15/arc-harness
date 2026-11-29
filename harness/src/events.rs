@@ -77,7 +77,7 @@ impl EventBus {
     }
 
     pub fn emit(&self, session: &str, type_: &str, data: Map<String, Value>) -> Value {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now_ms = (now_s() * 1000.0) as i64;
         let seq = g.seq.get(session).copied().filter(|s| *s != 0).unwrap_or_else(|| now_ms.max(g.top)) + 1;
         g.seq.insert(session.to_string(), seq);
@@ -108,7 +108,7 @@ impl EventBus {
 
     /// Register a subscriber now (so a run's first events are not lost) and return its queue.
     pub fn attach(self: &Arc<Self>, session: &str) -> Queue {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.attach_locked(&mut g, session)
     }
 
@@ -121,7 +121,7 @@ impl EventBus {
     }
 
     fn detach_id(&self, session: &str, id: u64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(list) = g.subs.get_mut(session) {
             list.retain(|(i, _)| *i != id);
         }
@@ -129,7 +129,7 @@ impl EventBus {
 
     /// replay: the kept history first (only events with seq above `after`); queue: one from attach().
     pub fn subscribe(self: &Arc<Self>, session: &str, replay: bool, after: i64, queue: Option<Queue>) -> Subscription {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let q = match queue {
             Some(q) => q,
             None => self.attach_locked(&mut g, session),
@@ -159,12 +159,12 @@ impl EventBus {
     }
 
     pub fn history(&self, session: &str) -> Vec<Value> {
-        self.inner.lock().unwrap().hist.get(session).map(|h| h.iter().cloned().collect()).unwrap_or_default()
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hist.get(session).map(|h| h.iter().cloned().collect()).unwrap_or_default()
     }
 
     /// Forget a session's history once nobody listens; an attached subscriber keeps its queue.
     pub fn drop_session(&self, session: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         g.hist.remove(session);
         g.seq.remove(session);
         if g.subs.get(session).map(|l| l.is_empty()).unwrap_or(true) {
@@ -173,7 +173,7 @@ impl EventBus {
     }
 
     pub fn subscribers(&self, session: &str) -> usize {
-        self.inner.lock().unwrap().subs.get(session).map(|l| l.len()).unwrap_or(0)
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subs.get(session).map(|l| l.len()).unwrap_or(0)
     }
 }
 

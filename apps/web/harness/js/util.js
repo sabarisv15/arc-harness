@@ -135,6 +135,33 @@ export const uploadUrl = (hash) => `/api/uploads/${encodeURIComponent(hash)}/fil
 /** An attachment shown as the picture itself (sent images, as Claude's and ChatGPT's apps show them). */
 export const isImageAtt = (a) => !!a && (/^image\//.test(a.mime || '') || fileKind(a.name || '', a.mime || '').kind === 'image');
 
+/** 2026-11-29 audit U7: the modal dialog keyboard contract for overlays that are not a native <dialog> (WAI-ARIA APG
+ *  Dialog (Modal) pattern): aria-modal, Tab and Shift+Tab stay inside, Escape closes, and the returned release() puts
+ *  the focus back on the element that opened it. The caller moves the focus in. */
+export function modalKeys(box, { onEscape } = {}) {
+  const opener = document.activeElement;
+  box.setAttribute('aria-modal', 'true');
+  const tabbable = () => [...box.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
+    .filter((x) => !x.disabled && x.getClientRects().length);
+  const onKey = (e) => {
+    if (e.key === 'Escape' && onEscape) { e.preventDefault(); e.stopPropagation(); onEscape(); return; }
+    if (e.key !== 'Tab') return;
+    const f = tabbable();
+    if (!f.length) { e.preventDefault(); return; }
+    const first = f[0], last = f[f.length - 1], at = document.activeElement;
+    if (!box.contains(at)) { e.preventDefault(); first.focus(); }
+    else if (e.shiftKey && at === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && at === last) { e.preventDefault(); first.focus(); }
+  };
+  document.addEventListener('keydown', onKey, true);
+  let done = false;
+  return (returnFocus = true) => {
+    if (done) return; done = true;
+    document.removeEventListener('keydown', onKey, true);
+    if (returnFocus && opener && opener.isConnected && opener.focus) opener.focus({ preventScroll: true });
+  };
+}
+
 /** Full-view of a picture: it grows out of the thumbnail that was clicked (FLIP, Paul Lewis) over a dimmed page;
  *  Esc, a click outside it or the close button shrinks it back. */
 export function lightbox(src, name, from) {
@@ -157,16 +184,18 @@ export function lightbox(src, name, from) {
   const open = () => { wrap.classList.add('in'); flip(1); };
   if (img.complete) requestAnimationFrame(open); else { img.onload = () => requestAnimationFrame(open); img.onerror = open; }
   let done = false;
+  // 2026-11-29 audit U7: the APG modal dialog keys (Tab stays in, Esc closes, focus goes back to the opener)
+  const opener = document.activeElement;
+  const release = modalKeys(wrap, { onEscape: () => shut() });
   const shut = () => {
     if (done) return; done = true;
-    document.removeEventListener('keydown', onKey, true);
+    release(false);
     wrap.classList.remove('in');
     const a = flip(-1);
     setTimeout(() => wrap.remove(), a ? 250 : 180);
-    if (from && from.focus) from.focus({ preventScroll: true });
+    const back = from && from.isConnected && from.focus ? from : opener;
+    if (back && back.isConnected && back.focus) back.focus({ preventScroll: true });
   };
-  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); shut(); } };
-  document.addEventListener('keydown', onKey, true);
   wrap.addEventListener('click', (e) => { if (e.target !== img) shut(); });
   close.focus({ preventScroll: true });
   return shut;
@@ -184,21 +213,45 @@ export async function copyText(text) {
 
 /* -------------------------------------------------------------- toast */
 let toastHost = null;
+// 2026-11-29 owner ("en error aprm ethuva irunthalum keela black card la varuthu? ethukellam antha black card varuthunu
+// paaru stop panu"). Toasts that repeated what the screen already shows were removed at their call sites (pinned, deleted,
+// theme, feedback thanks, every memory save, "connected again", unqueued). Here, for the ones left:
+// - one at a time: a new one replaces the one showing (Material 3 snackbar: "Only one snackbar may be displayed at a
+//   time"); the same text again only restarts its timer;
+// - a problem is not the black card: it is a light InfoBar with an alert icon, red edge and its own Close, shown longer
+//   (Fluent 2 / WinUI InfoBar for errors and warnings on Windows; the black snackbar stays for brief confirmations);
+// - a bare "Error" or a browser fetch failure is said in words with what to do (NN/g, "Error-Message Guidelines").
+const VAGUE = /^(error|failed to fetch|networkerror.*|load failed|internal server error|bad gateway|undefined|null)\.?$/i;
+const PROBLEM = /^(could not|couldn't|can't|cannot|failed|error\b|not found|wait for|another app|notifications are blocked|up to \d|.* is larger than|.* is empty\.)/i;
+let toastNow = null;
 export function toast(message, { action, onAction, kind = '', ms = 3200 } = {}) {
   if (!toastHost) { toastHost = el('div', 'toasts'); toastHost.popover = 'manual'; toastHost.setAttribute('role', 'status'); toastHost.setAttribute('aria-live', 'polite'); document.body.appendChild(toastHost); }
+  message = String(message == null ? '' : message).trim();
+  if (!message || VAGUE.test(message)) { message = "Arcnave's service did not answer. Try again in a moment."; kind = 'error'; }
+  if (!kind && PROBLEM.test(message)) kind = 'error';
+  if (toastNow && toastNow.message === message && toastNow.el.isConnected) { clearTimeout(toastNow.timer); toastNow.timer = setTimeout(toastNow.close, kind === 'error' ? Math.max(ms, 6000) : ms); return toastNow.close; }
+  if (toastNow) toastNow.close();
   const t = el('div', 'toast ' + kind);
+  if (kind === 'error') { t.setAttribute('role', 'alert'); t.appendChild(icon('alert', { size: 16 })); }
   t.appendChild(el('span', 'toast-text', message));
   if (action) {
     const b = el('button', 'toast-action', action); b.type = 'button';
     b.addEventListener('click', () => { onAction && onAction(); close(); });
     t.appendChild(b);
   }
+  if (kind === 'error') {
+    const x = el('button', 'toast-close'); x.type = 'button'; x.setAttribute('aria-label', 'Close');
+    x.appendChild(icon('x', { size: 14 }));
+    x.addEventListener('click', () => close());
+    t.appendChild(x);
+  }
   toastHost.appendChild(t);
   // top layer (popover), so a toast also shows above an open dialog
   if (toastHost.showPopover) { try { if (toastHost.matches(':popover-open')) toastHost.hidePopover(); toastHost.showPopover(); } catch (e) { /* old browser */ } }
   requestAnimationFrame(() => t.classList.add('in'));
-  const close = () => { t.classList.remove('in'); setTimeout(() => t.remove(), 200); };
-  setTimeout(close, ms);
+  const close = () => { t.classList.remove('in'); setTimeout(() => t.remove(), 200); if (toastNow && toastNow.el === t) toastNow = null; };
+  const timer = setTimeout(close, kind === 'error' ? Math.max(ms, 6000) : ms);
+  toastNow = { el: t, message, close, timer };
   return close;
 }
 
@@ -253,6 +306,9 @@ export function menu(anchor, items, { align = 'start', cls = '', swap = false } 
       continue;
     }
     const b = el('button', 'menu-item' + (it.danger ? ' danger' : '')); b.type = 'button'; b.setAttribute('role', 'menuitem');
+    // 2026-11-29 audit U7: a row that shows on/off is a menuitemcheckbox, one of a set (it.radio) a menuitemradio, each
+    // with aria-checked (WAI-ARIA APG Menu and Menubar pattern); the check icon alone told screen readers nothing
+    if (typeof it.checked === 'boolean') { b.setAttribute('role', it.radio ? 'menuitemradio' : 'menuitemcheckbox'); b.setAttribute('aria-checked', String(it.checked)); }
     if (it.icon) b.appendChild(icon(it.icon, { size: 16 }));
     const txt = el('span', 'menu-text');
     txt.appendChild(el('span', 'menu-label', it.label));

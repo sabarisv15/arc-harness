@@ -176,11 +176,11 @@ impl Queue {
     }
 
     pub fn register(&self, kind: &str, h: Handler) {
-        self.handlers.lock().unwrap().insert(kind.into(), h);
+        self.handlers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(kind.into(), h);
     }
 
     pub fn has_handler(&self, kind: &str) -> bool {
-        self.handlers.lock().unwrap().contains_key(kind)
+        self.handlers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(kind)
     }
 
     pub fn stop(&self) {
@@ -231,7 +231,7 @@ impl Queue {
         let kind = job["kind"].as_str().unwrap_or("").to_string();
         let attempts = job["attempts"].as_i64().unwrap_or(0);
         let every = job["every_s"].as_f64().filter(|e| *e != 0.0);
-        let h = self.handlers.lock().unwrap().get(&kind).cloned();
+        let h = self.handlers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&kind).cloned();
         bus().emit("queue", "job_start", crate::data!("id" => jid, "kind" => kind.clone()));
         let res = if job["payload"].is_null() {
             Err("ValueError: the job's payload is not valid JSON".to_string())

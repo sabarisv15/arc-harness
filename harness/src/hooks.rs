@@ -562,7 +562,7 @@ pub struct CommandHooks {
     async_out: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     prompt_slots: Arc<tokio::sync::Semaphore>,
     /// W005-35, CC2-24-208: the sandbox.credentials deny variables removed from command hooks' environment
-    /// (sandbox::credential_deny_env; set by whoever builds the hooks: `*hooks.deny_env.lock().unwrap() = ...`)
+    /// (sandbox::credential_deny_env; set by whoever builds the hooks: `*hooks.deny_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ...`)
     pub deny_env: std::sync::Mutex<Vec<String>>,
     /// SDK-30-186: the effort level sent as `effort: {level}` (set_effort)
     pub effort: std::sync::Mutex<Option<String>>,
@@ -951,13 +951,13 @@ impl CommandHooks {
 
     /// SDK-30-186: the effort level (low / medium / high / xhigh / max) sent as `effort: {level}`; "" removes it.
     pub fn set_effort(&self, level: &str) {
-        *self.effort.lock().unwrap() = Some(level.trim().to_string()).filter(|l| !l.is_empty());
+        *self.effort.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(level.trim().to_string()).filter(|l| !l.is_empty());
     }
 
     /// W023-25: the user stopped - kill the process trees of the command hooks that are running now. Hooks started
     /// later are not affected.
     pub fn interrupt(&self) {
-        let old = std::mem::replace(&mut *self.abort.lock().unwrap(), Arc::new(AtomicBool::new(false)));
+        let old = std::mem::replace(&mut *self.abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Arc::new(AtomicBool::new(false)));
         old.store(true, Ordering::SeqCst);
     }
 
@@ -971,12 +971,12 @@ impl CommandHooks {
     }
 
     pub fn set_mode(&self, mode: &str) {
-        *self.permission_mode.lock().unwrap() = mode.into();
+        *self.permission_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = mode.into();
     }
 
     /// Context and systemMessage text from async hooks that finished since the last call: (event, text).
     pub fn take_async(&self) -> Vec<(String, String)> {
-        std::mem::take(&mut *self.async_out.lock().unwrap())
+        std::mem::take(&mut *self.async_out.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     /// The handlers of `event` whose matcher fits `key` (the tool name, or the event's matcher field). Handler types
@@ -1024,7 +1024,7 @@ impl CommandHooks {
                 }
                 let id = handler_id(event, h);
                 // LOG-01-311: a `once: true` handler that already succeeded is removed
-                if truthy(h.get("once")) && self.once_done.lock().unwrap().contains(&id) {
+                if truthy(h.get("once")) && self.once_done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id) {
                     continue;
                 }
                 // CC2-09-18: identical handlers in one event run once
@@ -1060,13 +1060,13 @@ impl CommandHooks {
         payload.insert("session_id".into(), json!(self.session_id));
         payload.insert("transcript_path".into(), json!(self.transcript_path));
         payload.insert("cwd".into(), json!(self.cwd));
-        payload.insert("permission_mode".into(), json!(self.permission_mode.lock().unwrap().clone()));
+        payload.insert("permission_mode".into(), json!(self.permission_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()));
         // SDK-30-186: effort {level}
-        if let Some(l) = self.effort.lock().unwrap().clone() {
+        if let Some(l) = self.effort.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             payload.insert("effort".into(), json!({"level": l}));
         }
         payload.insert("hook_event_name".into(), json!(event));
-        if let Some((id, ty)) = self.agent.lock().unwrap().clone() {
+        if let Some((id, ty)) = self.agent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             payload.insert("agent_id".into(), json!(id));
             payload.insert("agent_type".into(), json!(ty));
         }
@@ -1098,7 +1098,7 @@ impl CommandHooks {
             Async,
         }
         let mut jobs = vec![];
-        let abort = self.abort.lock().unwrap().clone();
+        let abort = self.abort.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         // CC2-08-67: path placeholders are substituted into an exec-form command and each argument as plain strings
         let sub = |s: &str| s.replace("${CLAUDE_PROJECT_DIR}", &self.cwd);
         for h in &cmds {
@@ -1111,7 +1111,7 @@ impl CommandHooks {
                 }
                 "prompt" => {
                     let text = prompt_text(&s_of(h.get("prompt")), &stdin);
-                    let llm = self.llm.lock().unwrap().clone();
+                    let llm = self.llm.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                     jobs.push(Job::Sync(tokio::spawn(run_prompt(llm, self.prompt_slots.clone(), text, timeout))));
                 }
                 _ => {
@@ -1123,7 +1123,7 @@ impl CommandHooks {
                         // Source: hooks.md:4263, 4297-4299 - runs in the background; its additionalContext and
                         // systemMessage reach Claude on the next turn; decision fields have no effect
                         let (out, ev, si, cwd) = (self.async_out.clone(), event.to_string(), stdin.clone(), self.cwd.clone());
-                        let deny = self.deny_env.lock().unwrap().clone();
+                        let deny = self.deny_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                         // hooks.md:4290 - timeout is not enforced on async hooks, but it is on asyncRewake
                         let limit = if rewake { timeout } else { Duration::from_secs_f64(ASYNC_CAP_S) };
                         let (closing, once) = (self.closing.clone(), truthy(h.get("once")).then(|| (self.once_done.clone(), handler_id(event, h))));
@@ -1132,14 +1132,14 @@ impl CommandHooks {
                             let (code, o, e) = exec_hook_with(&command, args.as_deref(), &si, limit, Some(&cwd), &deny, &[closing]);
                             if code == 0 {
                                 if let Some((set, id)) = once {
-                                    set.lock().unwrap().insert(id);
+                                    set.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
                                 }
                             }
                             if rewake && code == 2 {
                                 // CC2-08-64: exit 2 wakes Claude with stderr, or stdout if stderr is empty, as a reminder
                                 let t = if strip(&e).is_empty() { strip(&o).to_string() } else { strip(&e).to_string() };
                                 if !t.is_empty() {
-                                    out.lock().unwrap().push((ev.clone(), escape_reminder_tags(&t)));
+                                    out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((ev.clone(), escape_reminder_tags(&t)));
                                 }
                                 return;
                             }
@@ -1157,12 +1157,12 @@ impl CommandHooks {
                                         got.push((ev.clone(), escape_reminder_tags(s)));
                                     }
                                 }
-                                out.lock().unwrap().extend(got);
+                                out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(got);
                             }
                         });
                         jobs.push(Job::Async);
                     } else {
-                        let (si, cwd, deny) = (stdin.clone(), self.cwd.clone(), self.deny_env.lock().unwrap().clone());
+                        let (si, cwd, deny) = (stdin.clone(), self.cwd.clone(), self.deny_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
                         let abort = abort.clone();
                         jobs.push(Job::Sync(tokio::task::spawn_blocking(move || {
                             // W023-25: interrupt() kills this run's process tree
@@ -1370,7 +1370,7 @@ impl CommandHooks {
         // LOG-01-311 (hooks.md:429): a `once` handler is removed after its first successful run; a run that fails,
         // blocks with exit 2 or times out stays
         if truthy(h.get("once")) && failure.is_empty() && code == 0 && !raw.timed_out && raw.prompt.as_ref().is_none_or(|p| p.0) {
-            self.once_done.lock().unwrap().insert(handler_id(event, h));
+            self.once_done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(handler_id(event, h));
         }
     }
 

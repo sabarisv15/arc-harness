@@ -110,7 +110,7 @@ fn progress() -> &'static Mutex<HashMap<String, Instant>> {
 fn new_progress_token() -> String {
     static N: AtomicI64 = AtomicI64::new(1);
     let t = format!("arc-{}", N.fetch_add(1, Ordering::SeqCst));
-    progress().lock().unwrap().insert(t.clone(), Instant::now());
+    progress().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(t.clone(), Instant::now());
     t
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn note_progress(m: &Value) {
     }
     let Some(t) = m.pointer("/params/progressToken") else { return };
     let key = t.as_str().map(str::to_string).unwrap_or_else(|| t.to_string());
-    if let Some(at) = progress().lock().unwrap().get_mut(&key) {
+    if let Some(at) = progress().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&key) {
         *at = Instant::now();
     }
 }
@@ -162,7 +162,7 @@ pub(crate) async fn await_active<F: std::future::Future>(fut: F, total: Option<D
                 if let Some(t) = total.filter(|t| start.elapsed() >= *t) {
                     return Err(Wait::Total(t));
                 }
-                let seen = token.and_then(|k| progress().lock().unwrap().get(k).copied()).unwrap_or(start);
+                let seen = token.and_then(|k| progress().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(k).copied()).unwrap_or(start);
                 match idle {
                     Some(_) if seen > last => last = seen,
                     Some(i) => return Err(Wait::Idle(i)),
@@ -651,7 +651,21 @@ pub fn app_entry(name: &str, b: &Map<String, Value>) -> Result<Value, String> {
         if ty != "http" && ty != "sse" {
             return Err("type must be http or sse for a url".into());
         }
-        json!({"type": ty, "url": u, "headers": strs("headers")?})
+        let mut e = json!({"type": ty, "url": u, "headers": strs("headers")?});
+        // a pre-registered OAuth client (mcp.md:1146-1190 `oauth.clientId`); its secret is not kept here but with the
+        // server's sign-in (mcp_oauth::set_client_secret), as Claude Code keeps it out of the config file
+        match b.get("oauth") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(o)) => {
+                let id = o.get("clientId").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                if id.is_empty() || id.len() > 300 || id.chars().any(char::is_whitespace) {
+                    return Err("oauth.clientId must be the client ID text".into());
+                }
+                e["oauth"] = json!({"clientId": id});
+            }
+            _ => return Err("oauth must be an object".into()),
+        }
+        e
     } else if let Some(cmd) = b.get("command").and_then(Value::as_str).filter(|c| !c.trim().is_empty()) {
         let args = match b.get("args") {
             None | Some(Value::Null) => vec![],
@@ -824,7 +838,7 @@ pub struct Started {
 fn write_msg(stdin: &SharedIn, v: &Value) -> Result<(), String> {
     let mut line = serde_json::to_string(v).map_err(|e| e.to_string())?;
     line.push('\n'); // compact JSON never holds a raw newline, so one message is one line
-    let mut g = stdin.lock().unwrap();
+    let mut g = stdin.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let w = g.as_mut().ok_or("the server's stdin is closed")?;
     w.write_all(line.as_bytes()).and_then(|_| w.flush()).map_err(|e| format!("writing to the server failed: {e}"))
 }
@@ -848,7 +862,7 @@ fn dispatch(m: Value, pending: &Pending, stdin: &SharedIn, roots: &Value) {
         return;
     }
     if let Some(k) = id.and_then(|i| i.as_i64().or_else(|| i.as_str().and_then(|s| s.parse().ok()))) {
-        if let Some(tx) = pending.lock().unwrap().remove(&k) {
+        if let Some(tx) = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&k) {
             let _ = tx.send(m);
         }
     }
@@ -876,11 +890,11 @@ fn read_loop(out: impl Read, pending: Pending, stdin: SharedIn, alive: Arc<Atomi
         }
     }
     alive.store(false, Ordering::SeqCst);
-    pending.lock().unwrap().clear(); // every waiting request ends with "closed the connection"
+    pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear(); // every waiting request ends with "closed the connection"
 }
 
 fn keep_tail(buf: &Mutex<String>, more: &str) {
-    let mut b = buf.lock().unwrap();
+    let mut b = buf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     b.push_str(more);
     let n = b.chars().count();
     if n > STDERR_KEEP {
@@ -1031,7 +1045,7 @@ impl McpClient {
                     init
                 }
             };
-            *client.server_info.lock().unwrap() = init.get("serverInfo").cloned().unwrap_or(Value::Null);
+            *client.server_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = init.get("serverInfo").cloned().unwrap_or(Value::Null);
             let mut raw: Vec<Value> = vec![];
             let mut cursor: Option<String> = None;
             for _ in 0..MAX_PAGES {
@@ -1118,7 +1132,7 @@ impl McpClient {
     }
 
     fn stderr_note(&self) -> String {
-        let e = self.stderr.lock().unwrap().trim().to_string();
+        let e = self.stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner).trim().to_string();
         if e.is_empty() { String::new() } else { format!(" (server stderr: {})", e.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect::<String>()) }
     }
 
@@ -1150,7 +1164,7 @@ impl McpClient {
         }
         let r = self.request_inner(method, params, timeout, idle, token.as_deref()).await;
         if let Some(t) = &token {
-            progress().lock().unwrap().remove(t);
+            progress().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(t);
         }
         r
     }
@@ -1162,15 +1176,15 @@ impl McpClient {
         }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, tx);
         if let Err(e) = write_msg(&self.stdin, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})) {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
             return Err(format!("{e}{}", self.stderr_note()));
         }
         let got = match await_active(rx, timeout, idle, token).await {
             Ok(r) => r,
             Err(w) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
                 let _ = self.notify("notifications/cancelled", json!({"requestId": id, "reason": w.reason()})).await;
                 return Err(w.message(method));
             }
@@ -1193,9 +1207,9 @@ impl McpClient {
             return;
         }
         self.alive.store(false, Ordering::SeqCst);
-        drop(self.stdin.lock().unwrap().take());
-        let child = self.child.lock().unwrap().take();
-        let job = self.job.lock().unwrap().take();
+        drop(self.stdin.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+        let child = self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let job = self.job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some(mut ch) = child {
             std::thread::spawn(move || {
                 let t0 = Instant::now();
@@ -1213,7 +1227,7 @@ impl McpClient {
 
     /// The process id while it runs (tests).
     pub fn pid(&self) -> Option<u32> {
-        self.child.lock().unwrap().as_ref().map(|c| c.id())
+        self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|c| c.id())
     }
 }
 
@@ -1476,7 +1490,7 @@ impl McpClient {
     /// M3: read a UI resource (`resources/read`, ext-apps "Host MUST use resources/read"), checked: media type
     /// text/html;profile=mcp-app, at most 2 MB, HTML from `text` or base64 `blob`. Kept for the connection.
     pub async fn read_ui_resource(&self, uri: &str, timeout: Option<Duration>) -> Result<Value, String> {
-        if let Some(v) = self.app_cache.lock().unwrap().get(uri) {
+        if let Some(v) = self.app_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(uri) {
             return Ok(v.clone());
         }
         let r = self.request("resources/read", json!({"uri": uri}), timeout.or(Some(Duration::from_secs(30)))).await?;
@@ -1515,7 +1529,7 @@ impl McpClient {
         let v = json!({"uri": uri, "mime_type": MCP_APP_MIME, "html": html, "csp": app_csp(ui), "permissions": perms,
                        "prefers_border": ui.and_then(|u| u.get("prefersBorder")).cloned().filter(Value::is_boolean).unwrap_or(Value::Null),
                        "domain": ui.and_then(|u| u.get("domain")).and_then(Value::as_str).map(|d| d.chars().take(255).collect::<String>())});
-        self.app_cache.lock().unwrap().insert(uri.to_string(), v.clone());
+        self.app_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(uri.to_string(), v.clone());
         Ok(v)
     }
 }
@@ -1645,7 +1659,7 @@ pub fn call_timeout(server_ms: Option<u64>, s: &Settings, deadline: Option<f64>)
 /// result over 50,000 characters or mcp.max_output_tokens is saved to a file and the model gets its path; past
 /// 10,000 tokens the UI gets a warning event.
 pub async fn run_tool(t: &McpTool, ctx: &ToolContext, args: Map<String, Value>) -> String {
-    let deadline = ctx.state.lock().unwrap().wall_deadline;
+    let deadline = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline;
     let timeout = call_timeout(t.client.timeout_ms, &ctx.settings, deadline);
     // CC2-10-39, W003-43: an idle window when the server sets no timeout of its own
     let idle = idle_timeout(t.client.is_http(), t.client.timeout_ms);

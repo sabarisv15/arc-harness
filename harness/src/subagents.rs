@@ -32,7 +32,7 @@ fn running() -> &'static Mutex<HashMap<String, (String, Arc<Notify>)>> {
 
 /// Stop one running subagent of `parent`. True when it was running.
 pub fn stop(parent: &str, handle: &str) -> bool {
-    match running().lock().unwrap().get(handle) {
+    match running().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(handle) {
         Some((p, n)) if p == parent => {
             n.notify_one();
             true
@@ -77,7 +77,7 @@ fn relay(parent: String, handle: String, mut sub: crate::events::Subscription, s
             if ev.get("type").and_then(Value::as_str) == Some("model_fallback") {
                 // LOG-02a-141: the parent is told the model the subagent really ran on
                 if let Some(to) = ev.get("to").and_then(Value::as_str) {
-                    stats.lock().unwrap().fallback_to = to.to_string();
+                    stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fallback_to = to.to_string();
                 }
                 continue;
             }
@@ -106,7 +106,7 @@ fn relay(parent: String, handle: String, mut sub: crate::events::Subscription, s
             d.insert("tools".into(), json!(tools));
             d.insert("tokens".into(), json!(out_tokens));
             {
-                let mut st = stats.lock().unwrap();
+                let mut st = stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.tools = tools;
                 st.tokens = out_tokens;
             }
@@ -133,7 +133,7 @@ struct Live {
 impl Live {
     /// SDK-30-246, SDK-32-183, LOG-01-059: tool calls, duration, tokens; LOG-02a-141: the model it ran on.
     fn usage(&self) -> (i64, f64, i64, String) {
-        let st = self.stats.lock().unwrap();
+        let st = self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let model = if st.fallback_to.is_empty() { self.model.clone() } else { st.fallback_to.clone() };
         let secs = (self.started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
         (st.tools, secs, self.tokens.unwrap_or(st.tokens), model)
@@ -151,7 +151,7 @@ impl Live {
 
 impl Drop for Live {
     fn drop(&mut self) {
-        running().lock().unwrap().remove(&self.handle);
+        running().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.handle);
         self.relay.abort();
         let (tools, secs, tokens, model) = self.usage();
         bus().emit(&self.parent, "subagent_end", match json!({"agent": self.handle, "status": self.status, "steps": self.steps,
@@ -224,7 +224,7 @@ fn tools_for(ctx: &ToolContext, kind: &str) -> Vec<&'static str> {
     if ctx.settings.fixes.claude_tools_only {
         names.retain(|n| !crate::pytext::ARCNAVE_ONLY_TOOLS.contains(n));
     }
-    if ctx.state.lock().unwrap().web == Some(true) {
+    if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web == Some(true) {
         names.extend(WEB_TOOLS.iter().filter(|n| !names.contains(n)).copied().collect::<Vec<_>>());
     }
     names
@@ -405,7 +405,7 @@ fn defs_with(s: &crate::config::Settings, skills: Option<&crate::skills::SkillRe
     // CC2-02-120: the description warning, said once per process for each text
     if let Some(w) = desc_budget_warning(&defs) {
         static SAID: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-        if SAID.get_or_init(Default::default).lock().unwrap().insert(w.clone()) {
+        if SAID.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(w.clone()) {
             eprintln!("[arc-harness] agent definitions: {w}");
         }
     }
@@ -508,7 +508,8 @@ pub fn narrowed_mode(parent: crate::approvals::Mode, parent_plan: bool, want: &s
     if parent_plan || parent == Mode::Plan {
         return (None, true);
     }
-    if matches!(parent, Mode::BypassPermissions | Mode::AcceptEdits) {
+    // auto mode ignores a subagent's permissionMode too (permission-modes.md:635)
+    if matches!(parent, Mode::BypassPermissions | Mode::AcceptEdits | Mode::Auto) {
         return (None, false);
     }
     match Mode::parse(want) {
@@ -597,7 +598,7 @@ async fn run_sub_body(ctx: &ToolContext, kind: &str, task: &str, output_file: &s
     };
     let kind = def.name.as_str();
     let sub_tools = tools_for_def(ctx, &def);
-    let sub_mcp = mcp_for_def(&def, &ctx.mcp_tools.lock().unwrap());
+    let sub_mcp = mcp_for_def(&def, &ctx.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     if sub_tools.is_empty() && sub_mcp.is_empty() {
         return format!("[error] agent {kind} would start with no tools (tools: {}; disallowedTools: {}); subagents can have: {}",
                        def.tools.clone().unwrap_or_default().join(", "), def.disallowed.join(", "),
@@ -606,7 +607,7 @@ async fn run_sub_body(ctx: &ToolContext, kind: &str, task: &str, output_file: &s
     // a skill run with context: fork gets its reply inline (no output file)
     let inline = output_file.is_empty();
     let (depth, spent, web) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (st.depth, st.budget.clone(), st.web)
     };
     if depth >= 1 {
@@ -625,7 +626,7 @@ async fn run_sub_body(ctx: &ToolContext, kind: &str, task: &str, output_file: &s
     let mut reserved = 0;
     if fixes && cap > 0 {
         let now = spent.as_ref().map(|s| s.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(0);
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let est = if st.subagent_spends.is_empty() { ctx.settings.budget.subagent_spend_estimate_tokens.max(0) } else {
             st.subagent_spends.iter().sum::<i64>() / st.subagent_spends.len() as i64
         };
@@ -640,7 +641,7 @@ async fn run_sub_body(ctx: &ToolContext, kind: &str, task: &str, output_file: &s
         return format!("[error] output_file {} cannot be used ({e}); give a path under /work", crate::pystr::repr(output_file));
     }
     let sid = if !resume.is_empty() { resume.to_string() } else {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.subagent_n += 1;
         format!("{}-sub{}{}", ctx.session_id, kind.chars().filter(char::is_ascii_alphanumeric).take(3).collect::<String>(), st.subagent_n)
     };
@@ -654,11 +655,11 @@ async fn run_sub_body(ctx: &ToolContext, kind: &str, task: &str, output_file: &s
     let effort_want = if ov.effort.trim().is_empty() { def.effort.clone() } else { ov.effort.clone() };
     let eff = effort_name(&ctx.settings, &effort_want).unwrap_or_else(|| effort.to_string());
     // CC2-02-71, W004-18: the model and effort it ran with are kept with the handle and used again on a resume
-    ctx.state.lock().unwrap().subagent_handles.insert(sid.clone(), json!({"kind": kind, "output_file": output_file, "effort": eff,
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.insert(sid.clone(), json!({"kind": kind, "output_file": output_file, "effort": eff,
                                                                            "model": ov.model.trim()}));
     // registered before the subagent's orchestrator exists, so none of its events are missed
     let stop_sig = Arc::new(Notify::new());
-    running().lock().unwrap().insert(sid.clone(), (ctx.session_id.clone(), stop_sig.clone()));
+    running().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sid.clone(), (ctx.session_id.clone(), stop_sig.clone()));
     let q = bus().attach(&sid);
     let stats = Arc::new(Mutex::new(Stats::default()));
     let relay_h = relay(ctx.session_id.clone(), sid.clone(), bus().subscribe(&sid, false, 0, Some(q)), stats.clone());
@@ -684,7 +685,7 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
     o.effort = eff;
     o.llm = if child_settings.is_some() { None } else { ctx.llm.clone() };
     // R5 / R12: what the chat's switches hide (file tools off, sandbox down, MCP off) stays hidden in its subagents
-    let hidden = ctx.state.lock().unwrap().hidden_tools.clone();
+    let hidden = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hidden_tools.clone();
     let sub_tools: Vec<&str> = sub_tools.iter().copied().filter(|t| !hidden.contains(*t)).collect();
     let sub_mcp: Vec<_> = sub_mcp.into_iter().filter(|m| !hidden.contains(&m.name)).collect();
     o.tools = Some(Arc::new(default_registry().subset(&sub_tools).with_mcp(sub_mcp)));
@@ -708,31 +709,31 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
         }
     };
     {
-        let mut st = orch.tctx.state.lock().unwrap();
+        let mut st = orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.depth = depth + 1;
         st.web = web;
         st.effort_name = orch.effort_name.clone();
     }
     // P3 sub-agents.md:615-633: permissionMode, never wider than the parent's
-    let parent_plan = ctx.state.lock().unwrap().plan_mode;
+    let parent_plan = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode;
     if let Some(a) = &ctx.approvals {
         let (cap, plan) = narrowed_mode(a.mode, parent_plan, &def.permission_mode);
         orch.mode_cap = cap;
         if plan {
-            orch.tctx.state.lock().unwrap().plan_mode = true;
+            orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode = true;
         }
     }
     let resumed = !resume.is_empty() && orch.load_state().unwrap_or(false);
     // MA-23-35, W049-1: a host is "named by the user" only in the user's own messages. The child gets the parent's
     // user messages, not the task the parent model wrote (the orchestrator does not add a subagent's task, depth > 0).
-    let parent_texts = ctx.state.lock().unwrap().user_texts.clone();
-    orch.tctx.state.lock().unwrap().user_texts = parent_texts;
+    let parent_texts = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_texts.clone();
+    orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_texts = parent_texts;
     // 2026-11-28: web_fetch's allowed hosts (search results, fetched links, earlier approvals) are the chat's, not one
     // agent's: a research subagent asked for www.perplexity.ai although the lead's search had returned it (22 prompts
     // in t_53b9ca48bc). The child starts with the parent's sets; what it finds goes back when it ends (below).
     {
-        let (hosts, allowed) = { let p = ctx.state.lock().unwrap(); (p.web_search_hosts.clone(), p.web_hosts_allowed.clone()) };
-        let mut c = orch.tctx.state.lock().unwrap();
+        let (hosts, allowed) = { let p = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); (p.web_search_hosts.clone(), p.web_hosts_allowed.clone()) };
+        let mut c = orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         c.web_search_hosts.extend(hosts);
         c.web_hosts_allowed.extend(allowed);
     }
@@ -765,8 +766,8 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
     live.tokens = Some(orch.own_spent);
     {
         // the child's web finds go back to the chat (see where the child started)
-        let (hosts, allowed) = { let c = orch.tctx.state.lock().unwrap(); (c.web_search_hosts.clone(), c.web_hosts_allowed.clone()) };
-        let mut p = ctx.state.lock().unwrap();
+        let (hosts, allowed) = { let c = orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); (c.web_search_hosts.clone(), c.web_hosts_allowed.clone()) };
+        let mut p = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         p.web_search_hosts.extend(hosts);
         p.web_hosts_allowed.extend(allowed);
     }
@@ -775,7 +776,7 @@ Effort budget: about 10-15 tool calls for this part; stop when it is done, and s
         end_sub(&orch, &sid);
         live.status = "stopped";
         // CC2-02-172: a subagent the user stopped is marked so; SendMessage does not start it again
-        if let Some(Value::Object(h)) = ctx.state.lock().unwrap().subagent_handles.get_mut(&sid) {
+        if let Some(Value::Object(h)) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.get_mut(&sid) {
             h.insert("status".into(), json!("stopped"));
         }
         let note = if output_exists(ctx, output_file).await { format!(" (output file written: {output_file})") } else {
@@ -832,7 +833,7 @@ fn end_sub(o: &Orchestrator, sid: &str) {
 
 /// A1: give back this subagent's reservation and remember what it really spent.
 fn release(ctx: &ToolContext, reserved: i64, spent: Option<i64>) {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     st.subagent_reserved = (st.subagent_reserved - reserved).max(0);
     if let Some(n) = spent {
         st.subagent_spends.push(n);
@@ -853,7 +854,7 @@ fn s_arg(a: &Map<String, Value>, k: &str, d: &str) -> String {
 
 /// subagents_allowed = how many subagents run at the same time; more calls wait for a free slot (no total per chat).
 fn slots(ctx: &ToolContext, allowed: i64) -> Arc<tokio::sync::Semaphore> {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match &st.subagent_slots {
         Some((n, s)) if *n == allowed => s.clone(),
         _ => {
@@ -865,7 +866,7 @@ fn slots(ctx: &ToolContext, allowed: i64) -> Arc<tokio::sync::Semaphore> {
 }
 
 fn allowed(ctx: &ToolContext) -> i64 {
-    let name = ctx.state.lock().unwrap().effort_name.clone();
+    let name = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).effort_name.clone();
     let name = if name.is_empty() { "standard".to_string() } else { name };
     ctx.settings.efforts.get(&name).map(|e| e.subagents_allowed).unwrap_or(0)
 }
@@ -875,9 +876,9 @@ fn run_subagent<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
         let resume = s_arg(&a, "resume", "");
         let task = s_arg(&a, "task", "");
         if !resume.is_empty() {
-            let h = ctx.state.lock().unwrap().subagent_handles.get(&resume).cloned();
+            let h = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.get(&resume).cloned();
             let Some(h) = h else {
-                let known: Vec<String> = ctx.state.lock().unwrap().subagent_handles.keys().cloned().collect();
+                let known: Vec<String> = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.keys().cloned().collect();
                 return Ok(format!("[error] unknown subagent handle {}. Known handles: {}", crate::pystr::repr(&resume),
                                   if known.is_empty() { "none".into() } else { known.join(", ") }));
             };
@@ -896,7 +897,7 @@ fn run_subagent<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
         let _permit = sem.acquire_owned().await.map_err(|e| e.to_string())?;
         let kind = s_arg(&a, "kind", "general");
         // W017-36: with no effort in the call (or the definition), the subagent runs at the parent's effort
-        let parent_effort = ctx.state.lock().unwrap().effort_name.clone();
+        let parent_effort = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).effort_name.clone();
         let effort = s_arg(&a, "effort", if parent_effort.is_empty() { "standard" } else { &parent_effort });
         // CC2-02-66: the call's `model` (a models: row) comes before the definition's
         let ov = Overrides { model: s_arg(&a, "model", ""), effort: String::new() };
@@ -1019,7 +1020,7 @@ pub fn tools() -> Vec<Tool> {
 /// a message continues that subagent with its context and returns its reply (run_subagent's resume).
 fn run_list_agents<'a>(ctx: &'a ToolContext, _: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.subagent_handles.is_empty() {
             return Ok("No subagents in this chat yet. Start one with run_subagent.".into());
         }
@@ -1047,15 +1048,15 @@ fn run_send_message<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutu
         {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
             let key = format!("{to}|{}", sha1_smol::Sha1::from(message.as_bytes()).digest());
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.sent_messages.get(&key).is_some_and(|t| now - t < SEND_REPEAT_S) {
                 return Ok(format!("[error] the same message was sent to {to} less than {SEND_REPEAT_S:.0} s ago; it was not sent again."));
             }
             st.sent_messages.insert(key, now);
         }
-        let h = ctx.state.lock().unwrap().subagent_handles.get(&to).cloned();
+        let h = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.get(&to).cloned();
         let Some(h) = h else {
-            let known: Vec<String> = ctx.state.lock().unwrap().subagent_handles.keys().cloned().collect();
+            let known: Vec<String> = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.keys().cloned().collect();
             return Ok(format!("[error] no agent named {}. Agents: {}", crate::pystr::repr(&to),
                               if known.is_empty() { "none (start one with run_subagent)".into() } else { known.join(", ") }));
         };

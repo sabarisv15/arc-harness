@@ -43,7 +43,7 @@ Connection: close
                     return;
                 }
                 let i = {
-                    let mut g = n.lock().unwrap();
+                    let mut g = n.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     *g += 1;
                     *g - 1
                 };
@@ -98,7 +98,7 @@ async fn empty_summary_keeps_history_and_cut_summary_is_retried() {
     let r = c.summarize_all_users(&llm, 4).await;
     assert!(r.is_err(), "{r:?}");
     assert_eq!(c.messages, before, "history kept");
-    assert_eq!(*n.lock().unwrap(), 2, "asked twice");
+    assert_eq!(*n.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2, "asked twice");
     assert_eq!(c.aux_usage, (1000, 80, 0), "both calls counted");
 
     // a summary cut at max_tokens is asked for again with a larger cap; the second, complete one is used
@@ -108,7 +108,7 @@ async fn empty_summary_keeps_history_and_cut_summary_is_retried() {
     let mut c = Context::new(a.clone(), "SYS", "", "", "", "");
     c.messages = long_chat();
     c.summarize_all_users(&llm, 4).await.unwrap();
-    assert_eq!(*n.lock().unwrap(), 2);
+    assert_eq!(*n.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2);
     let s = c.messages.iter().find(|m| is_summary(m)).unwrap();
     assert!(text_of(s).contains("FULL SUMMARY") && !text_of(s).contains("half a summ"));
 }

@@ -42,6 +42,8 @@ async function boot() {
     if (e.status === 401) showLogin();
     else showFatal(e);
   }
+  // 2026-11-29 audit U1: tell js/boot-guard.js the app is up, so it does not replace the page (HTML spec / MDN error)
+  try { window.__arcnaveReady && window.__arcnaveReady(); } catch { /* no guard */ }
 }
 
 function showFatal(e) {
@@ -206,8 +208,13 @@ function startApp(me) {
   newBtn.addEventListener('click', () => newChat(null));
   const backBtn = iconBtn('arrowLeft', 'Back', { size: 18, cls: 'ib tb-back' });
   backBtn.addEventListener('click', () => (history.length > 1 ? history.back() : newChat(null)));
+  // 2026-11-29 owner ("all projects with back symbol proper ah reasoning pani place panu"): a page's way back sits at
+  // the start of the window bar, where a chat's back arrow is, so "back" is in one place in every view (Apple HIG,
+  // Navigation bars: the back button is at the leading edge of the bar; Material 3 top app bar: the navigation icon
+  // comes first). The page's title then starts the page under the bar, with no extra row above it.
+  const pageBack = el('a', 'tb-pageback'); pageBack.hidden = true;
   const crumb = el('button', 'tb-crumb'); crumb.type = 'button'; crumb.hidden = true;
-  crumb.addEventListener('click', () => { if (S.project) newChat(S.folder, S.project); else if (S.folder) newChat(S.folder); });
+  crumb.addEventListener('click', () => { if (S.project) location.hash = '#/p/' + S.project; else if (S.folder) newChat(S.folder); });   // a project's crumb opens its page (its box and chats)
   const titleBtn = el('button', 'tb-title'); titleBtn.type = 'button';
   titleBtn.setAttribute('aria-haspopup', 'menu');
   // Claude's header (owner 2026-11-18): the title carries a chevron and opens the chat's menu (Pin, Rename, folder,
@@ -272,7 +279,7 @@ function startApp(me) {
     // one side panel at a time, so opening the browser puts Details away (the rightBar choice is kept) and back.
     if (on && ui.panel && ui.panel.isOpen) { ui.panel.hide(); ui.shell.classList.remove('panel-open'); litPanelBtns(); }
   });
-  top.append(openSb, newBtn, backBtn, crumb, titleBtn, spacer, tocBtn, ghostBtn, shareBtn, moreBtn, webPaneBtn, tbGroup);
+  top.append(openSb, newBtn, backBtn, pageBack, crumb, titleBtn, spacer, tocBtn, ghostBtn, shareBtn, moreBtn, webPaneBtn, tbGroup);
   // the VM switch lives in the window's own bar, next to the window controls, on every page (owner 2026-11-01: it moved
   // into the chat header on chat pages)
   // 2026-11-18 owner: "vm on off button thukiru" (the app's model is a cloud API now): no VM pill in the window bar
@@ -347,6 +354,26 @@ function startApp(me) {
   };
   // computer use: Esc anywhere (desktop app) stops the answer, as the in-app Stop does
   try { window.arcnaveDesktop && window.arcnaveDesktop.computerUse && window.arcnaveDesktop.computerUse.onStop(() => stop()); } catch { /* older app */ }
+  // 2026-11-29: docked on the right while the agent uses the screen (main.cjs cuDock): the narrow layout, the right bar
+  // closed so the chat and its steps fill the panel, and the "using your computer" bar along the bottom (Claude desktop)
+  try {
+    window.arcnaveDesktop && window.arcnaveDesktop.computerUse && window.arcnaveDesktop.computerUse.onDock
+      && window.arcnaveDesktop.computerUse.onDock((on) => {
+        document.documentElement.classList.toggle('is-cu-dock', on);
+        if (on && ui.panel.isOpen) togglePanel(false);
+        if (on && innerWidth < 900) setSidebar(false);
+      });
+  } catch { /* older app */ }
+  // 2026-11-29 audit H4: a background service (harness, bridge, model adapter) that stopped is told, not hidden
+  // (Electron crash-reporting tutorial "Reacting to crashes at runtime"; desktop local.cjs supervise() sends local:state)
+  try {
+    const names = { harness: 'The answer engine', bridge: 'The app service', adapter: 'The model adapter' };
+    window.arcnaveDesktop && window.arcnaveDesktop.onLocalState && window.arcnaveDesktop.onLocalState((s) => {
+      const who = (s && names[s.name]) || 'A background service';
+      if (s && s.state === 'restarted') toast(`${who} stopped and was restarted. A running answer may need Retry.`, { ms: 6000 });
+      else if (s && s.state === 'failed') toast(`${who} stopped and could not be restarted. Close and reopen Arcnave.`, { kind: 'error', ms: 15000 });
+    });
+  } catch { /* older app */ }
   // voice mode sends with the box's switches (folder, memory, research, browser...), as a typed message would
   composer.onVoice = () => startVoice({ send: (text) => send({ ...composer.messageOpts(text), attachments: [] }), isBusy: () => !!S.live });
   const drop = el('div', 'drop');
@@ -363,7 +390,7 @@ function startApp(me) {
   shell.append(sidebar.el, scrim, main, panelScrim, panel.el);
   $root.appendChild(shell);
   sidebar.setRail(shell.dataset.sb === 'closed' && innerWidth >= 900);
-  ui = { shell, sidebar, pages, main, top, backBtn, moreBtn, crumb, titleBtn, panelBtn, srcBtn, filesBtn, tbGroup, banner, scroller, column, landing, thread, aside, jump, dock, dockShell, planDock, composer, panel, drop, ghostBtn, shareBtn };
+  ui = { shell, sidebar, pages, main, top, backBtn, pageBack, moreBtn, crumb, titleBtn, panelBtn, srcBtn, filesBtn, tbGroup, banner, scroller, column, landing, thread, aside, jump, dock, dockShell, planDock, composer, panel, drop, ghostBtn, shareBtn };
   updateTopTools();
   if (desktop) mountBrowserPane(shell);
   // Agent mode (Perplexity: Computer): the home question changes and the glyphs gather into the logo
@@ -422,6 +449,8 @@ function startApp(me) {
   buildLanding();
   refreshThreads();
   addEventListener('hashchange', route);
+  // the box's "Web off" chip opens Settings at Capabilities, where the Web switch lives (composer.js renderChips)
+  addEventListener('arcnave:settings', (e) => openSettings({ onChange: () => {}, section: (e.detail && e.detail.section) || 'general' }));
   route();
 }
 
@@ -433,7 +462,35 @@ const pageCtx = {
   search: async (q) => (await api('/api/threads?q=' + encodeURIComponent(q))).threads,
   onNew: () => newChat(null),
   onProject: (id) => { location.hash = '#/p/' + id; },
-  onNewChatIn: (id) => { const pr = S.projects.find((x) => x.id === id); if (pr) newChat(pr.folder || null, id); },
+  // 2026-11-29 owner ("new chat click pana en main layout ku poguthu? project page la ye AI composer kaatanum, keela
+  // project chat kaatanumla?"): a new chat in a project starts on the project's own page, whose box is under the name
+  // and whose chats are under the box (Claude: "Once your project is set up, you can initiate chats with Claude within
+  // the project"; the knowledge base "on the right side of your project's main page", ha-9519177:9-11)
+  onNewChatIn: (id) => {
+    if (location.hash === '#/p/' + id && ui.pages.name === 'project') { ui.composer.focus(); return; }
+    location.hash = '#/p/' + id;
+  },
+  /** The project page asks for the message box: it is moved into `host` and set up for a new chat in the project. */
+  mountProjectComposer: (pid, folder, host) => {
+    // the page is drawn again (a file added, starred): the box moves back with what is typed in it, and keeps the focus
+    // where it is
+    const again = S.boxOn === pid;
+    S.boxOn = pid;
+    S.project = pid; ui.sidebar.activeProject = pid;
+    S.folder = folder || null;
+    if (!again) {
+      S.incognito = false; ui.composer.incognito = false;
+      ui.composer.resetChatOpts();
+      ui.composer.setFolder(S.folder);
+      ui.composer.setModel(store.get('model', '') || ui.composer.defaultModel, { remember: false });
+      restoreDraft('new');
+    }
+    host.appendChild(ui.composer.el);
+    ui.composer.setPlaceholder('landing');
+    if (!again) ui.composer.focus();
+  },
+  /** A page's way back ("All projects"), shown at the start of the window bar (see setPageBack). */
+  setPageBack: (label, hash) => setPageBack(label, hash),
   onNewProject: () => editProject(null),
   onEditProject: (id) => editProject(S.projects.find((x) => x.id === id)),
   onMoveChat: (tid, pid) => moveChat(tid, pid),
@@ -461,6 +518,8 @@ const pageCtx = {
   onTrySkill: (name) => { newChat(null); ui.composer.input.value = '/' + name + ' '; ui.composer.input.dispatchEvent(new Event('input', { bubbles: true })); ui.composer.focus(); },
   commands: () => commandList(),
 };
+// 2026-11-29: Settings > Skills (dialogs.js) asks for the same "Try" through an event
+window.addEventListener('arcnave:try-skill', (e) => { if (typeof e.detail === 'string' && e.detail) pageCtx.onTrySkill(e.detail); });
 
 /** The command menu's actions (Ctrl+K). Keys shown as in the shortcuts page. */
 function commandList() {
@@ -743,7 +802,7 @@ function setTitle(t, pinned = S.pinned) {
   if (!ui.crumb.hidden) {
     if (pr) {
       ui.crumb.append(icon('briefcase', { size: 15 }), el('span', 'tb-crumb-text', pr.name), el('span', 'tb-crumb-sep', '/'));
-      ui.crumb.dataset.tip = `${pr.name} · new chat in this project`;
+      ui.crumb.dataset.tip = `${pr.name} · open the project`;
     } else {
       ui.crumb.append(icon('folder', { size: 15 }), el('span', 'tb-crumb-text', folderName(S.folder)), el('span', 'tb-crumb-sep', '/'));
       ui.crumb.dataset.tip = `${S.folder} · new chat in this folder`;
@@ -851,7 +910,7 @@ async function pinThread(id, pinned) {
     S.threads = ui.sidebar.threads;
     if (id === S.tid) setTitle(t.title, t.pinned);
     if (ui.pages.name === 'recents') ui.pages.refresh();
-    toast(pinned ? 'Pinned' : 'Unpinned');
+    // 2026-11-29 owner ("ethukellam antha black card varuthunu paaru stop panu"): no toast; the screen already shows it (Material 3 snackbars)
   } catch (e) { toast('Could not change the pin: ' + e.message); }
 }
 
@@ -864,7 +923,7 @@ async function deleteThread(id, title) {
     S.threads = S.threads.filter((t) => t.id !== id);
     if (ui.pages.name === 'recents') ui.pages.refresh();
     if (id === S.tid) newChat();
-    toast('Chat deleted');
+    // 2026-11-29 owner ("ethukellam antha black card varuthunu paaru stop panu"): no toast; the screen already shows it (Material 3 snackbars)
   } catch (e) { toast('Could not delete: ' + e.message); }
 }
 
@@ -896,14 +955,28 @@ function openPage(name, arg) {
   ui.sidebar.setActive(null);
   ui.sidebar.setNav(name === 'recents' ? null : name);
   document.title = name[0].toUpperCase() + name.slice(1) + ' · Arcnave';
+  setPageBack(null);
+  S.boxOn = null;   // detach() above kept the box's draft; the project page puts it back (mountProjectComposer)
   ui.pages.show(name, arg);
   updateTopTools();
 }
 
 function leavePage() {
+  setPageBack(null); S.boxOn = null;
   if (!ui.pages.name) return;
   ui.pages.hide();
   ui.main.classList.remove('is-page');
+}
+
+/** Shows (label + hash) or hides (null) the page's back link in the window bar (pageCtx.setPageBack). */
+function setPageBack(label, hash) {
+  const b = ui.pageBack;
+  b.textContent = '';
+  b.hidden = !label;
+  ui.main.classList.toggle('has-pageback', !!label);
+  if (!label) return;
+  b.href = hash;
+  b.append(icon('arrowLeft', { size: 16 }), el('span', '', label));
 }
 
 function newChat(folder = null, project = null) {
@@ -963,8 +1036,8 @@ function openNew(folder = null, project = null, { incognito = false } = {}) {
   ui.composer.focus();
 }
 
-async function openThread(id) {
-  if (S.tid === id && S.turns.length) return;
+async function openThread(id, { force = false } = {}) {
+  if (!force && S.tid === id && S.turns.length) return;   // force: load it again (audit X2, re-attach to a running answer)
   leavePage();
   if (S.incognito && S.tid && S.tid !== id) dropIncognito(S.tid);   // leaving an incognito chat ends it
   S.incognito = false; ui.main.classList.remove('is-incognito');
@@ -1081,7 +1154,7 @@ const turnCtx = {
     if (!item) return;
     dropPending(item, true);
     if (edit) { const box = ui.composer.input; box.value = item.payload.text + (box.value.trim() ? '\n\n' + box.value : ''); box.dispatchEvent(new Event('input', { bubbles: true })); ui.composer.focus(); }
-    else toast('Removed from the queue');
+    // 2026-11-29 owner ("ethukellam antha black card varuthunu paaru stop panu"): no toast; the screen already shows it (Material 3 snackbars)
   },
 };
 
@@ -1118,7 +1191,7 @@ function flyFromComposer(uv, from) {
 function aiCtx(live, showThinking) {
   return {
     live, showThinking,
-    isLast: (view) => { const ai = S.turns.filter((t) => t.kind === 'ai'); return ai.length && ai[ai.length - 1].view === view; },
+    isLast: (view) => lastAi() === view,   // 2026-11-29 audit U3: from the end, not a filter of every turn
     onCite: (view, n, anchor, how) => onCite(view, n, anchor, how),
     openSource: (s, view) => { ui.panel.setSources(view.run.sources); openPanelWith(s ? { source: s } : { tab: 'sources' }); },
     openFile: (path) => openFile(path),
@@ -1159,8 +1232,20 @@ function addAi(run, { live, showThinking }) {
   return v;
 }
 
+// 2026-11-29 audit U3 (bug in code): this redrew the actions row of every answer each time an answer was added, so
+// opening a chat of n answers did n x n redraws. Only the answer that stops being the last and the one that becomes it
+// change (renderActions' sig already covers the rest), so only those two are redrawn; same rows as before.
+let lastAiView = null;
+function lastAi() {
+  for (let i = S.turns.length - 1; i >= 0; i--) if (S.turns[i].kind === 'ai') return S.turns[i].view;
+  return null;
+}
 function refreshLastFlags() {
-  S.turns.forEach((t) => { if (t.kind === 'ai') { t.view.actionsEl.dataset.sig = ''; t.view.renderActions(); } });
+  const cur = lastAi();
+  if (cur === lastAiView) return;
+  const prev = lastAiView;
+  lastAiView = cur;
+  for (const v of [prev, cur]) if (v && v.el.isConnected) { v.actionsEl.dataset.sig = ''; v.renderActions(); }
 }
 
 function removeTurnsFrom(index) {
@@ -1231,10 +1316,13 @@ function send({ text, mode, attachments, web = ui.composer.web, folder = null, l
     return later ? queueLater({ text, mode, attachments, web, folder, ...opts }) : steer({ text, mode, attachments, web });
   }
   if (S.live) { toast('Wait for this answer to finish, or stop it first.'); return false; }
-  if (!navigator.onLine) { toast('You are offline.'); return false; }
+  // 2026-11-29 audit X3: no navigator.onLine block here or in steer(). The bridge and harness are on 127.0.0.1 and a
+  // local model answers with no network; MDN navigator.onLine: false only means no network connection at all, and true
+  // cannot be taken to mean internet access, so it says nothing about whether this answer can run. A real failure
+  // still shows its error (api.js NETWORK / the run's error event).
   const first = !S.tid;
   const from = ui.composer.input.getBoundingClientRect();   // where the words are typed, before the box moves
-  if (first) showThread();
+  if (first) { leavePage(); showThread(); }   // the project page's box sends from the page (pageCtx.mountProjectComposer)
   const userMsg = { id: null, text, attachments: attachments || [] };
   const uv = addUser(userMsg);
   uv.el.classList.add('enter');
@@ -1263,7 +1351,6 @@ function send({ text, mode, attachments, web = ui.composer.web, folder = null, l
 S.pending = [];
 
 function steer({ text, mode, attachments, web }, uv = null) {
-  if (!navigator.onLine) { toast('You are offline.'); return false; }
   if (!uv) {
     uv = addUser({ id: null, text, attachments: attachments || [], pending: 'next' });
     uv.el.classList.add('enter');
@@ -1385,6 +1472,7 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
         if (live.tid === S.tid && /\.(html?|svg)$/i.test(ev.path || '')) openFileQuiet(ev.path);
         else refreshPanel();
       }
+      if (ev.event === 'artifact.removed' && live.tid === S.tid) refreshPanel();
       // the chat's files, the attached ones included, as soon as the chat exists and after each step (owner
       // 2026-11-18 "files la na onu attach paniruken but files la 0 nu kaatuthu")
       if ((ev.event === 'run.started' || ev.event === 'step.finished') && live.tid === S.tid) refreshPanelSoon();
@@ -1392,7 +1480,7 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
       // streamed words count into Tokens used as they arrive; the Details panel redraws at most once a second for them
       else if (/delta$/.test(ev.event) && live.tid === S.tid && Date.now() - (live.ovAt || 0) > 1000) { live.ovAt = Date.now(); asideSoon(); }
       if (ev.event === 'source' && ui.panel.isOpen) ui.panel.setSources(run.sources);
-      if (ev.event === 'memory.updated') toast(ev.action === 'removed' ? 'Removed from memory' : 'Saved to memory', { action: 'View', onAction: () => openMemory() });
+      // 2026-11-29 owner: no toast for every memory save; the step list shows the memory step, Settings > Memory lists it
       view.update();
     },
   }).then((term) => {
@@ -1400,6 +1488,17 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
   }).catch((e) => {
     if (e.name === 'AbortError') return;                       // detached (new chat, other thread, sign out)
     if (S.live !== live) return;
+    // 2026-11-29 audit X2: the bridge says this chat already has a run going (409 THREAD_BUSY: Retry or Regenerate after
+    // the stream was lost, or another window). Instead of an error, open the chat again from the bridge: its
+    // GET /api/threads/{id} returns that run as live_run and openThread attaches to it with Last-Event-ID, the resume
+    // the stream already uses (HTML spec, Server-sent events). The question goes back in the box, as before.
+    if (e.code === 'THREAD_BUSY' && tidAtStart && tidAtStart === S.tid) {
+      try { window.arcnaveDesktop && window.arcnaveDesktop.setBusy && window.arcnaveDesktop.setBusy(false); } catch { /* older app */ }
+      if (userTurn && userTurn.msg.text) ui.composer.setText(userTurn.msg.text);
+      toast('This chat is still answering. Showing that answer.');
+      openThread(tidAtStart, { force: true });
+      return;
+    }
     if (e.code === 'THREAD_BUSY') {
       toast('This chat is still answering in another tab.');
     }
@@ -1410,6 +1509,8 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
       ui.composer.setText(userTurn.msg.text);
       if (e.code !== 'THREAD_BUSY') toast(e.message || 'Could not send.');
       S.live = null; ui.composer.setBusy(false);
+      // sent from a project's page: back to that page, the text in its box (detach keeps it, mountProjectComposer puts it back)
+      if (!S.turns.length && !tidAtStart && S.project && location.hash === '#/p/' + S.project) { route(); return; }
       if (!S.turns.length && !tidAtStart) { ui.composer.setFolder(S.folder); showLanding(); }
       return;
     }
@@ -1438,6 +1539,9 @@ function computerUseOn(live, ev) {
   }
   const a = live.cuBar.querySelector('.cu-act');
   if (a) a.textContent = ev.title ? '· ' + ev.title : '';
+  // 2026-11-29: the same action on the desktop app's always-on-top pill, seen while other apps cover Arcnave (main.cjs)
+  try { window.arcnaveDesktop && window.arcnaveDesktop.computerUse && window.arcnaveDesktop.computerUse.action
+    && window.arcnaveDesktop.computerUse.action(ev.title || ''); } catch { /* older app */ }
 }
 function computerUseOff(live) {
   if (!live.cuBar) return;
@@ -1610,12 +1714,12 @@ async function feedback(view, rating, btn) {
           if (text) reason(id, 'other', text);
         } },
       ], { cls: 'menu-reasons' });
-    } else if (rating === 'up') toast('Thanks for the feedback');
+    }   /* 2026-11-29 owner ("ethukellam antha black card varuthunu paaru stop panu"): no toast; the screen already shows it (Material 3 snackbars) */
   } catch (e) { toast('Could not save feedback: ' + e.message); }
 }
 
 async function reason(id, r, comment = '') {
-  try { await api(`/api/messages/${id}/feedback`, { method: 'POST', body: { rating: 'down', reason: r, comment } }); toast('Thanks, that helps us improve'); }
+  try { await api(`/api/messages/${id}/feedback`, { method: 'POST', body: { rating: 'down', reason: r, comment } }); }   /* 2026-11-29 owner ("ethukellam antha black card varuthunu paaru stop panu"): no toast; the screen already shows it (Material 3 snackbars) */
   catch (e) { toast(e.message); }
 }
 
@@ -1650,16 +1754,17 @@ function updatePanelBadge() {
 }
 
 /** Summary card beside the chat, laid out like Perplexity's: one card, each section opens in place (Files lists the
- *  files; Sources splits into Books / Your files, each opening to its passages; Usage lists tokens per answer).
+ *  files; Sources splits into Library / Your files / Web, each opening to its passages; Usage lists tokens per answer).
  *  "»" folds the whole card away. */
 const asideOpen = new Set(store.get('asideOpen', ['progress', 'agents']));   // Perplexity opens Agents and Progress
 const HINTS = {
   files: 'Files the agent makes will appear here.',
-  sources: 'Cited passages from your books and files will appear here.',
+  sources: 'Cited passages from the library, your files and the web will appear here.',
   usage: 'Tokens and time for each answer will appear here.',
 };
-const kindLabel = (k) => (k === 'upload' ? 'Your files' : 'Books');
-const kindIcon = (k) => (k === 'upload' ? 'fileText' : 'bookOpen');
+// 2026-11-29 audit X4: "Library", not "Books" (general-purpose app, owner decision); web sources said "Books" (bug in code)
+const kindLabel = (k) => (k === 'upload' ? 'Your files' : k === 'web' ? 'Web' : 'Library');
+const kindIcon = (k) => (k === 'upload' ? 'fileText' : k === 'web' ? 'globe' : 'bookOpen');
 
 function renderAside() {
   const a = ui.aside;
@@ -2039,7 +2144,7 @@ function onCite(view, n, anchor, how) {
   citeCard.textContent = '';
   const head = el('div', 'cc-head');
   const kind = el('span', 'cc-kind');
-  kind.append(icon(s.kind === 'upload' ? 'fileText' : 'bookOpen', { size: 13 }), el('span', '', s.kind === 'upload' ? 'Your file' : 'Textbook'));
+  kind.append(icon(s.kind === 'upload' ? 'fileText' : s.kind === 'web' ? 'globe' : 'bookOpen', { size: 13 }), el('span', '', s.kind === 'upload' ? 'Your file' : s.kind === 'web' ? 'Web' : 'Library'));   // audit X4: neutral label
   head.append(el('span', 'cc-n', String(s.n)), kind);
   const doc = el('div', 'cc-doc', `${s.doc} · p. ${s.page}`);
   const snip = el('p', 'cc-snip', s.snippet);
@@ -2116,7 +2221,7 @@ function announce(text) {
 }
 
 /* ================================================================== phase 4: theme, text size, find, questions, export */
-function setThemePref(p) { setTheme(p); toast(p === 'dark' ? 'Dark theme' : 'Light theme'); }
+function setThemePref(p) { setTheme(p); }   /* 2026-11-29 owner ("ethukellam antha black card varuthunu paaru stop panu"): no toast; the screen already shows it (Material 3 snackbars) */
 
 /** Ctrl + / − / 0: the whole app's size, as ChatGPT desktop's font-size keys (learn.chatgpt.com/docs/reference/commands). */
 const ZOOMS = [0.8, 0.9, 1, 1.1, 1.2, 1.35];
@@ -2308,7 +2413,9 @@ function setupHealth() {
   // (seen 2026-11-01 in the desktop app mid-run), so the banner needs two failures in a row, and none while answering
   let misses = 0;
   const check = async () => {
-    if (!navigator.onLine) { state = 'offline'; show('offline', 'You are offline. Answers will continue when the connection is back.'); return; }
+    // 2026-11-29 audit X3: no network no longer stops the check: the bridge is on this computer and its health call
+    // says whether the chosen model answers (MDN navigator.onLine: false only means no network connection)
+    const offline = !navigator.onLine;
     let bad = null;
     try {
       // the model the message box will use (owner 2026-11-28: Qwen 3.8 Flash picked, the banner still spoke of the
@@ -2320,7 +2427,8 @@ function setupHealth() {
         ? `${row.label} is not answering. Pick another model, or try again when it is back.`
         : 'The model server is not answering. New messages will fail until it is back.'];
     } catch (e) { bad = ['warn', 'Cannot reach the harness right now.']; }
-    if (!bad) { misses = 0; if (state !== 'ok') toast('Connected again'); state = 'ok'; show(null); return; }
+    if (!bad && offline) { misses = 0; state = 'offline'; show('offline', 'No network connection. Models on this computer still answer; web search and hosted models need the network.'); return; }
+    if (!bad) { misses = 0; state = 'ok';   /* the offline banner going away says it (no toast, 2026-11-29 owner) */ show(null); return; }
     misses++;
     if (misses < 2 || S.live) { setTimeout(check, 5000); return; }
     state = 'down'; show(bad[0], bad[1], true);

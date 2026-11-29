@@ -141,8 +141,8 @@ impl Backend {
             let o = RequestOpts { enable_thinking: Some(thinking), max_tokens: Some(cfg.parser_max_tokens), reasoning_effort: Some("low".into()),
                                   ..Default::default() };
             let mut on = |ev: StreamEvent| match ev {
-                StreamEvent::Reasoning(t) if det_r.lock().unwrap().feed(&t) => stop.store(true, std::sync::atomic::Ordering::SeqCst),
-                StreamEvent::Content(t) if det_c.lock().unwrap().feed(&t) => stop.store(true, std::sync::atomic::Ordering::SeqCst),
+                StreamEvent::Reasoning(t) if det_r.lock().unwrap_or_else(std::sync::PoisonError::into_inner).feed(&t) => stop.store(true, std::sync::atomic::Ordering::SeqCst),
+                StreamEvent::Content(t) if det_c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).feed(&t) => stop.store(true, std::sync::atomic::Ordering::SeqCst),
                 _ => {}
             };
             let should = || stop.load(std::sync::atomic::Ordering::SeqCst);

@@ -89,12 +89,18 @@ export class Composer {
     // 2026-11-28 owner: the Web switch comes back (Claude: web search on/off in the message box, ha-10684626:17-23;
     // CLAUDE.md "the cloud only while the user has Web on"). Default on, remembered.
     this.web = store.get('web', true) !== false;
+    // 2026-11-29: Web is switched in Settings > Capabilities (dialogs.js sends arcnave:web); the box follows at once
+    window.addEventListener('arcnave:web', (e) => { this.setWeb(!!(e.detail && e.detail.on)); });
     // extended thinking on/off (ha-8664678:27-34), remembered like Claude's toggle
     this.thinking = store.get('thinking', true) !== false;
     // per-chat switches from the + menu, reset for each new chat (Claude: memory off and research are chosen before
     // the first message, ha-11817273:44-61, ha-11088861)
     this.chatOpts = { research: false, memory: true };
-    this.perm = store.get('permMode', 'ask');
+    // 2026-11-29 owner: "ask permission vendam, default auto la irukatum". No permission chip in the box; every message
+    // runs in auto mode, which the harness runs like Claude Code's: a second model call reviews each risky action and
+    // blocks the ones beyond the request; ask rules, sending and critical deletes still ask (harness automode.rs,
+    // permission-modes.md:327-356, 576-600). Claude Code also starts sessions in auto by default (:11).
+    this.perm = 'auto';
     this.tools = { computer: null, browser: '' };
     this.mcpOff = new Set();
     this.atts = [];
@@ -133,7 +139,9 @@ export class Composer {
       this.modeSeg.appendChild(b);
     }
     this.effortBtn = el('button', 'c-effort'); this.effortBtn.type = 'button';
-    this.effortBtn.setAttribute('aria-haspopup', 'menu');
+    // 2026-11-29 audit U7: the picker it opens is role=dialog, and aria-haspopup must name the popup's role (WAI-ARIA 1.2
+    // aria-haspopup; APG Dialog pattern)
+    this.effortBtn.setAttribute('aria-haspopup', 'dialog');
     // one chip beside Send (Claude desktop: the model picker): the model and its effort, one panel for both
     this.effortBtn.classList.add('c-model');
     this.effortBtn.addEventListener('click', (e) => { e.preventDefault(); this.togglePicker(); });
@@ -157,13 +165,8 @@ export class Composer {
 
     const right = el('div', 'c-right');
     this.hint = el('span', 'c-hint');
-    this.webBtn = el('button', 'ib c-tool c-web'); this.webBtn.type = 'button';
-    this.webBtn.addEventListener('click', () => {
-      this.web = !this.web; store.set('web', this.web); this.renderWeb();
-      // Claude: "You must have web search turned on for research to function" (ha-11088861:4)
-      if (!this.web && this.chatOpts.research) { this.chatOpts.research = false; this.renderChips(); toast('Research needs Web, so it is off too.'); }
-      this.focus();
-    });
+    // 2026-11-29 owner: "web + ku keela sub menu kondu poiru": Web is a row with a sub-menu in the + menu (togglePlus),
+    // and a "Web off" chip in the box while it is off
     this.file = el('input'); this.file.type = 'file'; this.file.multiple = true; this.file.accept = ACCEPT; this.file.hidden = true;
     this.attachBtn.addEventListener('click', () => this.togglePlus());
     this.file.addEventListener('change', () => { this.addFiles([...this.file.files]); this.file.value = ''; });
@@ -175,16 +178,12 @@ export class Composer {
     const sq = el('span', 'c-stop-sq'); this.stop.appendChild(sq);
     this.stop.hidden = true;
     this.stop.addEventListener('click', () => this.onStop());
-    // voice dictation (Claude desktop: the microphone beside Send). Recorded here, turned into text by the local
-    // Whisper model through the bridge (/api/transcribe); nothing leaves the computer.
-    this.micBtn = iconBtn('mic', 'Dictate', { size: 18, cls: 'ib c-tool c-mic' });
-    this.micBtn.dataset.tip = 'Dictate (speak, then click again)';
-    this.micBtn.addEventListener('click', () => this.toggleDictation());
-    // voice mode: talk and hear the answer (Claude's voice button beside the message box)
-    this.voiceBtn = iconBtn('volume', 'Voice mode', { size: 18, cls: 'ib c-tool c-voice' });
+    // 2026-11-29 owner: "dictation vendam, microphone irukatum": the Dictate button is gone; the one microphone beside
+    // Send is voice mode (talk, and hear the answer; Claude's voice button beside the message box)
+    this.voiceBtn = iconBtn('mic', 'Voice mode', { size: 18, cls: 'ib c-tool c-voice' });
     this.voiceBtn.dataset.tip = 'Voice mode: talk, and hear the answer';
     this.voiceBtn.addEventListener('click', () => this.onVoice && this.onVoice());
-    right.append(this.hint, this.effortBtn, this.webBtn, this.micBtn, this.voiceBtn, this.file, this.send, this.stop);
+    right.append(this.hint, this.voiceBtn, this.file, this.send, this.stop);
     bar.append(left, right);
 
     // the + list opens inside the box, under the controls (Perplexity), and the + turns into ×
@@ -194,6 +193,7 @@ export class Composer {
     // chip and the mode chip sit in a row UNDER the box; in a chat the box is one line and the + moves down there too,
     // with a short note in the middle.
     this.left = left;
+    this.right = right;
     this.below = el('div', 'c-below');
     this.belowLeft = el('div', 'c-below-l');
     this.note = el('span', 'c-note', 'Arcnave can make mistakes. Check the cited page.');
@@ -257,7 +257,6 @@ ${add}` : add;
     this.setPlaceholder('landing');
     this.sync();
     this.loadConnectors();
-    this.loadDesigns();
   }
 
   setPlaceholder(where) {
@@ -267,13 +266,18 @@ ${add}` : add;
       : this.folder ? `How can I help with ${folderName(this.folder)}?` : 'How can I help you today?';
     this.el.classList.toggle('is-followup', where !== 'landing');
     if (this.belowLeft) {
-      if (where !== 'landing') this.belowLeft.prepend(this.attachBtn, this.folderPill);
-      else this.left.prepend(this.attachBtn, this.folderPill);
-      // Claude's app (owner's screenshot 2026-11-18): in a chat the box holds only the text and Send; the mode chip
-      // sits under it on the right, like Claude's model picker. On the home box it stays inside, left of Send.
-      if (where !== 'landing') this.belowRight.append(this.effortBtn);
-      else this.send.before(this.effortBtn);
-      this.grow();   // the home box is taller; re-measure so the chat box drops back to one line
+      // 2026-11-29 owner: "AI composer crowded ah iruku, organized ah maathu". In a chat the + , the permission chip and
+      // the model chip sat in a row under the box, mixed with the note. Now every control is inside the box, in one row
+      // under the text, on the home page and in a chat alike: + , folder and chips on the left; permission, model, web,
+      // mic, voice and Send on the right. Under the box only the note stays. Reference: Perplexity's composer as the
+      // owner saw it live (comet.css header, 2026-11-18: "a rounded composer with chips inside it and a round dark send
+      // button"); Claude's home box has the same text-then-controls order (docs/research/claude-ui-2026-11.md:27-28).
+      this.left.prepend(this.attachBtn, this.folderPill);
+      this.right.prepend(this.hint);
+      // 2026-11-29 owner: "model composer vitu keela kondu poiru": the model + effort chip sits under the box, on the
+      // right, on the home page and in a chat (composer-tidy.css)
+      this.belowRight.append(this.effortBtn);
+      this.grow();
     }
   }
 
@@ -297,8 +301,7 @@ ${add}` : add;
   // ARCNAVE-DESKTOP 2026-11-02: an unsent draft (text and files) stays with its chat, as in the Claude apps; main.js
   // takes it when leaving a chat (or the new-chat page) and puts it back on return
   takeDraft() {
-    if (this.rec) this.stopDictation(); else if (this.recStarting) this.recCancel = true;
-    const d = { text: this.input.value, atts: this.atts };
+    const d ={ text: this.input.value, atts: this.atts };
     this.input.value = ''; this.atts = []; this.renderAtts(); this.grow(); this.sync();
     return d;
   }
@@ -658,6 +661,9 @@ ${add}` : add;
     if (this.pickerStop) this.pickerStop();
     const p = this.picker; this.picker = null;
     this.effortBtn.setAttribute('aria-expanded', 'false');
+    // 2026-11-29 audit U7: closed with the focus inside it (a model chosen, Esc): the focus goes back to the chip that
+    // opened it, not to <body> (WAI-ARIA APG Dialog pattern, "When a dialog closes, focus returns" to the invoking element)
+    if (p.contains(document.activeElement) || document.activeElement === document.body) this.effortBtn.focus({ preventScroll: true });
     p.classList.remove('in'); p.classList.add('out'); setTimeout(() => p.remove(), 150);
   }
 
@@ -667,12 +673,9 @@ ${add}` : add;
   togglePlus(force) {
     if (force === false) { closeMenu(); return; }
     if (!this.plusLoadedAt || Date.now() - this.plusLoadedAt > 30000) { this.plusLoadedAt = Date.now(); this.loadConnectors(); }
-    const fresh = this.where === 'landing';
-    const memAcct = this.memoryAccount !== false;
     const items = [
       { label: 'Add files or photos', icon: 'paperclip', onClick: () => this.file.click() },
-      ...(desktop && !this.folderLocked ? [{ label: this.folder ? `Folder: ${folderName(this.folder)}` : 'Work in a folder…', icon: 'folder',
-        onClick: () => this.openFolders() }] : []),
+      // 2026-11-29 owner ("ethuku rendu work on folder?"): the folder is picked only from the chip under the box
       '-',
       { label: 'Research', icon: 'telescope', hint: 'Searches many sources, writes a cited report', checked: this.chatOpts.research,
         onClick: () => {
@@ -680,29 +683,26 @@ ${add}` : add;
           if (this.chatOpts.research && !this.web) { this.web = true; store.set('web', true); this.renderWeb(); }
           this.renderChips(); this.focus();
         } },
-      { label: 'Use a skill', icon: 'slash', hint: 'Or type / in the box', onClick: () => {
-        if (!this.input.value.startsWith('/')) { this.slashRest = this.input.value; this.setText('/'); this.input.setSelectionRange(1, 1); }
-        this.openSlash();
-      } },
-      { label: 'Output', icon: 'layoutTemplate', hint: this.output ? this.outputLabel : 'Start a document, deck, sheet or page', sub: TEMPLATES.map(([k, label, ic, hint]) => ({ label, icon: ic, hint, onClick: () => this.useTemplate(k) })) },
+      // 2026-11-29 owner ("web on off settings la move panu dropdown la vendam"): no Web row here. Claude: "If you have
+      // the new Claude experience, there's no web search toggle. Claude searches the web when it helps", and web search
+      // is switched in Settings > Capabilities (ha-10684626:16-18). Web is Settings > Capabilities > Web search.
+      // 2026-11-29 owner ("composer la use a skill eduthuru"): no "Use a skill" row; typing / in the box still lists skills
+      // 2026-11-29 owner ("output vendam because model ye user prompt la kekrapa generate panum"): no Output row; the
+      // model makes a document, deck, sheet or page when the message asks for one (its file skills), as in Claude, where
+      // the "+" menu has no output picker and files are made when asked (ha-17153992: templates live in the gallery).
       { label: 'Connectors', icon: 'plug', sub: this.connectorItems() },
-      { label: 'Design system', icon: 'layoutTemplate', hint: this.design ? (this.designName || 'On') : 'Colours and fonts for pages and decks', sub: this.designItems() },
-      '-',
-      ...(memAcct && !this.incognito ? [{ label: 'Memory', icon: 'brain', checked: this.chatOpts.memory,
-        hint: fresh ? (this.chatOpts.memory ? 'On for this chat' : 'Off: nothing used or saved') : 'Set when the chat starts',
-        onClick: () => {
-          if (!fresh) { toast('Memory is set when a chat starts. Start a new chat to change it.'); return; }
-          this.chatOpts.memory = !this.chatOpts.memory; this.renderChips(); this.focus();
-        } }] : []),
-      ...(desktop ? [
+      // 2026-11-29 owner ("memory on off en inum dropdown la kaatuthu?"): no Memory row. Memory is Settings > Memory
+      // (Claude: "Search and reference chats" / "Generate memory from chat history" are Settings switches,
+      // ha-11817273:4-43); a chat with nothing saved is an incognito chat (the ghost on the home page, ha-11817273:82).
+      ...(desktop ? ['-',
         { label: 'Use this computer', icon: 'monitor', hint: 'Sees the screen, uses mouse and keys (asks first)', checked: this.computerOn(),
           onClick: () => { this.tools.computer = !this.computerOn(); if (this.tools.computer === this.computerDefault()) this.tools.computer = null; this.renderChips(); this.focus(); } },
         { label: 'Use a browser', icon: 'globe', sub: [
-          { label: 'Arcnave browser', hint: 'A browser pane inside the app', checked: this.tools.browser === 'pane',
+          { label: 'Arcnave browser', hint: 'A browser pane inside the app', radio: true, checked: this.tools.browser === 'pane',   // one of a set: menuitemradio (APG Menu, audit U7)
             onClick: () => { this.tools.browser = this.tools.browser === 'pane' ? '' : 'pane'; this.renderChips(); this.focus(); } },
-          { label: 'Your Chrome', hint: 'Through the Arcnave Chrome extension', checked: this.tools.browser === 'chrome',
+          { label: 'Your Chrome', hint: 'Through the Arcnave Chrome extension', radio: true, checked: this.tools.browser === 'chrome',
             onClick: () => { this.tools.browser = this.tools.browser === 'chrome' ? '' : 'chrome'; this.renderChips(); this.focus(); } },
-          { label: "Don't use a browser", hint: 'For this chat', checked: this.browserValue() === '',
+          { label: "Don't use a browser", hint: 'For this chat', radio: true, checked: this.browserValue() === '',
             onClick: () => { this.tools.browser = this.browserValue() === '' ? '' : 'off'; this.renderChips(); this.focus(); } },
         ] }] : []),
     ];
@@ -720,18 +720,8 @@ ${add}` : add;
     return out;
   }
 
-  /** Design systems (ha-17153992.txt:61): the chosen one goes with each message while it is on. */
-  designItems() {
-    const out = (this.designs || []).map((d) => ({ label: d.name, icon: 'layoutTemplate', checked: this.design === d.id, hint: d.default ? 'Default' : '',
-      onClick: () => { this.design = this.design === d.id ? '' : d.id; this.designName = d.name; this.renderChips(); } }));
-    if (!out.length) out.push({ label: 'No design systems yet', icon: 'info', onClick: () => { location.hash = '#/customize'; } });
-    out.push('-', { label: 'Manage design systems', icon: 'settings', onClick: () => { location.hash = '#/customize'; } });
-    return out;
-  }
-
-  async loadDesigns() {
-    try { const d = await api('/api/design-systems'); this.designs = d.design_systems || []; this.defaultDesign = d.default || ''; } catch { this.designs = []; }
-  }
+  // 2026-11-29 owner: "arcnave ku design system option vendam, atha remove paniru": no design-system menu, chip or
+  // default any more; messages send design: '' (the bridge/harness routes stay unused).
 
   async loadConnectors() {
     try { const d = await api('/api/connectors'); this.connectors = d.servers || []; } catch { this.connectors = []; }
@@ -748,30 +738,11 @@ ${add}` : add;
     this.output = k; this.outputLabel = t[1];
     this.input.placeholder = t[4];
     this.renderChips(); this.focus();
-    if (['page', 'dash', 'deck'].includes(k) && !this.design && this.defaultDesign) {
-      const d = (this.designs || []).find((x) => x.id === this.defaultDesign);
-      if (d) { this.design = d.id; this.designName = d.name; this.renderChips(); }
-    }
   }
 
-  /** The permission mode chip (Claude Code desktop's mode picker; Cowork's Ask / Auto, ha-13345190:65-89). */
-  renderPerm() {
-    if (!this.permBtn) {
-      this.permBtn = el('button', 'c-perm'); this.permBtn.type = 'button'; this.permBtn.setAttribute('aria-haspopup', 'menu');
-      this.permBtn.addEventListener('click', () => menu(this.permBtn, PERM_MODES.map(([k, label, ic, hint]) => ({
-        label, icon: ic, hint, checked: this.perm === k,
-        // 2026-11-28: a change while an answer runs reaches that run too (main.js onPermChange; permission-modes.md:166-235)
-        onClick: () => { this.perm = k; store.set('permMode', k); this.renderPerm(); this.focus(); if (this.onPermChange) this.onPermChange(k); },
-      })), { align: 'end' }));
-      this.belowRight.prepend(this.permBtn);
-    }
-    const m = PERM_MODES.find((x) => x[0] === this.perm) || PERM_MODES[0];
-    this.permBtn.textContent = '';
-    this.permBtn.append(icon(m[2], { size: 14 }), el('span', '', m[1]), icon('chevronDown', { size: 12 }));
-    this.permBtn.classList.toggle('is-auto', this.perm === 'auto');
-    this.permBtn.setAttribute('aria-label', `Permissions: ${m[1]}. Change`);
-    this.permBtn.dataset.tip = `${m[1]}: ${m[3]}`;
-  }
+  /** 2026-11-29 owner: no permission chip; messages always ask for auto mode (see the constructor). Kept for main.js,
+   *  which calls it when the harness reports a mode change. */
+  renderPerm() {}
 
   renderChips() {
     this.chips.textContent = '';
@@ -786,6 +757,8 @@ ${add}` : add;
       const t = TEMPLATES.find((x) => x[0] === this.output);
       chip(t ? t[2] : 'layoutTemplate', this.outputLabel || 'Output', () => this.clearOutput(), 'The answer is made as this kind of file');
     }
+    // Web is a Settings switch now (see togglePlus): the chip only says the box works offline; × opens the switch
+    if (!this.web) chip('wifiOff', 'Web off', () => { window.dispatchEvent(new CustomEvent('arcnave:settings', { detail: { section: 'capabilities' } })); }, 'Web is off in Settings: Arcnave works offline. × opens Settings');
     if (this.chatOpts.research) chip('telescope', 'Research', () => { this.chatOpts.research = false; }, 'Research: searches many sources and writes a cited report');
     if (!this.chatOpts.memory) chip('eyeOff', 'Memory off', () => {
       if (this.where === 'landing') this.chatOpts.memory = true; else toast('Memory is set when a chat starts.');
@@ -794,7 +767,6 @@ ${add}` : add;
     if (this.tools.computer === false && this.computerDefault()) chip('monitor', 'No computer', () => { this.tools.computer = null; }, 'Computer use is off for this chat');
     if (this.tools.browser === 'pane' || this.tools.browser === 'chrome') chip('globe', this.tools.browser === 'chrome' ? 'Chrome' : 'Arcnave browser', () => { this.tools.browser = ''; });
     if (this.tools.browser === 'off') chip('globe', 'No browser', () => { this.tools.browser = ''; }, 'The browser is off for this chat');
-    if (this.design) chip('layoutTemplate', this.designName || 'Design system', () => { this.design = ''; }, 'Pages and decks use this design system');
     if (this.mcpOff.size) chip('plug', `${this.mcpOff.size} connector${this.mcpOff.size === 1 ? '' : 's'} off`, () => { this.mcpOff.clear(); });
     this.chips.hidden = !this.chips.childElementCount;
   }
@@ -870,70 +842,6 @@ ${add}` : add;
     return false;
   }
 
-  // ---- dictation: microphone -> 16 kHz mono WAV -> /api/transcribe (local whisper.cpp, nothing leaves the computer)
-  async toggleDictation() {
-    if (this.rec) { this.stopDictation(); return; }
-    if (this.recStarting) return;                      // a second click while the microphone opens
-    this.recStarting = true;
-    let stream;
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
-    catch (e) { this.recStarting = false; toast('Could not use the microphone: ' + (e.message || e.name)); return; }
-    this.recStarting = false;
-    if (this.recCancel) { this.recCancel = false; stream.getTracks().forEach((t) => t.stop()); return; }
-    const ac = new AudioContext();
-    const src = ac.createMediaStreamSource(stream);
-    const proc = ac.createScriptProcessor(4096, 1, 1);
-    const chunks = [];
-    // 2026-11-28 (owner: "mike enable aagalanu nenaikren"): the button shows the live input level, and the loudest
-    // moment is kept, so a take with no speech is not sent to Whisper (Whisper writes "you" for silence)
-    const level = { max: 0 };
-    proc.onaudioprocess = (ev) => {
-      const d = ev.inputBuffer.getChannelData(0);
-      chunks.push(new Float32Array(d));
-      let e = 0; for (let k = 0; k < d.length; k += 2) e += d[k] * d[k];
-      const rms = Math.sqrt(e / (d.length / 2));
-      if (rms > level.max) level.max = rms;
-      this.micBtn.style.setProperty('--lvl', Math.min(1, rms * 14).toFixed(2));
-    };
-    src.connect(proc); proc.connect(ac.destination);
-    const t0 = Date.now();
-    const dev = (stream.getAudioTracks()[0] || {}).label || 'microphone';
-    this.rec = { stream, ac, proc, src, chunks, rate: ac.sampleRate, level, dev,
-      timer: setInterval(() => { this.hint.textContent = `Listening… ${Math.round((Date.now() - t0) / 1000)}s`; }, 500) };
-    this.hint.textContent = 'Listening…';
-    this.hint.title = `Microphone: ${dev}`;
-    this.micBtn.classList.add('is-rec'); this.micBtn.setAttribute('aria-pressed', 'true'); this.micBtn.dataset.tip = 'Stop and turn into text';
-    this.recLimit = setTimeout(() => this.stopDictation(), 120000);   // two minutes at most per take
-  }
-
-  async stopDictation() {
-    const r = this.rec; if (!r) return;
-    this.rec = null; clearTimeout(this.recLimit); clearInterval(r.timer);
-    r.proc.disconnect(); r.src.disconnect(); r.stream.getTracks().forEach((t) => t.stop()); r.ac.close();
-    this.micBtn.classList.remove('is-rec'); this.micBtn.setAttribute('aria-pressed', 'false'); this.micBtn.dataset.tip = 'Dictate (speak, then click again)';
-    this.micBtn.style.removeProperty('--lvl');
-    const wav = toWav16k(r.chunks, r.rate);
-    if (wav.byteLength < 16000) { this.hint.textContent = ''; return; }       // under half a second: nothing said
-    if (r.level.max < 0.012) {
-      this.hint.textContent = '';
-      toast(`I could not hear you. The microphone in use is “${r.dev}”: check it is the right one and not muted (Windows Settings > Sound > Input).`, { ms: 7000 });
-      return;
-    }
-    this.hint.textContent = 'Turning speech into text…';
-    this.micBtn.disabled = true;
-    try {
-      const d = await api('/api/transcribe', { method: 'POST', raw: true, body: wav, headers: { 'Content-Type': 'audio/wav' } });
-      const text = (d && d.text || '').trim();
-      if (text) {
-        const v = this.input.value, at = this.input.selectionStart ?? v.length;
-        const pre = v.slice(0, at), post = v.slice(at);
-        this.input.value = pre + (pre && !/\s$/.test(pre) ? ' ' : '') + text + post;
-        this.grow(); this.sync(); this.focus();
-      } else toast('No speech was heard.');
-    } catch (e) { toast('Dictation failed: ' + e.message); }
-    finally { this.micBtn.disabled = false; this.hint.textContent = ''; this.sync(); }
-  }
-
   togglePlusOld(force) {
     const open = force ?? this.plusList.hidden;
     this.plusList.hidden = !open;
@@ -989,15 +897,15 @@ ${add}` : add;
     if (this.where) this.setPlaceholder(this.where);
   }
 
-  renderWeb() {
-    this.webBtn.textContent = '';
-    this.webBtn.append(icon('globe', { size: 18 }));
-    this.webBtn.classList.toggle('on', this.web);
-    this.webBtn.setAttribute('aria-pressed', String(this.web));
-    this.webBtn.setAttribute('aria-label', `Web ${this.web ? 'on' : 'off'}`);
-    this.webBtn.dataset.tip = this.web ? 'Web on · the agent can use the internet for this message'
-      : 'Web off · the agent works offline. Click to let it use the internet';
+  /** Web on/off (the + menu's Web row). Off shows a "Web off" chip in the box, so the offline state stays visible. */
+  setWeb(on) {
+    this.web = !!on; store.set('web', this.web);
+    // Claude: "You must have web search turned on for research to function" (ha-11088861:4)
+    if (!this.web && this.chatOpts.research) { this.chatOpts.research = false; toast('Research needs Web, so it is off too.'); }
+    this.renderWeb();
   }
+
+  renderWeb() { if (this.chips) this.renderChips(); }
 
   /** The folder the next new chat works in (desktop app). Locked inside a chat: a chat keeps its folder. */
   setFolder(p, { locked = false } = {}) {
@@ -1036,7 +944,7 @@ ${add}` : add;
     // anchor to whatever is on screen: the tray button is hidden in Quick mode (then the + button)
     const anchor = this.folderBtn.offsetParent ? this.folderBtn : this.attachBtn;
     menu(anchor, [
-      ...folders().slice(0, 8).map((f) => ({ label: f.name, hint: f.path, icon: 'folder', checked: f.path === this.folder, onClick: () => use(f.path) })),
+      ...folders().slice(0, 8).map((f) => ({ label: f.name, hint: f.path, icon: 'folder', radio: true, checked: f.path === this.folder, onClick: () => use(f.path) })),   // menuitemradio (APG Menu, audit U7)
       ...(desktop ? ['-', { label: 'Choose a folder…', icon: 'folderPlus', onClick: choose }] : []),
       ...(this.folder ? [{ label: 'No folder', icon: 'x', onClick: () => use(null) }] : []),
     ], { cls: 'menu-modes' });

@@ -67,7 +67,7 @@ async fn model_stub() -> String {
                     }
                 }
                 let t = String::from_utf8_lossy(&buf).into_owned();
-                STUB_BODIES.lock().unwrap().push(t.clone());
+                STUB_BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(t.clone());
                 let resp = if t.starts_with("GET") {
                     let b = json!({"data": [{"id": "m", "max_model_len": 128000}]}).to_string();
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
@@ -464,8 +464,11 @@ async fn web_note_carries_the_sources_sentence_only_with_the_switch() {
         let task = task_of(&v);
         assert_eq!(task.contains(sentence), want, "switch {on}, web {web}: {task}");
         if want {
-            assert!(task.trim_end().ends_with("say which one you rely on.]"), "{task}");
+            let web_note = task.split("\n\n[Web search:").next().unwrap_or("");
+            assert!(web_note.trim_end().ends_with("say which one you rely on.]"), "{task}");
         }
+        // 2026-11-29: with Web on the search-when note follows the Web note (prompts::WEB_SEARCH_WHEN_NOTE)
+        assert_eq!(task.contains("[Web search: when the question needs facts"), web, "web {web}: {task}");
     }
 }
 

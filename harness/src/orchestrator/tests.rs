@@ -66,7 +66,7 @@ async fn stub(replies: Vec<Value>) -> (String, Arc<std::sync::Mutex<usize>>) {
                 let first = t.lines().next().unwrap_or("").to_string();
                 let resp = if first.contains("/chat/completions") {
                     let k = {
-                        let mut g = served.lock().unwrap();
+                        let mut g = served.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         *g += 1;
                         *g
                     };
@@ -153,7 +153,7 @@ async fn orchestrator_matches_python_with_a_scripted_model() {
         }
         assert_eq!(orch.ctx.messages.len(), want.len(), "{name}: message count");
         assert_eq!(json!(results), case["results"], "{name}: results");
-        assert_eq!(json!(*served.lock().unwrap()), case["served"], "{name}: replies served");
+        assert_eq!(json!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner)), case["served"], "{name}: replies served");
         let mut files = Map::new();
         let mut stack = vec![wd.clone()];
         while let Some(d) = stack.pop() {
@@ -195,7 +195,7 @@ async fn sa1_bad_output_file_is_refused_before_the_subagent_runs() {
     let orch = Orchestrator::new(o).await.unwrap();
     let r = orch.tools.call("run_subagent", &orch.tctx, json!({"kind": "research", "task": "find x", "output_file": "/etc/out.md"})).await;
     assert!(r.starts_with("[error] output_file '/etc/out.md' cannot be used"), "{r}");
-    assert_eq!(*served.lock().unwrap(), 0, "no model call was spent");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 0, "no model call was spent");
 }
 
 /// P1 permission rules at the orchestrator: a deny rule blocks a bash call even in bypassPermissions
@@ -361,7 +361,7 @@ async fn p2_hooks_updated_input_allow_and_batch_stop() {
     let r = orch.run_session("say hi").await.unwrap();
     assert_eq!(tool_result(&orch, "c2"), "[redacted]");
     assert_eq!((r.final_text.as_str(), r.stopped_by.as_str()), ("batch says stop", "hook_stop"));
-    assert_eq!(*served.lock().unwrap(), 1, "no model call after the batch hook stopped the loop");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 1, "no model call after the batch hook stopped the loop");
 }
 
 /// P3 at the orchestrator: the folder's CLAUDE.md (and its unscoped rule) is a system message of the first request,
@@ -419,7 +419,7 @@ async fn p3_folder_claude_md_reaches_the_model_and_subfolders_load_on_demand() {
     // context: fork - the body runs as a checker subagent; its reply comes back inline
     let r = orch.tools.call("load_skill", &orch.tctx, json!({"name": "summarize"})).await;
     assert!(r.contains("<skill_result name=\"summarize\" context=\"fork\" agent=\"checker\">") && r.contains("FORK-REPLY"), "{r}");
-    assert_eq!(*served.lock().unwrap(), 3);
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 3);
 }
 
 /// P5: MCP tools through the orchestrator's permission path. permissions.md:14-20 (a tool that is not read-only asks;
@@ -464,7 +464,7 @@ async fn p5_mcp_tools_follow_permission_rules() {
     o.tools = Some(Arc::new(default_registry().with_mcp(c.tools)));
     o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DontAsk), None, s.gates.clone(), bus().clone())));
     let mut orch = Orchestrator::new(o).await.unwrap();
-    assert_eq!(orch.tctx.mcp_tools.lock().unwrap().len(), orch.tools.mcp_tools().len(), "subagents can inherit them");
+    assert_eq!(orch.tctx.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), orch.tools.mcp_tools().len(), "subagents can inherit them");
     assert!(!orch.schemas().iter().any(|t| t["function"]["name"] == "mcp__fake__env"), "the deny rule removed it");
     assert!(orch.schemas().iter().any(|t| t["function"]["name"] == "mcp__fake__echo"));
     orch.run_session("use the tools").await.unwrap();
@@ -545,7 +545,7 @@ async fn p1_webfetch_allow_rule_covers_every_call_of_a_parallel_group() {
         }
     });
     for h in ["one.p1web.example", "two.p1web.example", "three.p1web.example"] {
-        crate::tools::web::host_map().lock().unwrap().insert(h.into(), page_base.clone());
+        crate::tools::web::host_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(h.into(), page_base.clone());
     }
     let run = |tag: &'static str, allow: Vec<&'static str>| {
         let base = base.clone();
@@ -578,7 +578,7 @@ async fn p1_webfetch_allow_rule_covers_every_call_of_a_parallel_group() {
             let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
             o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DontAsk), None, s.gates.clone(), bus().clone())));
             let mut orch = Orchestrator::new(o).await.unwrap();
-            orch.tctx.state.lock().unwrap().web = Some(true);
+            orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web = Some(true);
             orch.run_session("what is the value?").await.unwrap();
             ["f1", "f2", "f3"].map(|id| orch.ctx.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
                 .and_then(|m| m["content"].as_str()).unwrap_or("").to_string())
@@ -666,7 +666,7 @@ async fn p0c_consecutive_requests_only_append() {
     let mut orch = Orchestrator::new(o).await.unwrap();
     orch.run_session("run the two commands").await.unwrap();
     orch.run_session("and again").await.unwrap();
-    assert_eq!(*served.lock().unwrap(), 4);
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 4);
     let traj = std::fs::read_to_string(&orch.traj.path).unwrap();
     let divs: Vec<String> = traj.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|r| r["kind"] == "llm" || r["type"] == "llm")
@@ -742,7 +742,7 @@ async fn p1_model_fallback_on_overload() {
                     let mut tmp = [0u8; 65536];
                     let n = s.read(&mut tmp).await.unwrap_or(0);
                     if String::from_utf8_lossy(&tmp[..n]).contains("/chat/completions") {
-                        *h.lock().unwrap() += 1;
+                        *h.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
                     }
                     let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy").as_bytes()).await;
                 });
@@ -779,14 +779,14 @@ async fn p1_model_fallback_on_overload() {
         let r = orch.run_session("hi").await;
         if switches {
             assert_eq!(r.unwrap().final_text, "from b", "{tag}");
-            let a1 = *hits_a.lock().unwrap();
+            let a1 = *hits_a.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let r2 = orch.run_session("again").await.unwrap();
             assert_eq!(r2.final_text, "from b again");
-            assert!(*hits_a.lock().unwrap() > a1, "the next message tries the primary first");
-            assert_eq!(*served_b.lock().unwrap(), 2);
+            assert!(*hits_a.lock().unwrap_or_else(std::sync::PoisonError::into_inner) > a1, "the next message tries the primary first");
+            assert_eq!(*served_b.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2);
         } else {
             assert!(r.is_err() || !r.as_ref().unwrap().final_text.contains("from b"), "{tag}: a 429 must not switch");
-            assert_eq!(*served_b.lock().unwrap(), 0);
+            assert_eq!(*served_b.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 0);
         }
     }
 }
@@ -846,7 +846,7 @@ async fn p1_denial_threshold_ends_the_run() {
     let mut orch = Orchestrator::new(o).await.unwrap();
     let r = orch.run_session("clean up").await.unwrap();
     assert!(r.final_text.contains("blocked actions"), "{}", r.final_text);
-    assert_eq!(*served.lock().unwrap(), 3, "no model call after the third denial");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 3, "no model call after the third denial");
 }
 
 /// P1 2026-11-28 (LOG-01-120, SDK-30-292/293): a background job that ended gets one notice saying no human input occurred.
@@ -924,9 +924,9 @@ async fn p2_rewind_forgets_reads_of_rewound_turns() {
     let mut orch = Orchestrator::new(o).await.unwrap();
     orch.run_session("hi").await.unwrap();
     orch.run_session("read a.txt").await.unwrap();
-    assert!(!orch.tctx.state.lock().unwrap().files_read.is_empty());
+    assert!(!orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_read.is_empty());
     orch.rewind(1).unwrap();
-    assert!(orch.tctx.state.lock().unwrap().files_read.is_empty(), "the read of the rewound turn is forgotten");
+    assert!(orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_read.is_empty(), "the read of the rewound turn is forgotten");
 }
 
 /// P1 2026-11-28 (LOG-01-442, CC1-21-11, BUILD-21-06): with fixes.keep_partial_stream a reply cut mid-stream keeps
@@ -957,7 +957,7 @@ async fn p1_cut_stream_is_kept_and_continued() {
     let mut orch = Orchestrator::new(o).await.unwrap();
     let r = orch.run_session("say hello").await.unwrap();
     assert_eq!(r.final_text, "Hello world.");
-    assert_eq!(*served.lock().unwrap(), 2);
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2);
 }
 
 /// CC2-19-5, W010-9, SDK-12-19, W007-28: No with a note refuses only that call with the note as the reason, Yes with a
@@ -1020,7 +1020,7 @@ async fn cc2_19_5_approval_notes_and_bare_no_stops() {
     assert!(!wd.join("v2.txt").exists());
     assert!(res("c3").starts_with("[denied by user] do not perform"), "{}", res("c3"));
     assert!(r.final_text.contains("You declined that action"), "{}", r.final_text);
-    assert_eq!(*served.lock().unwrap(), 3, "no model call after the bare No");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 3, "no model call after the bare No");
     let blocked: Vec<Value> = bus().history("cc2195chat").into_iter().filter(|e| e["type"] == "tool_blocked").collect();
     assert_eq!(blocked.len(), 2, "{blocked:?}");
     assert!(blocked.iter().all(|e| e["by"] == "user" && e["name"] == "bash"));
@@ -1039,4 +1039,52 @@ fn output_style_text_reads_the_style_file() {
     assert_eq!(output_style_text(&s).as_deref(), Some("Explain step by step."));
     s.output_style = "../secret".into();
     assert_eq!(output_style_text(&s), None, "no path out of the styles folder");
+}
+
+/// 2026-11-29 auto mode (automode.rs; permission-modes.md:327, 560-570): a second model call reviews a call that would
+/// ask. Allow runs it, block tells the model why, and 3 blocks in a row pause auto mode so the next call asks the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_mode_reviews_blocks_and_pauses() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-automode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let allow = json!({"content": "{\"decision\": \"allow\", \"reason\": \"the user asked to clean up\"}"});
+    let block = json!({"content": "{\"decision\": \"block\", \"reason\": \"deletes files the user did not name\"}"});
+    let rm = |i: usize| json!({"tool_calls": [[format!("c{i}"), "bash", {"cmd": format!("rm -f v{i}.txt")}]]});
+    // model, review, model, review, ... ; c5 is asked (auto paused) and nobody answers
+    let replies = vec![rm(1), allow, rm(2), block.clone(), rm(3), block.clone(), rm(4), block, rm(5), json!({"content": "done"})];
+    let (url, served) = stub(replies).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    for i in 1..=5 {
+        std::fs::write(wd.join(format!("v{i}.txt")), "x").unwrap();
+    }
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::Auto), Some(std::time::Duration::from_millis(50)), s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("clean up").await.unwrap();
+    let res = |id: &str| orch.ctx.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+    assert!(!res("c1").starts_with("[blocked") && !res("c1").starts_with("[denied"), "{}", res("c1"));
+    assert!(!wd.join("v1.txt").exists(), "the allowed rm ran");
+    for id in ["c2", "c3", "c4"] {
+        assert!(res(id).starts_with("[blocked by auto mode] deletes files the user did not name"), "{id}: {}", res(id));
+    }
+    assert!(wd.join("v2.txt").exists() && wd.join("v4.txt").exists(), "blocked calls did not run");
+    assert!(res("c5").starts_with("[denied by user]"), "paused auto mode asks the user: {}", res("c5"));
+    assert!(wd.join("v5.txt").exists());
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 10, "no review call for c5");
 }

@@ -105,7 +105,7 @@ export class Sidebar {
   accountMenu() {
     const u = this.user || {};
     menu(this.userBtn, [
-      { label: u.name || 'Account', hint: u.role === 'admin' ? 'Admin · all features' : (u.role || ''), icon: 'user', checked: true, onClick: () => {} },
+      { label: u.name || 'Account', hint: u.role === 'admin' ? 'Admin · all features' : (u.role || ''), icon: 'user', radio: true, checked: true, onClick: () => {} },   // the signed-in account: menuitemradio (APG Menu, audit U7)
       '-',
       { label: 'Settings', icon: 'settings', kbd: 'Ctrl+,', onClick: () => this.h.onSettings() },
       { label: 'Keyboard shortcuts', icon: 'keyboard', onClick: () => this.h.onShortcuts() },

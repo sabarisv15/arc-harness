@@ -75,7 +75,7 @@ async fn check(ctx: &ToolContext, root: &Path, p: &Path, path: &str, note: &str,
     let cfg = ctx.settings.browser.clone();
     let td = tmpdir("arcnave_check_");
     let shot = td.join("page.png");
-    let allowed = if ctx.state.lock().unwrap().web == Some(false) { vec![] } else { cfg.allowed_domains.clone() };
+    let allowed = if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web == Some(false) { vec![] } else { cfg.allowed_domains.clone() };
     let rel: Vec<String> = p.components().skip(root.components().count()).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let args = json!({"root": root.to_string_lossy(), "rel": rel.join("/"), "allowed": allowed, "wait_ms": wait_ms,
                       "shot": shot.to_string_lossy(), "actions": actions, "shot_dir": td.to_string_lossy()});
@@ -256,7 +256,7 @@ fn run_animation<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<
             }
         }
         let _ = std::fs::remove_dir_all(&td);
-        ctx.state.lock().unwrap().files_touched.insert(format!("/work/{name}.mp4"));
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.insert(format!("/work/{name}.mp4"));
         let dur = match r.get("duration") { Some(Value::Null) | None => "None".to_string(), Some(v) => crate::llm::py_dumps(v) };
         let mut lines = vec![format!("[render_animation] saved /work/{name}.mp4 ({dur} s, {size_kb} KB). The chat shows it under your answer \
                                       by itself; do not paste the code or a link in the answer.")];
@@ -276,6 +276,89 @@ const PIC_MAX_TOKENS: i64 = 16000;
 const PIC_THINKING: i64 = 3000;
 const PIC_TIMEOUT_S: u64 = 300;
 const PROBE_TIMEOUT_S: u64 = 60;
+/// 2026-11-29 (owner's chat "Simple Chat Greeting": the picture "could not be drawn"; its trajectory: `"problems": ["not
+/// finished within 300 s"], "rounds": []`, so the first draw call never came back, and the answer waited 290 s for it).
+/// Past pictures took 20-35 s, with spikes of 170-265 s from the model service. The call was not streamed, so a stalled
+/// request was waited out blind for the whole 300 s. Anthropic's Messages API guidance for long requests: stream them
+/// ("we strongly recommend using streaming" for long-running requests, so the connection shows progress and an idle one
+/// can be dropped). Now the draw call streams; if no token (thinking or text) arrives for PIC_STALL_S it is dropped and
+/// sent once more while time is left; time to first token and stalls go into the trajectory's rounds.
+const PIC_STALL_S: u64 = 60;
+
+/// 2026-11-29 owner ("picture load aagrapa live widget varanum ethume kaatala loading creating mari"): the picture job
+/// says what it is doing while it works, so the chat can show a live "creating" card under the answer instead of
+/// nothing (Claude shows an artifact while it is being written; ChatGPT shows a "Creating image" placeholder that fills
+/// in). Events `picture_progress` {phase: thinking | drawing | checking, round, tokens}, at most about one a second.
+#[derive(Clone)]
+struct PicProg {
+    bus: std::sync::Arc<crate::events::EventBus>,
+    session: String,
+}
+impl PicProg {
+    fn emit(&self, phase: &str, round: usize, tokens: u64) {
+        self.bus.emit(&self.session, "picture_progress", crate::data!("phase" => phase, "round" => round as i64, "tokens" => tokens as i64));
+    }
+}
+
+/// One streamed picture call with the stall rule above. Returns the reply and (first-token seconds, stalls seen).
+async fn pic_call(llm: &crate::llm::LlmClient, msgs: &[Value], o: &crate::llm::RequestOpts, deadline: std::time::Instant,
+                  prog: Option<(&PicProg, usize)>)
+                  -> (Result<crate::llm::LlmResult, crate::llm::LlmError>, Option<f64>, usize) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    let mut stalls = 0;
+    let mut first: Option<f64> = None;
+    loop {
+        let t1 = std::time::Instant::now();
+        let last = Arc::new(AtomicU64::new(0));            // ms after t1 of the latest token; 0 = none yet
+        let fst = Arc::new(AtomicU64::new(0));             // ms after t1 of the first token
+        let (seen, seen1) = (last.clone(), fst.clone());
+        let pg = prog.map(|(p, n)| (p.clone(), n));
+        let (mut chunks, mut sent_at, mut sent_phase) = (0u64, 0u64, "");
+        let mut on = move |e: crate::llm::StreamEvent| {
+            let now = (t1.elapsed().as_millis() as u64).max(1);
+            let _ = seen1.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+            seen.store(now, Ordering::Relaxed);
+            chunks += 1;
+            if let Some((p, n)) = &pg {
+                let phase = if matches!(e, crate::llm::StreamEvent::Reasoning(_)) { "thinking" } else { "drawing" };
+                if phase != sent_phase || now.saturating_sub(sent_at) >= 800 {
+                    p.emit(phase, *n, chunks);
+                    sent_at = now;
+                    sent_phase = phase;
+                }
+            }
+        };
+        let watch = {
+            let last = last.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let now = t1.elapsed().as_millis() as u64;
+                    if now.saturating_sub(last.load(Ordering::Relaxed)) > PIC_STALL_S * 1000 { break; }
+                }
+            }
+        };
+        let r = tokio::select! {
+            r = llm.stream(msgs, o, &|| false, &mut on) => Some(r),
+            _ = watch => None,
+        };
+        let f = fst.load(Ordering::Relaxed);
+        if first.is_none() && f > 0 {
+            first = Some((f as f64 / 100.0).round() / 10.0);
+        }
+        match r {
+            Some(res) => return (res, first, stalls),
+            None => {
+                stalls += 1;
+                let left = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+                if stalls >= 2 || left < PIC_STALL_S {
+                    return (Err(crate::llm::LlmError(format!("stalled: no tokens for {PIC_STALL_S} s ({stalls}x)"))), first, stalls);
+                }
+            }
+        }
+    }
+}
 
 /// (picture fragment, the try line after it).
 pub fn extract(text: &str) -> (String, String) {
@@ -341,17 +424,49 @@ struct PicJob {
     plan: String,
 }
 
-async fn draw(j: &PicJob) -> Value {
+// 2026-11-29 owner (a "Mobile towers" picture: "illustration meaningless ah iruku, model think panratha harness generate
+// pana mudiyalanu nenaikren"). The teacher's plan named phone, tower, base station, exchange and core network, but the
+// picture had two labels in a side column joined by long dashed lines and no label on the phone, the building or the
+// 2026-11-29: a Tanglish question was sent as lang "ta" ("ta for a Tamil or Tanglish question"), so captions came in
+// Tamil script (reply-tests x01); owner rule: Tanglish gets Tanglish. lang "tanglish" added.
+// box: prompts.PICTURE_SYSTEM itself said "at most 4" labels, "right-aligned in the label column" with "a thin dashed
+// line". Rewritten from Anthropic's diagramming guidance (artifact-diagramming skill: "Depict the mechanism, not its
+// name"; "put the meaning on the mark itself"; "Label the arrows"; "Match complexity to the stakes ... no forced
+// minimalism"): every object the plan names is drawn and labelled on or beside itself, the moving thing is labelled
+// with what it is, and the read-through checks the plan is covered.
+/// 2026-11-29 (Rust-only wording; py_prompts.json keeps the Python text): the picture kit now scales a part about its
+/// own centre (apps/web/js/widgetkit.js place(), CSS Transforms transform-box: fill-box; transform-origin: center), so
+/// the prompt says so.
+pub const PIC_SCALE_OLD: &str = "rotate about ox,oy, scale, opacity)";
+pub const PIC_SCALE_NEW: &str = "rotate about ox,oy, scale about the part's own centre or about ox,oy, opacity)";
+/// 2026-11-29 (owner: "illustration vera mari idea pani kamikanum think and decide"): the solar picture redrew the
+/// answer's table on 8 orbit rings, and a system-prompt line alone was followed in 1 of 2 Qwen 3.8 Flash runs. The plan
+/// field is read at the moment of the call (Anthropic tool use, "Provide extremely detailed descriptions ... by far the
+/// most important factor in tool performance"); the rule is the artifact-diagramming guidance ("Depict the mechanism,
+/// not its name", "If a sentence says it faster, write the sentence", "One figure, one claim"). Rust-only wording; the
+/// Python-parity schema test maps it back with PIC_PLAN_DESC_OLD.
+pub const PIC_PLAN_DESC_OLD: &str = "the parts to draw; 3 to 6 steps in order, each one stage with a short caption in the user's language; the numbers your answer uses; a slider only if a number changes the result";
+pub const PIC_PLAN_DESC: &str = "start with \"Claim:\" and the one idea this picture makes visible that your words and any table cannot show well (how it works step by step, a cause and its effect, a change over time, a true scale, or two cases side by side); never just the topic's name drawn as a labelled diagram or your table redrawn. Then the parts to draw for that claim; 3 to 6 steps in order, each one stage with a short caption in the user's language; the numbers your answer uses; a slider only if a number changes the result";
+fn picture_system() -> String { py("prompts.PICTURE_SYSTEM").replace(PIC_SCALE_OLD, PIC_SCALE_NEW) }
+
+async fn draw(j: &PicJob, prog: Option<PicProg>) -> Value {
     let user = format!("Student's question: {}\nLanguage for captions, labels and the try line: {}\nTopic: {}\nThe teacher's plan: {}\n\n\
                         Write the ```widget:html block now, then the one try line.",
-                       j.question.chars().take(1500).collect::<String>(), if j.lang == "ta" { "Tamil (Tamil script)" } else { "English" }, j.topic, j.plan);
-    let mut msgs = vec![json!({"role": "system", "content": py("prompts.PICTURE_SYSTEM")}), json!({"role": "user", "content": user})];
+                       j.question.chars().take(1500).collect::<String>(), match j.lang.as_str() { "ta" => "Tamil (Tamil script)", "tanglish" => "Tanglish (Tamil words in English letters, as the student wrote)", _ => "English" }, j.topic, j.plan);
+    let mut msgs = vec![json!({"role": "system", "content": picture_system()}), json!({"role": "user", "content": user})];
     let t0 = std::time::Instant::now();
     let (mut fragment, mut try_line, mut problems, mut rounds) = (String::new(), String::new(), Vec::<String>::new(), vec![]);
     for n in 0..=FIX_ROUNDS {
         let t1 = std::time::Instant::now();
         let o = crate::llm::RequestOpts { max_tokens: Some(PIC_MAX_TOKENS), thinking_budget: Some(PIC_THINKING), ..Default::default() };
-        let res = match j.llm.chat(&msgs, &o).await { Ok(r) => r, Err(e) => { problems = vec![format!("LLMError: {e}").chars().take(300).collect()]; break; } };
+        let deadline = t0 + Duration::from_secs(PIC_TIMEOUT_S);
+        if let Some(p) = &prog { p.emit("thinking", n, 0); }
+        let (res, ttft, stalls) = pic_call(&j.llm, &msgs, &o, deadline, prog.as_ref().map(|p| (p, n))).await;
+        let res = match res { Ok(r) => r, Err(e) => {
+            problems = vec![format!("LLMError: {e}").chars().take(300).collect()];
+            rounds.push(json!({"round": n, "how": "failed", "first_token_s": ttft, "stalls": stalls, "llm_s": (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
+            break;
+        } };
         let mut how = "draw";
         if n > 0 && !fragment.is_empty() {
             if let Some(ed) = apply_edits(&fragment, &res.content) {
@@ -371,12 +486,13 @@ async fn draw(j: &PicJob) -> Value {
             (fragment, try_line) = extract(&res.content);
         }
         let chk = if fragment.is_empty() { problems = vec!["no ```widget:html block in the reply".into()]; json!({}) } else {
+            if let Some(p) = &prog { p.emit("checking", n, res.completion_tokens as i64 as u64); }
             let c = probe(&j.python, &fragment).await;
             problems = c.get("problems").and_then(|p| p.as_array()).map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
             c
         };
         let check_s = t1.elapsed().as_secs_f64() - res.latency_s;
-        rounds.push(json!({"round": n, "how": how, "llm_s": (res.latency_s * 10.0).round() / 10.0, "out_tokens": res.completion_tokens,
+        rounds.push(json!({"round": n, "how": how, "llm_s": (res.latency_s * 10.0).round() / 10.0, "out_tokens": res.completion_tokens, "first_token_s": ttft, "stalls": stalls,
                            "check_s": (check_s * 10.0).round() / 10.0, "problems": problems, "check_error": chk.get("error").cloned().unwrap_or(json!(""))}));
         if problems.is_empty() {
             break;
@@ -395,7 +511,8 @@ async fn draw(j: &PicJob) -> Value {
 
 async fn picture_job(j: PicJob, session: String, bus: std::sync::Arc<crate::events::EventBus>) -> Value {
     bus.emit(&session, "picture_start", crate::data!("topic" => j.topic.clone()));
-    let mut r = match tokio::time::timeout(Duration::from_secs(PIC_TIMEOUT_S), draw(&j)).await {
+    let prog = PicProg { bus: bus.clone(), session: session.clone() };
+    let mut r = match tokio::time::timeout(Duration::from_secs(PIC_TIMEOUT_S), draw(&j, Some(prog))).await {
         Ok(v) => v,
         Err(_) => json!({"fragment": "", "try": "", "problems": [format!("not finished within {PIC_TIMEOUT_S} s")], "rounds": [], "s": PIC_TIMEOUT_S}),
     };
@@ -416,17 +533,17 @@ async fn picture_job(j: PicJob, session: String, bus: std::sync::Arc<crate::even
 
 fn run_picture<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        if !ctx.state.lock().unwrap().picture_tasks.is_empty() {
+        if !ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.is_empty() {
             return Ok("[error] one picture per answer: it is already being drawn. Write the answer now.".into());
         }
         let Some(llm) = ctx.llm.clone() else { return Ok("[error] no model available to draw the picture".into()) };
-        let job = PicJob { llm, python: ctx.settings.browser.python.clone(), question: ctx.state.lock().unwrap().user_task.clone(),
+        let job = PicJob { llm, python: ctx.settings.browser.python.clone(), question: ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_task.clone(),
                            topic: arg_str(&a, "topic").unwrap_or_default().chars().take(200).collect(),
-                           lang: if arg_str(&a, "lang").as_deref() == Some("ta") { "ta".into() } else { "en".into() },
+                           lang: match arg_str(&a, "lang").as_deref() { Some("ta") => "ta".into(), Some("tanglish") => "tanglish".into(), _ => "en".into() },
                            plan: arg_str(&a, "plan").unwrap_or_default().chars().take(3000).collect() };
         let bus = ctx.events.clone().unwrap_or_else(|| crate::events::bus().clone());
         let h = tokio::spawn(picture_job(job, ctx.session_id.clone(), bus));
-        ctx.state.lock().unwrap().picture_tasks.push(h);
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.push(h);
         Ok("[started] The picture is being drawn and checked in the background; the app adds it under your answer with its own line \
             on what to try. Now write the answer: the explanation and the real-life example. Do not write picture code, describe its \
             steps, or say it is missing.".into())
@@ -621,8 +738,8 @@ pub fn tools() -> Vec<Tool> {
         Tool { name: "make_picture", description: "Draw the interactive picture for a concept doubt in the background, only when the user asks for a picture or says the explanation was not clear (a concept doubt or a real-life example alone is no reason): a second model draws a step player from your plan and checks it in a real browser, and the app shows it under your answer when it is ready. Call it first, before you write the answer, at most once per answer; then write the explanation and the real-life example. Do not write picture code yourself. Not for a Lab simulation (write the widget:lab block).".into(),
                parameters: json!({"type": "object", "properties": {
                    "topic": {"type": "string", "description": "the concept, in a few words"},
-                   "lang": {"type": "string", "enum": ["ta", "en"], "description": "ta for a Tamil or Tanglish question, else en"},
-                   "plan": {"type": "string", "description": "the parts to draw; 3 to 6 steps in order, each one stage with a short caption in the user's language; the numbers your answer uses; a slider only if a number changes the result"}},
+                   "lang": {"type": "string", "enum": ["ta", "tanglish", "en"], "description": "ta for a question in Tamil script, tanglish for Tamil typed in English letters, else en"},
+                   "plan": {"type": "string", "description": PIC_PLAN_DESC}},
                    "required": ["topic", "lang", "plan"]}),
                run: run_picture, read_only: true, schema_fn: None, available: Some(picture_on) },
     ]

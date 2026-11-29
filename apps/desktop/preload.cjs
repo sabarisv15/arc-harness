@@ -3,8 +3,17 @@
 'use strict';
 const { contextBridge, ipcRenderer } = require('electron');
 
+// 2026-11-29 audit X8: the app version (main.cjs app.getVersion(), passed with webPreferences.additionalArguments,
+// Electron's documented way to hand small data to a sandboxed preload); a plain string, '' when it is missing
+const ARG = '--arcnave-version=';
+const VERSION = ((process.argv || []).find((a) => typeof a === 'string' && a.startsWith(ARG)) || '').slice(ARG.length);
+
 contextBridge.exposeInMainWorld('arcnaveDesktop', {
   platform: process.platform,
+  version: VERSION,                                               // e.g. '0.1.0' (package.json "version")
+  // 2026-11-29 audit H4: the harness, bridge or model adapter stopped and was restarted, or stopped too often and was
+  // left off: s = {name: 'harness'|'bridge'|'adapter', state: 'restarted'|'failed', code, signal}
+  onLocalState: (cb) => { const f = (_e, s) => cb(s); ipcRenderer.on('local:state', f); return () => ipcRenderer.removeListener('local:state', f); },
   pickFolder: () => ipcRenderer.invoke('folder:pick'),            // -> {path, name} | null
   revealFolder: (p) => ipcRenderer.invoke('folder:reveal', p),    // only folders picked above
   folderExists: (p) => ipcRenderer.invoke('folder:exists', p),
@@ -23,7 +32,11 @@ contextBridge.exposeInMainWorld('arcnaveDesktop', {
   computerUse: {
     start: () => ipcRenderer.send('computer:active', true),
     end: () => ipcRenderer.send('computer:active', false),
+    // 2026-11-29: the current action, shown on the always-on-top pill (main.cjs showCuPill)
+    action: (title) => ipcRenderer.send('computer:action', String(title || '')),
     onStop: (cb) => { const f = () => cb(); ipcRenderer.on('computer:stop', f); return () => ipcRenderer.removeListener('computer:stop', f); },
+    // 2026-11-29: the window is docked on the right while the agent uses the screen (main.cjs cuDock); true / false
+    onDock: (cb) => { const f = (_e, on) => cb(!!on); ipcRenderer.on('computer:dock', f); return () => ipcRenderer.removeListener('computer:dock', f); },
   },
   // 2026-11-28 E1/E5/E6: the built-in browser (main.cjs + browser.cjs). The page reserves a panel and sends its rect
   // (CSS px of this window) with show(); the native view is drawn there. state = {visible, url, title, loading,

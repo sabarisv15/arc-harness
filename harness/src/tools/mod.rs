@@ -172,7 +172,7 @@ pub struct ToolState {
 impl ToolContext {
     /// Before a file tool changes `p`: the chat's checkpoint keeps what it was (checkpointing.md:17).
     pub fn checkpoint_before_write(&self, p: &std::path::Path) {
-        let s = self.state.lock().unwrap().checkpoints.clone();
+        let s = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).checkpoints.clone();
         if let Some(s) = s {
             s.track(p);
         }
@@ -380,7 +380,7 @@ impl ToolRegistry {
             Ok(out) => cap_output(ctx, name, &out),
             Err(e) => {
                 if CALL_SCOPE.try_with(|s| s.borrow_mut().traceback = Some(e.clone())).is_err() {
-                    ctx.state.lock().unwrap().traceback = Some(e.clone());
+                    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).traceback = Some(e.clone());
                 }
                 format!("[error] {name} failed: {e}")
             }
@@ -756,7 +756,7 @@ pub fn spill_write(ctx: &ToolContext, n: u32, name: &str, out: &str) -> std::io:
 
 /// The next spill number of this chat.
 pub fn next_spill(ctx: &ToolContext) -> u32 {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     st.spill_n += 1;
     st.spill_n
 }
@@ -770,7 +770,7 @@ pub fn cap_output(ctx: &ToolContext, name: &str, out: &str) -> String {
         cap = cap.max(b.read_tool_max_tokens);
     }
     if name == "read" {
-        cap = cap.max(std::mem::take(&mut ctx.state.lock().unwrap().read_large_tokens));
+        cap = cap.max(std::mem::take(&mut ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_large_tokens));
     }
     let total = estimate_tokens(out);
     if cap <= 0 || total <= cap {

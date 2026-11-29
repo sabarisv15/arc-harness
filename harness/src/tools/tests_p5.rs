@@ -71,13 +71,13 @@ async fn stdio_server_lists_pages_and_calls_tools() {
     }
     assert!(!names.iter().any(|n| n.len() > 128), "a name over 128 characters is left out");
     assert!(c.rows[0]["warnings"].to_string().contains("over 128 characters"), "{:?}", c.rows);
-    assert_eq!(c.tools[0].client.server_info.lock().unwrap()["client"], "arcnave-harness");
+    assert_eq!(c.tools[0].client.server_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner)["client"], "arcnave-harness");
     let echo = c.tools.iter().find(|t| t.name == "mcp__fake__echo").unwrap();
     assert!(echo.read_only && !echo.requires_interaction);
     assert!(c.tools.iter().find(|t| t.name == "mcp__fake__consent").unwrap().requires_interaction);
     let ctx = ctx_for(s.clone(), &b);
     // W005-29: tool_search for an MCP tool by its short name says it is already in the tool list
-    *ctx.mcp_tools.lock().unwrap() = c.tools.clone();
+    *ctx.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = c.tools.clone();
     let tsearch = crate::tools::misc::tools().into_iter().find(|t| t.name == "tool_search").unwrap();
     let args: serde_json::Map<String, Value> = serde_json::from_value(json!({"query": "select:echo"})).unwrap();
     let ts = (tsearch.run)(&ctx, args).await.unwrap();

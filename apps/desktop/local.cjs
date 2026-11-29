@@ -10,12 +10,58 @@ const path = require('node:path');
 const net = require('node:net');
 
 const DEFAULTS = { root: 'D:\\arcnave', harnessPort: 47900, bridgePort: 47866, modelPort: 18000 };
+// 2026-11-29 audit H4: the harness, bridge and model adapter had no exit handler, so one that died stayed dead until the
+// app was restarted. Electron crash-reporting tutorial ("Reacting to crashes at runtime",
+// electronjs.org/docs/latest/tutorial/crash-reporting): log the reason and exit code and restart, with a counter that
+// allows at most 3 restarts and drops by one 60 s after each crash ("don't retry forever"). Electron's
+// child-process-gone covers only Chromium's own processes, not child_process.spawn children, so each sidecar gets its
+// own 'exit' handler here (Node child_process docs: 'exit' gives code and signal; 'error' when it cannot start).
+const MAX_RESTARTS = 3;
+const RESTART_WINDOW_MS = 60000;
 
 class Local {
-  constructor(cfg = {}) {
+  /** cfg = config.json "local"; opts.onState({name, state: 'restarted'|'failed', code, signal}) hears about sidecars. */
+  constructor(cfg = {}, opts = {}) {
     this.c = { ...DEFAULTS, ...cfg };
-    this.procs = [];
+    this.sups = [];                               // supervised sidecars: {name, child, crashes, gaveUp}
+    this.stopping = false;
+    this.onState = typeof opts.onState === 'function' ? opts.onState : () => {};
     this.url = `http://127.0.0.1:${this.c.bridgePort}/api/health`;
+  }
+
+  /** One line in the sidecar's own log (data folder), next to what the process itself wrote. */
+  note(file, text) {
+    try { fs.appendFileSync(path.join(Local.dataDir(this.c), file), `[arcnave ${new Date().toISOString()}] ${text}\n`); } catch { /* no folder */ }
+  }
+
+  /** Start `run()` (returns a ChildProcess) and restart it when it exits on its own (audit H4, source above). */
+  supervise(name, run, logFile) {
+    const s = { name, child: null, crashes: 0, gaveUp: false };
+    const go = () => {
+      const p = run();
+      s.child = p;
+      p.on('error', (err) => {
+        this.note(logFile, `${name} could not start: ${err && err.message}`);
+        if (s.child === p && !p.pid) { s.child = null; s.gaveUp = true; this.onState({ name, state: 'failed', error: String(err && err.message) }); }
+      });
+      p.on('exit', (code, signal) => {
+        if (s.child !== p) return;
+        s.child = null;
+        if (this.stopping || s.gaveUp) return;     // the app is quitting, or start() gave up on it
+        s.crashes += 1;
+        const t = setTimeout(() => { s.crashes = Math.max(0, s.crashes - 1); }, RESTART_WINDOW_MS);
+        if (t.unref) t.unref();
+        const again = s.crashes <= MAX_RESTARTS;
+        this.note(logFile, `${name} exited (code ${code}, signal ${signal}); ` +
+          (again ? `restarting (${s.crashes} of ${MAX_RESTARTS} within ${RESTART_WINDOW_MS / 1000} s)` : `not restarting: it stopped ${s.crashes} times within ${RESTART_WINDOW_MS / 1000} s`));
+        if (!again) { s.gaveUp = true; this.onState({ name, state: 'failed', code, signal }); return; }
+        go();
+        this.onState({ name, state: 'restarted', code, signal, count: s.crashes });
+      });
+    };
+    go();
+    this.sups.push(s);
+    return s;
   }
 
   static available(cfg = {}) {
@@ -81,8 +127,9 @@ class Local {
     const adapterPort = this.c.adapterPort || 18100;
     if (fs.existsSync(adapter) && !(await open(adapterPort))) {
       const akey = (this.c.anthropicKeyFile || '~/.arcnave/anthropic_api_key_desktop').replace(/^~(?=[\\/])/, require('node:os').homedir());
-      this.procs.push(spawn(py, [adapter, String(adapterPort)], { cwd: path.dirname(adapter), windowsHide: true,
-        stdio: ['ignore', log('adapter.log'), log('adapter.log')], env: this.env({ ANTHROPIC_KEY_FILE: akey }) }));
+      const ao = { cwd: path.dirname(adapter), windowsHide: true,
+        stdio: ['ignore', log('adapter.log'), log('adapter.log')], env: this.env({ ANTHROPIC_KEY_FILE: akey }) };
+      this.supervise('adapter', () => spawn(py, [adapter, String(adapterPort)], ao), 'adapter.log');   // audit H4
     }
     const henv = { ARCNAVE_CONFIG: path.join(r, 'harness', 'config.desktop.yaml'), ARCNAVE_DATA_DIR: path.join(data, 'harness'),
       ARCNAVE_API_TOKEN: token, ARCNAVE_PORT: String(this.c.harnessPort), ARCNAVE_HOST: '127.0.0.1',
@@ -95,7 +142,8 @@ class Local {
     // 2026-11-16 owner: "desktop app ku switch panu" -> the Rust port of the harness (same routes, same data folder;
     // source in <root>\harness since 2026-11-22, built exe copied to <root>\tools\arc-harness\arc-harness.exe). config.json
     // "local": {"harness": "python"} went back to harness/api.py; that Python harness was deleted 2026-11-22 (owner:
-    // "python harness vendam, rust is default"), so the fallback below now finds nothing to start.
+    // "python harness vendam, rust is default"; CLAUDE.md "Do not bring Python harness code back"). 2026-11-29 audit X1:
+    // its fallback (python -m harness.api, waited on for up to 60 s more on the splash) is removed; the setting is ignored.
     const exe = path.join(r, 'tools', 'arc-harness', 'arc-harness.exe');
     // 2026-11-16 owner: "desktop-la podu" -> the new app (source <root>\harness\ui, copied to
     // <root>\tools\arc-harness\ui). The Rust harness serves it itself (GET /, /static/*), so there is no bridge and no
@@ -103,46 +151,45 @@ class Local {
     // The bridge was where every message met the safety screen (CLAUDE.md "Screen first"); without it the harness
     // runs the same Python screen itself (ARCNAVE_SCREEN_CMD -> tools\arc-harness\screen_cli.py) and refuses a
     // message it cannot screen. config.json "local": {"ui": "old"} brings back the bridge and the old UI; so does a
-    // missing ui folder, and the Python fallback below.
+    // missing ui folder.
     const uiDir = path.join(r, 'tools', 'arc-harness', 'ui');
     const screenCli = path.join(r, 'tools', 'arc-harness', 'screen_cli.py');
     // 2026-11-18 owner: keep the app's own UI (apps/web/harness) and refine it ("ippo irukradha maathu"); the 2026-11-16
     // new app needs "ui": "new" now
     const newUi = this.c.ui === 'new' && fs.existsSync(path.join(uiDir, 'index.html')) && fs.existsSync(screenCli);
-    this.harness = 'python';
+    this.harness = '';
     this.ui = 'old';
     this.token = token;
     // the bridge only calls the harness per request, so it starts at the same time as the harness (2026-11-18: it took
     // ~2.7 s on its own after the harness was up, all of it on a blank window)
-    const bridge = () => this.procs.push(spawn(py, ['harness_bridge.py', String(this.c.bridgePort)], {
-      cwd: path.join(r, 'bridge'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
-      env: this.env({ BRIDGE_HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`, BRIDGE_HARNESS_TOKEN: token,
-        BRIDGE_USER: 'owner', BRIDGE_PASSWORD: this.password,
-        BRIDGE_LLM_URL: modelUrl, BRIDGE_LLM_KEY_FILE: keyFile, ARCNAVE_DATA_DIR: path.join(data, 'harness'),
-        BRIDGE_DATA: path.join(data, 'bridge'), BRIDGE_WEB: path.join(data, 'web'), BRIDGE_SAFETY_PATH: path.join(r, 'safety') }),
-    }));
-    if (!newUi) bridge();
-    if (this.c.harness !== 'python' && fs.existsSync(exe)) {
-      const o = hopts();
-      if (newUi) o.env = this.env({ ...henv, ARCNAVE_UI_DIR: uiDir, ARCNAVE_SCREEN_CMD: `"${py}" "${screenCli}"`, ARCNAVE_SAFETY_PATH: path.join(r, 'safety') });
-      const p = spawn(exe, ['serve'], o);
-      this.procs.push(p);
-      if (await waitOpen(this.c.harnessPort, 20000)) this.harness = 'rust';
-      else { killTree(p); this.procs = this.procs.filter((x) => x !== p); }
+    if (!newUi) {
+      const bo = { cwd: path.join(r, 'bridge'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
+        env: this.env({ BRIDGE_HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`, BRIDGE_HARNESS_TOKEN: token,
+          BRIDGE_USER: 'owner', BRIDGE_PASSWORD: this.password,
+          BRIDGE_LLM_URL: modelUrl, BRIDGE_LLM_KEY_FILE: keyFile, ARCNAVE_DATA_DIR: path.join(data, 'harness'),
+          BRIDGE_DATA: path.join(data, 'bridge'), BRIDGE_WEB: path.join(data, 'web'), BRIDGE_SAFETY_PATH: path.join(r, 'safety') }) };
+      this.supervise('bridge', () => spawn(py, ['harness_bridge.py', String(this.c.bridgePort)], bo), 'bridge.log');   // audit H4
     }
-    if (this.harness === 'rust' && newUi) { this.ui = 'new'; return true; }
-    if (newUi) bridge();                        // the new app fell back to Python: it needs the bridge and the old UI
-    if (this.harness === 'python') {
-      this.procs.push(spawn(py, ['-m', 'harness.api'], hopts()));
-      // ready = the port accepts connections; /health also probes the model and is slow while the VM tunnel is off
-      if (!(await waitOpen(this.c.harnessPort, 60000))) return false;
+    if (!fs.existsSync(exe)) { this.note('harness.log', `no harness at ${exe}`); return false; }
+    const o = hopts();
+    if (newUi) o.env = this.env({ ...henv, ARCNAVE_UI_DIR: uiDir, ARCNAVE_SCREEN_CMD: `"${py}" "${screenCli}"`, ARCNAVE_SAFETY_PATH: path.join(r, 'safety') });
+    const h = this.supervise('harness', () => spawn(exe, ['serve'], o), 'harness.log');   // audit H4
+    // ready = the port accepts connections (a start-up crash is restarted by supervise and still counts here)
+    if (!(await waitOpen(this.c.harnessPort, 20000))) {
+      h.gaveUp = true;
+      if (h.child) killTree(h.child);
+      this.note('harness.log', 'harness did not open its port within 20 s');
+      return false;
     }
+    this.harness = 'rust';
+    if (newUi) { this.ui = 'new'; return true; }
     return waitOpen(this.c.bridgePort, 60000);
   }
 
   stop() {
-    for (const p of this.procs) killTree(p);
-    this.procs = [];
+    this.stopping = true;                         // audit H4: exits from here on are the app quitting, not crashes
+    for (const s of this.sups) { s.gaveUp = true; if (s.child) killTree(s.child); }
+    this.sups = [];
   }
 }
 

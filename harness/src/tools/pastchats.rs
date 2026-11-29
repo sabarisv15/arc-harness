@@ -292,7 +292,7 @@ fn render(rows: &[Value], scan: bool) -> String {
 }
 
 fn scope_of(ctx: &ToolContext) -> Option<PastChatScope> {
-    ctx.state.lock().unwrap().past_chats.clone()
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).past_chats.clone()
 }
 
 const OFF: &str = "[error] Past-chat search is off for this chat (incognito, memory off for this chat, or the user turned \

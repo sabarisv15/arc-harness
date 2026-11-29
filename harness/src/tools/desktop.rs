@@ -286,7 +286,7 @@ fn run_computer<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
         if !cfg!(windows) {
             return Ok("[error] computer use works only in the Windows desktop app.".into());
         }
-        if !ctx.state.lock().unwrap().computer_use {
+        if !ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).computer_use {
             return Ok("[error] Computer use is off for this message; the user turns it on in the message box.".into());
         }
         let action = a.get("action").and_then(Value::as_str).unwrap_or("").to_string();
@@ -295,10 +295,10 @@ fn run_computer<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
         }
         let title = action_title(&action, &a);
         // plan mode changes nothing (permission-modes.md:293): only looking is allowed
-        if ctx.state.lock().unwrap().plan_mode && !["screenshot", "zoom", "cursor_position", "wait"].contains(&action.as_str()) {
+        if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode && !["screenshot", "zoom", "cursor_position", "wait"].contains(&action.as_str()) {
             return Ok(super::claude::PLAN_MODE_REFUSED.into());
         }
-        if !ctx.state.lock().unwrap().computer_ok {
+        if !ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).computer_ok {
             let Some(gate) = &ctx.approvals else { return Ok("[denied] no one can approve computer use in this chat".into()) };
             // force: asked in every permission mode; the user's answer holds for this chat
             let ok = gate.confirm(&ctx.session_id, "Allow Arcnave to control this computer?",
@@ -307,7 +307,7 @@ fn run_computer<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
             if !ok {
                 return Ok("[denied] The user did not allow computer use in this chat. Do not try again; continue without it.".into());
             }
-            ctx.state.lock().unwrap().computer_ok = true;
+            ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).computer_ok = true;
         }
         if let Some(ev) = &ctx.events {
             ev.emit(&ctx.session_id, "computer_action", crate::data!("action" => action.clone(), "title" => title.clone()));
@@ -368,10 +368,10 @@ const NOT_OPEN: &str = "[error] The Arcnave browser is not open (the desktop app
 
 fn run_browser<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        let Some(target) = ctx.state.lock().unwrap().browser_target.clone() else {
+        let Some(target) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).browser_target.clone() else {
             return Ok("[error] The browser is off for this message.".into());
         };
-        if ctx.state.lock().unwrap().web != Some(true) {
+        if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web != Some(true) {
             return Ok("[error] Web is off for this message, so the browser cannot load pages (the app stays offline). Ask the \
                        user to turn Web on.".into());
         }
@@ -380,7 +380,7 @@ fn run_browser<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a
             return Ok(format!("[error] action must be one of: {}", BROWSER_ACTIONS.join(", ")));
         }
         // plan mode changes nothing (permission-modes.md:293): reading and looking only
-        if ctx.state.lock().unwrap().plan_mode
+        if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode
             && !["screenshot", "read_page", "find", "get_text", "tabs_list", "navigate", "back", "forward", "reload", "scroll"].contains(&action.as_str()) {
             return Ok(super::claude::PLAN_MODE_REFUSED.into());
         }
@@ -390,7 +390,7 @@ fn run_browser<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a
         // 2026-11-28: Claude's browser asks per site only in "Manually approve"; "Automatically approve" keeps working
         // without stopping (ha-12902446:5-21). Arcnave's Auto (bypass, no classifier) tells the broker to skip its site
         // prompt; protected steps (passwords, payments, downloads) stay with the model rules and the user.
-        let auto = ctx.approvals.as_ref().is_some_and(|g| g.mode_for(&ctx.session_id) == crate::approvals::Mode::BypassPermissions);
+        let auto = ctx.approvals.as_ref().is_some_and(|g| matches!(g.mode_for(&ctx.session_id), crate::approvals::Mode::BypassPermissions | crate::approvals::Mode::Auto));
         body.insert("auto".into(), json!(auto));
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?;
         let resp = client.post(format!("http://127.0.0.1:{port}/browser")).bearer_auth(&token).json(&Value::Object(body)).send().await;
@@ -538,7 +538,7 @@ mod tests {
                 }
                 if n == 0 { break; }
             }
-            *g2.lock().unwrap() = String::from_utf8_lossy(&all).to_string();
+            *g2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = String::from_utf8_lossy(&all).to_string();
             let png = {
                 let mut c = std::io::Cursor::new(vec![]);
                 image::RgbImage::new(4, 3).write_to(&mut c, image::ImageFormat::Png).unwrap();
@@ -554,17 +554,17 @@ mod tests {
         let sb = crate::sandbox::Sandbox::new(s.clone(), &d.display().to_string(), Some("unsafe"), Some(false));
         let ctx = ToolContext::new(s, sb, "br1");
         {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.browser_target = Some("pane".into());
             st.web = Some(true);
         }
         let out = run_browser(&ctx, m(json!({"action": "screenshot"}))).await.unwrap();
         assert!(out.contains("attached as an image") && out.contains("example.com"), "{out}");
-        let req = got.lock().unwrap().clone();
+        let req = got.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         assert!(req.contains("Bearer tok123") && req.contains("\"target\":\"pane\"") && req.contains("\"action\":\"screenshot\""), "{req}");
-        assert_eq!(ctx.state.lock().unwrap().attach_images.len(), 1);
+        assert_eq!(ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attach_images.len(), 1);
         // web off: nothing is sent
-        ctx.state.lock().unwrap().web = Some(false);
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web = Some(false);
         assert!(run_browser(&ctx, m(json!({"action": "navigate", "url": "https://x"}))).await.unwrap().contains("Web is off"));
         let _ = std::fs::remove_dir_all(d);
     }

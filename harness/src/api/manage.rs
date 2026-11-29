@@ -98,7 +98,7 @@ impl App {
         }
         let Ok(mut o) = chat.orch.try_lock() else { return notes };
         // R7: project servers the user approved while a turn ran start now, in this chat (ha-11725091.txt:7-11)
-        let todo: Vec<String> = std::mem::take(&mut *chat.mcp_todo.lock().unwrap());
+        let todo: Vec<String> = std::mem::take(&mut *chat.mcp_todo.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for server in todo {
             let folder = PathBuf::from(&chat.workdir);
             // M1: a server the user signed in to meanwhile is any scope; a project server still needs its approval
@@ -119,11 +119,11 @@ impl App {
             };
             bus().emit(sid, "mcp_status", data!("server" => server.clone(), "status" => row["status"].clone()));
             {
-                let mut rows = chat.mcp.lock().unwrap();
+                let mut rows = chat.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 rows.retain(|r| r["name"] != json!(server));
                 rows.push(row);
             }
-            *o.tctx.mcp_tools.lock().unwrap() = reg.mcp_tools().to_vec();
+            *o.tctx.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = reg.mcp_tools().to_vec();
             o.tools = Arc::new(reg);
         }
         let mut sw = ChatSwitches::default();
@@ -191,7 +191,7 @@ impl App {
         hidden_all.extend(o.tools.mcp_tools().iter().filter(|t| sw.hides(&t.name)).map(|t| t.name.clone()));
         o.switches = sw;
         {
-            let mut st = o.tctx.state.lock().unwrap();
+            let mut st = o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.hidden_tools = hidden_all;
             st.past_chats = past.then(|| crate::tools::pastchats::PastChatScope {
                 user: user.to_string(), chat_id: crate::tools::pastchats::chat_id(sid), project: m.project.clone() });
@@ -205,14 +205,14 @@ impl App {
             let was_plan = prev.unwrap_or(self.gate.mode) == Mode::Plan;
             if prev != Some(pm) {
                 bus().emit(sid, "permission_mode", data!("mode" => picker_name(pm), "by" => "picker"));
-                let mut st = o.tctx.state.lock().unwrap();
+                let mut st = o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if pm == Mode::Plan && !was_plan {
                     st.plan_mode = true;
                 } else if pm != Mode::Plan && was_plan {
                     st.plan_mode = false;
                 }
             }
-            if pm == Mode::Plan && o.tctx.state.lock().unwrap().plan_mode {
+            if pm == Mode::Plan && o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode {
                 notes.push(PLAN_NOTE.to_string());
             }
             if pm == Mode::BypassPermissions && unisolated && prev != Some(pm) {
@@ -310,10 +310,10 @@ impl App {
         let user = self.user_of(h, &Map::new());
         let mut v = crate::mcp::listing(&self.settings, None);
         let live: Vec<Value> = {
-            let chats = self.chats.lock().unwrap();
-            let su = self.session_user.lock().unwrap();
+            let chats = self.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let su = self.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             chats.iter().filter(|(sid, _)| su.get(*sid).is_some_and(|u| *u == user))
-                .flat_map(|(_, c)| c.mcp.lock().unwrap().clone()).collect()
+                .flat_map(|(_, c)| c.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()).collect()
         };
         let perms = crate::mcp::tool_permissions(&self.settings);
         let conf = crate::mcp::configured(&self.settings, None).servers;
@@ -353,8 +353,17 @@ impl App {
     pub(super) fn mcp_server_put(&self, name: &str, bytes: &Bytes) -> Response<Body> {
         let b = match self.json_body(bytes) { Ok(b) => b, Err(r) => return r };
         let entry = match crate::mcp::app_entry(name, &b) { Ok(e) => e, Err(e) => return json_resp(400, json!({"error": e})) };
+        let url = entry.get("url").and_then(Value::as_str).map(str::to_string);
         match crate::mcp::put_user_server(&self.settings, name, entry) {
-            Ok(()) => json_resp(200, json!({"ok": true, "name": name, "note": "starts in new chats"})),
+            Ok(()) => {
+                // a pre-registered OAuth client's secret goes with the sign-in, never into the config (mcp.md:1146-1190)
+                if let (Some(u), Some(sec)) = (url, b.get("client_secret").and_then(Value::as_str)) {
+                    if let Err(e) = crate::mcp_oauth::set_client_secret(&self.settings, &u, sec) {
+                        return err_obj(500, &e, "error");
+                    }
+                }
+                json_resp(200, json!({"ok": true, "name": name, "note": "starts in new chats"}))
+            }
             Err(e) => err_obj(500, &e, "error"),
         }
     }
@@ -416,11 +425,11 @@ impl App {
     pub(super) async fn mcp_oauth_callback(&self, q: &HashMap<String, String>) -> Response<Body> {
         let (st, page) = match crate::mcp_oauth::finish(&self.settings, q).await {
             Ok((server, _)) => {
-                let chats: Vec<(String, Arc<Chat>)> = self.chats.lock().unwrap().iter().map(|(k, c)| (k.clone(), c.clone())).collect();
+                let chats: Vec<(String, Arc<Chat>)> = self.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(k, c)| (k.clone(), c.clone())).collect();
                 for (sid, c) in chats {
-                    let has = c.mcp.lock().unwrap().iter().any(|r| r["name"] == json!(server) && r["status"] != json!("connected"));
+                    let has = c.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|r| r["name"] == json!(server) && r["status"] != json!("connected"));
                     if has {
-                        let mut todo = c.mcp_todo.lock().unwrap();
+                        let mut todo = c.mcp_todo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if !todo.contains(&server) {
                             todo.push(server.clone());
                         }
@@ -457,9 +466,11 @@ impl App {
         let rows: Vec<Value> = MCP_DIRECTORY.iter().map(|d| {
             let added = conf.iter().any(|c| crate::mcp_oauth::canonical(&c.url) == crate::mcp_oauth::canonical(d.url));
             json!({"name": d.name, "title": d.title, "url": d.url, "transport": d.transport, "description": d.description,
-                   "auth": d.auth, "auth_documented": d.auth_documented, "interactive": d.interactive, "source": d.source, "added": added})
+                   "auth": d.auth, "auth_documented": d.auth_documented, "interactive": d.interactive, "source": d.source, "added": added,
+                   "setup_url": d.setup_url})
         }).collect();
-        json_resp(200, json!({"servers": rows}))
+        // the address the user registers for an "oauth_client" entry (Google: the OAuth client's redirect URI)
+        json_resp(200, json!({"servers": rows, "redirect_uri": crate::mcp_oauth::redirect_uri(&self.settings)}))
     }
 
     // ------------------------------------------------------------ M3 MCP Apps: the view calls its own server
@@ -486,7 +497,7 @@ impl App {
             Some(Value::Object(o)) => o.clone(),
             Some(_) => return json_resp(400, json!({"error": "arguments must be an object"})),
         };
-        let t = chat.tctx.mcp_tools.lock().unwrap().iter().find(|t| t.server == server && (t.remote == tool || t.name == tool)).cloned();
+        let t = chat.tctx.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|t| t.server == server && (t.remote == tool || t.name == tool)).cloned();
         let Some(t) = t else {
             return json_resp(404, json!({"error": format!("no tool {tool:?} of the server {server:?} in this chat")}));
         };
@@ -497,7 +508,7 @@ impl App {
         if !t.app_visible() {
             return refuse(format!("{} is not callable from the app (its visibility leaves out \"app\")", t.name));
         }
-        if chat.tctx.state.lock().unwrap().hidden_tools.contains(&t.name) {
+        if chat.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hidden_tools.contains(&t.name) {
             return refuse(format!("{} is turned off for this chat", t.name));
         }
         let choice = crate::mcp::tool_permissions(&self.settings).get(&t.name).and_then(Value::as_str).map(str::to_string);
@@ -635,36 +646,29 @@ pub struct DirEntry {
     pub auth_documented: bool,
     pub interactive: bool,
     pub source: &'static str,
+    /// where the user gets what sign-in needs (the client ID and secret, or the token)
+    pub setup_url: &'static str,
 }
 
-/// M2: only servers whose URL is in the local docs. CC = CC-20261125/mcp.md; QS = WEB-20261127/pages/cc__mcp-quickstart.md
-/// (":210 Sentry, Linear, and Notion run their MCP servers behind OAuth"); MA = GH1/src/skills/claude-api/shared/
-/// managed-agents-quickstarts; interactive = APP/ha-13454812.txt:20-29 (Amplitude, Asana, Box, Slack have docs URLs;
-/// Canva, Clay, Figma, Hex do not and are left out).
-pub const MCP_DIRECTORY: [DirEntry; 12] = [
-    DirEntry { name: "notion", title: "Notion", url: "https://mcp.notion.com/mcp", transport: "http", description: "Notion pages and databases",
-               auth: "oauth", auth_documented: true, interactive: false, source: "CC mcp.md:74; QS cc__mcp-quickstart.md:210" },
-    DirEntry { name: "asana", title: "Asana", url: "https://mcp.asana.com/sse", transport: "sse", description: "Asana tasks and project boards",
-               auth: "oauth", auth_documented: false, interactive: true, source: "CC mcp.md:106; ha-13454812.txt:21" },
-    DirEntry { name: "stripe", title: "Stripe", url: "https://mcp.stripe.com", transport: "http", description: "Stripe payments data",
-               auth: "oauth", auth_documented: false, interactive: false, source: "CC mcp.md:857, 872" },
-    DirEntry { name: "hubspot", title: "HubSpot", url: "https://mcp.hubspot.com/anthropic", transport: "http", description: "HubSpot CRM",
-               auth: "oauth", auth_documented: false, interactive: false, source: "CC mcp.md:918" },
+/// M2 / 2026-11-29 owner: "connectors la gmail, gdrive, github nu 3 connector matum pothum". Only servers whose address
+/// a source documents: GitHub from CC-20261125/mcp.md:1004-1009 (local docs); Gmail and Google Drive from Google's own
+/// Workspace MCP docs (developers.google.com/workspace/gmail/api/reference/mcp, .../drive/api/reference/mcp and
+/// .../guides/configure-mcp-servers, read 2026-11-29: Streamable HTTP, generally available, OAuth with the user's own
+/// Google Cloud OAuth client ID and secret; no dynamic client registration). auth "oauth_client" = the user enters a
+/// client ID and secret (mcp.md:1146-1190 pre-registered client).
+pub const MCP_DIRECTORY: [DirEntry; 3] = [
+    DirEntry { name: "gmail", title: "Gmail", url: "https://gmailmcp.googleapis.com/mcp/v1", transport: "http",
+               description: "Search, read and draft email in your Gmail",
+               auth: "oauth_client", auth_documented: true, interactive: false,
+               source: "developers.google.com/workspace/gmail/api/reference/mcp; .../guides/configure-mcp-servers",
+               setup_url: "https://developers.google.com/workspace/guides/configure-mcp-servers" },
+    DirEntry { name: "google-drive", title: "Google Drive", url: "https://drivemcp.googleapis.com/mcp/v1", transport: "http",
+               description: "Search, read and create files in your Google Drive",
+               auth: "oauth_client", auth_documented: true, interactive: false,
+               source: "developers.google.com/workspace/drive/api/reference/mcp; .../guides/configure-mcp-servers",
+               setup_url: "https://developers.google.com/workspace/guides/configure-mcp-servers" },
     DirEntry { name: "github", title: "GitHub", url: "https://api.githubcopilot.com/mcp/", transport: "http",
-               description: "GitHub repositories, issues and pull requests; needs a personal access token as the Authorization header",
-               auth: "header", auth_documented: true, interactive: false, source: "CC mcp.md:1004-1009" },
-    DirEntry { name: "sentry", title: "Sentry", url: "https://mcp.sentry.dev/mcp", transport: "http", description: "Sentry errors and issues",
-               auth: "oauth", auth_documented: true, interactive: false, source: "CC mcp.md:1088; QS cc__mcp-quickstart.md:210, 219" },
-    DirEntry { name: "slack", title: "Slack", url: "https://mcp.slack.com/mcp", transport: "http", description: "Slack messages and channels",
-               auth: "oauth", auth_documented: true, interactive: true, source: "CC mcp.md:1236-1246 (oauth.scopes example); ha-13454812.txt:27" },
-    DirEntry { name: "linear", title: "Linear", url: "https://mcp.linear.app/mcp", transport: "http", description: "Linear issues and projects",
-               auth: "oauth", auth_documented: true, interactive: false, source: "MA incident-commander.md:25; QS cc__mcp-quickstart.md:210" },
-    DirEntry { name: "box", title: "Box", url: "https://mcp.box.com", transport: "http", description: "Box documents and files",
-               auth: "oauth", auth_documented: false, interactive: true, source: "MA contract-tracker.md:22; ha-13454812.txt:22" },
-    DirEntry { name: "amplitude", title: "Amplitude", url: "https://mcp.amplitude.com/mcp", transport: "http", description: "Amplitude analytics dashboards",
-               auth: "oauth", auth_documented: false, interactive: true, source: "MA data-analyst.md:24; ha-13454812.txt:20" },
-    DirEntry { name: "intercom", title: "Intercom", url: "https://mcp.intercom.com/mcp", transport: "http", description: "Intercom conversations",
-               auth: "oauth", auth_documented: false, interactive: false, source: "MA support-to-eng-escalator.md:24" },
-    DirEntry { name: "atlassian", title: "Atlassian", url: "https://mcp.atlassian.com/v2/mcp", transport: "http", description: "Jira and Confluence",
-               auth: "oauth", auth_documented: false, interactive: false, source: "MA support-to-eng-escalator.md:27" },
+               description: "Repositories, issues and pull requests",
+               auth: "header", auth_documented: true, interactive: false, source: "CC mcp.md:1004-1009",
+               setup_url: "https://github.com/settings/personal-access-tokens" },
 ];

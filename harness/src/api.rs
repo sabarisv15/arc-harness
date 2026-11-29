@@ -325,7 +325,7 @@ impl App {
 
     /// Every skill, switched-off ones included (GET /skills).
     pub fn skills_all(&self) -> Arc<SkillRegistry> {
-        self.skills.read().unwrap().clone()
+        self.skills.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// The skills a new chat loads: every skill but the ones the user switched off (ha-12512180.txt:87).
@@ -337,7 +337,7 @@ impl App {
 
     fn rebuild_skills(&self) {
         let (plugins, _) = crate::plugins::load(&self.settings);
-        *self.skills.write().unwrap() = Arc::new(Self::build_skills(&self.settings, &plugins));
+        *self.skills.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(Self::build_skills(&self.settings, &plugins));
     }
 
     /// The picker row a request names (`arc_model`), else the configured default; ("", base settings) when the config
@@ -347,11 +347,11 @@ impl App {
         if id.is_empty() || self.settings.models.is_empty() {
             return Ok((String::new(), self.settings.clone()));
         }
-        if let Some(s) = self.model_cache.lock().unwrap().get(&id) {
+        if let Some(s) = self.model_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id) {
             return Ok((id, s.clone()));
         }
         let s = Arc::new(self.settings.for_model(&id).map_err(|e| e.0)?);
-        self.model_cache.lock().unwrap().insert(id.clone(), s.clone());
+        self.model_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone(), s.clone());
         Ok((id, s))
     }
 
@@ -424,7 +424,7 @@ impl App {
     }
 
     fn owner_of(&self, sid: &str) -> Option<String> {
-        if let Some(u) = self.session_user.lock().unwrap().get(sid) {
+        if let Some(u) = self.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sid) {
             return Some(u.clone());
         }
         self.disk_owner(sid)
@@ -435,11 +435,11 @@ impl App {
     }
 
     fn chat(&self, sid: &str) -> Option<Arc<Chat>> {
-        self.chats.lock().unwrap().get(sid).cloned()
+        self.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(sid).cloned()
     }
 
     fn busy(&self, sid: &str) -> bool {
-        self.chat(sid).is_some_and(|c| c.run.lock().unwrap().as_ref().is_some_and(|r| r.outcome.lock().unwrap().is_none()))
+        self.chat(sid).is_some_and(|c| c.run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|r| r.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none()))
     }
 
     /// A scope this user may read: their own, or a protected (shared) one such as the syllabus (A6).
@@ -782,10 +782,10 @@ impl App {
                         "text" => format!("The code sandbox could not start ({}), so this chat runs without shell and code tools. \
                                           Reading and writing files in the chat's folder and web tools still work.", why.chars().take(200).collect::<String>())));
                 }
-                orch.tctx.state.lock().unwrap().effort_name = effort.clone();
+                orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).effort_name = effort.clone();
                 if mem_tool {
                     // R10: a project chat's memory tool works in the project's own folder
-                    orch.tctx.state.lock().unwrap().memory_dir = Some(pmem.as_ref().map(|p| p.root.clone()).unwrap_or_else(|| mem.root.clone()));
+                    orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory_dir = Some(pmem.as_ref().map(|p| p.root.clone()).unwrap_or_else(|| mem.root.clone()));
                 }
                 let resumed = match orch.load_state() {
                     Ok(true) => {
@@ -800,20 +800,20 @@ impl App {
                 let mname = model_set.llm.model.clone();
                 orch.session_start_hook(if resumed { "resume" } else { "startup" }, &mname).await;
                 // P4: write / edit / NotebookEdit save a path's bytes before its first change in a turn (checkpointing.md:17)
-                orch.tctx.state.lock().unwrap().checkpoints = ws.tool_store(&sid);
+                orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).checkpoints = ws.tool_store(&sid);
                 let c = Arc::new(Chat { control: orch.control.clone(), workdir: orch.workdir.clone(), workspace: Arc::new(ws), hooks: orch.cmd_hooks.clone(),
                                         skills: orch.skills.clone(), mcp: Mutex::new(mcp_rows), mcp_todo: Mutex::new(vec![]), tctx: orch.tctx.clone(),
                                         orch: Arc::new(tokio::sync::Mutex::new(orch)), run: Mutex::new(None), model: Mutex::new(model_id.clone()) });
-                self.chats.lock().unwrap().insert(sid.clone(), c.clone());
+                self.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sid.clone(), c.clone());
                 c
             }
         };
-        self.session_user.lock().unwrap().insert(sid.clone(), user.clone());
+        self.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sid.clone(), user.clone());
         // the model picker changed mid-chat (claude.ai: a new model takes the next message with the same history); a
         // message queued into a running turn keeps the running model
-        if model_req.is_some() && *chat.model.lock().unwrap() != model_id {
+        if model_req.is_some() && *chat.model.lock().unwrap_or_else(std::sync::PoisonError::into_inner) != model_id {
             if let Ok(mut o) = chat.orch.try_lock() {
-                let old_id = chat.model.lock().unwrap().clone();
+                let old_id = chat.model.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 let from = self.model_settings(Some(&old_id)).map(|(_, s)| s.llm.model.clone()).unwrap_or_default();
                 let to = model_set.llm.model.clone();
                 // Source: hooks.md:3633-3646 - from_model, to_model, requested_model, source ("picker")
@@ -839,7 +839,7 @@ impl App {
                     o.traj.record("model_switch_blocked", json!({"old": old_id, "new": model_id, "reason": why}));
                     bus().emit(&sid, "model_switch_blocked", data!("old" => old_id, "new" => model_id.clone(), "reason" => why));
                 } else {
-                    let old = std::mem::replace(&mut *chat.model.lock().unwrap(), model_id.clone());
+                    let old = std::mem::replace(&mut *chat.model.lock().unwrap_or_else(std::sync::PoisonError::into_inner), model_id.clone());
                     o.llm = LlmClient::new(model_set.clone());
                     o.traj.record("model_changed", json!({"old": old, "new": model_id}));
                     bus().emit(&sid, "model_changed", data!("old" => old, "new" => model_id.clone()));
@@ -925,10 +925,13 @@ impl App {
             if let Some(t) = tctx {
                 let mut sb = t.sandbox.write().await;
                 sb.network = web;
-                t.state.lock().unwrap().web = Some(web);
+                t.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web = Some(web);
                 let off = if sb.backend == "native" { py("api.WEB_OFF_NOTE_NATIVE") } else { py("api.WEB_OFF_NOTE") };
                 let on = crate::prompts::web_note_with_sources(&self.web_on_note(&sb), self.settings.fixes.prompt_web_sources);
                 task += &format!("\n\n{}", if web { on } else { off.to_string() });
+                if web {
+                    task += &format!("\n\n{}", crate::prompts::WEB_SEARCH_WHEN_NOTE);
+                }
             }
         }
         // 2026-11-28 reply style, near the question (prompts_p0b::REPLY_STYLE_NOTE has the sources)
@@ -1093,7 +1096,7 @@ impl App {
         };
         if !stream {
             run.done.notified().await;
-            let out = run.outcome.lock().unwrap().clone();
+            let out = run.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             return match out {
                 Some(Outcome::Done(r)) => {
                     finish(Some(r.clone())).await;
@@ -1165,10 +1168,10 @@ impl App {
                 // the client went away before the run ended: nobody can read the answer, so the run stops
                 run.abort.abort();
             }
-            if run.outcome.lock().unwrap().is_none() {
+            if run.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
                 run.done.notified().await;
             }
-            let out = run.outcome.lock().unwrap().clone();
+            let out = run.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
             let r = match out {
                 Some(Outcome::Cancelled) | None => {
                     let _ = tx.send(chunk(&cid, created, &model, json!({"reasoning_content": "\n[stopped by the user]\n"}), None)).await;
@@ -1198,24 +1201,40 @@ impl App {
     /// The run of one message: run_session in its own task; a supervisor records how it ended, closes a stopped
     /// run (on_cancelled), sends run_end, ends the session's waiting approvals and arms the idle eviction.
     fn start_run(self: &Arc<Self>, sid: &str, chat: &Arc<Chat>, task: String, invoked: Vec<String>, skill_args: String) -> Arc<RunHandleShared> {
-        self.idle_since.lock().unwrap().remove(sid);
+        self.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
         let outcome = Arc::new(Mutex::new(None));
         let done = Arc::new(tokio::sync::Notify::new());
         let orch = chat.orch.clone();
         let inner = tokio::spawn(async move {
             let mut o = orch.lock().await;
             o.invoked_skills = invoked;
-            o.tctx.state.lock().unwrap().skill_args = skill_args;
+            o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skill_args = skill_args;
             o.run_session(&task).await
         });
         let abort = inner.abort_handle();
         let h = Arc::new(RunHandleShared { abort: abort.clone(), outcome: outcome.clone(), done: done.clone() });
-        *chat.run.lock().unwrap() = Some(RunHandle { abort, outcome: outcome.clone(), done: done.clone() });
+        *chat.run.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunHandle { abort, outcome: outcome.clone(), done: done.clone() });
         let (me, sid, orch) = (self.clone(), sid.to_string(), chat.orch.clone());
         tokio::spawn(async move {
             let res = match inner.await {
                 Ok(Ok(r)) => Outcome::Done(r),
                 Ok(Err(e)) => Outcome::Error(e),
+                // audit H2 (2026-11-29): a panicking run was shown as "[stopped by the user]". tokio's JoinError tells
+                // the two apart (JoinError::is_panic / into_panic); the Claude Agent SDK ends a crashed loop as an
+                // error, never as a user stop (result subtype `error_during_execution`, SDK agent-loop.txt:322, 329 in
+                // docs/reference/anthropic-raw/inv/raw/SDK). The run is closed like any errored run (stopped_by
+                // "error" and a "Run stopped by an error: ..." receipt, which the bridge already turns into an error).
+                Err(je) if je.is_panic() => {
+                    let msg = crate::applog::panic_text(&*je.into_panic());
+                    let err = format!("internal error (the harness crashed: {})", msg.chars().take(300).collect::<String>());
+                    crate::applog::error(&format!("run {sid}: {err}"));
+                    // closing runs in its own task: a second panic there is caught as a JoinError and the run still ends
+                    let (o2, e2) = (orch.clone(), err.clone());
+                    if let Err(e) = tokio::spawn(async move { o2.lock().await.on_crashed(&e2).await }).await {
+                        crate::applog::error(&format!("run {sid}: closing the crashed run failed too: {e}"));
+                    }
+                    Outcome::Error(err)
+                }
                 Err(_) => {
                     orch.lock().await.on_cancelled().await;
                     Outcome::Cancelled
@@ -1235,7 +1254,14 @@ impl App {
                 Outcome::Error(_) => { end.insert("stopped_by".into(), json!("error")); }
                 Outcome::Cancelled => { end.insert("stopped_by".into(), json!("cancelled")); }
             }
-            *outcome.lock().unwrap() = Some(res);
+            // audit H1: how each run ended goes to the debug log (applog)
+            match &res {
+                Outcome::Done(r) => crate::applog::info(&format!("run {sid} ended: {} ({} steps, {} tool calls, {:.1} s)",
+                                                                 r.stopped_by, r.steps, r.tool_calls, r.wall_s)),
+                Outcome::Error(e) => crate::applog::error(&format!("run {sid} ended with an error: {e}")),
+                Outcome::Cancelled => crate::applog::info(&format!("run {sid} ended: cancelled")),
+            }
+            *outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
             bus().emit(&sid, "run_end", end);
             me.gate.cancel_session(&sid);
             done.notify_waiters();
@@ -1248,21 +1274,21 @@ impl App {
     /// After a run: once the session has had no run and no event subscriber for idle_evict_s, drop it from memory.
     fn arm_evict(self: &Arc<Self>, sid: &str) {
         let stamp = now_s();
-        self.idle_since.lock().unwrap().insert(sid.to_string(), stamp);
+        self.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sid.to_string(), stamp);
         let (me, sid) = (self.clone(), sid.to_string());
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs_f64(me.idle_evict_s)).await;
-                if me.idle_since.lock().unwrap().get(&sid) != Some(&stamp) || me.busy(&sid) {
+                if me.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&sid) != Some(&stamp) || me.busy(&sid) {
                     return; // a later run started or ended: its own timer decides
                 }
                 if bus().subscribers(&sid) == 0 {
                     break;
                 }
             }
-            me.idle_since.lock().unwrap().remove(&sid);
-            me.session_user.lock().unwrap().remove(&sid);
-            let gone = me.chats.lock().unwrap().remove(&sid);
+            me.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&sid);
+            me.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&sid);
+            let gone = me.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&sid);
             if let Some(c) = gone {
                 // Source: hooks.md:3757-3775 - SessionEnd, reason "other"; output ignored
                 c.hooks.fire_and_forget("SessionEnd", Some("other"), data!("reason" => "other"));
@@ -1285,7 +1311,7 @@ impl App {
         }
         // A10: the first subscriber of a session nobody opened claims it for their user
         if self.owner_of(sid).is_none() {
-            self.session_user.lock().unwrap().insert(sid.to_string(), self.user_of(h, &empty));
+            self.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sid.to_string(), self.user_of(h, &empty));
         }
         let after = header(h, "last-event-id").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0).max(0);
         let (tx, rx) = tokio::sync::mpsc::channel::<String>(256);
@@ -1476,7 +1502,7 @@ impl App {
         if !self.owner_ok(h, sid, &Map::new()) {
             return forbidden();
         }
-        let abort = self.chat(sid).and_then(|c| c.run.lock().unwrap().as_ref().filter(|r| r.outcome.lock().unwrap().is_none()).map(|r| r.abort.clone()));
+        let abort = self.chat(sid).and_then(|c| c.run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().filter(|r| r.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none()).map(|r| r.abort.clone()));
         match abort {
             Some(a) => {
                 self.gate.cancel_session(sid);
@@ -1686,7 +1712,7 @@ impl App {
             return forbidden();
         }
         match self.chat(&sid) {
-            Some(c) => json_resp(200, json!({"folder": c.workdir, "servers": c.mcp.lock().unwrap().clone()})),
+            Some(c) => json_resp(200, json!({"folder": c.workdir, "servers": c.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()})),
             None => json_resp(404, json!({"error": "no open chat with this session_id"})),
         }
     }
@@ -1720,7 +1746,7 @@ impl App {
         }
         let status = match decision { Some(true) => "approved", Some(false) => "denied", None => "pending" };
         let set_row = |row: Value| {
-            let mut rows = chat.mcp.lock().unwrap();
+            let mut rows = chat.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             rows.retain(|r| r["name"] != json!(server));
             rows.push(row);
         };
@@ -1729,7 +1755,7 @@ impl App {
             // R7 (audit: approved project servers never started): approved during a turn = started in this chat before
             // its next message (api/manage.rs apply_switches); a deny or reset takes it off that list
             {
-                let mut todo = chat.mcp_todo.lock().unwrap();
+                let mut todo = chat.mcp_todo.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 todo.retain(|x| x != &server);
                 if decision == Some(true) {
                     todo.push(server.clone());
@@ -1758,7 +1784,7 @@ impl App {
         } else {
             set_row(json!({"name": server, "scope": "project", "status": status, "tools": []}));
         }
-        *o.tctx.mcp_tools.lock().unwrap() = reg.mcp_tools().to_vec();
+        *o.tctx.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = reg.mcp_tools().to_vec();
         o.tools = Arc::new(reg);
         json_resp(200, out)
     }
@@ -1834,15 +1860,15 @@ impl App {
         // W003-35: the reason the model service cannot be reached (HTTP status or error), not only a yes / no
         let llm_error = LlmClient::new(ms.clone()).health_error().await;
         let ok = llm_error.is_none();
-        let stale = self.health_cache.lock().unwrap().as_ref().is_none_or(|(t, _)| now_s() - t > HEALTH_TTL_S);
+        let stale = self.health_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_none_or(|(t, _)| now_s() - t > HEALTH_TTL_S);
         if stale {
             let mut sb = crate::sandbox::Sandbox::new(self.settings.clone(), &Path::new(&self.settings.paths.data_dir).join("_probe").display().to_string(), None, None);
             sb.self_test().await;
-            *self.health_cache.lock().unwrap() = Some((now_s(), sb.reason.clone()));
+            *self.health_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_s(), sb.reason.clone()));
         }
-        let sb = self.health_cache.lock().unwrap().as_ref().map(|x| x.1.clone()).unwrap_or_else(|| "unknown".into());
+        let sb = self.health_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|x| x.1.clone()).unwrap_or_else(|| "unknown".into());
         json_resp(200, json!({"ok": ok, "llm_error": llm_error, "llm": ms.llm.base_url, "model": ms.llm.model, "model_id": mid, "sandbox": sb, "memory_tool": self.settings.fixes.memory_tool,
-                              "skills": self.skills().names(), "sessions": self.chats.lock().unwrap().len(), "offline_mode": self.settings.offline_mode}))
+                              "skills": self.skills().names(), "sessions": self.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), "offline_mode": self.settings.offline_mode}))
     }
 
     fn static_file(&self, rest: &[&str]) -> Response<Body> {
@@ -1882,15 +1908,15 @@ impl App {
         if self.busy(sid) {
             return json_resp(409, json!({"error": "a run is in progress in this session; stop it first"}));
         }
-        let gone = self.chats.lock().unwrap().remove(sid);
+        let gone = self.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
         if let Some(c) = gone {
             // Source: hooks.md:3757-3775 - SessionEnd, reason "other"; output ignored
             c.hooks.fire_and_forget("SessionEnd", Some("other"), data!("reason" => "other"));
             self.gate.cancel_session(sid);
             c.orch.lock().await.close();
         }
-        self.idle_since.lock().unwrap().remove(sid);
-        self.session_user.lock().unwrap().remove(sid);
+        self.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
+        self.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
         bus().drop_session(sid);
         let dir = PathBuf::from(&self.settings.paths.trajectories_dir);
         let sid = sid.to_string();
@@ -2191,6 +2217,7 @@ pub async fn serve(settings: Arc<Settings>) -> Result<(), String> {
     let addr = format!("{}:{}", s.host, s.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("cannot listen on {addr}: {e}"))?;
     eprintln!("arc-harness API on http://{addr}");
+    crate::applog::info(&format!("API listening on http://{addr}"));
     serve_listener(app, listener).await;
     Ok(())
 }
@@ -2204,7 +2231,15 @@ pub async fn serve_listener(app: Arc<App>, listener: tokio::net::TcpListener) {
             let io = hyper_util::rt::TokioIo::new(stream);
             let svc = hyper::service::service_fn(move |req| {
                 let app = app.clone();
-                async move { Ok::<_, Infallible>(app.handle(req).await) }
+                async move {
+                    // audit H1: a request that ends in a server error goes to the debug log (applog)
+                    let (m, p) = (req.method().clone(), req.uri().path().to_string());
+                    let r = app.handle(req).await;
+                    if r.status().is_server_error() {
+                        crate::applog::error(&format!("HTTP {} for {m} {p}", r.status().as_u16()));
+                    }
+                    Ok::<_, Infallible>(r)
+                }
             });
             let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
         });

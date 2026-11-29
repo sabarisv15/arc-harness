@@ -1,0 +1,45 @@
+/* 2026-11-29 composer tidy (owner: "AI composer crowded ah iruku, organized ah maathu"). Loaded after the screen files.
+   One layout for the home box and the chat box: the text on top, then one row of controls inside the box (left: + ,
+   folder, chips; right: permission, model, web, mic, voice, Send). Under the box only the note "Arcnave can make
+   mistakes", centred. Reference: Perplexity's composer as seen live (comet.css header, 2026-11-18). Theme tokens only
+   (../brand/THEME.md). The older passes in harness.css and comet.css made the chat box one line with the text and Send
+   side by side and the other controls under the box; the rules below replace that for the chat box. */
+
+.composer.is-followup .composer-card {
+  display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: var(--space-1);
+  min-height: 0; padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+}
+.composer.is-followup .c-atts { order: 0; width: 100%; }
+.composer.is-followup .c-input { order: 1; flex: none; width: 100%; min-height: 24px; padding: var(--space-1) var(--space-1) 0; }
+.composer.is-followup .c-bar { order: 2; display: flex; flex: none; align-items: center; justify-content: space-between;
+  gap: var(--space-2); width: 100%; margin: 0; }
+.composer.is-followup .c-left { display: flex; order: 0; align-items: center; gap: var(--space-1); min-width: 0; }
+.composer.is-followup .c-right { order: 1; display: flex; align-items: center; gap: var(--space-1); }
+.composer.is-followup .c-plus { order: 3; }
+
+/* 2026-11-29 owner ("model composer vitu keela kondu poiru", "web + ku keela sub menu", "ask permission vendam",
+   "dictation vendam, microphone irukatum"): inside the box only + , chips, the microphone (voice mode) and Send.
+   Under the box, one row in three columns: the folder (home page) on the left, the note in the middle, the model +
+   effort chip on the right. The grid keeps the note centred whatever sits beside it. */
+.composer .c-below { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center;
+  gap: var(--space-2); min-height: 32px; margin-top: var(--space-1); padding: 0 var(--space-1); }
+.composer .c-below-l { grid-column: 1; justify-content: flex-start; }
+.composer .c-below .c-note { grid-column: 2; }
+.composer .c-below-r { grid-column: 3; display: flex; justify-content: flex-end; }
+.composer.is-followup .c-below-l { visibility: hidden; }
+.composer.is-followup .c-note { font-size: var(--text-caption); color: var(--color-muted); text-align: center; }
+
+/* the model chip under the box: quiet text button, same look as it had inside */
+.c-below .c-model { display: inline-flex; align-items: center; height: 30px; padding: 0 8px 0 10px; gap: 6px; flex: none;
+  border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--color-text-2);
+  font-size: var(--text-label); font-weight: 500; cursor: pointer; transition: background-color 140ms, color 140ms; }
+.c-below .c-model:hover, .c-below .c-model[aria-expanded="true"] { background: var(--color-hover); color: var(--color-text); }
+.c-below .c-model .cm-name { color: inherit; }
+
+/* narrow windows: the chips give way before the controls */
+@media (max-width: 560px) {
+  .composer .c-chips { display: none; }
+  .composer .c-below { grid-template-columns: minmax(0, 1fr) auto; }
+  .composer .c-below-r { grid-column: 2; }
+  .composer .c-below .c-note { display: none; }
+}

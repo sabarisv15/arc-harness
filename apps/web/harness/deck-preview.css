@@ -1,0 +1,21 @@
+/* 2026-11-29: a .pptx opens as slides (artifacts2.js slideViewer; Claude Slides: slide view, thumbnail list, Present).
+   Theme tokens only (brand/THEME.md): type, radius and spacing scales, --color-* colours. */
+.sv { display: flex; flex-direction: column; gap: var(--space-2); }
+.sv-pos { cursor: default; }
+.sv-pos:hover { background: none; }
+.sv-stage { border: 1px solid var(--color-line); border-radius: var(--radius-card); overflow: hidden; background: var(--color-raised); outline: none; }
+.sv-stage:focus-visible { box-shadow: 0 0 0 2px var(--color-focus); }
+.sv-slide { display: block; width: 100%; height: auto; }
+.sv-thumbs { display: flex; gap: var(--space-2); overflow-x: auto; padding: 2px 2px var(--space-2); scroll-snap-type: x proximity; }
+.sv-thumb { position: relative; flex: 0 0 auto; width: 112px; padding: 0; border: 1px solid var(--color-line); border-radius: var(--radius-control);
+  overflow: hidden; background: var(--color-raised); cursor: pointer; scroll-snap-align: start; }
+.sv-thumb img { display: block; width: 100%; height: auto; }
+.sv-thumb:hover { border-color: var(--color-line-strong); }
+.sv-thumb:focus-visible { outline: var(--focus-ring); outline-offset: 1px; }
+.sv-thumb.on { border-color: var(--color-brand); box-shadow: 0 0 0 1px var(--color-brand); }
+.sv-num { position: absolute; left: var(--space-1); bottom: var(--space-1); font-size: var(--text-micro); line-height: 1; padding: 2px var(--space-1);
+  border-radius: var(--radius-badge); background: color-mix(in srgb, var(--color-bg) 85%, transparent); color: var(--color-text); }
+.sv-show { display: none; }
+.sv-show:fullscreen { display: grid; place-items: center; background: #000; cursor: pointer; outline: none; }
+.sv-show-img { max-width: 100vw; max-height: 100vh; object-fit: contain; }
+.pn-preview:fullscreen:has(> .sv) { display: block; overflow: auto; }

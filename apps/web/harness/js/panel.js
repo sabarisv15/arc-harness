@@ -7,7 +7,7 @@ import { renderTextInto } from '../../js/markdown.js';
 import { highlight } from './answer.js';
 import { officePreview } from './ooxml.js';
 import { renderMermaid, jsxSrcdoc, withErrorHook, withHooks, watchFrameErrors, versionsButton, canEdit, openEditor, selectionEdit,
-  attachArtifactApi, isDeck, deckSrcdoc, deckControls, officeRendered } from './artifacts2.js';
+  attachArtifactApi, isDeck, deckSrcdoc, deckControls, officeRendered, slideViewer } from './artifacts2.js';
 import { confirmDialog } from './dialogs.js';
 import { API_SHIM as API_SHIM_TAG } from './artifacts2.js';
 import { api } from './api.js';
@@ -149,7 +149,7 @@ export class Panel {
   }
 
   sourceList() {
-    if (!this.sources.length) { this.body.appendChild(empty('bookOpen', 'No sources for this answer', 'When the agent reads your books or files, or searches the web, what it used shows up here.')); return; }
+    if (!this.sources.length) { this.body.appendChild(empty('bookOpen', 'No sources for this answer', 'When the agent reads the library or your files, or searches the web, what it used shows up here.')); return; }
     const ul = el('ul', 'pn-list');
     for (const s of this.sources) {
       const li = el('li');
@@ -173,7 +173,7 @@ export class Panel {
     const h = el('div', 'pn-detail-head');
     h.append(el('span', 'pn-n', String(s.n)));
     const t = el('div', 'pn-detail-title');
-    t.append(el('strong', '', s.doc), el('span', '', `Page ${s.page}` + (s.pdfPage && String(s.pdfPage) !== String(s.page) ? ` (PDF page ${s.pdfPage})` : '') + (s.kind === 'upload' ? ' · your file' : ' · textbook')));
+    t.append(el('strong', '', s.doc), el('span', '', `Page ${s.page}` + (s.pdfPage && String(s.pdfPage) !== String(s.page) ? ` (PDF page ${s.pdfPage})` : '') + (s.kind === 'upload' ? ' · your file' : s.kind === 'web' ? ' · web' : ' · library')));
     h.appendChild(t);
     this.body.appendChild(h);
     const q = el('blockquote', 'pn-quote', s.snippet);
@@ -348,19 +348,18 @@ export class Panel {
       const rurl = f.upload ? `/api/uploads/${encodeURIComponent(f.upload)}/render`
         : `/api/threads/${encodeURIComponent(this.threadId)}/render/${f.path.split('/').map(encodeURIComponent).join('/')}`;
       const tabs = el('div', 'pn-seg');
-      const bLook = el('button', 'pn-seg-b', 'As it looks'), bText = el('button', 'pn-seg-b', 'Text');
+      const deck = ['pptx', 'ppt', 'odp'].includes(ext2);
+      const bLook = el('button', 'pn-seg-b', deck ? 'Slides' : 'As it looks'), bText = el('button', 'pn-seg-b', 'Text');
       bLook.type = bText.type = 'button';
       tabs.append(bLook, bText);
-      if (['pptx', 'ppt', 'odp'].includes(ext2)) {
-        const pres = el('button', 'an-btn an-btn--primary an-btn--sm deck-present'); pres.type = 'button';
-        pres.append(icon('presentation', { size: 14 }), el('span', '', 'Present'));
-        pres.addEventListener('click', () => { const fr = view.querySelector('iframe.pn-pdf'); if (fr) fr.requestFullscreen().catch(() => {}); });
-        tabs.appendChild(pres);
-      }
       this.body.insertBefore(tabs, view);
+      // 2026-11-29: a deck opens as slides with thumbnails and Present (artifacts2.js slideViewer, Claude Slides,
+      // ha-17153992:86,100-108) instead of the browser's PDF viewer; other Office files keep the rendered PDF
+      const surl = f.upload ? `/api/uploads/${encodeURIComponent(f.upload)}/slides`
+        : `/api/threads/${encodeURIComponent(this.threadId)}/slides/${f.path.split('/').map(encodeURIComponent).join('/')}`;
       const look = async () => {
         bLook.setAttribute('aria-pressed', 'true'); bText.setAttribute('aria-pressed', 'false'); view.textContent = '';
-        try { await officeRendered(view, rurl); }
+        try { if (deck) await slideViewer(view, surl, { signal }); else await officeRendered(view, rurl); }
         catch (e) { view.textContent = ''; view.appendChild(empty('fileWarning', 'Could not render this file', String(e.message || e) + ' The text view still works.')); }
       };
       const text = async () => {

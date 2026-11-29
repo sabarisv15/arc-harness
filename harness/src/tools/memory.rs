@@ -391,7 +391,7 @@ wrong or is no longer needed, and keep one line per memory in /memories/MEMORY.m
 
 fn run(ctx: &ToolContext, a: Map<String, Value>) -> ToolFuture<'_> {
     Box::pin(async move {
-        let dir = ctx.state.lock().unwrap().memory_dir.clone();
+        let dir = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory_dir.clone();
         let Some(dir) = dir else {
             return Ok("[error] Memory is not available here: it is switched off for this chat, or this is a subagent. Nothing is read from \
                        memory or saved to it; carry on without it.".into());

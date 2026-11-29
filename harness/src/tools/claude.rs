@@ -74,7 +74,7 @@ fn line(t: &Value) -> String {
 /// rendering), the others their subject.
 fn sync(ctx: &ToolContext) -> (usize, usize) {
     let todos: Vec<Value> = {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let todos: Vec<Value> = st.tasks.iter().map(|t| {
             let status = t["status"].as_str().unwrap_or("pending");
             let active = t["activeForm"].as_str().unwrap_or("");
@@ -99,7 +99,7 @@ fn run_task_create<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutur
             return Ok("[error] TaskCreate needs subject: a short imperative phrase, e.g. 'Extract the table rows to rows.csv'.".into());
         }
         let id = {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.tasks.len() >= MAX_TASKS {
                 return Ok(format!("[error] this chat already has {MAX_TASKS} tasks; delete finished ones with TaskUpdate(status='deleted') or reuse one."));
             }
@@ -122,7 +122,7 @@ fn run_task_update<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutur
             return Ok(format!("[error] status must be pending, in_progress, completed or deleted, not '{status}'."));
         }
         let msg = {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(i) = st.tasks.iter().position(|t| t["id"].as_str() == Some(id.as_str())) else {
                 let known: Vec<String> = st.tasks.iter().map(|t| format!("#{}", t["id"].as_str().unwrap_or(""))).collect();
                 return Ok(format!("[error] no task with id '{id}'. Tasks: {}", if known.is_empty() { "none (create one with TaskCreate)".into() } else { known.join(", ") }));
@@ -144,7 +144,7 @@ fn run_task_update<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutur
                 format!("Task updated: {}", line(t))
             }
         };
-        let busy = ctx.state.lock().unwrap().tasks.iter().filter(|t| t["status"] == "in_progress").count();
+        let busy = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tasks.iter().filter(|t| t["status"] == "in_progress").count();
         let (done, n) = sync(ctx);
         let note = if busy <= 1 { String::new() } else { format!(" [note] {busy} tasks are in_progress; keep one at a time.") };
         Ok(format!("{msg} ({done}/{n} done).{note}"))
@@ -153,7 +153,7 @@ fn run_task_update<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFutur
 
 fn run_task_list<'a>(ctx: &'a ToolContext, _: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.tasks.is_empty() {
             return Ok("No tasks yet. Create one with TaskCreate(subject=...).".into());
         }
@@ -164,7 +164,7 @@ fn run_task_list<'a>(ctx: &'a ToolContext, _: Map<String, Value>) -> ToolFuture<
 fn run_task_get<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
         let id = task_id(&a);
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(t) = st.tasks.iter().find(|t| t["id"].as_str() == Some(id.as_str())) else {
             return Ok(format!("[error] no task with id '{id}'. Use TaskList to see the ids."));
         };
@@ -187,7 +187,7 @@ fn run_task_stop<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<
             return Ok("[error] TaskStop needs task_id: the id of a background job or monitor, e.g. 'job1'.".into());
         }
         let watched = {
-            let mut st = ctx.state.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let w = st.monitors.iter().find(|m| m.0 == id).map(|m| m.1.clone());
             st.monitors.retain(|m| m.0 != id);
             w
@@ -229,7 +229,7 @@ fn run_monitor<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a
         }
         let jid = format!("job{}", jobs.n);
         let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0) + secs;
-        ctx.state.lock().unwrap().monitors.push((jid.clone(), desc, deadline));
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors.push((jid.clone(), desc, deadline));
         Ok(format!("Monitor {jid} started. Its new output reaches you as a note between your steps, for up to {:.0} minutes; it also \
                     stops when your answer ends. Carry on with other work; stop it with TaskStop(task_id='{jid}').", (secs / 60.0).ceil()))
     })
@@ -267,7 +267,7 @@ pub const PLAN_MODE_REFUSED: &str = "[plan mode] No file is changed in plan mode
 
 fn run_enter_plan<'a>(ctx: &'a ToolContext, _: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        ctx.state.lock().unwrap().plan_mode = true;
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode = true;
         Ok("Plan mode is on. Explore with read, grep, glob and read-only commands and design the approach; change no file. \
             When the plan is ready, call ExitPlanMode(plan=...) with the steps you will take; the user approves it before you start.".into())
     })
@@ -281,9 +281,9 @@ fn run_exit_plan<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<
         }
         let Some(gate) = &ctx.approvals else { return Ok("[denied] no approval channel available; stay in plan mode and give the plan in your answer".into()) };
         let ok = gate.confirm(&ctx.session_id, "Approve this plan", &plan, false, None).await;
-        ctx.state.lock().unwrap().approvals.push(json!({"action": "plan", "approved": ok}));
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).approvals.push(json!({"action": "plan", "approved": ok}));
         if ok {
-            ctx.state.lock().unwrap().plan_mode = false;
+            ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode = false;
             // R3: a chat put in plan mode by the picker leaves it on approval (permission-modes.md:317: approving a plan
             // exits plan mode and switches the session's permission mode); the client is told so its picker follows
             if gate.session_mode(&ctx.session_id) == Some(crate::approvals::Mode::Plan) {
@@ -360,7 +360,7 @@ async fn switch_folder(ctx: &ToolContext, folder: &str) -> Result<(), String> {
 fn worktree_hooks(ctx: &ToolContext, root: &str) -> crate::hooks::CommandHooks {
     let h = crate::hooks::CommandHooks::new(if ctx.settings.disable_all_hooks { Default::default() } else { ctx.settings.hooks.clone() }, &ctx.session_id, root, "", &ctx.settings.paths.data_dir);
     if let Some(a) = &ctx.approvals {
-        let plan = ctx.state.lock().unwrap().plan_mode;
+        let plan = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode;
         h.set_mode(crate::orchestrator::mode_name(a.mode, plan));
     }
     h
@@ -368,7 +368,7 @@ fn worktree_hooks(ctx: &ToolContext, root: &str) -> crate::hooks::CommandHooks {
 
 fn run_enter_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        if ctx.state.lock().unwrap().worktree.is_some() {
+        if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worktree.is_some() {
             return Ok("[error] this chat is already in a worktree; call ExitWorktree first.".into());
         }
         let root = ctx.sandbox.read().await.workdir.clone();
@@ -396,7 +396,7 @@ fn run_enter_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFu
             if let Err(e) = switch_folder(ctx, &wt_s).await {
                 return Ok(format!("[error] could not switch into the worktree: {e}"));
             }
-            ctx.state.lock().unwrap().worktree = Some((root, wt_s.clone()));
+            ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worktree = Some((root, wt_s.clone()));
             return Ok(format!("Now working in the worktree {wt_s} (made by the WorktreeCreate hook): /work, your file tools and bash point there, \
                                and the original folder is untouched. ExitWorktree returns to the original folder."));
         }
@@ -447,7 +447,7 @@ fn run_enter_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFu
         if let Err(e) = switch_folder(ctx, &wt_s).await {
             return Ok(format!("[error] could not switch into the worktree: {e}"));
         }
-        ctx.state.lock().unwrap().worktree = Some((root, wt_s.clone()));
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worktree = Some((root, wt_s.clone()));
         Ok(format!("Now working in the worktree {wt_s}{made}: /work, your file tools and bash point there, and the original folder is untouched. \
                     Commit your work there; ExitWorktree returns to the original folder."))
     })
@@ -455,7 +455,7 @@ fn run_enter_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFu
 
 fn run_exit_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        let Some((root, wt)) = ctx.state.lock().unwrap().worktree.clone() else {
+        let Some((root, wt)) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worktree.clone() else {
             return Ok("[error] this chat is not in a worktree.".into());
         };
         let action = text_arg(&a, &["action"]);
@@ -465,7 +465,7 @@ fn run_exit_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFut
         if let Err(e) = switch_folder(ctx, &root).await {
             return Ok(format!("[error] could not return to the original folder: {e}"));
         }
-        ctx.state.lock().unwrap().worktree = None;
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).worktree = None;
         if action == "keep" {
             return Ok(format!("Back in the original folder. The worktree is kept at {wt}."));
         }

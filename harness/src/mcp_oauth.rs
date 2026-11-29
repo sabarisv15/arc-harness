@@ -325,6 +325,22 @@ fn save(s: &Settings, url: &str, m: &Map<String, Value>) -> Result<(), String> {
     std::fs::rename(&tmp, &p).map_err(|e| format!("could not save the sign-in: {e}"))
 }
 
+/// Keep a pre-registered client's secret with the endpoint's sign-in, not in the config file (mcp.md:1146-1190: Claude
+/// Code takes `--client-secret` apart from the JSON config and keeps it in secure storage). An empty secret removes it.
+pub fn set_client_secret(s: &Settings, url: &str, secret: &str) -> Result<(), String> {
+    let mut m = load(s, url).unwrap_or_default();
+    let secret = secret.trim();
+    if secret.is_empty() {
+        m.remove("client_secret");
+    } else {
+        m.insert("client_secret".into(), json!(secret));
+    }
+    // a new secret means a new client: old tokens and registrations go
+    m.remove("tokens");
+    m.remove("client");
+    save(s, url, &m)
+}
+
 /// Delete an endpoint's tokens and client registration (mcp.md:245). True when there was a file.
 pub fn forget(s: &Settings, url: &str) -> bool {
     std::fs::remove_file(store_file(s, url)).is_ok()
@@ -649,7 +665,14 @@ pub async fn start(s: &Settings, cfg: &ServerConfig) -> Result<String, String> {
     let client = if let Some(id) = oauth.get("clientId").and_then(Value::as_str).filter(|x| !x.is_empty()) {
         let mut c = Map::new();
         c.insert("client_id".into(), json!(id));
-        c.insert("auth_method".into(), json!("none"));
+        match stored.get("client_secret").and_then(Value::as_str).filter(|x| !x.is_empty()) {
+            // RFC 6749 §2.3.1: a confidential client sends its secret with the token request
+            Some(sec) => {
+                c.insert("client_secret".into(), json!(sec));
+                c.insert("auth_method".into(), json!("client_secret_post"));
+            }
+            None => { c.insert("auth_method".into(), json!("none")); }
+        }
         c.insert("redirect_uri".into(), json!(redirect));
         c.insert("source".into(), json!("config"));
         c
@@ -679,10 +702,17 @@ pub async fn start(s: &Settings, cfg: &ServerConfig) -> Result<String, String> {
     if !found.scope.is_empty() {
         q.push(("scope", found.scope.clone()));
     }
+    // Google gives a refresh token only for offline access; without it the Gmail / Drive sign-in lasts about an hour
+    // (developers.google.com/workspace/guides/configure-mcp-servers: "access_type=offline"; Google OAuth 2.0 for web
+    // server apps: access_type=offline, prompt=consent to get the refresh token again)
+    if crate::permrules::host_of(s_of(&found.meta, "authorization_endpoint")).as_deref() == Some("accounts.google.com") {
+        q.push(("access_type", "offline".into()));
+        q.push(("prompt", "consent".into()));
+    }
     let pairs: Vec<(&str, &str)> = q.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let ep = s_of(&found.meta, "authorization_endpoint").to_string();
     let url = format!("{ep}{}{}", if ep.contains('?') { "&" } else { "?" }, crate::pyurl::urlencode(&pairs));
-    let mut f = flows().lock().unwrap();
+    let mut f = flows().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     f.retain(|_, x| x.created.elapsed() < FLOW_TTL);
     f.insert(state, Flow { server: cfg.name.clone(), url: cfg.url.clone(), verifier, redirect, created: Instant::now(), found, client,
                            headers: cfg.headers.clone() });
@@ -747,7 +777,7 @@ fn token_record(v: &Map<String, Value>, old_refresh: Option<&str>) -> Value {
 /// GET /mcp/oauth/callback: only a state this harness issued, once, within 10 minutes. Returns the server's name and URL.
 pub async fn finish(s: &Settings, q: &HashMap<String, String>) -> Result<(String, String), String> {
     let state = q.get("state").cloned().unwrap_or_default();
-    let flow = flows().lock().unwrap().remove(&state)
+    let flow = flows().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&state)
         .ok_or("This sign-in link is unknown, already used or expired. Start the sign-in again from Settings > Connectors.")?;
     if flow.created.elapsed() > FLOW_TTL {
         return Err("This sign-in took longer than 10 minutes and expired. Start it again from Settings > Connectors.".into());
@@ -786,7 +816,7 @@ pub async fn finish(s: &Settings, q: &HashMap<String, String>) -> Result<(String
 
 fn refresh_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     static L: std::sync::OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
-    L.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap().entry(key.to_string()).or_default().clone()
+    L.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key.to_string()).or_default().clone()
 }
 
 /// RFC 6749 §6: a new access token from the stored refresh token. `seen` = the access token that was rejected: when

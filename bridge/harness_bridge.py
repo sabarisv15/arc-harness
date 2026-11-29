@@ -717,6 +717,12 @@ class Run:
             self.picture_step = {"id": f"s{self.step_n}", "t": now()}
             await self.emit("step.started", step_id=self.picture_step["id"], tool="picture",
                             title="Drawing the picture and checking it", args_preview=str(ev.get("topic") or "")[:200])
+            # 2026-11-29 owner ("picture load aagrapa live widget varanum"): the chat also gets the picture's own events
+            # for a live "creating" card under the answer (runview.js renderPicture)
+            await self.emit("picture.started", topic=str(ev.get("topic") or "")[:200])
+        elif t == "picture_progress":
+            await self.emit("picture.progress", phase=str(ev.get("phase") or ""), round=int(ev.get("round") or 0),
+                            tokens=int(ev.get("tokens") or 0))
         elif t == "picture_done":
             ps = getattr(self, "picture_step", None)
             if ps:
@@ -726,6 +732,7 @@ class Run:
                     if ev.get("shown") else "Could not be drawn: " + "; ".join(probs)[:600]
                 await self.emit("step.finished", step_id=ps["id"], ok=bool(ev.get("shown")),
                                 duration_s=round(now() - ps["t"], 1), output_preview=out, files_changed=[])
+            await self.emit("picture.finished", shown=bool(ev.get("shown")))
         elif t == "approval_request":
             # multi_select / header are ask_user's AskUserQuestion fields (approvals.py); they were dropped here, so a
             # multi-choice question rendered as single choice (audit 2026-11-07 F27)
@@ -817,11 +824,20 @@ class Run:
         download only for the ones the answer names (offer_files), like ChatGPT, so working scripts stay out of it."""
         cur = await asyncio.to_thread(snapshot, self.thread["id"])
         changed = [p for p, v in cur.items() if self.files_before.get(p) != v]
+        # 2026-11-29 (chat t_7d46e63f49, bug reproduced from its record): the model rendered JOLT-Perplexity.pdf next to
+        # the deck to check it, the PDF became an artifact card, then the model deleted it; the card stayed and opened
+        # an error. A file this run made and then removed is no longer one of its files: its card goes away.
+        gone = [p for p in self.files_before if p not in cur and (p in self.changed or p in self.artifacts)]
         self.files_before = cur
         for p in changed:
             self.changed[p] = cur[p][1]
             if self.thread.get("folder"):
                 self.thread.setdefault("made", {})[p] = cur[p][1]     # the Files panel of a folder chat
+        for p in gone:
+            self.changed.pop(p, None)
+            (self.thread.get("made") or {}).pop(p, None)
+            if self.artifacts.pop(p, None) is not None:
+                await self.emit("artifact.removed", path=p)
         return changed
 
     def mem_on(self) -> bool:
@@ -882,7 +898,11 @@ class Run:
             # for a static-electricity doubt never appeared)
             if p in self.artifacts:
                 continue
-            if Path(p).name.lower() in wanted or Path(p).suffix.lower() in (".mp4", ".webm") or is_deliverable(p):
+            # 2026-11-29 (owner: "research result la ethuku ivalo .md files?", chat t_684e5be92e): the answer's Files line
+            # named only the report, but every other .md the run wrote (the research subagents' evidence notes
+            # research/01-paper.md ...) passed is_deliverable and got a card too. When the answer has a Files line, it
+            # alone decides, as this docstring and <final_answer> say; is_deliverable is only the fallback without one.
+            if Path(p).name.lower() in wanted or Path(p).suffix.lower() in (".mp4", ".webm") or (not lines and is_deliverable(p)):
                 self.artifacts[p] = {"path": p, "size": size, "mime": mime_of(p)}
                 await self.emit("artifact", path=p, size=size, mime=mime_of(p),
                                 url=f"/api/threads/{self.thread['id']}/files/{p}")
@@ -1522,6 +1542,9 @@ async def list_artifacts():
         m = meta.get(f"{a['thread_id']}|{a['path']}") or {}
         if m.get("hidden"):
             continue
+        f = ws_file(a["thread_id"], a["path"])          # 2026-11-29: a file that is gone is not listed (drop_gone_files)
+        if not (f and f.is_file()):
+            continue
         a["title"] = m.get("title") or ""
         a["pinned"] = bool(m.get("pinned"))
         a["versions"] = len(ver_list(a["thread_id"], a["path"]))
@@ -1624,6 +1647,27 @@ def coalesce_deltas(events: list[dict]) -> list[dict]:
     return out
 
 
+def drop_gone_files(tid: str, events: list[dict]) -> list[dict]:
+    """2026-11-29: a stored chat shows no card for a file that is no longer in its workspace (the model deleted a check
+    render, chat t_7d46e63f49; or the user removed it), the same rule diff_files applies while the run is live."""
+    alive: dict[str, bool] = {}
+
+    def here(p: str) -> bool:
+        if p not in alive:
+            f = ws_file(tid, p)
+            alive[p] = bool(f and f.is_file())
+        return alive[p]
+    out = []
+    for e in events:
+        ev = e.get("event")
+        if ev == "artifact" and e.get("path") and not here(e["path"]):
+            continue
+        if ev == "run.completed" and isinstance(e.get("files"), list):
+            e = {**e, "files": [p for p in e["files"] if here(p)]}
+        out.append(e)
+    return out
+
+
 @app.get("/api/threads/{tid}")
 async def thread_detail(tid: str):
     t = get_thread(tid)
@@ -1634,7 +1678,8 @@ async def thread_detail(tid: str):
         row = dict(m)
         r = t["runs"].get(m.get("run_id")) if m["role"] == "assistant" else None
         if r:
-            row["run"] = {"id": m["run_id"], "status": r["status"], "mode": r["mode"], "events": coalesce_deltas(r["events"])}
+            row["run"] = {"id": m["run_id"], "status": r["status"], "mode": r["mode"],
+                          "events": drop_gone_files(tid, coalesce_deltas(r["events"]))}
         if m["role"] == "user":
             b = branch_rows(t).get(m.get("slot") or m["id"])
             if b and b["count"] > 1:
@@ -3411,6 +3456,81 @@ async def file_render(tid: str, path: str):
         return err(503, "RENDER_FAILED", "This file could not be shown (the converter did not finish).")
     return Response(pdf.read_bytes(), media_type="application/pdf",
                     headers={"Content-Security-Policy": "default-src 'none'", "X-Content-Type-Options": "nosniff"})
+
+
+# 2026-11-29 owner ("ppt is good, but artifact UI is like old school"): a deck opened as a raw PDF in the browser's PDF
+# viewer. Claude Slides shows the slide being viewed with a list of slide thumbnails and Present (Help Center, Work with
+# artifacts > Use Claude Slides with a keyboard, ha-17153992:86, 100-108). The rendered PDF's pages become PNGs with the
+# poppler pdftoppm the app already ships (tools\poppler, also used by the harness ingest), cached beside the PDF.
+POPPLER_BIN = HERE.parent / "tools" / "poppler" / "poppler-26.09.0" / "Library" / "bin"
+_slides_lock = asyncio.Lock()
+
+
+def _slide_pngs(d: Path) -> list[Path]:
+    return sorted(d.glob("p-*.png"), key=lambda p: int(re.sub(r"\D", "", p.stem) or 0))
+
+
+async def render_slides(pdf: Path) -> int:
+    d = pdf.parent / f"{pdf.stem}-pages"
+    if (d / "done").is_file():
+        return len(_slide_pngs(d))
+    async with _slides_lock:
+        if (d / "done").is_file():
+            return len(_slide_pngs(d))
+        d.mkdir(exist_ok=True)
+        exe = POPPLER_BIN / "pdftoppm.exe"
+        cmd = [str(exe) if exe.is_file() else "pdftoppm", "-png", "-r", "110", str(pdf), str(d / "p")]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                                                    creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0))
+        try:
+            await asyncio.wait_for(proc.communicate(), 120)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return 0
+        n = len(_slide_pngs(d))
+        if proc.returncode == 0 and n:
+            (d / "done").write_text(str(n))
+        return n
+
+
+async def slides_reply(f: Path):
+    if f.stat().st_size > 30 * 1024 * 1024:
+        return err(413, "TOO_LARGE", "This file is too large to show here; download it instead.")
+    pdf = await render_pdf(f)
+    if not pdf:
+        return err(503, "RENDER_FAILED", "This file could not be shown (the converter did not finish).")
+    n = await render_slides(pdf)
+    if not n:
+        return err(503, "RENDER_FAILED", "The slides could not be drawn.")
+    return {"count": n, "key": pdf.stem}
+
+
+@app.get("/api/threads/{tid}/slides/{path:path}")
+async def file_slides(tid: str, path: str):
+    t = get_thread(tid)
+    f = ws_file(tid, path) if t else None
+    if not f or not f.is_file() or f.suffix.lower() not in RENDER_EXT:
+        return err(404, "NOT_FOUND", "File not found.")
+    return await slides_reply(f)
+
+
+@app.get("/api/uploads/{h}/slides")
+async def upload_slides(h: str):
+    f = upload_original(h)
+    if not f or f.suffix.lower() not in RENDER_EXT:
+        return err(404, "NOT_FOUND", "File not found.")
+    return await slides_reply(f)
+
+
+@app.get("/api/slides/{key}/{n}.png")
+async def slide_png(key: str, n: int):
+    if not re.fullmatch(r"[0-9a-f]{20}", key) or n < 1:
+        return err(404, "NOT_FOUND", "Not found.")
+    pngs = _slide_pngs(DATA / "render_cache" / f"{key}-pages")
+    if n > len(pngs):
+        return err(404, "NOT_FOUND", "Not found.")
+    return Response(pngs[n - 1].read_bytes(), media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/api/uploads/{h}/render")

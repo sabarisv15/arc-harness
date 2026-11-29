@@ -46,8 +46,17 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // audit H1/H2 (2026-11-29): the harness's own debug log under the data folder (Claude Code's per-session debug log,
+    // checkpointing.md:101 in docs/reference/anthropic-raw/inv/raw/CC-20261125) and a panic hook that writes to it
+    // (Rust std::panic::set_hook)
+    arc_harness::applog::init(&loaded.settings.paths.data_dir);
+    arc_harness::applog::install_panic_hook();
+    arc_harness::applog::info(&format!("start: arc-harness {} {cmd} (pid {}, config {}, model {}, port {})",
+                                       env!("CARGO_PKG_VERSION"), std::process::id(), cfg.unwrap_or("<default>"),
+                                       loaded.settings.llm.model, loaded.settings.port));
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
+        arc_harness::applog::warn(&format!("config: {w}"));
     }
     let s = Arc::new(loaded.settings);
     match cmd {
@@ -137,7 +146,7 @@ async fn main() {
             let mut sb = arc_harness::sandbox::Sandbox::new(s.clone(), &wd.to_string_lossy(), None, Some(web));
             sb.self_test().await;
             let ctx = arc_harness::tools::ToolContext::new(s.clone(), sb, "cli");
-            ctx.state.lock().unwrap().web = Some(web);
+            ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web = Some(web);
             let reg = arc_harness::tools::default_registry();
             println!("{}", reg.call(&name, &ctx, args).await);
         }
@@ -230,7 +239,7 @@ async fn main() {
                     // Web follows the container's network: a chat sets it per message, a headless run has no toggle,
                     // so web_fetch answered "Web is off" although the task has internet (TB 2.1 raman-fitting)
                     let net = orch.tctx.sandbox.read().await.network;
-                    orch.tctx.state.lock().unwrap().web = Some(net);
+                    orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web = Some(net);
                     rec["trajectory"] = json!(orch.traj.path.display().to_string());
                     rec["session"] = json!(orch.session_id.clone());
                     save(&rec);
@@ -275,6 +284,7 @@ async fn main() {
         "serve" => {
             if let Err(e) = arc_harness::api::serve(s.clone()).await {
                 eprintln!("{e}");
+                arc_harness::applog::error(&format!("serve: {e}"));
                 std::process::exit(1)
             }
         }

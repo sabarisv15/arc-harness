@@ -195,7 +195,7 @@ impl HttpConn {
 
     /// M1: whether a token is being sent.
     pub fn has_token(&self) -> bool {
-        self.auth.lock().unwrap().is_some()
+        self.auth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
     }
 
     /// The configured headers plus the OAuth Bearer token ("authorization MUST be included in every HTTP request").
@@ -203,7 +203,7 @@ impl HttpConn {
         for (k, v) in &self.headers {
             r = r.header(k, v);
         }
-        if let Some(t) = self.auth.lock().unwrap().clone() {
+        if let Some(t) = self.auth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             r = r.header("Authorization", format!("Bearer {t}"));
         }
         r
@@ -212,7 +212,7 @@ impl HttpConn {
     /// M1: a 401 / 403 of an OAuth server: refreshed, retry once (Some(Ok)), or the "needs sign-in" error (Some(Err)).
     async fn auth_failure(&self, e: &str, refreshed: &mut bool) -> Option<Result<(), String>> {
         let link = self.oauth.as_ref()?;
-        let ch = self.challenge.lock().unwrap().clone().unwrap_or_default();
+        let ch = self.challenge.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_default();
         let c = crate::mcp_oauth::parse_challenge(&ch);
         if e.starts_with("HTTP 403") {
             // mcp.md:1257: 403 insufficient_scope fails the call with the scope the server asks for; mcp.md:1059: a
@@ -228,12 +228,12 @@ impl HttpConn {
         if !e.starts_with("HTTP 401") {
             return None;
         }
-        let seen = self.auth.lock().unwrap().clone();
+        let seen = self.auth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if !*refreshed && seen.is_some() {
             *refreshed = true;
             // mcp.md:1078: a stored login with a refresh token is refreshed and the request retried once
             if let Ok(t) = crate::mcp_oauth::refresh(&link.settings, &self.url, &self.headers, seen.as_deref()).await {
-                *self.auth.lock().unwrap() = Some(t);
+                *self.auth.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(t);
                 return Some(Ok(()));
             }
         }
@@ -244,24 +244,24 @@ impl HttpConn {
 
     fn note_challenge(&self, resp: &reqwest::Response) {
         if matches!(resp.status().as_u16(), 401 | 403) {
-            *self.challenge.lock().unwrap() = resp.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).map(str::to_string);
+            *self.challenge.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = resp.headers().get("www-authenticate").and_then(|v| v.to_str().ok()).map(str::to_string);
         }
     }
 
     fn post_req(&self, to: &str, body: &Value) -> reqwest::RequestBuilder {
         let mut r = self.with_auth(client().post(to).header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream").body(body.to_string()));
-        if let Some(sid) = self.session.lock().unwrap().clone() {
+        if let Some(sid) = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             r = r.header("Mcp-Session-Id", sid);
         }
-        if let Some(p) = self.protocol.lock().unwrap().clone() {
+        if let Some(p) = self.protocol.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
             r = r.header("MCP-Protocol-Version", p);
         }
         r
     }
 
     fn legacy_endpoint(&self) -> Option<String> {
-        match &*self.mode.lock().unwrap() {
+        match &*self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             Mode::Legacy(e) => Some(e.clone()),
             Mode::Streamable => None,
         }
@@ -269,7 +269,7 @@ impl HttpConn {
 
     /// The initialize handshake (request + notifications/initialized); falls back to the old transport on a 4xx.
     pub async fn initialize(self: &Arc<Self>, params: Value, timeout: Duration) -> Result<Value, String> {
-        *self.init_params.lock().unwrap() = params.clone();
+        *self.init_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = params.clone();
         if self.legacy_endpoint().is_some() {
             self.open_legacy(timeout).await?;
         }
@@ -278,7 +278,7 @@ impl HttpConn {
             Err(e) if e.starts_with("HTTP 4") && !e.starts_with("HTTP 401") && !e.starts_with("HTTP 403")
                 && !crate::mcp_oauth::is_needs_auth(&e) && self.legacy_endpoint().is_none() => {
                 // 2025-06-18 "Backwards Compatibility": a 4xx to the POSTed InitializeRequest -> try the old transport
-                *self.mode.lock().unwrap() = Mode::Legacy(String::new());
+                *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Mode::Legacy(String::new());
                 self.open_legacy(timeout).await.map_err(|e2| format!("{e}; the old HTTP+SSE transport failed too: {e2}"))?;
                 self.request("initialize", params, Some(timeout)).await?
             }
@@ -286,7 +286,7 @@ impl HttpConn {
         };
         let v = r.get("protocolVersion").and_then(Value::as_str).unwrap_or(crate::mcp::PROTOCOL_VERSION).to_string();
         if self.legacy_endpoint().is_none() {
-            *self.protocol.lock().unwrap() = Some(v);
+            *self.protocol.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v);
         }
         self.notify("notifications/initialized", json!({})).await?;
         Ok(r)
@@ -324,12 +324,12 @@ impl HttpConn {
                 }
             }
             me.alive.store(false, Ordering::SeqCst);
-            me.pending.lock().unwrap().clear();
+            me.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         });
-        *self.reader.lock().unwrap() = Some(handle);
+        *self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
         let ep = tokio::time::timeout(timeout, rx).await.map_err(|_| "no `endpoint` event on the SSE stream".to_string())?
             .map_err(|_| "the SSE stream closed before its `endpoint` event".to_string())?;
-        *self.mode.lock().unwrap() = Mode::Legacy(resolve(&self.url, &ep));
+        *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Mode::Legacy(resolve(&self.url, &ep));
         Ok(())
     }
 
@@ -346,7 +346,7 @@ impl HttpConn {
             return;
         }
         if let Some(k) = id.and_then(|i| i.as_i64().or_else(|| i.as_str().and_then(|s| s.parse().ok()))) {
-            if let Some(tx) = self.pending.lock().unwrap().remove(&k) {
+            if let Some(tx) = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&k) {
                 let _ = tx.send(m);
             }
         }
@@ -383,18 +383,18 @@ impl HttpConn {
             let r = match crate::mcp::await_active(fut, timeout, idle, token).await {
                 Ok(r) => r,
                 Err(w) => {
-                    self.pending.lock().unwrap().remove(&id);
+                    self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
                     let _ = self.notify("notifications/cancelled", json!({"requestId": id, "reason": w.reason()})).await;
                     return Err(w.message(method));
                 }
             };
             match r {
                 // 2025-06-18: a 404 to a request that carried Mcp-Session-Id = the session ended -> a new session
-                Err(e) if e.starts_with("HTTP 404") && method != "initialize" && !renewed && self.session.lock().unwrap().is_some() => {
+                Err(e) if e.starts_with("HTTP 404") && method != "initialize" && !renewed && self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() => {
                     renewed = true;
-                    *self.session.lock().unwrap() = None;
-                    *self.protocol.lock().unwrap() = None;
-                    let p = self.init_params.lock().unwrap().clone();
+                    *self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    *self.protocol.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    let p = self.init_params.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                     Box::pin(self.initialize(p, timeout.unwrap_or(Duration::from_secs(30)))).await?;
                 }
                 Err(e) if e.starts_with("HTTP 401") || e.starts_with("HTTP 403") => match self.auth_failure(&e, &mut refreshed).await {
@@ -418,9 +418,9 @@ impl HttpConn {
         if let Some(ep) = self.legacy_endpoint() {
             // old transport: the answer comes on the SSE stream
             let (tx, rx) = tokio::sync::oneshot::channel();
-            self.pending.lock().unwrap().insert(id, tx);
+            self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, tx);
             if let Err(e) = self.send_no_reply(msg).await {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
                 return Err(e);
             }
             let _ = ep;
@@ -436,7 +436,7 @@ impl HttpConn {
         }
         if msg.get("method").and_then(Value::as_str) == Some("initialize") {
             if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
-                *self.session.lock().unwrap() = Some(sid.to_string());
+                *self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sid.to_string());
             }
         }
         let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
@@ -472,10 +472,10 @@ impl HttpConn {
     /// End the session: DELETE with Mcp-Session-Id (a 405 is fine), and stop the old transport's stream.
     pub fn stop(self: &Arc<Self>) {
         self.alive.store(false, Ordering::SeqCst);
-        if let Some(h) = self.reader.lock().unwrap().take() {
+        if let Some(h) = self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             h.abort();
         }
-        let sid = self.session.lock().unwrap().take();
+        let sid = self.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let (Some(sid), Ok(rt)) = (sid, tokio::runtime::Handle::try_current()) {
             let req = self.with_auth(client().delete(&self.url).header("Mcp-Session-Id", sid));
             rt.spawn(async move {
@@ -551,7 +551,7 @@ mod tests {
                     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     let m = v["method"].as_str().unwrap_or("").to_string();
                     let accept = low.contains("accept: application/json, text/event-stream");
-                    log.lock().unwrap().push(format!("{verb} {m} sid={sid} pv={pv} accept={accept} xtest={}", header(&low, "x-test:")));
+                    log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("{verb} {m} sid={sid} pv={pv} accept={accept} xtest={}", header(&low, "x-test:")));
                     let id = v["id"].clone();
                     let out = if verb == "DELETE" {
                         resp("200 OK", "text/plain", "", "")
@@ -597,7 +597,7 @@ mod tests {
         assert_eq!(r["content"][0]["text"], "ok s2");
         st.client.stop();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let log = log.lock().unwrap().clone();
+        let log = log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         assert!(log[0].starts_with("POST initialize sid= pv= accept=true xtest=1"), "{log:?}");
         assert!(log.iter().any(|l| l.starts_with("POST notifications/initialized sid=s1 pv=2025-06-18")), "{log:?}");
         assert!(log.iter().any(|l| l.starts_with("POST tools/list sid=s1 pv=2025-06-18")), "{log:?}");
@@ -694,7 +694,7 @@ mod tests {
                     let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     let key = format!("{verb} {}", v["method"].as_str().unwrap_or(""));
                     let n = {
-                        let mut g = seen.lock().unwrap();
+                        let mut g = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let e = g.entry(key).or_insert(0);
                         *e += 1;
                         *e
@@ -754,7 +754,7 @@ mod tests {
         let c2 = count.clone();
         let url = scripted(move |_, v, _| {
             if v["method"] == "initialize" {
-                *c2.lock().unwrap() += 1;
+                *c2.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
             }
             Reply::Full(resp("401 Unauthorized", "text/plain", "", "no"))
         }).await;
@@ -765,13 +765,13 @@ mod tests {
         s2.paths.data_dir = tmp.display().to_string();
         let e = crate::mcp::McpClient::start(&http_cfg(&url, "http"), std::path::Path::new("."), &s2).await.err().unwrap();
         assert!(e.starts_with("remote needs you to sign in: Settings > Connectors") && e.contains("HTTP 401"), "{e}");
-        assert_eq!(*count.lock().unwrap(), 1, "a 401 is not retried");
+        assert_eq!(*count.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 1, "a 401 is not retried");
         assert_eq!(crate::mcp_oauth::status(&s2, &url)["needs_auth"], true);
         let mut with_header = http_cfg(&url, "http");
         with_header.headers.insert("Authorization".into(), "Bearer k".into());
         let e = crate::mcp::McpClient::start(&with_header, std::path::Path::new("."), &s2).await.err().unwrap();
         assert!(e.starts_with("authentication failed") && e.contains("HTTP 401"), "{e}");
-        assert_eq!(*count.lock().unwrap(), 2, "a 401 is not retried");
+        assert_eq!(*count.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2, "a 401 is not retried");
         let _ = std::fs::remove_dir_all(&tmp);
         let dead = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

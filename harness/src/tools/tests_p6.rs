@@ -197,10 +197,10 @@ async fn web_fetch_hosts_length_failure_cache_and_cap() {
             let _ = s.shutdown().await;
         }
     });
-    web::host_map().lock().unwrap().insert("failcache.example".into(), format!("http://{addr}"));
+    web::host_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert("failcache.example".into(), format!("http://{addr}"));
     let b = base("web");
     let ctx = ctx_at(&b, "unsafe");
-    ctx.state.lock().unwrap().web = Some(true);
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web = Some(true);
     let reg = default_registry();
     let r = reg.call("web_fetch", &ctx, json!({"url": "https://failcache.example/p", "prompt": "x"})).await;
     assert_eq!(r, "[error] web_fetch: https://failcache.example/p returned HTTP 500.");
@@ -211,8 +211,8 @@ async fn web_fetch_hosts_length_failure_cache_and_cap() {
     let long = format!("https://example.com/{}", "a".repeat(2000));
     let r = reg.call("web_fetch", &ctx, json!({"url": long, "prompt": "x"})).await;
     assert!(r.contains("URLs over 2000 characters are refused"), "{r}");
-    assert_eq!(ctx.state.lock().unwrap().web_fetches, 3, "failed calls count");
-    ctx.state.lock().unwrap().web_fetches = web::FETCH_MAX_PER_SESSION;
+    assert_eq!(ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web_fetches, 3, "failed calls count");
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web_fetches = web::FETCH_MAX_PER_SESSION;
     let r = reg.call("web_fetch", &ctx, json!({"url": "https://failcache.example/p", "prompt": "x"})).await;
     assert!(r.starts_with("[web_fetch limit] This chat has used its 200 page fetches."), "{r}");
 }

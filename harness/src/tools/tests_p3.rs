@@ -41,10 +41,10 @@ async fn disable_model_invocation_needs_the_users_slash_name() {
     w(&wd, ".claude/skills/deploy/SKILL.md", "---\ndescription: ship it\ndisable-model-invocation: true\n---\nDeploy to $0 now.");
     with_skills(&mut ctx, &bundled, &wd);
     let reg = default_registry();
-    ctx.state.lock().unwrap().user_task = "please deploy".into();
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_task = "please deploy".into();
     let r = reg.call("load_skill", &ctx, json!({"name": "deploy"})).await;
     assert!(r.starts_with("[error] skill 'deploy' runs only when the user asks"), "{r}");
-    ctx.state.lock().unwrap().user_task = "go ahead and /deploy to staging".into();
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_task = "go ahead and /deploy to staging".into();
     let r = reg.call("load_skill", &ctx, json!({"name": "deploy"})).await;
     assert!(r.contains("<skill_content name=\"deploy\" source=\"folder\">") && r.contains("Deploy to $0 now."), "{r}");
     // the user's `/deploy staging`: arguments substituted
@@ -67,10 +67,10 @@ async fn injected_commands_follow_policy_and_permission_rules() {
     with_skills(&mut ctx, &bundled, &wd);
     let r = misc::load_into_args(&ctx, "hello", Some("$1 \"x y\"")).await;
     assert!(r.contains("Said: from-shell-p3sess") && r.contains("Args: $1 \"x y\""), "{r}");
-    assert!(ctx.state.lock().unwrap().skill_allow.contains(&"Bash(echo *)".to_string()), "allowed-tools granted for the turn");
+    assert!(ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skill_allow.contains(&"Bash(echo *)".to_string()), "allowed-tools granted for the turn");
     let r = misc::load_into(&ctx, "denied").await;
     assert!(r.starts_with("[error] skill denied was not loaded: Shell command permission check failed") && r.contains("Bash(rm *)"), "{r}");
-    assert!(!ctx.state.lock().unwrap().skills_loaded.contains("denied"), "an aborted skill is not marked loaded");
+    assert!(!ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skills_loaded.contains("denied"), "an aborted skill is not marked loaded");
     let r = misc::load_into(&ctx, "unruled").await;
     assert!(r.contains("no allow rule covers it") && !wd.join("made.txt").exists(), "{r}");
     let r = misc::load_into(&ctx, "failing").await;

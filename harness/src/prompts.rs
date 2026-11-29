@@ -53,6 +53,25 @@ pub fn with_round_lines(system: &str, fixes: &FixesConfig, max_tokens: i64) -> S
     s
 }
 
+/// 2026-11-29 owner ("jolt perplexity ethuku use panranga?" with Web on got "I don't know what jolt is ... tell me where
+/// you saw it": no search). Root cause in the trajectory: the model had web_search, but the per-message Web note spoke
+/// only of sandbox hosts, web_fetch and check_page, and the system prompt said only "when they would add to or change
+/// the answer". Claude's web search tool docs, "When Claude searches" (ledger TOOLS-20-02): search when the information
+/// is current, changing or outside training (news, prices, people, products) or when asked; answer directly for stable
+/// knowledge, creative work, content already in context and greetings. Sent next to the question, where the models we
+/// run follow notes best (bench5 2026-11-26; Anthropic: instructions at the end are followed better).
+/// 2026-11-29 afternoon (reply-tests n01, 6 repeats on Haiku 5.5 / Qwen 3.8 Flash): the runs that searched the user's
+/// words together ("Jolt Perplexity") found Perplexity's JOLT and answered right; the runs that split them into long
+/// separate queries ("Perplexity AI what is it used for", "Jolt app what is it used for") explained two other products.
+/// Tried and taken out the same day: a line from Anthropic cookbook patterns/agents/prompts/research_subagent.md ("Keep
+/// queries shorter ... under 5 words", start broad) did not change it: Haiku 5.5 still searched "Perplexity AI what is
+/// it used for" 3 of 3 times, Qwen 3.8 Flash was right 2 of 3, so it was not kept (no measured gain).
+pub const WEB_SEARCH_WHEN_NOTE: &str = "[Web search: when the question needs facts that are current, changing or outside \
+what you know (news, prices, people, products, apps, or a name or term you do not recognise), call web_search first and \
+answer from the results with their links. Do not say you do not know, and do not ask the user what a name means, before \
+you have searched. Answer directly, without searching, for stable knowledge, creative work, what is already in this chat \
+and greetings.]";
+
 /// fixes.prompt_web_sources, second place: the same rule as one sentence inside the per-message "[Web is on ...]" note,
 /// next to the user's question. Measured 2026-11-26: with the <grounding> lines alone, 0 of 5 re-run answers named a
 /// URL. Anthropic prompting best practices: instructions and the query at the end of the prompt are followed better
@@ -93,8 +112,20 @@ pub const SCOPE_CODE_RULE: &str = "   When the task changes code, first read the
    operation. The right amount of code is the minimum the task needs.
 ";
 
+/// 2026-11-29 (owner on the solar system picture: "illustration vera mari idea pani kamikanum think and decide"): the
+/// plan drew the topic's name (8 planets on rings) and repeated the answer's table (speeds, years). Anthropic
+/// artifact-diagramming guidance: a diagram "earns its place when it lets a cold reader see a mechanism they would
+/// otherwise have to assemble from prose ... If a sentence says it faster, write the sentence"; "Depict the mechanism,
+/// not its name"; "Comparing options? Draw the difference"; "One figure, one claim". Rust-only wording; the
+/// Python-parity test maps it back with PICTURE_PLAN_*.
+pub const PICTURE_PLAN_OLD: &str = "plan, name the parts to draw, 3 to 6 steps in order";
+pub const PICTURE_PLAN_NEW: &str = "plan, first decide the one idea the picture must make visible that your words and any table cannot show well (how it
+works, a cause and its effect, a change over time, a true scale, or the difference between two cases side by side) and
+state it as one claim; do not draw the topic's name or redraw your table. Then name the parts to draw, 3 to 6 steps in order";
+
 fn picture_on_request(ve: &str) -> String {
     ve.replacen(PICTURE_RULE_OLD, PICTURE_RULE_NEW, 1).replacen(PICTURE_THEN_OLD, PICTURE_THEN_NEW, 1)
+        .replacen(PICTURE_PLAN_OLD, PICTURE_PLAN_NEW, 1)
 }
 
 /// CC2-24-204: the skills listing's character budget when the context window is not known.
@@ -260,10 +291,12 @@ mod tests {
             // subagent per independent part instead of "2 to 4 parts"; compared against Python with the old wording
             let once_py = once.replace(crate::subagents::PARTS_RULE_NEW, crate::subagents::PARTS_RULE_OLD)
                 .replace(PICTURE_RULE_NEW, PICTURE_RULE_OLD).replace(PICTURE_THEN_NEW, PICTURE_THEN_OLD)
+                .replace(PICTURE_PLAN_NEW, PICTURE_PLAN_OLD)
                 .replace(SCOPE_CODE_RULE, "");
             assert!(once.contains(SCOPE_CODE_RULE), "the coding part of the scope rule is in the system prompt");
             if fx.prompt_visual_explain && fx.picture_job {
                 assert!(once.contains("Otherwise no picture and no Lab block: put the stages in words."));
+                assert!(once.contains(PICTURE_PLAN_NEW), "the picture plan asks for one idea the words cannot show");
             }
             assert_eq!(once_py, c["system"].as_str().unwrap(), "{on:?}");
             assert_eq!(with_round_lines(&once, &fx, 32000) == once, c["twice_same"].as_bool().unwrap());

@@ -349,10 +349,10 @@ pub fn cached_from_usage(usage: &Value, server: &str) -> Option<i64> {
     if let Some(c) = usage.get("prompt_tokens_details").and_then(|d| d.as_object()).and_then(|d| d.get("cached_tokens"))
         .filter(|c| !c.is_null())
     {
-        details_seen().lock().unwrap().insert(server.to_string());
+        details_seen().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(server.to_string());
         return Some(as_int(c));
     }
-    if details_seen().lock().unwrap().contains(server) { Some(0) } else { None }
+    if details_seen().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(server) { Some(0) } else { None }
 }
 
 fn as_int(v: &Value) -> i64 {
@@ -630,7 +630,15 @@ fn build_dashscope(settings: &Settings, model: &str, messages: &[Value], eff: &s
     }
     req.insert("stream".into(), json!(o.stream));
     req.insert("enable_thinking".into(), json!(thinking));
-    if thinking && s.max_thinking_tokens > 0 {
+    // 2026-11-29 (owner's chat: the picture "could not be drawn"; reproduced with qwen3.8-flash on Model Studio: the
+    // picture job ran past 300 s with no reply). A call's own thinking budget (RequestOpts.thinking_budget: the picture
+    // call asks for 3,000, as the vLLM path already sends as thinking_token_budget) was dropped on this template, so the
+    // call thought at the default effort with no cap. Model Studio's `thinking_budget` caps the thinking length (the
+    // parameter used below for llm.max_thinking_tokens, checked live 2026-11-26); it is sent alone, without effort.
+    let own_budget = o.thinking_budget.filter(|b| *b > 0);
+    if let (true, Some(b)) = (thinking, own_budget) {
+        req.insert("thinking_budget".into(), json!(1024i64.max(b.min(mt - 1))));
+    } else if thinking && s.max_thinking_tokens > 0 {
         // llm.max_thinking_tokens (Claude Code MAX_THINKING_TOKENS: one below the request's max output tokens at most,
         // never below 1,024). Model Studio refuses the two together ("'reasoning_effort' and 'thinking_budget' cannot
         // be set simultaneously", HTTP 400, checked live 2026-11-26), so the effort level is not sent with a cap.
@@ -804,7 +812,7 @@ impl LlmClient {
 
     /// P0-C: remember this request body and say where it leaves the previous one's prefix.
     fn note_body(&self, body: &Value) -> Option<String> {
-        let mut last = self.last_body.lock().unwrap();
+        let mut last = self.last_body.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let d = last.as_ref().and_then(|prev| prefix_divergence(prev, body));
         *last = Some(body.clone());
         d
@@ -824,6 +832,8 @@ impl LlmClient {
         if let Some(cb) = &self.on_retry {
             cb(attempt + 1, retries, (wait * 10.0).round() / 10.0, reason);
         }
+        // audit H1: each failed model request that is retried goes to the debug log (applog)
+        crate::applog::warn(&format!("model request failed ({reason}); retry {} of {retries} in {wait:.1} s", attempt + 1));
         tokio::time::sleep(Duration::from_secs_f64(wait)).await;
     }
 
@@ -1074,11 +1084,11 @@ impl LlmClient {
     /// Served context length (vLLM max_model_len / Anthropic max_input_tokens), cached per process and server; the
     /// config value when the server does not say (a failed lookup is not cached, so the next chat asks again).
     pub async fn context_window(&self) -> i64 {
-        if let Some(w) = *self.window.lock().unwrap() {
+        if let Some(w) = *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             return w;
         }
         let key = (self.base_url.clone(), self.model.clone());
-        let mut win = window_cache().lock().unwrap().get(&key).copied().unwrap_or(0);
+        let mut win = window_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key).copied().unwrap_or(0);
         if win == 0 {
             if let Ok(ms) = self.models_raw().await {
                 for m in ms {
@@ -1092,11 +1102,11 @@ impl LlmClient {
                 }
             }
             if win != 0 {
-                window_cache().lock().unwrap().insert(key, win);
+                window_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, win);
             }
         }
         let w = if win != 0 { win } else { self.settings.llm.max_model_len };
-        *self.window.lock().unwrap() = Some(w);
+        *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(w);
         w
     }
 

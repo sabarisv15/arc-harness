@@ -80,7 +80,7 @@ impl AllowlistProxy {
     }
 
     fn note(&self, s: String) {
-        let mut l = self.log.lock().unwrap();
+        let mut l = self.log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         l.push(s);
         let n = l.len();
         if n > 200 {
@@ -233,7 +233,7 @@ fn slots() -> &'static Mutex<Slots> {
 
 /// The folder of the proxy for this network state, when it is running (the sandbox mounts it).
 pub fn running(web: bool) -> Option<PathBuf> {
-    let g = slots().lock().unwrap();
+    let g = slots().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     (if web { &g.1 } else { &g.0 }).as_ref().map(|p| p.folder.clone())
 }
 
@@ -251,7 +251,7 @@ pub async fn ensure(s: &crate::config::Settings, web: bool) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         px.start().await.ok()?;
-        let mut g = slots().lock().unwrap();
+        let mut g = slots().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = if web { &mut g.1 } else { &mut g.0 };
         if slot.is_none() {
             *slot = Some(px);
@@ -309,7 +309,7 @@ mod tests {
             while let Ok((mut s, _)) = l.accept().await {
                 let mut b = vec![0u8; 4096];
                 let n = s.read(&mut b).await.unwrap_or(0);
-                s2.lock().unwrap().push(String::from_utf8_lossy(&b[..n]).to_string());
+                s2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(String::from_utf8_lossy(&b[..n]).to_string());
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
                 let _ = s.shutdown().await;
             }
@@ -337,7 +337,7 @@ mod tests {
         px.ports = vec![port];
         let ok = through(&px, format!("GET http://127.0.0.1:{port}/a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n")).await;
         assert!(ok.ends_with("ok"), "{ok}");
-        let sent = seen.lock().unwrap()[0].clone();
+        let sent = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
         assert!(sent.contains("Connection: close") && !sent.contains("keep-alive"), "{sent}");
         let fronted = through(&px, format!("GET http://127.0.0.1:{port}/a HTTP/1.1\r\nHost: evil.example\r\n\r\n")).await;
         assert!(fronted.starts_with("HTTP/1.1 403") && fronted.contains("does not match"), "P1: {fronted}");

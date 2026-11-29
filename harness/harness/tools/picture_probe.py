@@ -104,6 +104,41 @@ with sync_playwright() as p:
                     q["x0"] < -6 or q["y0"] < -6 or q["x1"] > W + 6 or q["y1"] > H + 6):
                 cut[name] = step
             inside.setdefault(name, False)
+    # 2026-11-29 (owner's "AI Pathi Ena?" picture, t_c79af51ad9): arrows scaled past the right edge passed with no
+    # problem, because only labels were checked for being cut off. A shape may slide in during its step, so shapes are
+    # checked where the step has settled: at the end of each step, the same 6-unit margin as labels. Only shapes the
+    # script moved out count: a road, wave or coverage circle drawn past the edge on purpose (inside nothing in the
+    # drawing without its script) is not a fault (a sweep of 40 past pictures flagged 7 such designs otherwise).
+    drawn_inside = set()
+    pg2 = b.new_page(viewport={"width": 760, "height": 900})
+    pg2.route("**/*", lambda r: r.abort())
+    pg2.set_content(head + re.sub(r"<script[^>]*>.*?</script>", "", body, flags=re.S | re.I), wait_until="load")
+    m0 = pg2.evaluate(MEASURE)
+    if m0 and not m0.get("noViewBox"):
+        for q in m0["parts"]:
+            if q["id"] and q["x0"] >= -6 and q["y0"] >= -6 and q["x1"] <= m0["w"] + 6 and q["y1"] <= m0["h"] + 6:
+                drawn_inside.add(f"#{q['id']}")
+    pg2.close()
+    ends = []
+    if has_film and total:
+        durs = pg.evaluate("() => [...document.querySelectorAll('.ak-seg')].map(d => parseFloat(d.style.flexGrow) || 0)")
+        acc = 0.0
+        for d in durs:
+            acc += d
+            ends.append(acc - 0.02)
+    for t in ends:
+        pg.evaluate("(t) => Arcnave.film.seek(t)", t)
+        m = pg.evaluate(MEASURE)
+        if not m or m.get("noViewBox"):
+            break
+        step = f" at the end of step {m['step']}" if m.get("step") else ""
+        W, H = m["w"], m["h"]
+        for q in m["parts"]:
+            if not q["seen"] or q["tag"] == "text" or not q["id"] or q["tag"] in ("svg", "rect") and q["x0"] <= 0 and q["y0"] <= 0 and q["x1"] >= W and q["y1"] >= H:
+                continue
+            name = f"#{q['id']}"
+            if name in drawn_inside and name not in cut and name not in left and (q["x0"] < -6 or q["y0"] < -6 or q["x1"] > W + 6 or q["y1"] > H + 6):
+                cut[name] = step
     for name, step in left.items():
         add(f"{name} leaves the picture{step} (it moved out of the frame or turned about the wrong point)")
     for name, seen_in in inside.items():

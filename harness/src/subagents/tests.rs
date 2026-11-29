@@ -82,12 +82,12 @@ async fn parent(tag: &str) -> (Orchestrator, std::path::PathBuf) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn effort_model_usage_and_stopped_handle() {
     let (orch, _base) = parent("main").await;
-    assert_eq!(orch.tctx.state.lock().unwrap().effort_name, "high");
+    assert_eq!(orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).effort_name, "high");
     let r = orch.tools.call("run_subagent", &orch.tctx,
                             json!({"kind": "research", "task": "find x", "output_file": "/work/x.md", "model": "no-such-row"})).await;
     assert!(r.starts_with("[subagent research finished in 1 steps (0 tool calls, "), "{r}");
     assert!(r.contains("tokens, model parent-model)"), "an unknown row runs on the parent's model and says so: {r}");
-    let (sid, h) = orch.tctx.state.lock().unwrap().subagent_handles.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
+    let (sid, h) = orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.iter().next().map(|(k, v)| (k.clone(), v.clone())).unwrap();
     assert_eq!(h["effort"], "high", "W017-36: {h}");
     assert_eq!(h["model"], "no-such-row", "CC2-02-71: kept for a resume: {h}");
     assert_eq!(handle_overrides(&h).effort, "high");
@@ -95,9 +95,9 @@ async fn effort_model_usage_and_stopped_handle() {
     let r = orch.tools.call("run_subagent", &orch.tctx,
                             json!({"kind": "general", "task": "y", "output_file": "/work/y.md", "effort": "light"})).await;
     assert!(r.contains("finished"), "{r}");
-    assert!(orch.tctx.state.lock().unwrap().subagent_handles.values().any(|v| v["effort"] == "light" && v["kind"] == "general"));
+    assert!(orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.values().any(|v| v["effort"] == "light" && v["kind"] == "general"));
     // CC2-02-172
-    if let Some(Value::Object(m)) = orch.tctx.state.lock().unwrap().subagent_handles.get_mut(&sid) {
+    if let Some(Value::Object(m)) = orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_handles.get_mut(&sid) {
         m.insert("status".into(), json!("stopped"));
     }
     let a: Map<String, Value> = serde_json::from_value(json!({"to": sid, "message": "go on"})).unwrap();

@@ -51,7 +51,7 @@ async fn ensure_backend(ctx: &ToolContext, base: &str) -> String {
         return format!("[error] web_search: the search service at {base} is not running.");
     }
     {
-        let mut slot = proc_slot().lock().unwrap();
+        let mut slot = proc_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let running = slot.as_mut().map(|c| c.try_wait().map(|s| s.is_none()).unwrap_or(false)).unwrap_or(false);
         if !running {
             match Command::new(&cmd[0]).args(&cmd[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
@@ -65,7 +65,7 @@ async fn ensure_backend(ctx: &ToolContext, base: &str) -> String {
         if up(base).await {
             return String::new();
         }
-        let dead = proc_slot().lock().unwrap().as_mut().map(|c| c.try_wait().map(|s| s.is_some()).unwrap_or(true)).unwrap_or(true);
+        let dead = proc_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().map(|c| c.try_wait().map(|s| s.is_some()).unwrap_or(true)).unwrap_or(true);
         if dead {
             return "[error] web_search: the search service stopped while starting.".into();
         }
@@ -76,7 +76,7 @@ async fn ensure_backend(ctx: &ToolContext, base: &str) -> String {
 
 /// Stop a search service this process started (harness shutdown).
 pub fn stop_backend(s: &crate::config::Settings) {
-    let mut slot = proc_slot().lock().unwrap();
+    let mut slot = proc_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(mut p) = slot.take() else { return };
     let stop = &s.web.search_stop_cmd;
     if !stop.is_empty() {
@@ -122,7 +122,7 @@ async fn web_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, 
     if base.is_empty() {
         return Ok("[error] web_search is turned off in this harness's settings.".into());
     }
-    if ctx.state.lock().unwrap().web != Some(true) {
+    if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web != Some(true) {
         return Ok(WEB_OFF.into());
     }
     let q = arg_str(&a, "query").unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
@@ -139,7 +139,7 @@ async fn web_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, 
     }
     let cap = if cfg.search_max_per_session > 0 { cfg.search_max_per_session as u32 } else { 200 };
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Claude Code tools reference, "WebSearch > Session search limit" (v2.1.290): the limit "refills at about 100
         // calls per hour"
         if ctx.settings.fixes.budget_context_fixes {
@@ -157,7 +157,7 @@ async fn web_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, 
         }
         st.web_searches += 1; // S1: counted before it runs
     }
-    let undo = || { let mut st = ctx.state.lock().unwrap(); st.web_searches = st.web_searches.saturating_sub(1); };
+    let undo = || { let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); st.web_searches = st.web_searches.saturating_sub(1); };
     let err = ensure_backend(ctx, &base).await;
     if !err.is_empty() {
         undo();
@@ -194,7 +194,7 @@ async fn web_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, 
         }
     }
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, _, _, h) in &rows {
             st.web_search_hosts.insert(h.clone());
         }
@@ -272,7 +272,7 @@ async fn image_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String
     if base.is_empty() {
         return Ok("[error] image_search is turned off in this harness's settings.".into());
     }
-    if ctx.state.lock().unwrap().web != Some(true) {
+    if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web != Some(true) {
         return Ok(WEB_OFF.into());
     }
     let q = arg_str(&a, "query").unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
@@ -282,7 +282,7 @@ async fn image_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String
     let cfg = &ctx.settings.web;
     let cap = if cfg.search_max_per_session > 0 { cfg.search_max_per_session as u32 } else { 200 };
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.web_searches >= cap {
             return Ok(format!("[web_search limit] This chat has used its {cap} searches."));
         }
@@ -304,7 +304,7 @@ async fn image_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String
         return Ok(format!("[image_search \"{q}\": no image results] Try other words."));
     }
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, img, _, h) in &rows {
             st.web_search_hosts.insert(h.clone());
             if let Some(ih) = urlsplit(img).hostname() {

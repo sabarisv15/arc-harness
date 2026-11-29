@@ -13,6 +13,17 @@ const TYPES = {
   '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.txt': 'text/plain; charset=utf-8',
 };
 
+// 2026-11-29 audit U5: the app's pages had no Content-Security-Policy. Electron security checklist item 7 "Define a
+// Content Security Policy" (electronjs.org/docs/latest/tutorial/security#7-define-a-content-security-policy): Electron
+// respects the Content-Security-Policy HTTP header, preferred over a <meta>. Narrow on purpose: the sandboxed srcdoc and
+// blob: frames the page makes (model HTML, React and MCP app previews, web/js/sandbox.js, harness/js/artifacts2.js,
+// mcpapp.js) inherit this policy on top of their own (reproduced 2026-11-29 in Chromium: a parent script-src 'self'
+// blocked their inline scripts), and they need inline scripts, eval (Babel), blob: workers and, with Web on, CDNs and
+// fonts. So script/style/img/connect limits would break them; they keep their own strict CSP meta. What is safe for
+// all of them: no plugins (object-src), no <base> that re-points the page's relative script URLs (base-uri), and no
+// other site may frame the app (frame-ancestors; header only).
+const PAGE_CSP = "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
 /** Serve `webDir`, proxy /api/* to `backend` (an origin like http://127.0.0.1:8766). Resolves the local origin. */
 function serve(webDir, backend, port = PORT) {
   const root = path.resolve(webDir);
@@ -27,8 +38,9 @@ function serve(webDir, backend, port = PORT) {
     if (!file.startsWith(root + path.sep)) { res.writeHead(403); return res.end(); }
     fs.stat(file, (e, st) => {
       if (e || !st.isFile()) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Not found'); }
-      res.writeHead(200, { 'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-cache',
-        'Content-Length': st.size, 'X-Content-Type-Options': 'nosniff' });
+      const ext = path.extname(file).toLowerCase();
+      res.writeHead(200, { 'Content-Type': TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache',
+        'Content-Length': st.size, 'X-Content-Type-Options': 'nosniff', ...(ext === '.html' ? { 'Content-Security-Policy': PAGE_CSP } : {}) });
       fs.createReadStream(file).pipe(res);
     });
   });
@@ -51,7 +63,9 @@ function proxy(req, res, target) {
   up.on('error', () => {
     if (res.headersSent) return res.end();
     res.writeHead(502, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ code: 'NETWORK', message: 'Arcnave on the VM is not reachable. Turn the VM on (top right).', retryable: true }));
+    // 2026-11-29 audit X1: there is no VM switch any more; what happened + what to do (Anthropic pr-review-toolkit
+    // silent-failure-hunter: "Every error message must tell users what went wrong and what they can do about it")
+    res.end(JSON.stringify({ code: 'NETWORK', message: 'Arcnave\'s background service is not answering. Wait a moment and try again; if it keeps happening, close Arcnave and open it again.', retryable: true }));
   });
   res.on('close', () => up.destroy());           // the page went away (stop, new chat): drop the upstream stream
   req.pipe(up);

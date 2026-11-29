@@ -332,7 +332,7 @@ async fn http_stub(status: u16, body: &'static str, delay_ms: u64) -> (String, A
                         }
                     }
                 }
-                seen.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
+                seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(String::from_utf8_lossy(&buf).into_owned());
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 let resp = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = s.write_all(resp.as_bytes()).await;
@@ -355,7 +355,7 @@ async fn p2_http_hooks() {
     let h = hooks_of(&d, &[("PreToolUse", None, vec![hk])]);
     let r = h.run("PreToolUse", Some("bash"), input()).await;
     assert!(r.blocked && r.reason == "from http", "{r:?}");
-    let req = seen.lock().unwrap()[0].clone();
+    let req = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
     let low = req.to_lowercase();
     assert!(req.starts_with("POST /hook") && low.contains("content-type: application/json"));
     assert!(low.contains("authorization: bearer tok123") && !req.contains("must-not-leak"), "{req}");
@@ -400,12 +400,12 @@ async fn p2_prompt_hooks() {
     s.llm.model = "m".into();
     s.llm.max_retries = 0;
     let llm = crate::llm::LlmClient::new(Arc::new(s));
-    let set = |h: &CommandHooks| *h.llm.lock().unwrap() = Some(llm.clone());
+    let set = |h: &CommandHooks| *h.llm.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(llm.clone());
     let h = hooks_of(&d, &[("Stop", None, vec![json!({"type": "prompt", "prompt": "Check: $ARGUMENTS"})])]);
     set(&h);
     let r = h.run("Stop", None, json!({"last_assistant_message": "all good"}).as_object().cloned().unwrap()).await;
     assert!(r.blocked && r.reason == "tests missing", "{r:?}");
-    assert!(seen.lock().unwrap().iter().any(|q| q.contains("all good")), "$ARGUMENTS became the input JSON");
+    assert!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|q| q.contains("all good")), "$ARGUMENTS became the input JSON");
     // PreToolUse: denied, and by default the turn ends; continueOnBlock keeps it going
     let h = hooks_of(&d, &[("PreToolUse", None, vec![json!({"type": "prompt", "prompt": "Rule"})])]);
     set(&h);

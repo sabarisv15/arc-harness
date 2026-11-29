@@ -96,7 +96,7 @@ pub fn check_url(url: &str) -> (String, String) {
 fn note_link_hosts(ctx: &ToolContext, text: &str) {
     static RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let rx = RX.get_or_init(|| regex::Regex::new(r"https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,})").unwrap());
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for c in rx.captures_iter(text).take(400) {
         if st.web_search_hosts.len() >= 5000 {
             break;
@@ -585,7 +585,7 @@ pub fn host_map() -> &'static Mutex<HashMap<String, String>> {
 /// addresses are now given to the client, which tries the families side by side (Happy Eyeballs, RFC 8305, as curl
 /// and browsers do).
 fn resolve_checked(host: &str) -> (Vec<IpAddr>, String) {
-    if host_map().lock().unwrap().contains_key(host) {
+    if host_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(host) {
         return (vec![], String::new());
     }
     let addrs: Vec<IpAddr> = match std::net::ToSocketAddrs::to_socket_addrs(&(host, 443)) {
@@ -626,7 +626,7 @@ async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
     let mut waited = false;
     for _ in 0..MAX_REDIRECTS + 2 {
         let parts = urlsplit(&cur);
-        let mapped = host_map().lock().unwrap().get(&parts.hostname().unwrap_or_default()).cloned();
+        let mapped = host_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&parts.hostname().unwrap_or_default()).cloned();
         let mut req = match &mapped {
             Some(base) => client.get(format!("{}{}", base.trim_end_matches('/'), urlunsplit(&Split {
                 path: if parts.path.is_empty() { "/".into() } else { parts.path.clone() }, query: parts.query.clone(), ..Default::default() })))
@@ -695,7 +695,7 @@ async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
 /// FAIL_CACHE_S seconds gets the same error again, with a note, and is not fetched.
 async fn page(ctx: &ToolContext, url: &str) -> (String, String, String, bool) {
     {
-        let mut c = fail_cache().lock().unwrap();
+        let mut c = fail_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         c.retain(|_, e| e.0.elapsed() < Duration::from_secs(FAIL_CACHE_S));
         if let Some((at, err)) = c.get(url) {
             return (url.into(), String::new(), format!("{err}\n[this URL failed {} s ago, so it was not fetched again; use \
@@ -704,7 +704,7 @@ async fn page(ctx: &ToolContext, url: &str) -> (String, String, String, bool) {
     }
     let r = page_once(ctx, url).await;
     if r.2.starts_with("[error]") {
-        let mut c = fail_cache().lock().unwrap();
+        let mut c = fail_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if c.len() >= CACHE_MAX {
             let oldest = c.iter().min_by_key(|(_, e)| e.0).map(|(k, _)| k.clone()).unwrap();
             c.remove(&oldest);
@@ -718,7 +718,7 @@ async fn page_once(ctx: &ToolContext, url: &str) -> (String, String, String, boo
     let cfg = &ctx.settings.web;
     let ttl = Duration::from_secs(cfg.fetch_cache_ttl_s.max(0) as u64);
     {
-        let mut c = cache().lock().unwrap();
+        let mut c = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         c.retain(|_, e| e.at.elapsed() < ttl); // W6: expired pages leave the cache
         if let Some(e) = c.get(url) {
             return (e.final_url.clone(), e.text.clone(), String::new(), true);
@@ -760,7 +760,7 @@ async fn page_once(ctx: &ToolContext, url: &str) -> (String, String, String, boo
     if got.cut {
         text += &format!("\n\n[the response was cut at {} MB]", MAX_DOWNLOAD_BYTES / 1_000_000);
     }
-    let mut c = cache().lock().unwrap();
+    let mut c = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     while c.len() >= CACHE_MAX {
         let oldest = c.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()).unwrap();
         c.remove(&oldest);
@@ -861,14 +861,14 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     if !cfg.fetch_enabled {
         return Ok("[error] web_fetch is turned off in this harness's settings.".into());
     }
-    if ctx.state.lock().unwrap().web != Some(true) {
+    if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web != Some(true) {
         return Ok(WEB_OFF.into());
     }
     let url = arg_str(&a, "url").unwrap_or_default();
     let prompt = arg_str(&a, "prompt").unwrap_or_default();
     {
         // TOOLS-19-16 / W038-9: a cap on fetches in this chat; every call counts, failed ones too
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.web_fetches >= FETCH_MAX_PER_SESSION {
             return Ok(format!("[web_fetch limit] This chat has used its {FETCH_MAX_PER_SESSION} page fetches. Continue with \
                                what you have gathered and say in your answer that the fetch limit was reached."));
@@ -889,7 +889,7 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     }
     let host = urlsplit(&norm).hostname().unwrap_or_default();
     let (user_texts, from_search, allowed_before) = {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (st.user_texts.clone(), st.web_search_hosts.contains(&host), st.web_hosts_allowed.contains(&host))
     };
     // 2026-11-28 (owner: "even in auto allow kekuthu"; a research run asked 22 times): Claude's web fetch never asks;
@@ -903,7 +903,7 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
             return Ok(format!("[not allowed] web_fetch: {host} did not come from the user, a web_search result or a page fetched in this chat, so it is not fetched (URLs are never made up). Run web_search for what you need and fetch one of its result URLs, or follow a link from a page you fetched."));
         }
     }
-    ctx.state.lock().unwrap().web_hosts_allowed.insert(host.clone());
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web_hosts_allowed.insert(host.clone());
     let (fin, text, err, cached) = page(ctx, &norm).await;
     // links in what was fetched (and a redirect's target) may be fetched next: "URLs ... from previous web fetch results"
     note_link_hosts(ctx, if err.is_empty() { &text } else { &err });
@@ -914,7 +914,7 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     // that it resolves to public addresses; it used to be added first and kept even when the check refused it.
     // Claude Code's sandbox proxy likewise lets an allowed name through only after checking where it resolves
     // (sandboxing, "Hostnames that resolve to local addresses").
-    ctx.sandbox.read().await.web_hosts.lock().unwrap().insert(host.clone());
+    ctx.sandbox.read().await.web_hosts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(host.clone());
     let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
     let off = arg_i64(&a, "offset").unwrap_or(0).max(0) as usize;

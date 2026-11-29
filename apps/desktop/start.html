@@ -87,8 +87,11 @@
   const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
   if (!d || !d.vm || q.get('novm')) {
-    $('title-text').textContent = 'Cannot reach Arcnave';
-    $('sub').textContent = 'Nothing answered at ' + (q.get('url') || 'the backend') + '. Start the harness bridge, then try again.';
+    // 2026-11-29 audit X1: plain words instead of developer text ("Start the harness bridge"): what happened and what
+    // to do (Anthropic pr-review-toolkit silent-failure-hunter: "Every error message must tell users what went wrong
+    // and what they can do about it")
+    $('title-text').textContent = 'Arcnave could not start';
+    $('sub').textContent = 'Its background service did not start. Try again. If it still does not open, close Arcnave and open it again.';
     $('go').textContent = 'Try again';
     $('go').onclick = () => { location.href = q.get('url') || location.href; };
     $('note').hidden = true;

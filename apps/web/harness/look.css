@@ -1,0 +1,243 @@
+/* ==================================================================================================================
+   look.css — 2026-11-29 type and answer pass, loaded LAST (index.html). Fonts and their tokens are in theme.css; this
+   file applies them where earlier screen files set other values, and gives answers their look.
+
+   Owner 2026-11-29: "chat plain ah iruku, bold ila ... numberings bullets aprm mukiamana words bold highlight mari ...
+   ethume ila"; "chat replies UI reasoning pani maathu"; "modern trendy ah maathu, interactive emojis, seikram
+   purinjukra mari, paaka appealing ah"; "overall fonts ... too plain"; "elame stock mari iruku, oru theme ah organized
+   ah ila".
+
+   Plan (Anthropic frontend-design skill, harness/skills/frontend-design/SKILL.md:47-52: colour, type, layout,
+   principles; "spend your boldness in one place"):
+   - Colour: unchanged (theme.css: teal #1D787D accent on the light-green sheet). The leaf-green tint marks key words.
+   - Type: Figtree for UI and answers, Bricolage Grotesque for display: greeting, page and dialog titles, headings in
+     answers; Tamil in Noto Sans Tamil sized to match (theme.css explains the choice; the owner picked this pair).
+   - Layout: answers read like a good study note, the one bold place in the app. Everything around stays quiet.
+     1. The takeaway first, in a tinted card ("> 💡 ..."; the prompt asks for it, prompts_rw.rs).
+     2. Headings in the display face with their emoji signpost.
+     3. Key words marked the way a student marks a textbook: a highlighter stroke under the bold, not just weight.
+     4. Steps that are a sequence get numbered badges (the skill allows numbering only for real sequences; the prompt
+        keeps numbered lists for steps), other points get small teal dots.
+     5. Tables in a rounded frame with a tinted header row.
+   - Reading: Nielsen Norman Group, "How Users Read on the Web" (79% scan): highlighted keywords, meaningful
+     sub-headings, bulleted lists, one idea per paragraph, the conclusion first. Butterick's Practical Typography:
+     line spacing 120-145% of the size (answers 1.65 for a sans on a screen, a little more for Tamil), headings set
+     apart by space above more than below, a measure under 80 characters (the chat column).
+   ================================================================================================================== */
+
+/* ---- display face: the greeting, page titles, dialog titles */
+.hero-title, .main.is-landing .hero-title,
+html.serif-answers .hero-title, html:not(.serif-answers) .hero-title {
+  font-family: var(--font-display); font-weight: 600; letter-spacing: -0.015em;
+}
+.pg-title { font-family: var(--font-display); font-weight: 650; letter-spacing: -0.012em; }
+.dlg-title { font-family: var(--font-display); font-weight: 650; letter-spacing: -0.005em; }
+.dlg-settings .dlg-title { font-family: var(--font-ui); font-weight: 500; }
+
+/* ---- the UI face carries its brand weights (tokens.css W2: body and menus 500, labels 600) */
+body { font-family: var(--font-ui); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+.sb-row, .sb-item .sb-row { font-weight: var(--weight-nav, 500); }
+.sb-item.active .sb-row { font-weight: var(--weight-nav-active, 600); }
+.tb-title { font-weight: 600; }
+
+/* ---- answers ------------------------------------------------------------------------------------------------- */
+html:not(.serif-answers) .answer .md, html:not(.serif-answers) .answer {
+  font-family: var(--font-ui);
+}
+html:is(.serif-answers, :not(.serif-answers)) .answer .md {
+  font-size: var(--text-answer); line-height: 1.65; font-weight: var(--weight-answer, 450); color: var(--color-text);
+  text-wrap: pretty;
+}
+html:is(.serif-answers, :not(.serif-answers)) .answer .md[lang="ta"] { line-height: 1.8; font-weight: var(--weight-answer-tamil, 500); }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md > * + * { margin-top: .8em; }
+/* paragraphs, lists and the card carry no margin of their own; the gap between blocks is the rule above (a stronger
+   `margin: 0` here used to cancel it after a list or a table: owner's Faraday answer, 2026-11-29) */
+.answer .md p { margin: 0; }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md > p + p { margin-top: .75em; }
+
+/* headings: display face, space above more than below */
+html:is(.serif-answers, :not(.serif-answers)) .answer .md :is(h1, h2, h3, h4) {
+  font-family: var(--font-display); font-weight: 650; letter-spacing: -0.008em; color: var(--color-text);
+  margin: 1.5em 0 .45em; text-wrap: balance;
+}
+html:is(.serif-answers, :not(.serif-answers)) .answer .md h1 { font-size: 1.4em; line-height: 1.3; }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md h2 { font-size: 1.22em; line-height: 1.35; }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md :is(h3, h4) { font-size: 1.06em; line-height: 1.4; margin-top: 1.25em; }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md > :first-child { margin-top: 0; }
+.answer .md :is(h1, h2, h3) .emo { margin-right: .3em; font-size: 1.05em; }
+
+/* bold is bold; a short key word (answer.js marks bold of up to 4 words .kw) also gets a thin highlighter stroke under
+   its lower third, the way a student marks a textbook. Long bold phrases, and bold inside headings, tables and the
+   takeaway card, stay plain bold (NN/g: highlight a few key words, not phrases). */
+html:is(.serif-answers, :not(.serif-answers)) .answer .md strong { font-weight: var(--weight-answer-strong, 650); color: var(--color-text); }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md :is(p, li) > strong.kw {
+  --hl: color-mix(in srgb, var(--color-brand) 22%, transparent);
+  background: linear-gradient(transparent 66%, var(--hl) 66%, var(--hl) 96%, transparent 96%);
+  padding: 0 .1em; margin: 0 -.05em; border-radius: 2px;
+  -webkit-box-decoration-break: clone; box-decoration-break: clone;
+}
+
+/* the takeaway card (a quote line, "> 💡 ...") */
+html:is(.serif-answers, :not(.serif-answers)) .answer .md blockquote {
+  margin-bottom: 0; padding: 12px 16px; border: 0; border-radius: var(--radius-card);
+  background: var(--tint-green); color: var(--color-text); font-weight: 500;
+  box-shadow: inset 3px 0 0 var(--color-brand);
+}
+.answer .md blockquote::before { display: none; }
+.answer .md blockquote p { margin: 0; }
+.answer .md blockquote > * + * { margin-top: .5em; }
+
+/* lists: bullets are small teal dots, steps are numbered badges */
+html:is(.serif-answers, :not(.serif-answers)) .answer .md :is(ul, ol) { padding-left: 1.75em; margin-bottom: 0; }
+.answer .md > :is(ul, ol):first-child { margin-top: 0; }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md li { position: relative; padding-left: .2em; margin: 0; }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md li + li { margin-top: .45em; }
+.answer .md li > :is(ul, ol) { margin-top: .4em; }
+.answer .md ul { list-style: none; }
+.answer .md ul > li::before {
+  content: ""; position: absolute; left: -1.05em; top: .68em; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--color-brand);
+}
+.answer .md ul ul > li::before { background: none; box-shadow: inset 0 0 0 1.5px var(--color-brand); }
+.answer .md ol { list-style: none; }
+.answer .md ol > li::before {
+  content: counter(list-item); position: absolute; left: -1.75em; top: .22em;
+  width: 1.4em; height: 1.4em; display: grid; place-items: center; border-radius: 50%;
+  background: var(--tint-green); color: var(--tint-green-fg);
+  font: 700 .74em/1 var(--font-ui); font-variant-numeric: tabular-nums;
+}
+.answer .md li::marker { content: none; }
+
+/* tables: a rounded frame, a tinted header row */
+.answer .md .table-scroll { border: 0; border-radius: var(--radius-card); box-shadow: 0 0 0 1px var(--color-line); overflow-x: auto; }
+html:is(.serif-answers, :not(.serif-answers)) .answer .md th {
+  background: var(--color-soft); font-family: var(--font-ui); font-weight: 650; color: var(--color-text);
+}
+html:is(.serif-answers, :not(.serif-answers)) .answer .md :is(th, td) { padding: 9px 14px; font-variant-numeric: tabular-nums; }
+.answer .md tr:last-child td { border-bottom: 0; }
+
+.answer .md hr { border: 0; height: 1px; background: var(--color-line); margin: 1.4em 0; }
+
+/* ---- emoji (answer.js wrapEmoji): pop in once, bounce when hovered or tapped (Telegram / Noto Animated Emoji, in
+   CSS on the system emoji). The pop is part of the answer's reveal; the bounce answers the person's own action. */
+.emo { display: inline-block; line-height: 1; transform-origin: 50% 75%; cursor: default;
+  animation: emo-pop .5s cubic-bezier(.34, 1.56, .64, 1) both; }
+.emo:hover, .emo.is-tap { animation: emo-pop .5s cubic-bezier(.34, 1.56, .64, 1) both, emo-bounce .7s ease-in-out; }
+@keyframes emo-pop { from { transform: scale(.3); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes emo-bounce {
+  0%, 100% { transform: none; }
+  25% { transform: translateY(-22%) rotate(-10deg) scale(1.15); }
+  50% { transform: translateY(0) rotate(8deg) scale(1.05); }
+  75% { transform: translateY(-8%) rotate(-4deg); }
+}
+@media (prefers-reduced-motion: reduce) { .emo, .emo:hover, .emo.is-tap { animation: none; } }
+:root[data-motion="reduced"] :is(.emo, .emo:hover, .emo.is-tap) { animation: none; }
+
+/* ---- the message box (owner 2026-11-29: "AI composer ela pakamum lift aaguthu highlight aaguthu, athaum reasoning
+   panu proper ah"). comet.css gave it three stacked shadows, a 1 px lift and a bigger shadow on focus, plus a blurred
+   green-blue halo under the home and project boxes; the box takes the focus as soon as a page opens, so it always
+   looked lifted and lit. Now one calm surface in every place (home, project page, chat):
+   - at rest: the hairline edge and one soft shadow, the same everywhere, so it reads as the one place to type;
+   - focused: only the edge darkens to --color-field (3.27:1 light, white 38% dark: WCAG 2.2 SC 1.4.11 and 2.4.7),
+     no lift and no glow. Material 3 outlined text field: the focused state changes the outline colour, not the
+     elevation; the frontend-design skill lists "gradient washes as decoration" among the generic tells and asks for
+     motion only where it answers an action.
+   The task-list panel around the box while a task runs (premium.css .dock-shell.has-plan) keeps its own edge. */
+:root :is(.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card,
+  .hero-composer .composer.is-agent .composer-card),
+:root[data-theme] :is(.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card,
+  .hero-composer .composer.is-agent .composer-card) {
+  border: 1px solid var(--color-line-strong); transform: none;
+  box-shadow: 0 1px 2px rgba(11, 31, 34, .04), 0 6px 18px -10px rgba(11, 31, 34, .16);
+  transition: border-color .15s var(--ease-soft, ease);
+}
+:root :is(.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card,
+  .hero-composer .composer.is-agent .composer-card):focus-within,
+:root[data-theme] :is(.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card,
+  .hero-composer .composer.is-agent .composer-card):focus-within {
+  border-color: var(--color-field); transform: none;
+  box-shadow: 0 1px 2px rgba(11, 31, 34, .04), 0 6px 18px -10px rgba(11, 31, 34, .16);
+}
+:root[data-theme="dark"] :is(.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card,
+  .hero-composer .composer.is-agent .composer-card) { box-shadow: 0 1px 2px rgba(0, 0, 0, .3); }
+.hero-composer::before, .dock .composer::before { content: none; }
+/* while a task list is docked on the box, the panel's own edge stays (premium.css), at rest and focused */
+:root[data-theme][data-theme] .dock-shell.has-plan .composer-card.composer-card { border-color: var(--pd-edge);
+  box-shadow: 0 0 0 8px var(--pd-tint), 0 18px 30px -14px color-mix(in srgb, var(--pd-cool) 42%, transparent); }
+:root[data-theme][data-theme] .dock-shell.has-plan .composer-card.composer-card:focus-within { border-color: color-mix(in srgb, var(--pd-mark) 62%, transparent);
+  box-shadow: 0 0 0 8px var(--pd-tint), 0 18px 30px -14px color-mix(in srgb, var(--pd-cool) 50%, transparent); }
+
+/* ---- a problem is not the black card (owner 2026-11-29: "en error aprm ethuva irunthalum keela black card la
+   varuthu?"; util.js toast()). Fluent 2 / WinUI InfoBar, the Windows pattern for errors and warnings: a light card
+   with a severity colour on its edge, an icon, the message and Close; it stays until read (6 s or Close). The black
+   card is kept for short confirmations of the person's own action ("Saved", "Link copied"). */
+.toast.error { background: var(--color-raised); color: var(--color-text); gap: 10px; padding: 10px 8px 10px 14px;
+  box-shadow: inset 3px 0 0 var(--color-err), 0 0 0 1px var(--color-line), var(--shadow-3, 0 12px 32px -8px rgba(0,0,0,.18));
+  pointer-events: auto; max-width: min(560px, calc(100vw - 32px)); }
+.toast.error > svg { flex: none; color: var(--color-err); }
+.toast.error .toast-text { flex: 1; min-width: 0; }
+.toast-close { flex: none; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--radius-control);
+  background: none; color: var(--color-muted); cursor: pointer; }
+.toast-close:hover { background: var(--color-hover); color: var(--color-text); }
+.toast-close:focus-visible { outline: var(--focus-ring); outline-offset: 1px; }
+/* the takeaway card is already tinted: its key word is plain bold */
+html:is(.serif-answers, :not(.serif-answers)) .answer .md blockquote :is(p, li) > strong.kw { background: none; padding: 0; margin: 0; }
+
+/* ---- the live picture card (runview.js renderPicture): where the picture will appear, while it is made. A sketch that
+   draws itself (stroke-dashoffset), the step in words, the seconds, and a thin moving bar; the picture replaces it. */
+.pic-live { margin-top: 16px; max-width: 560px; padding: 14px 16px 12px; border-radius: var(--radius-card);
+  background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-line), 0 6px 18px -12px rgba(11, 31, 34, .18);
+  display: grid; grid-template-columns: 132px 1fr; grid-template-rows: auto auto 1fr; column-gap: 16px; row-gap: 4px; align-items: start; }
+.pic-live[hidden] { display: none; }
+.pic-live-art { grid-row: 1 / 4; border-radius: 10px; background: var(--tint-green); overflow: hidden; }
+.pic-live-art svg { display: block; width: 100%; height: auto; }
+.pic-live .pl-frame { fill: none; stroke: color-mix(in srgb, var(--color-brand) 25%, transparent); stroke-width: 1.5; stroke-dasharray: 4 5; }
+.pic-live .pl-s { fill: none; stroke: var(--color-brand); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round;
+  stroke-dasharray: 260; stroke-dashoffset: 260; animation: pl-draw 2.8s var(--ease-soft, ease-in-out) infinite; }
+.pic-live .pl-s2 { stroke: var(--tint-marigold-fg, #a86a00); animation-delay: .4s; }
+.pic-live .pl-s3 { stroke: color-mix(in srgb, var(--color-text) 45%, transparent); animation-delay: .8s; }
+.pic-live .pl-s4 { animation-delay: 1.2s; }
+@keyframes pl-draw { 0% { stroke-dashoffset: 260; opacity: .3; } 45%, 75% { stroke-dashoffset: 0; opacity: 1; } 100% { stroke-dashoffset: 0; opacity: 0; } }
+.pic-live-head { display: flex; align-items: center; gap: 8px; color: var(--color-text); }
+.pic-live-head > svg { color: var(--color-brand); flex: none; }
+.pic-live-title { font-family: var(--font-display); font-weight: 650; font-size: var(--text-body); }
+.pic-live-time { margin-left: auto; font-size: var(--text-caption); color: var(--color-muted); font-variant-numeric: tabular-nums; }
+.pic-live-text { font-size: var(--text-label); color: var(--color-text-2); }
+.pic-live-bar { align-self: end; height: 3px; border-radius: 3px; background: var(--color-line); overflow: hidden; margin-top: 10px; }
+.pic-live-bar > span { display: block; width: 38%; height: 100%; border-radius: inherit; background: var(--color-brand);
+  animation: pl-bar 1.6s ease-in-out infinite; }
+@keyframes pl-bar { 0% { transform: translateX(-100%); } 100% { transform: translateX(270%); } }
+.pic-live[data-phase="checking"] .pic-live-bar > span { background: var(--tint-marigold-fg, #a86a00); }
+@media (max-width: 520px) { .pic-live { grid-template-columns: 1fr; } .pic-live-art { grid-row: auto; } }
+@media (prefers-reduced-motion: reduce) { .pic-live .pl-s { animation: none; stroke-dashoffset: 0; } .pic-live-bar > span { animation: none; width: 100%; opacity: .5; } }
+:root[data-motion="reduced"] .pic-live .pl-s { animation: none; stroke-dashoffset: 0; }
+:root[data-motion="reduced"] .pic-live-bar > span { animation: none; width: 100%; opacity: .5; }
+/* in a live turn comet.css orders the parts (answer 4, files and notes 7): the card goes right under the answer */
+.turn-ai.live > .pic-live { order: 4; }   /* same as the answer, after it in the page */
+
+/* ---- answer font choices (Settings > Appearance > Answer font; theme.css registers them). Only the answer text
+   changes; headings keep the display face so every choice still reads as Arcnave. Tamil stays 'Arcnave Tamil'. */
+html[data-afont="reading"] .answer .md { font-family: "Lexend Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, sans-serif; }
+html[data-afont="reading"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 350; letter-spacing: -0.005em; }
+html[data-afont="reading"]:is(.serif-answers, :not(.serif-answers)) .answer .md strong { font-weight: 600; }
+html[data-afont="legible"] .answer .md { font-family: "Atkinson Hyperlegible Next Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, sans-serif; }
+html[data-afont="legible"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 400; }
+
+/* ---- the lead (2026-11-29, owner's Maxwell answer: the model opened with a plain paragraph, not the "> 💡" card).
+   When an answer has more than one block, its first paragraph is the main point (the prompt asks for it first): it is
+   set a little larger so the eye lands there (NN/g inverted pyramid: the conclusion first, where readers look). A
+   one-paragraph answer ("Hey! What can I do for you today?") stays as it is. */
+html:is(.serif-answers, :not(.serif-answers)) .answer > .md:first-child > p:first-child:not(:only-child) { font-size: 1.07em; line-height: 1.6; }
+
+/* ---- Stop (owner 2026-11-29: "stop button normal ah irukanum atha circle elam pana vendam"). It was an outlined circle
+   (comet.css). Now it is drawn like the other buttons in the box row (mic, send): no ring, no fill, a plain square
+   stop mark, and on hover the same soft square fill the icon buttons use. */
+:root :is(.c-stop, .composer.is-followup .c-stop, .c-send.c-stop),
+:root[data-theme] :is(.c-stop, .composer.is-followup .c-stop, .c-send.c-stop) {
+  width: 32px; height: 32px; border-radius: var(--radius-control); background: transparent; box-shadow: none; color: var(--color-text);
+}
+:root :is(.c-stop, .c-send.c-stop):hover:not(:disabled),
+:root[data-theme] :is(.c-stop, .c-send.c-stop):hover:not(:disabled) { background: var(--color-hover); box-shadow: none; transform: none; }
+:root :is(.c-stop .c-stop-sq, .c-stop-sq), :root[data-theme] :is(.c-stop .c-stop-sq, .c-stop-sq) {
+  width: 11px; height: 11px; border-radius: 2px; background: currentColor;
+}

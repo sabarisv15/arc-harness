@@ -20,9 +20,9 @@
     "appId": "in.arcnave.desktop",
     "productName": "Arcnave",
     "directories": { "output": "dist", "buildResources": "build" },
-    "files": ["main.cjs", "preload.cjs", "vm.cjs", "local.cjs", "serve.cjs", "browser.cjs", "browser-page.cjs", "workflows.cjs", "capture.cjs", "start.html", "assets/**", "build/icon.png", "package.json"],
+    "files": ["main.cjs", "preload.cjs", "vm.cjs", "local.cjs", "serve.cjs", "browser.cjs", "browser-page.cjs", "workflows.cjs", "capture.cjs", "start.html", "assets/**", "build/icon.png", "package.json", "!**/*.bak*", "!**/*.old*"],
     "extraResources": [
-      { "from": "../web", "to": "web", "filter": ["**/*", "!**/*.map"] }
+      { "from": "../web", "to": "web", "filter": ["**/*", "!**/*.map", "!**/*.bak*", "!**/*.old*"] }
     ],
     "asar": true,
     "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "build/icon.png" },

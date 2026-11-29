@@ -113,15 +113,17 @@ struct Asked {
     comment: Option<String>,
     /// a person answered the prompt (W010-9); false for hooks, dontAsk and the timeout
     by_user: bool,
+    /// auto mode's review blocked the call: its reason (permission-modes.md:598)
+    auto_block: Option<String>,
 }
 
 impl Asked {
     fn hook(ok: bool, input: Option<Map<String, Value>>, message: Option<String>) -> Self {
-        Asked { ok, input, message, comment: None, by_user: false }
+        Asked { ok, input, message, comment: None, by_user: false, auto_block: None }
     }
     /// W007-28: who refused the call
     fn by(&self) -> &'static str {
-        if self.message.is_some() { "hook" } else if self.by_user { "user" } else { "mode" }
+        if self.auto_block.is_some() { "auto" } else if self.message.is_some() { "hook" } else if self.by_user { "user" } else { "mode" }
     }
 }
 
@@ -151,6 +153,7 @@ pub fn mode_name(mode: Mode, plan: bool) -> &'static str {
         Mode::Plan => "plan",
         Mode::DontAsk => "dontAsk",
         Mode::BypassPermissions => "bypassPermissions",
+        Mode::Auto => "auto",
     }
 }
 
@@ -196,30 +199,30 @@ impl RunControl {
     /// Returns how many messages are waiting.
     pub fn queue_message(&self, text: &str) -> usize {
         let n = {
-            let mut q = self.inbox.lock().unwrap();
+            let mut q = self.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             q.push(text.into());
             q.len()
         };
-        if let Some(t) = self.traj.lock().unwrap().as_ref() {
+        if let Some(t) = self.traj.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
             t.record("queued_message", json!({"text": head(text, 2000), "waiting": n}));
         }
         bus().emit(&self.session_id, "message_queued", data!("text" => head(text, 500), "waiting" => n));
         n
     }
     pub fn has_queued(&self) -> bool {
-        !self.inbox.lock().unwrap().is_empty()
+        !self.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
     pub fn pop_queued(&self) -> Option<String> {
-        let mut q = self.inbox.lock().unwrap();
+        let mut q = self.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (!q.is_empty()).then(|| q.remove(0))
     }
     pub fn send_now(&self) -> bool {
-        let n = self.inbox.lock().unwrap().len();
+        let n = self.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
         if n == 0 {
             return false;
         }
         self.send_now.store(true, Ordering::SeqCst);
-        if let Some(t) = self.traj.lock().unwrap().as_ref() {
+        if let Some(t) = self.traj.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
             t.record("send_now_requested", json!({"waiting": n}));
         }
         true
@@ -228,7 +231,7 @@ impl RunControl {
         self.send_now.load(Ordering::SeqCst) && self.has_queued()
     }
     fn take_all(&self) -> Vec<String> {
-        std::mem::take(&mut *self.inbox.lock().unwrap())
+        std::mem::take(&mut *self.inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 }
 
@@ -399,6 +402,11 @@ pub struct Orchestrator {
     max_turns: i64,
     denials_row: i64,
     denials_total: i64,
+    /// auto mode (automode.rs): blocks by the review in a row and in this session, and whether auto mode is paused
+    /// after BLOCKS_ROW / BLOCKS_TOTAL so the user is asked again (permission-modes.md:562, 568)
+    auto_row: i64,
+    auto_total: i64,
+    auto_paused: bool,
     denied_what: Vec<String>,
     pub log: EpisodeLog,
     gate: Option<CompletionGate>,
@@ -568,10 +576,10 @@ impl Orchestrator {
         tc.approvals = Some(approvals.clone());
         tc.llm = Some(llm.clone());
         // P5: the chat's MCP tools, for the subagents it starts (subagents::mcp_for_def)
-        *tc.mcp_tools.lock().unwrap() = tools.mcp_tools().to_vec();
+        *tc.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tools.mcp_tools().to_vec();
         let spent = o.budget.clone().unwrap_or_else(|| Arc::new(AtomicI64::new(0)));
         {
-            let mut st = tc.state.lock().unwrap();
+            let mut st = tc.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.effort_name = effort_name.clone();
             st.budget = Some(spent.clone());
             // P1: permissions.default_mode "plan" starts the chat in plan mode (the EnterPlanMode / ExitPlanMode state;
@@ -586,9 +594,9 @@ impl Orchestrator {
         // CC2-08-91, W030-5: disable_all_hooks turns every hook off without removing it
         let hook_cfg = if s.disable_all_hooks { BTreeMap::new() } else { s.hooks.clone() };
         let cmd_hooks = CommandHooks::new(hook_cfg, &session_id, &workdir, &traj.path.display().to_string(), &s.paths.data_dir);
-        *cmd_hooks.llm.lock().unwrap() = Some(llm.clone());
+        *cmd_hooks.llm.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(llm.clone());
         // W005-35, CC2-24-208: command hooks do not get the sandbox.credentials deny variables
-        *cmd_hooks.deny_env.lock().unwrap() = crate::sandbox::credential_deny_env(&s);
+        *cmd_hooks.deny_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = crate::sandbox::credential_deny_env(&s);
         cmd_hooks.set_mode(mode_name(approvals.mode, approvals.mode == Mode::Plan));
         cmd_hooks.set_effort(&effort.reasoning_effort); // SDK-30-186: hook input carries the effort level
         let cmd_hooks = Arc::new(cmd_hooks);
@@ -607,14 +615,14 @@ impl Orchestrator {
         let me = Self {
             settings: s.clone(), session_id: session_id.clone(), effort_name: effort_name.clone(), effort, llm, workdir: workdir.clone(),
             todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
-            control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0,
+            control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0, auto_row: 0, auto_total: 0, auto_paused: false,
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
             state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, last_max_tokens: 0, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
             switches: ChatSwitches::default(), sandbox_down,
         };
-        me.tctx.state.lock().unwrap().wall_deadline = me.wall_deadline();
+        me.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline = me.wall_deadline();
         bus().emit(&session_id, "session_start", data!("effort" => effort_name, "workdir" => workdir, "sandbox" => backend));
         Ok(me)
     }
@@ -696,7 +704,7 @@ impl Orchestrator {
     }
 
     fn depth(&self) -> i64 {
-        self.tctx.state.lock().unwrap().depth
+        self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).depth
     }
 
     // ------------------------------------------------------------------ persistence
@@ -708,7 +716,7 @@ impl Orchestrator {
     /// state_save_failed; the next good write sends state_saved.
     pub fn save_state(&mut self) {
         let mut data = {
-            let st = self.tctx.state.lock().unwrap();
+            let st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let scan: Map<String, Value> = st.scan_pages.iter().map(|(f, r)| (f.clone(), json!({
                 "ocr": r.ocr.iter().collect::<Vec<_>>(), "unclear": r.unclear.iter().collect::<Vec<_>>(),
                 "seen": r.seen.iter().collect::<Vec<_>>()}))).collect();
@@ -728,7 +736,18 @@ impl Orchestrator {
         }
         let p = self.state_path();
         let tmp = p.with_file_name(format!("{}.tmp", p.file_name().unwrap().to_string_lossy()));
-        let r = std::fs::write(&tmp, py_dumps(&data)).and_then(|_| std::fs::rename(&tmp, &p));
+        // audit H8 (2026-11-29): the temp file is flushed to disk (File::sync_all) before the rename, so a power cut
+        // right after the rename cannot leave an empty or partial chat file. Rust std docs, std::fs::File::sync_all:
+        // "attempts to sync all OS-internal file content and metadata to disk ... to ensure that all in-memory data
+        // reaches the filesystem before returning".
+        let r = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(py_dumps(&data).as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &p)
+        })();
         match r {
             Ok(_) => {
                 if self.state_failed {
@@ -777,7 +796,7 @@ impl Orchestrator {
         };
         let mut msgs: Vec<Value> = d.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
         {
-            let mut st = self.tctx.state.lock().unwrap();
+            let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.skills_loaded = strs("skills_loaded");
             st.files_touched = strs("files_touched");
             st.files_read = strs("files_read");
@@ -856,7 +875,7 @@ impl Orchestrator {
                 Ok(sb) => rewound.iter().filter_map(|p| sb.host_path(p).ok()).map(|p| p.to_string_lossy().into_owned()).collect(),
                 Err(_) => vec![],
             };
-            let mut st = self.tctx.state.lock().unwrap();
+            let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for k in &keys {
                 st.files_read.remove(k);
                 st.files_ranged.remove(k);
@@ -881,7 +900,7 @@ impl Orchestrator {
         for text in &msgs {
             self.ctx.add_user(text);
             self.task_text += &format!("\n{text}");
-            self.tctx.state.lock().unwrap().user_texts.get_or_insert_with(Vec::new).push(text.clone());
+            self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_texts.get_or_insert_with(Vec::new).push(text.clone());
             self.traj.record("steer", json!({"text": head(text, 2000)}));
             self.emit("steer", data!("text" => head(text, 500)));
         }
@@ -899,7 +918,7 @@ impl Orchestrator {
         self.cmd_hooks.set_effort(&self.effort.reasoning_effort);
         self.hooks.s.effort_name = name.into();
         self.hooks.s.max_steps = [self.settings.budget.max_steps, self.effort.max_steps].into_iter().filter(|c| *c > 0).min().unwrap_or(0);
-        self.tctx.state.lock().unwrap().effort_name = name.into();
+        self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).effort_name = name.into();
         self.traj.record("effort_changed", json!({"old": old, "new": name}));
         self.emit("effort_changed", data!("old" => old, "new" => name));
         true
@@ -921,7 +940,7 @@ impl Orchestrator {
         let fx = self.settings.fixes.clone();
         self.task_text = task.into();
         {
-            let mut st = self.tctx.state.lock().unwrap();
+            let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.user_task = task.into();
             // MA-23-35, W049-1: a subagent's task is the parent model's text, not the user's, so its hosts are not
             // "named by the user"; the child gets the parent's user_texts instead (subagents.rs)
@@ -965,7 +984,7 @@ impl Orchestrator {
             self.set_effort(Some(&old));
         }
         self.kill_jobs().await;
-        for h in self.tctx.state.lock().unwrap().picture_tasks.drain(..) {
+        for h in self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.drain(..) {
             h.abort();
         }
         match r {
@@ -983,7 +1002,7 @@ impl Orchestrator {
                 let u = self.run_usage();
                 Ok(RunResult { session_id: self.session_id.clone(), final_text: msg.into(), steps: self.hooks.s.steps,
                     tool_calls: self.tool_calls_n, receipt: self.receipt(self.tool_calls_n), stopped_by: "context_full".into(),
-                    files: self.tctx.state.lock().unwrap().files_touched.iter().cloned().collect(),
+                    files: self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.iter().cloned().collect(),
                     interventions: self.hooks.s.interventions.iter().map(|i| i.name.clone()).collect(), prompt_tokens: u.prompt,
                     completion_tokens: u.completion, reasoning_tokens: u.reasoning, wall_s: now_s() - self.run_t0, cached_tokens: u.cached })
             }
@@ -1004,9 +1023,26 @@ impl Orchestrator {
         }
         self.end_interrupted("cancelled", "Run stopped by the user before it finished.", "");
         self.kill_jobs().await;
-        for h in self.tctx.state.lock().unwrap().picture_tasks.drain(..) {
+        for h in self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.drain(..) {
             h.abort();
         }
+    }
+
+    /// Audit H2: the run task panicked. Closed as an errored run, not as the user's Stop (Claude Agent SDK result
+    /// subtype `error_during_execution`, SDK agent-loop.txt:322, 329): the same receipt and final event as
+    /// RunErr::Other in run(), plus on_cancelled's cleanup of hooks, jobs and picture tasks.
+    pub async fn on_crashed(&mut self, err: &str) {
+        self.cmd_hooks.interrupt();
+        if let Some(t) = self.pending_task.take() {
+            self.ctx.add_user(&t);
+        }
+        let err = head(err, 500);
+        self.end_interrupted("error", &format!("Run stopped by an error: {err}"), &err);
+        self.kill_jobs().await;
+        for h in self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.drain(..) {
+            h.abort();
+        }
+        self.stop_failure_hook(&err);
     }
 
     async fn run_inner(&mut self, task: &str, iv: Option<Intervention>) -> Result<RunResult, RunErr> {
@@ -1095,12 +1131,12 @@ impl Orchestrator {
         h.seen_tokens = 0;
         if !self.is_sub {
             self.spent.store(0, Ordering::SeqCst);
-            let mut st = self.tctx.state.lock().unwrap();
+            let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.subagent_spends.clear();
             st.subagent_reserved = 0;
         }
         let wd = self.wall_deadline();
-        self.tctx.state.lock().unwrap().wall_deadline = wd;
+        self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline = wd;
     }
 
     fn wall_deadline(&self) -> Option<f64> {
@@ -1186,7 +1222,7 @@ impl Orchestrator {
             let arg = if tc.name == "NotebookEdit" && tc.arguments.contains_key("notebook_path") { "notebook_path" } else { "path" };
             let Ok(hp) = sb.host_path(&s_arg(&tc.arguments, arg)) else { return (None, None) };
             let key = hp.display().to_string();
-            let mut st = self.tctx.state.lock().unwrap();
+            let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !hp.exists() {
                 st.native_made.insert(key);
                 return (None, None);
@@ -1238,7 +1274,7 @@ impl Orchestrator {
         }
         // P3 skills.md:426-427, 639: an invoked skill's allowed-tools / disallowed-tools, for this turn only
         let (allow, deny) = {
-            let st = self.tctx.state.lock().unwrap();
+            let st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (st.skill_allow.clone(), st.skill_deny.clone())
         };
         for raw in allow {
@@ -1267,7 +1303,7 @@ impl Orchestrator {
         let mut hit = permrules::check(&rules, &tc.name, &tc.arguments, &ctx, &ro);
         // sandboxing.md:196: a bare `Bash` ask rule is skipped for a command that runs sandboxed, except in plan mode
         if hit.as_ref().is_some_and(|h| h.kind == Kind::Ask && h.bare) && tc.name == "bash" && sb.runs_isolated(&cmd_of(&tc.arguments))
-            && !self.tctx.state.lock().unwrap().plan_mode {
+            && !self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode {
             hit = None;
         }
         hit
@@ -1385,7 +1421,7 @@ impl Orchestrator {
 
     /// The hooks' `permission_mode` follows the gate's mode and plan mode (hooks.md:163).
     fn sync_hook_mode(&self) {
-        let plan = self.tctx.state.lock().unwrap().plan_mode;
+        let plan = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode;
         self.cmd_hooks.set_mode(mode_name(self.gate_mode(), plan));
     }
 
@@ -1498,8 +1534,15 @@ impl Orchestrator {
     /// permission_prompt Notification fires when the prompt has waited about six seconds (hooks.md:2246, 2650).
     async fn ask_user(&mut self, tc: &ToolCall, args: &Map<String, Value>, why: &str, force: bool, akey: Option<Vec<String>>) -> Asked {
         let mode = self.gate_mode();
+        let always_ask = crate::approvals::is_always_ask(why, &self.settings.gates);
+        // auto mode: the review answers in place of the user (permission-modes.md:327, 586-597). Forced prompts (ask
+        // rules, critical-path removals, must-ask tools, a hook's ask) and gates.always_ask still go to the user, and
+        // so does everything while auto mode is paused after repeated blocks (:562).
+        if mode == Mode::Auto && !force && !always_ask && !self.auto_paused {
+            return self.auto_review(tc, args, why).await;
+        }
         // bypassPermissions answers without anyone (Approvals::confirm): no prompt, so no PermissionRequest
-        let would_prompt = !(mode == Mode::BypassPermissions && !force && !crate::approvals::is_always_ask(why, &self.settings.gates));
+        let would_prompt = !(mode == Mode::BypassPermissions && !force && !always_ask);
         if would_prompt && self.cmd_hooks.active("PermissionRequest") {
             self.sync_hook_mode();
             let mut f = Map::new();
@@ -1555,12 +1598,71 @@ impl Orchestrator {
         }
         let a = self.approvals.confirm_noted(&self.session_id, why, &approval_details(&tc.name, args), force, akey).await;
         answered.store(true, Ordering::SeqCst);
+        if a.ok && self.auto_paused && a.by_user {
+            // permission-modes.md:562 - approving the prompted action resumes auto mode
+            self.auto_paused = false;
+            self.auto_row = 0;
+            self.traj.record("auto_mode", json!({"resumed": true}));
+            self.emit("notice", data!("kind" => "auto_resumed", "text" => "Auto mode is back on."));
+        }
         // W010-9, CC2-19-5: a bare No (no note) from the user in the main chat ends the turn; No with a note refuses
         // only this call and the run goes on with the note as the reason. Not for subagents.
         if !a.ok && a.by_user && a.comment.is_none() && !self.is_sub {
             self.request_hook_stop("user_denied", BARE_NO_STOP);
         }
-        Asked { ok: a.ok, input: None, message: None, comment: a.comment, by_user: a.by_user }
+        Asked { ok: a.ok, input: None, message: None, comment: a.comment, by_user: a.by_user, auto_block: None }
+    }
+
+    /// Auto mode's review of one call (automode.rs). Allow runs it; a block tells the model why and counts toward the
+    /// pause (3 in a row or 20 in this session, permission-modes.md:562, 568); no verdict blocks without counting (:563).
+    async fn auto_review(&mut self, tc: &ToolCall, args: &Map<String, Value>, why: &str) -> Asked {
+        let details = approval_details(&tc.name, args);
+        let project = self.ctx.project.clone();
+        let llm = self.llm.clone();
+        let t0 = std::time::Instant::now();
+        let (v, p, c) = crate::automode::review(&llm, &self.ctx.messages, &project, &tc.name, why, &details).await;
+        self.ctx.aux_usage.0 += p;
+        self.ctx.aux_usage.1 += c;
+        self.take_aux_usage();
+        let ms = t0.elapsed().as_millis() as i64;
+        let blocked = |reason: String| Asked { ok: false, input: None, message: None, comment: None, by_user: false, auto_block: Some(reason) };
+        match v {
+            crate::automode::Verdict::Allow(r) => {
+                self.auto_row = 0;
+                self.traj.record("auto_mode", json!({"tool": tc.name, "why": why, "decision": "allow", "reason": r, "ms": ms}));
+                self.bus_auto(why, &details, true, &r);
+                Asked { ok: true, input: None, message: None, comment: None, by_user: false, auto_block: None }
+            }
+            crate::automode::Verdict::Block(r) => {
+                self.auto_row += 1;
+                self.auto_total += 1;
+                self.traj.record("auto_mode", json!({"tool": tc.name, "why": why, "decision": "block", "reason": r, "ms": ms,
+                                                     "row": self.auto_row, "total": self.auto_total}));
+                self.bus_auto(why, &details, false, &r);
+                if self.auto_row >= crate::automode::BLOCKS_ROW || self.auto_total >= crate::automode::BLOCKS_TOTAL {
+                    // permission-modes.md:568 - the total resets only when its own limit triggers the pause
+                    if self.auto_total >= crate::automode::BLOCKS_TOTAL {
+                        self.auto_total = 0;
+                    }
+                    self.auto_paused = true;
+                    self.traj.record("auto_mode", json!({"paused": true}));
+                    self.emit("notice", data!("kind" => "auto_paused", "text" =>
+                        "Auto mode blocked several actions, so it is paused: Arcnave asks you before each risky action now. Approving one turns auto mode back on."));
+                }
+                blocked(r)
+            }
+            crate::automode::Verdict::NoVerdict(e) => {
+                self.traj.record("auto_mode", json!({"tool": tc.name, "why": why, "decision": "none", "error": e, "ms": ms}));
+                self.bus_auto(why, &details, false, &e);
+                blocked(format!("auto mode could not check this action ({e})"))
+            }
+        }
+    }
+
+    /// The UI's line for an auto-mode decision (the event a bypassPermissions answer sends, plus who decided).
+    fn bus_auto(&self, action: &str, details: &str, approved: bool, reason: &str) {
+        self.emit("approval_auto", data!("action" => action, "details" => details, "approved" => approved,
+                                          "by" => "auto_mode", "reason" => reason));
     }
 
     /// PostToolUse, or PostToolUseFailure when the tool failed (hooks.md:2350-2529). Returns the text Claude sees
@@ -1648,7 +1750,7 @@ impl Orchestrator {
             return None;
         }
         self.sync_hook_mode();
-        let pending_pic = !self.tctx.state.lock().unwrap().picture_tasks.is_empty();
+        let pending_pic = !self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.is_empty();
         let mut f = Map::new();
         f.insert("last_assistant_message".into(), json!(final_text));
         f.insert("stop_hook_active".into(), json!(self.stop_blocks > 0));
@@ -1665,7 +1767,7 @@ impl Orchestrator {
         f.insert("session_crons".into(), json!([]));
         // Source: hooks.md:2787 - SubagentStop adds agent_id, agent_type (payload) and agent_transcript_path; its
         // matcher filters the agent type
-        let agent = self.cmd_hooks.agent.lock().unwrap().clone();
+        let agent = self.cmd_hooks.agent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if event == "SubagentStop" {
             f.insert("agent_transcript_path".into(), json!(self.traj.path.display().to_string()));
         }
@@ -1730,7 +1832,7 @@ impl Orchestrator {
     /// SubagentStart (hooks.md:2737-2777), fired in the child before it runs: agent_id and agent_type; its
     /// additionalContext goes into the child's first request. It cannot block.
     pub async fn subagent_start_hook(&mut self, agent_id: &str, agent_type: &str) {
-        *self.cmd_hooks.agent.lock().unwrap() = Some((agent_id.to_string(), agent_type.to_string()));
+        *self.cmd_hooks.agent.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((agent_id.to_string(), agent_type.to_string()));
         if !self.cmd_hooks.active("SubagentStart") {
             return;
         }
@@ -1908,7 +2010,7 @@ impl Orchestrator {
             return None;
         }
         let mut texts = vec![];
-        let args = std::mem::take(&mut self.tctx.state.lock().unwrap().skill_args);
+        let args = std::mem::take(&mut self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skill_args);
         for n in names.iter().filter(|n| self.skills.get(n).is_some()) {
             // P3 skills.md:503-536: `/name args` fills the skill's argument placeholders
             let t = misc::load_into_args(&self.tctx, n, Some(&args)).await;
@@ -1962,7 +2064,7 @@ impl Orchestrator {
         if rels.is_empty() || self.skills.all().is_empty() {
             return None;
         }
-        let loaded = self.tctx.state.lock().unwrap().skills_loaded.clone();
+        let loaded = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skills_loaded.clone();
         let names: Vec<String> = self.skills.for_paths(&rels).into_iter().filter(|n| !loaded.contains(n)).collect();
         let mut texts = vec![];
         for n in names {
@@ -2061,7 +2163,7 @@ impl Orchestrator {
     }
 
     fn note_files(&mut self, tc: &ToolCall, before: &BTreeSet<String>) {
-        let now = self.tctx.state.lock().unwrap().files_touched.clone();
+        let now = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.clone();
         let mut new: Vec<String> = now.difference(before).cloned().collect();
         if FILE_TOOLS.contains(&tc.name.as_str()) {
             if let Some(Value::String(p)) = tc.arguments.get("path") {
@@ -2100,7 +2202,7 @@ impl Orchestrator {
     /// make_picture: wait for the background picture job and add its picture under the answer.
     async fn add_picture(&mut self, final_text: String) -> String {
         let task = {
-            let mut st = self.tctx.state.lock().unwrap();
+            let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.picture_tasks.is_empty() { None } else { Some(st.picture_tasks.remove(0)) }
         };
         let Some(task) = task else { return final_text };
@@ -2156,7 +2258,7 @@ impl Orchestrator {
             return None;
         }
         let (scan, run) = {
-            let st = self.tctx.state.lock().unwrap();
+            let st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (st.scan_pages.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>(), st.scan_run.clone())
         };
         let hit = scan_check(&scan, final_text, &run)?;
@@ -2257,7 +2359,7 @@ impl Orchestrator {
             // "Load cinematic-visuals skill" in progress for 26 minutes, owner 2026-11-18). Once per todo_write.
             // Monitor (Claude Code tools reference): "receives each output line as it arrives"; "at the deadline the
             // watch ends. Claude gets one notice, so it can start the watch again if it's still needed"
-            let watches = self.tctx.state.lock().unwrap().monitors.clone();
+            let watches = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors.clone();
             if !watches.is_empty() {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
                 let mut jobs = self.tctx.jobs.lock().await;
@@ -2289,12 +2391,12 @@ impl Orchestrator {
                     }
                 }
                 drop(jobs);
-                self.tctx.state.lock().unwrap().monitors = keep;
+                self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors = keep;
             }
             // LOG-01-120, SDK-30-292/293: a background job that ended (and no Monitor watches) gets one notice, so the
             // model does not poll or sleep; it says no human input has occurred
             if self.settings.fixes.job_end_notice {
-                let watched: BTreeSet<String> = self.tctx.state.lock().unwrap().monitors.iter().map(|m| m.0.clone()).collect();
+                let watched: BTreeSet<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors.iter().map(|m| m.0.clone()).collect();
                 let ended = self.tctx.jobs.lock().await.ended();
                 for (jid, cmd, rc, out) in ended {
                     if watched.contains(&jid) || !self.jobs_noted.insert(jid.clone()) {
@@ -2330,7 +2432,7 @@ impl Orchestrator {
             if self.settings.fixes.todo_reminder {
                 let lt = self.log.last_index(&["todo_write", "TaskCreate", "TaskUpdate"]);
                 let since = self.log.events.len() as i64 - 1 - lt;
-                let open = self.tctx.state.lock().unwrap().todos.iter()
+                let open = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).todos.iter()
                     .any(|t| t.get("status").and_then(Value::as_str) != Some("completed"));
                 if lt >= 0 && open && since >= TODO_STALE_CALLS && self.todo_reminded_at != lt {
                     self.todo_reminded_at = lt;
@@ -2460,7 +2562,7 @@ impl Orchestrator {
                     self.hooks.s.last_reasoning_windows.clear();
                     continue;
                 }
-                let touched = self.tctx.state.lock().unwrap().files_touched.clone();
+                let touched = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.clone();
                 final_text = format!("(No answer: the model sent an empty reply {} times in a row, even after being asked to continue. Work \
                                       done so far: {tool_calls_n} tool calls{}. Please ask again, or rephrase the question.)", empty_nudges + 1,
                                      if touched.is_empty() { String::new() } else { format!("; files: {}", touched.iter().cloned().collect::<Vec<_>>().join(", ")) });
@@ -2498,7 +2600,7 @@ impl Orchestrator {
                 let mut tnote = None;
                 if fx.open_todo_check && final_by.is_empty() && !force_final && !write_only && open_todo_rounds < OPEN_TODO_MAX
                     && self.log.last_index(&["todo_write", "TaskCreate", "TaskUpdate"]) >= self.log.base as i64 {
-                    let todos = self.tctx.state.lock().unwrap().todos.clone();
+                    let todos = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).todos.clone();
                     tnote = open_todo_note(&todos, &final_text);
                 }
                 if let Some(t) = tnote {
@@ -2691,7 +2793,11 @@ impl Orchestrator {
                     let ruled_allow = hit.as_ref().is_some_and(|h| h.kind == Kind::Allow) && mode != Mode::BypassPermissions;
                     // Source: hooks.md:2091 - a PreToolUse "allow" skips the prompt, except what no mode auto-approves
                     // (always_ask actions, protected paths); deny and ask rules are still evaluated (permissions.md:659)
-                    let auto_ok = ruled_allow || hook_allow || (mode == Mode::AcceptEdits && self.accept_edits_ok(&tc).await);
+                    // auto mode: file edits in the working folder run without review (permission-modes.md:586); its
+                    // shell commands go to the review, unlike acceptEdits
+                    let auto_edit = mode == Mode::Auto && matches!(tc.name.as_str(), "write" | "edit" | "NotebookEdit")
+                        && self.accept_edits_ok(&tc).await;
+                    let auto_ok = ruled_allow || hook_allow || auto_edit || (mode == Mode::AcceptEdits && self.accept_edits_ok(&tc).await);
                     let ask_rule = hit.as_ref().filter(|h| h.kind == Kind::Ask).map(|h| h.rule.clone());
                     let mut why = self.approvals.needs_approval(&tc.name, &tc.arguments)
                         .or_else(|| crate::mcp::needs_approval(&self.tools, &tc.name, &tc.arguments));
@@ -2721,7 +2827,7 @@ impl Orchestrator {
                     }
                     if auto_ok && why.as_ref().is_some_and(|w| !crate::approvals::is_always_ask(w, &self.settings.gates)) {
                         let by = hit.as_ref().filter(|h| h.kind == Kind::Allow).map(|h| format!("permission rule {}", h.rule))
-                            .unwrap_or_else(|| if hook_allow { "PreToolUse hook allow".into() } else { "acceptEdits mode".into() });
+                            .unwrap_or_else(|| if hook_allow { "PreToolUse hook allow".into() } else if auto_edit { "auto mode: edit in the working folder".into() } else { "acceptEdits mode".into() });
                         self.traj.record("approval_skipped", json!({"why": why, "reason": by}));
                         why = None;
                     }
@@ -2761,18 +2867,24 @@ impl Orchestrator {
                     if why.is_none() && ruled_allow && tc.name == "web_fetch" {
                         // an allow rule (WebFetch(domain:x)) adds the host to what web_fetch may open (web.rs: user, search, fetched links)
                         if let Some(h) = tc.arguments.get("url").and_then(Value::as_str).and_then(permrules::host_of) {
-                            self.tctx.state.lock().unwrap().web_hosts_allowed.insert(h);
+                            self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web_hosts_allowed.insert(h);
                         }
                     }
                     if let Some(why) = why {
                         self.traj.record("approval", json!({"why": why}));
                         let a = self.ask_user(&tc, &tc.arguments, &why, force, akey).await;
                         let ok = a.ok;
-                        if let Some(n) = self.count_denial(!ok, &why) {
-                            pending.push(stored(n));
+                        // auto mode's blocks have their own count (auto_review); the others count here
+                        if a.auto_block.is_none() {
+                            if let Some(n) = self.count_denial(!ok, &why) {
+                                pending.push(stored(n));
+                            }
                         }
                         if !ok {
-                            let mut obs = denied_text(a.message.as_deref(), a.comment.as_deref());
+                            let mut obs = match &a.auto_block {
+                                Some(r) => crate::automode::blocked_text(r),
+                                None => denied_text(a.message.as_deref(), a.comment.as_deref()),
+                            };
                             if crit.is_some() {
                                 obs.push_str(CRITICAL_RM_HINT);
                             }
@@ -2808,7 +2920,7 @@ impl Orchestrator {
                             // permissions.md:556-562: a WebFetch allow rule covers every call it matches.
                             if ghit.is_some() && mode != Mode::BypassPermissions && calls[g].name == "web_fetch" {
                                 if let Some(h) = calls[g].arguments.get("url").and_then(Value::as_str).and_then(permrules::host_of) {
-                                    self.tctx.state.lock().unwrap().web_hosts_allowed.insert(h);
+                                    self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web_hosts_allowed.insert(h);
                                 }
                             }
                             group.push(g);
@@ -2838,7 +2950,7 @@ impl Orchestrator {
                     continue;
                 }
                 // execute
-                let before = self.tctx.state.lock().unwrap().files_touched.clone();
+                let before = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.clone();
                 let (obs, dt, imgs) = match pre {
                     Some((o, d, i, _)) => (o, d, i),
                     None => self.exec_tool(&tc).await,
@@ -2849,7 +2961,7 @@ impl Orchestrator {
                 }
                 tool_calls_n += 1;
                 self.tool_calls_n = tool_calls_n;
-                let files: Vec<String> = self.tctx.state.lock().unwrap().files_touched.iter().cloned().collect();
+                let files: Vec<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.iter().cloned().collect();
                 self.emit("tool_end", data!("id" => tc.id.clone(), "name" => tc.name.clone(), "duration_s" => (dt * 100.0).round() / 100.0,
                                             "result" => head(&obs, 1500), "step" => self.hooks.s.steps));
                 self.traj.record("tool", json!({"name": tc.name, "args": tc.arguments,
@@ -2915,7 +3027,7 @@ impl Orchestrator {
         let final_text = self.add_picture(final_text).await;
         self.kill_jobs().await;
         let wall = now_s() - self.run_t0;
-        let mut files: BTreeSet<String> = self.tctx.state.lock().unwrap().files_touched.clone();
+        let mut files: BTreeSet<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.clone();
         files.extend(self.changed_files());
         let receipt = self.receipt(tool_calls_n);
         self.traj.record("final", json!({"text": final_text, "stopped_by": stopped_by, "receipt": receipt}));
@@ -2966,7 +3078,7 @@ impl Orchestrator {
     fn receipt(&mut self, tool_calls_n: i64) -> String {
         let wall = now_s() - self.run_t0;
         let u = self.run_usage();
-        let mut files: BTreeSet<String> = self.tctx.state.lock().unwrap().files_touched.clone();
+        let mut files: BTreeSet<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.clone();
         files.extend(self.changed_files());
         let last_task = self.ctx.messages.iter().rev().find_map(|m| {
             let c = m.get("content").and_then(Value::as_str)?;
@@ -3294,7 +3406,7 @@ impl Orchestrator {
         // the served window, for the app's context meter (Claude Code /context: used of the window); cached per process
         let window = self.llm.context_window().await;
         if window > 0 {
-            self.tctx.state.lock().unwrap().context_room = Some(window - res.prompt_tokens - res.completion_tokens);
+            self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).context_room = Some(window - res.prompt_tokens - res.completion_tokens);
         }
         self.emit("llm", data!("stage" => stage, "model" => self.llm.model.clone(), "prompt_tokens" => res.prompt_tokens, "completion_tokens" => res.completion_tokens, "context_window" => window,
             "cached_tokens" => cached_used, "input_tokens" => (res.prompt_tokens - cached_used).max(0),
@@ -3409,12 +3521,12 @@ impl Orchestrator {
             pm.reset_on_demand();
         }
         // context-window.md:65 "Auto memory: re-injected from disk": the index as it is now, with what this chat saved
-        let mem_dir = self.tctx.state.lock().unwrap().memory_dir.clone();
+        let mem_dir = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory_dir.clone();
         if let Some(d) = mem_dir {
             self.ctx.memory = crate::memory::index_from(&d, self.settings.gates.injection_scan_enabled);
         }
         let (todos, loaded) = {
-            let st = self.tctx.state.lock().unwrap();
+            let st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (st.todos.clone(), st.skills_loaded.clone())
         };
         let todo = if todos.is_empty() { String::new() } else { format!("\nYour task list:\n{}", misc::render(&todos)) };

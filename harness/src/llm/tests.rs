@@ -60,8 +60,19 @@ fn build_request_matches_python() {
         let mut s = Settings::default();
         load_yaml_into(&mut s, c["yaml"].as_str().unwrap(), &mut vec![]).unwrap();
         let model = s.llm.model.clone();
-        let got = build_request(&s, &model, c["messages"].as_array().unwrap(), &opts_from(&c["opts"]));
-        assert_eq!(got, c["expected"], "\nyaml: {}\nopts: {}\nmessages: {}", c["yaml"], c["opts"], c["messages"]);
+        let o = opts_from(&c["opts"]);
+        let got = build_request(&s, &model, c["messages"].as_array().unwrap(), &o);
+        // one intended divergence from Python (2026-11-29, dashscope_sends_the_calls_own_thinking_budget): on the
+        // dashscope template a call's own thinking budget is sent as thinking_budget instead of the effort level
+        let mut expected = c["expected"].clone();
+        if s.llm.template == "dashscope" && expected["enable_thinking"] == true {
+            if let (Some(tb), Some(mt)) = (o.thinking_budget.filter(|b| *b > 0), expected["max_tokens"].as_i64()) {
+                let e = expected.as_object_mut().unwrap();
+                e.remove("reasoning_effort");
+                e.insert("thinking_budget".into(), json!(1024i64.max(tb.min(mt - 1))));
+            }
+        }
+        assert_eq!(got, expected, "\nyaml: {}\nopts: {}\nmessages: {}", c["yaml"], c["opts"], c["messages"]);
     }
 }
 
@@ -202,8 +213,8 @@ async fn mock(script: Vec<Vec<Option<&'static str>>>) -> Mock {
                     }
                     buf.extend_from_slice(&tmp[..n]);
                 }
-                h.lock().unwrap().push(head.lines().next().unwrap_or("").to_string());
-                let parts = script.lock().unwrap().next().unwrap_or_else(|| vec![Some(
+                h.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(head.lines().next().unwrap_or("").to_string());
+                let parts = script.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next().unwrap_or_else(|| vec![Some(
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 9\r\nConnection: close\r\n\r\nno script")]);
                 for p in parts {
                     match p {
@@ -254,16 +265,16 @@ async fn retries_5xx_with_retry_after_then_succeeds() {
     let mut c = client(&m.base, 3);
     let seen = Arc::new(Mutex::new(vec![]));
     let s2 = seen.clone();
-    c.on_retry = Some(Arc::new(move |a, of, w, r: &str| s2.lock().unwrap().push((a, of, w, r.to_string()))));
+    c.on_retry = Some(Arc::new(move |a, of, w, r: &str| s2.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((a, of, w, r.to_string()))));
     let r = c.chat(&user("x"), &RequestOpts::default()).await.unwrap();
     assert_eq!((r.content.as_str(), r.finish_reason.as_str(), r.prompt_tokens), ("hi", "tool_calls", 7));
     assert_eq!(r.tool_calls[0].name, "bash");
     assert_eq!(r.tool_calls[0].arguments["cmd"], "ls");
     // LOG-01-440: Retry-After 0 does not undercut the backoff (0.5 s on the first retry, plus up to 25% jitter)
-    let got = seen.lock().unwrap().clone();
+    let got = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     assert_eq!((got.len(), got[0].0, got[0].1, got[0].3.as_str()), (1, 1, 3, "HTTP 503"));
     assert!(got[0].2 >= 0.5 && got[0].2 <= 0.7, "{got:?}");
-    assert_eq!(m.hits.lock().unwrap().len(), 2);
+    assert_eq!(m.hits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 2);
 }
 
 #[tokio::test]
@@ -272,7 +283,7 @@ async fn client_error_is_not_retried() {
         "HTTP/1.1 400 Bad Request\r\nContent-Length: 16\r\nConnection: close\r\n\r\ncontext too long")]]).await;
     let e = client(&m.base, 3).chat(&user("x"), &RequestOpts::default()).await.unwrap_err();
     assert_eq!(e.0, "HTTP 400 from /chat/completions: context too long");
-    assert_eq!(m.hits.lock().unwrap().len(), 1);
+    assert_eq!(m.hits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 1);
 }
 
 #[tokio::test]
@@ -360,7 +371,7 @@ async fn context_window_asked_once_per_process() {
     assert_eq!(c1.context_window().await, 65536);
     let c2 = client(&m.base, 0);
     assert_eq!(c2.context_window().await, 65536);
-    assert_eq!(m.hits.lock().unwrap().iter().filter(|h| h.contains("/models")).count(), 1);
+    assert_eq!(m.hits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|h| h.contains("/models")).count(), 1);
 }
 
 #[tokio::test]
@@ -394,6 +405,22 @@ fn dashscope_thinking_cap_replaces_the_effort_level() {
     s.llm.max_thinking_tokens = 100;
     assert_eq!(build_request(&s, "qwen3.8-flash", &user("hi"), &o)["thinking_budget"], 1024);
     let off = RequestOpts { enable_thinking: Some(false), ..Default::default() };
+    assert!(build_request(&s, "qwen3.8-flash", &user("hi"), &off).get("thinking_budget").is_none());
+}
+
+/// 2026-11-29: a call's own budget (the picture call asks for 3,000) reaches Model Studio as thinking_budget, without
+/// the effort level; before, it was dropped and the picture call thought uncapped past its 300 s limit.
+#[test]
+fn dashscope_sends_the_calls_own_thinking_budget() {
+    let mut s = Settings::default();
+    load_yaml_into(&mut s, "llm:\n  model: qwen3.8-flash\n  template: dashscope\n", &mut vec![]).unwrap();
+    let o = RequestOpts { max_tokens: Some(16000), thinking_budget: Some(3000), ..Default::default() };
+    let b = build_request(&s, "qwen3.8-flash", &user("hi"), &o);
+    assert_eq!(b["thinking_budget"], 3000);
+    assert!(b.get("reasoning_effort").is_none() && b["enable_thinking"] == true);
+    s.llm.max_thinking_tokens = 16000;      // the call's own budget wins over the global cap
+    assert_eq!(build_request(&s, "qwen3.8-flash", &user("hi"), &o)["thinking_budget"], 3000);
+    let off = RequestOpts { enable_thinking: Some(false), thinking_budget: Some(3000), ..Default::default() };
     assert!(build_request(&s, "qwen3.8-flash", &user("hi"), &off).get("thinking_budget").is_none());
 }
 

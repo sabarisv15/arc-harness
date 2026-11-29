@@ -41,7 +41,7 @@ async fn stub_rec(replies: Vec<Value>) -> (String, Bodies) {
                 let t = String::from_utf8_lossy(&buf).into_owned();
                 let resp = if t.lines().next().unwrap_or("").contains("/chat/completions") {
                     let k = {
-                        let mut g = bodies.lock().unwrap();
+                        let mut g = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         g.push(t[body_at.min(t.len())..].to_string());
                         g.len()
                     };
@@ -131,19 +131,19 @@ async fn a1_subagent_refused_when_spend_plus_running_plus_expected_passes_the_ca
     let orch = Orchestrator::new(o).await.unwrap();
     // 100K spent + 115K already set aside for a running subagent + 115K expected > 300K
     orch.spent.store(100_000, Ordering::SeqCst);
-    orch.tctx.state.lock().unwrap().subagent_reserved = 115_000;
+    orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_reserved = 115_000;
     let r = orch.tools.call("run_subagent", &orch.tctx, json!({"kind": "research", "task": "find x", "output_file": "/work/x.md"})).await;
     assert!(r.starts_with("[error] Not started: the budget has room for no more subagents"), "{r}");
     // the measured mean of finished subagents replaces the estimate: 2 x 20K -> 20K expected, fits
     {
-        let mut st = orch.tctx.state.lock().unwrap();
+        let mut st = orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.subagent_spends = vec![20_000, 20_000];
     }
     let r = orch.tools.call("run_subagent", &orch.tctx, json!({"kind": "research", "task": "find x", "output_file": "/work/x.md"})).await;
     assert!(!r.contains("Not started"), "{r}");
-    assert_eq!(orch.tctx.state.lock().unwrap().subagent_reserved, 115_000, "its reservation was given back");
-    assert!(!bodies.lock().unwrap().is_empty(), "the subagent ran");
-    let brief = bodies.lock().unwrap()[0].clone();
+    assert_eq!(orch.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_reserved, 115_000, "its reservation was given back");
+    assert!(!bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty(), "the subagent ran");
+    let brief = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
     assert!(brief.contains("Effort budget: about 10-15 tool calls"), "A5 effort budget in the brief");
 }
 
@@ -176,7 +176,7 @@ async fn b2_subagent_stops_at_its_turn_cap_and_returns_partial_with_resume() {
     assert_eq!(orch.max_turns, 0, "the parent has no turn cap");
     let r = orch.tools.call("run_subagent", &orch.tctx,
                             json!({"kind": "general", "task": "write a.txt, b.txt and c.txt", "output_file": "/work/out.md"})).await;
-    let b = bodies.lock().unwrap().clone();
+    let b = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     assert_eq!(b.len(), 2, "exactly 2 turns, no extra final turn: {r}");
     assert!(!b.iter().any(|x| x.contains("Only write and edit remain")), "no budget stop note");
     assert!(std::fs::read_to_string(base.join("work").join("b.txt")).is_ok(), "the second turn's tool call ran");
@@ -204,7 +204,7 @@ async fn budget_stop_final_note_then_tools_dropped_after_an_empty_forced_final()
     o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), bus().clone())));
     let mut orch = Orchestrator::new(o).await.unwrap();
     let r = orch.run("write a.txt and b.txt").await.unwrap();
-    let b = bodies.lock().unwrap().clone();
+    let b = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     assert_eq!(b.len(), 4, "write, write-only step, empty forced final, retry");
     assert!(b[1].contains("Only write and edit remain"), "write-only step gets the stop note");
     assert!(b[2].contains("no tools remain") && !b[2].contains("Only write and edit remain"), "forced final gets the final note");
@@ -240,7 +240,7 @@ async fn goal_orch(tag: &str, replies: Vec<Value>, session: Option<&str>) -> (Or
 async fn no_goal_means_no_check_and_no_extra_model_call() {
     let (mut orch, bodies, _) = goal_orch("goal0", vec![json!({"content": "Hello!", "prompt_tokens": 100, "completion_tokens": 5})], None).await;
     let r = orch.run("hi").await.unwrap();
-    assert_eq!(bodies.lock().unwrap().len(), 1, "a chat without /goal is one model call for a greeting");
+    assert_eq!(bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 1, "a chat without /goal is one model call for a greeting");
     assert_eq!(r.final_text, "Hello!");
     assert!(orch.goal.is_none());
 }
@@ -259,7 +259,7 @@ async fn goal_not_met_continues_with_the_reason_and_met_clears_it() {
     assert_eq!(orch.goal_command(&crate::goal::GoalCmd::Set(cond.into())), None, "setting a goal has no fixed reply: the turn starts");
     assert!(orch.goal_command(&crate::goal::GoalCmd::Status).unwrap().starts_with(&format!("Goal active: {cond}")));
     let r = orch.run(&crate::goal::directive(cond)).await.unwrap();
-    let b = bodies.lock().unwrap().clone();
+    let b = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     assert_eq!(b.len(), 5, "answer, check, tool step, answer, check");
     // the check: the conversation so far + the question, tools refused, nothing of it kept in the chat
     assert!(b[1].contains("[Goal check.") && b[1].contains("<goal>\\na.txt exists and holds the text one\\n</goal>"), "{}", &b[1][b[1].len().saturating_sub(900)..]);
@@ -278,9 +278,9 @@ async fn goal_not_met_continues_with_the_reason_and_met_clears_it() {
     assert!(orch.goal_command(&crate::goal::GoalCmd::Status).unwrap().contains("The last goal was met after 2 turn(s)"));
     assert_eq!(orch.goal_command(&crate::goal::GoalCmd::Clear).unwrap(), "No goal set");
     // the next message of the chat is not checked any more
-    let n = bodies.lock().unwrap().len();
+    let n = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
     let _ = orch.follow_up("thanks").await.unwrap();
-    assert_eq!(bodies.lock().unwrap().len(), n + 1);
+    assert_eq!(bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), n + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -293,7 +293,7 @@ async fn goal_check_retries_without_tools_after_an_empty_verdict_and_impossible_
     let (mut orch, bodies, _) = goal_orch("goal2", replies, None).await;
     orch.goal_command(&crate::goal::GoalCmd::Set("the report is rebuilt from source.csv".into()));
     let r = orch.run("rebuild the report").await.unwrap();
-    let b = bodies.lock().unwrap().clone();
+    let b = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     assert_eq!(b.len(), 3);
     assert!(b[1].contains("\"tools\"") && b[1].contains("\"tool_choice\":\"none\""));
     assert!(!b[2].contains("\"tools\"") && !b[2].contains("tool_choice") && b[2].contains("[Goal check."), "second try sends no tools");
@@ -312,7 +312,7 @@ async fn goal_stops_after_eight_checks_with_no_tool_use_and_stays_set() {
     let (mut orch, bodies, _) = goal_orch("goal3", replies, None).await;
     orch.goal_command(&crate::goal::GoalCmd::Set("the tests pass".into()));
     let r = orch.run("make the tests pass").await.unwrap();
-    assert_eq!(bodies.lock().unwrap().len(), 18, "8 continuations, then the ninth 'not yet' ends the turn");
+    assert_eq!(bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(), 18, "8 continuations, then the ninth 'not yet' ends the turn");
     assert!(r.final_text.ends_with("[Goal still set: stopped after 8 checks in a row with no tool use. Latest check: nothing was run Send a message to continue, or /goal clear.]"), "{}", r.final_text);
     let g = orch.goal.clone().unwrap();
     assert_eq!((g.turns, g.last_reason.as_str()), (9, "nothing was run"));

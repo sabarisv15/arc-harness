@@ -1,5 +1,5 @@
 // Modal dialogs on the native <dialog> element (focus trap, Esc, backdrop): Memory, Settings, Keyboard shortcuts, Confirm.
-import { el, iconBtn, toast, store } from './util.js';
+import { el, iconBtn, toast, store, menu } from './util.js';
 import { icon } from './icons.js';
 import { api } from './api.js';
 import { syncTitleBar, folders, forgetFolder, folderName } from './desktop.js';
@@ -32,9 +32,10 @@ export async function openMemory() {
   d.showModal();
   let data = null;
   const top = el('div', 'mem-top');
-  const toggle = el('label', 'mem-toggle');
-  const sw = el('input', 'an-toggle'); sw.type = 'checkbox';
-  toggle.append(el('span', '', 'Use memory'), sw);
+  // 2026-11-29 owner ("memory ON OFF switch vendam, claude paaru athu mari panu"): no on/off switch on this page. Claude
+  // turns memory on or off for the account in Settings ("Memory from chats", where off asks Pause or Reset) and for one
+  // chat from the "+" menu (ha-11817273:36-44); its memory page only shows, edits and resets. A paused memory says so here.
+  const toggle = el('p', 'mem-state');
   const meter = el('div', 'mem-meter');
   // Claude's memory controls (ha-11817273:40-43; ha-12123587): import from another assistant, export, reset all
   const tools = el('div', 'mem-tools');
@@ -56,7 +57,7 @@ export async function openMemory() {
   });
   const list = el('ul', 'mem-list');
   const add = el('form', 'mem-add');
-  const inp = el('input', 'an-input'); inp.placeholder = 'Add something to remember, e.g. “I teach Class 11 physics”'; inp.maxLength = 300;
+  const inp = el('input', 'an-input'); inp.placeholder = 'Add something to remember, e.g. “I prefer short answers with an example”'; inp.maxLength = 300;   // 2026-11-29 audit X4: neutral words, the app is general purpose (owner decision)
   inp.setAttribute('aria-label', 'New memory');
   const addBtn = el('button', 'an-btn an-btn--primary', 'Add'); addBtn.type = 'submit';
   add.append(inp, addBtn);
@@ -66,7 +67,9 @@ export async function openMemory() {
   body.append(top, list, add, foot);
 
   const render = () => {
-    sw.checked = data.enabled;
+    toggle.textContent = '';
+    toggle.hidden = !!data.enabled;
+    if (!data.enabled) toggle.append(icon('pause', { size: 14 }), el('span', '', 'Memory is paused: new chats do not use or add to it. Turn it back on in Settings > Memory.'));
     // 2026-11-28 UI audit: with the harness's memory tool the limit is 200 lines of the index, not 2,000 characters,
     // and a chat can change or remove a memory too (Claude help 11817273: "Tell Claude what you'd like it to
     // remember, change, or forget, and the update applies to your next conversation")
@@ -115,10 +118,6 @@ export async function openMemory() {
     });
     return li;
   };
-  sw.addEventListener('change', async () => {
-    try { data = await api('/api/memory/settings', { method: 'PUT', body: { enabled: sw.checked } }); render(); }
-    catch (er) { sw.checked = !sw.checked; toast(er.message); }
-  });
   add.addEventListener('submit', async (e) => {
     e.preventDefault();
     const v = inp.value.trim(); if (!v) return;
@@ -138,6 +137,7 @@ export async function openMemory() {
 // 2026-11-28 parity: Capabilities, Connectors, Data and Beta sections (Claude Settings, ha-16761823:44; ha-12111783:21)
 const SECTIONS = [
   ['general', 'settings', 'General'], ['instructions', 'pencil', 'Instructions'], ['capabilities', 'zap', 'Capabilities'],
+  ['skills', 'wrench', 'Skills'],
   ['memory', 'bookMarked', 'Memory'], ['connectors', 'plug', 'Connectors'], ['permissions', 'shieldCheck', 'Permissions'],
   ['data', 'download', 'Data'], ['keys', 'keyboard', 'Keyboard shortcuts'], ['beta', 'flask', 'Beta'], ['about', 'info', 'About'],
 ];
@@ -151,7 +151,7 @@ export function openSettings({ onChange, section = 'general' } = {}) {
   const go = (key) => {
     nav.querySelectorAll('.set-navbtn').forEach((b) => b.classList.toggle('on', b.dataset.key === key));
     pane.textContent = '';
-    ({ general, instructions, keys, memory, permissions, about, capabilities, connectors: connectorsAndBrowser, data, beta })[key]();
+    ({ general, instructions, keys, memory, permissions, about, capabilities, skills, connectors: connectorsAndBrowser, data, beta })[key]();
     pane.scrollTop = 0;
   };
   for (const [key, ic, label] of SECTIONS) {
@@ -204,8 +204,9 @@ export function openSettings({ onChange, section = 'general' } = {}) {
   function general() {
     head('Appearance');
     row('sun', 'Theme', 'Choose how Arcnave looks on this device.', select([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], getTheme(), (v) => setTheme(v)));
-    row('bookOpen', 'Answer font', 'Classic is the book-style serif; Modern is a clean sans.',
-      select([['classic', 'Classic'], ['modern', 'Modern']], store.get('answerFont2', 'modern'), (v) => { store.set('answerFont2', v); applyMotion(); }));
+    // 2026-11-29 owner ("font maathalam"): more answer fonts to try live; the change shows at once in the open chat
+    row('bookOpen', 'Answer font', 'Modern: Figtree. Reading: Lexend, made from reading research. Legible: Atkinson Hyperlegible, letters easy to tell apart. Classic: a book-style serif.',
+      select([['modern', 'Modern'], ['reading', 'Reading'], ['legible', 'Legible'], ['classic', 'Classic']], store.get('answerFont2', 'modern'), (v) => { store.set('answerFont2', v); applyMotion(); }));
     row('scanText', 'Text size', 'Size of answers and messages. Small fits the most on screen.',
       select([['sm', 'Small'], ['md', 'Default'], ['lg', 'Large']], store.get('textSize', 'md'), (v) => { store.set('textSize', v); applyMotion(); }));
     row('panelRight', 'Wide chat column', 'Use more of a large screen for answers and tables.',
@@ -264,7 +265,7 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     head('Instructions for Arcnave');
     pane.appendChild(el('p', 'set-help', 'Added to every new chat: how Arcnave should answer you, for example the language, the level or the style. A message in a chat can still ask for something else.'));
     const box = el('textarea', 'an-input pj-ins'); box.rows = 7; box.maxLength = 2000;
-    box.placeholder = 'e.g. "Reply in Tanglish. I am a Class 10 student; explain with an everyday example first."';
+    box.placeholder = 'e.g. "Reply in Tanglish. Keep it short and explain with an everyday example first."';   // 2026-11-29 audit X4: neutral words, the app is general purpose (owner decision)
     box.disabled = true;
     const count = el('span', 'set-help');
     const paint = () => { count.textContent = `${box.value.length} / 2000`; };
@@ -284,12 +285,19 @@ export function openSettings({ onChange, section = 'general' } = {}) {
 
   function memory() {
     head('Memory');
+    // Claude's account switch "Memory from chats"; turning it off asks Pause or Reset (ha-11817273:38-44)
     const t = toggle(true, async (v, el2) => {
-      try { await api('/api/memory/settings', { method: 'PUT', body: { enabled: v } }); }
-      catch (er) { el2.checked = !v; toast(er.message); }
+      try {
+        if (v) { await api('/api/memory/settings', { method: 'PUT', body: { enabled: true } }); return; }   /* the switch shows it (no toast, 2026-11-29 owner) */
+        const how = await memoryOffDialog();
+        if (!how) { el2.checked = true; return; }
+        if (how === 'reset') await api('/api/memory/reset', { method: 'POST' });
+        await api('/api/memory/settings', { method: 'PUT', body: { enabled: false } });
+        toast(how === 'reset' ? 'Memory reset and turned off' : 'Memory paused');
+      } catch (er) { el2.checked = !v; toast(er.message); }
     });
     t.disabled = true;
-    row('bookMarked', 'Use memory', 'Add what Arcnave remembers about you to every new chat.', t);
+    row('bookMarked', 'Memory from chats', 'Arcnave remembers what helps across chats and adds it to every new chat.', t);
     const open = el('button', 'an-btn an-btn--secondary an-btn--sm', 'Manage'); open.type = 'button';
     open.addEventListener('click', () => { d.close(); openMemory(); });
     const saved = row('pencil', 'Saved memories', 'See, edit or delete what is kept. You can also say “remember that …” in a chat.', open);
@@ -347,8 +355,11 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     api('/api/settings').then((cur) => {
       row('search', 'Search and reference chats', 'Arcnave can search your earlier chats when you ask about them, and link to them. Incognito chats are never searched.', capToggle('past_chats', cur));
       row('fileText', 'Create and edit files', 'Arcnave can write documents, pages, sheets and code, and run code in its sandbox. Off: it only answers in chat.', capToggle('file_tools', cur));
-      row('globe', 'Web search by default', 'New messages start with Web on. The globe in the message box changes it for each message.',
-        toggle(store.get('web', true) !== false, (v) => { store.set('web', v); toast('Applies to new chats'); }));
+      // 2026-11-29 owner ("web on off settings la move panu dropdown la vendam"): this is the one Web switch (Claude:
+      // web search is a Capabilities setting and "Claude searches the web when it helps", ha-10684626:16-18). It takes
+      // effect at once for the next message (composer.js listens for arcnave:web). Off: nothing goes to the internet.
+      row('globe', 'Web search', 'Arcnave searches the web and opens pages when it helps. Off: it works offline, from your files and books only.',
+        toggle(store.get('web', true) !== false, (v) => { store.set('web', v); window.dispatchEvent(new CustomEvent('arcnave:web', { detail: { on: v } })); }));
       row('brain', 'Extended thinking by default', 'The model thinks before it answers. The model menu changes it for each message.',
         toggle(store.get('thinking', true) !== false, (v) => { store.set('thinking', v); toast('Applies after a reload'); }));
       // 2026-11-28: Claude's built-in browser is on by default and computer use has its own Settings toggle, off
@@ -361,6 +372,74 @@ export function openSettings({ onChange, section = 'general' } = {}) {
       }
     }).catch((er) => pane.appendChild(el('p', 'set-help', 'Could not load: ' + er.message)));
   }
+  // 2026-11-29 owner: "skills visibility settings kula kondu po customize la vendam": skills are turned on and off
+  // here, like Claude's Customize > Skills list (ha-12512180:10-47: toggle each skill, upload your own).
+  // One row per skill: name, the first sentence of its description (the full text in the tooltip), the switch; Try,
+  // View files and Delete in its menu.
+  function skills() {
+    head('Skills');
+    const top = el('div', 'set-sec-row');
+    top.appendChild(el('p', 'set-help', 'Skills are instructions and scripts Arcnave loads when a task needs them. Turn one off and new chats will not use it.'));
+    const upZip = el('input'); upZip.type = 'file'; upZip.accept = '.zip,.skill,application/zip'; upZip.hidden = true;
+    const add = el('button', 'an-btn an-btn--secondary an-btn--sm'); add.type = 'button';
+    add.append(icon('plus', { size: 14 }), el('span', '', 'Add skill'));
+    add.addEventListener('click', () => menu(add, [
+      { label: 'Upload a skill (.zip)', icon: 'upload', hint: 'A folder with a SKILL.md, zipped', onClick: () => upZip.click() },
+      { label: 'Create with Arcnave', icon: 'sparkles', hint: 'Describe it; the skill-creator skill builds it', onClick: () => trySkill('skill-creator') },
+    ], { align: 'end' }));
+    upZip.addEventListener('change', async () => {
+      const f = upZip.files[0]; upZip.value = '';
+      if (!f) return;
+      try { await api('/api/skills/install', { method: 'POST', raw: true, body: f, headers: { 'Content-Type': 'application/zip' } }); toast(`${f.name} installed`); go('skills'); }
+      catch (er) { toast('Could not install: ' + er.message); }
+    });
+    top.append(add, upZip);
+    pane.appendChild(top);
+    const list = el('div', 'set-skills');
+    list.appendChild(el('div', 'an-skeleton mem-skel'));
+    pane.appendChild(list);
+    api('/api/skills').then((dd) => {
+      list.textContent = '';
+      const rows = dd.skills || [];
+      if (!rows.length) { list.appendChild(el('p', 'set-help', 'No skills are installed.')); return; }
+      for (const sk of rows) {
+        const nice = /^(pdf|docx|pptx|xlsx)$/.test(sk.name) ? sk.name.toUpperCase() : sk.name.replace(/[-_]+/g, ' ').replace(/^./, (m) => m.toUpperCase());
+        const full = sk.description || 'A skill Arcnave can load when a task needs it.';
+        const first = (full.match(/^.*?[.!?](\s|$)/) || [full])[0].trim();
+        const r = el('div', 'set-row set-skill');
+        const tile = el('span', 'set-tile'); tile.appendChild(icon('wrench', { size: 17 }));
+        const t = el('div', 'set-text');
+        const lab = el('span', 'set-label', nice);
+        if (sk.source === 'user') lab.appendChild(el('span', 'pg-badge', 'Yours'));
+        const help = el('span', 'set-help set-clamp', first); help.dataset.tip = full;
+        t.append(lab, help);
+        const acts = el('div', 'set-skill-acts');
+        const sw = el('input', 'an-toggle'); sw.type = 'checkbox'; sw.checked = sk.enabled !== false;
+        sw.setAttribute('aria-label', `Use the ${nice} skill`);
+        sw.hidden = sk.enabled === undefined;   // an older harness has no switch
+        r.classList.toggle('is-off', sk.enabled === false);
+        sw.addEventListener('change', async () => {
+          try { await api(`/api/skills/${encodeURIComponent(sk.name)}/enabled`, { method: 'POST', body: { enabled: sw.checked } }); r.classList.toggle('is-off', !sw.checked); }
+          catch (er) { sw.checked = !sw.checked; toast(er.message); }
+        });
+        const more = iconBtn('more', `${nice} options`, { size: 16 });
+        more.addEventListener('click', () => menu(more, [
+          { label: 'Try in a new chat', icon: 'messageSquare', onClick: () => { if (!sw.checked) { toast('Turn the skill on first'); return; } trySkill(sk.name); } },
+          { label: 'View files', icon: 'fileText', onClick: () => skillFilesDialog(sk.name) },
+          ...(sk.source === 'user' ? ['-', { label: 'Delete skill', icon: 'trash', danger: true, onClick: async () => {
+            // 2026-11-29 audit X6: the app's alert dialog (focus on Cancel), not the native confirm()
+            if (!await confirmDialog({ title: `Delete the ${nice} skill?`, text: 'Chats will no longer be able to use it.' })) return;
+            try { await api(`/api/skills/${encodeURIComponent(sk.name)}`, { method: 'DELETE' }); go('skills'); } catch (er) { toast(er.message); }
+          } }] : []),
+        ], { align: 'end' }));
+        acts.append(sw, more);
+        r.append(tile, t, acts);
+        list.appendChild(r);
+      }
+    }, (er) => { list.textContent = ''; list.appendChild(el('p', 'set-help', 'Could not load the skills: ' + er.message)); });
+  }
+  // a new chat with "/<skill> " in the box (main.js listens; what Customize's Try did)
+  const trySkill = (name) => { d.close(); window.dispatchEvent(new CustomEvent('arcnave:try-skill', { detail: name })); };
   function connectorsAndBrowser() { connectors(); browserRows(); }
   function connectors() {
     head('Connectors');
@@ -418,7 +497,11 @@ export function openSettings({ onChange, section = 'general' } = {}) {
 
   function about() {
     head('About');
-    row('info', 'Arcnave', 'The Super Intelligent Library: textbook-grounded learning that runs on your own machines.', el('span', 'set-badge', desk ? 'Desktop' : 'Web'));
+    // 2026-11-29 audit X4: general-purpose wording (owner decision; the old line spoke of textbook-grounded learning)
+    const appRow = row('info', 'Arcnave', 'The Super Intelligent Library: an AI assistant that works with your files and tools on your own computer.', el('span', 'set-badge', desk ? 'Desktop' : 'Web'));
+    // 2026-11-29 audit X8: the desktop app's version (preload window.arcnaveDesktop.version); nothing in a browser
+    const ver = window.arcnaveDesktop && typeof window.arcnaveDesktop.version === 'string' ? window.arcnaveDesktop.version.trim() : '';
+    if (ver) appRow.querySelector('.set-text').appendChild(el('span', 'set-help', 'Version ' + ver));
     // 2026-11-28 UI audit: this said "Nothing is sent to a cloud AI service", which is false whenever a hosted model is
     // picked in the model menu (config.desktop.yaml `models:` has hosted rows) or Web search is on
     row('shieldCheck', 'Where your data goes', 'Chats, files and memory are kept on this computer. Your messages go to the model you pick in the model menu: a hosted model receives them, a model on your own machine keeps them here. Web search, when on, sends the search words out.', el('span'));
@@ -438,6 +521,8 @@ export function applyMotion() {
   // 2026-11-18 evening, owner picked Inter sans for replies ("app replies oda font matha sonen maarala"): Modern is the
   // default now, under a new key so an earlier saved "classic" does not keep the serif
   document.documentElement.classList.toggle('serif-answers', store.get('answerFont2', 'modern') === 'classic');
+  const af = store.get('answerFont2', 'modern');
+  if (af === 'reading' || af === 'legible') document.documentElement.dataset.afont = af; else delete document.documentElement.dataset.afont;
   const size = store.get('textSize', 'md');
   document.documentElement.classList.toggle('text-sm', size === 'sm');
   document.documentElement.classList.toggle('text-lg', size === 'lg');
@@ -448,10 +533,38 @@ export function openShortcuts() { openSettings({ section: 'keys' }); }
 
 
 /* ------------------------------------------------------------------ confirm */
+/** Turning account memory off, as Claude asks (ha-11817273:40-43): Pause keeps what is saved and stops using and adding
+ *  to it; Reset deletes every memory, project memories too, and cannot be undone. Resolves 'pause', 'reset' or null. */
+function memoryOffDialog() {
+  return new Promise((resolve) => {
+    const { d, body } = shell('Turn off memory?');
+    let pick = null;
+    const opt = (key, title, text, danger) => {
+      const b = el('button', 'mem-off-opt' + (danger ? ' is-danger' : '')); b.type = 'button';
+      b.append(el('strong', '', title), el('span', '', text));
+      b.addEventListener('click', () => { pick = key; d.close(); });
+      return b;
+    };
+    body.append(
+      opt('pause', 'Pause memory', 'Arcnave keeps what it remembers but does not use it or add to it. Chats while paused are not added later.'),
+      opt('reset', 'Reset memory', 'Deletes every memory, project memories too. This cannot be undone; turning it back on starts empty.', true));
+    const bar = el('div', 'dlg-bar');
+    const no = el('button', 'an-btn an-btn--secondary', 'Cancel'); no.type = 'button';
+    no.addEventListener('click', () => d.close());
+    bar.appendChild(no); body.appendChild(bar);
+    d.addEventListener('close', () => { d.remove(); resolve(pick); });
+    d.showModal(); no.focus();
+  });
+}
+
 export function confirmDialog({ title, text, confirm = 'Delete', danger = true }) {
   return new Promise((resolve) => {
     const { d, body } = shell(title);
-    body.appendChild(el('p', 'dlg-text', text));
+    const p = el('p', 'dlg-text', text); p.id = 'dlg-t-' + Math.random().toString(36).slice(2);
+    body.appendChild(p);
+    // 2026-11-29 audit X6: WAI-ARIA APG Alert Dialog pattern: role alertdialog, the message as its description, and the
+    // first focus on the least destructive action (Cancel), so Enter on a Delete prompt does not delete
+    d.setAttribute('role', 'alertdialog'); d.setAttribute('aria-describedby', p.id);
     const bar = el('div', 'dlg-bar');
     const no = el('button', 'an-btn an-btn--secondary', 'Cancel'); no.type = 'button';
     const yes = el('button', 'an-btn ' + (danger ? 'an-btn--danger' : 'an-btn--primary'), confirm); yes.type = 'button';
@@ -462,7 +575,7 @@ export function confirmDialog({ title, text, confirm = 'Delete', danger = true }
     yes.addEventListener('click', () => { val = true; d.close(); });
     d.addEventListener('close', () => resolve(val));
     d.showModal();
-    yes.focus();
+    no.focus();
   });
 }
 
@@ -473,10 +586,10 @@ export function projectDialog({ project = null, pickFolder = null, folderName = 
     const { d, body } = shell(project ? 'Edit project' : 'New project',
       { sub: 'Chats in a project share its instructions and its folder.' });
     const form = el('form', 'pj-form');
-    const name = el('input', 'an-input pj-name'); name.placeholder = 'Name, e.g. Class 10 Science'; name.maxLength = 80;
+    const name = el('input', 'an-input pj-name'); name.placeholder = 'Name, e.g. Research notes'; name.maxLength = 80;   // 2026-11-29 audit X4: neutral words, the app is general purpose (owner decision)
     name.value = project?.name || ''; name.required = true;
     const ins = el('textarea', 'an-input pj-ins'); ins.rows = 6; ins.maxLength = 8000;
-    ins.placeholder = 'Instructions for every chat in this project, e.g. "Answer in Tamil and cite the textbook page."';
+    ins.placeholder = 'Instructions for every chat in this project, e.g. "Answer in Tamil and cite the page you used."';   // 2026-11-29 audit X4: neutral words, the app is general purpose (owner decision)
     ins.value = project?.instructions || '';
     const lab = (t, input, help) => { const w = el('label', 'pj-field'); w.append(el('span', 'pj-label', t), input); if (help) w.appendChild(el('span', 'pj-help', help)); return w; };
     const desc = el('input', 'an-input'); desc.maxLength = 500; desc.placeholder = 'What is this project about? (optional)'; desc.value = project?.description || '';
@@ -694,64 +807,29 @@ export async function memoryTopicDialog(item) {
   });
 }
 
-/** A design system (Claude: "Designs and decks can use a design system, so new work picks up your colors, fonts, and
- *  components", ha-17153992.txt:61): name, colours, fonts, corner radius, component rules. Resolves to the saved row. */
-export function designSystemDialog(ds = null) {
-  return new Promise((resolve) => {
-    const cur = ds || { name: '', colors: { primary: '#134e45', accent: '#4fb585', background: '#ffffff', surface: '#f4f4f0', text: '#141615', muted: '#6a706d' },
-      fonts: { heading: 'Inter', body: 'Inter', mono: 'JetBrains Mono' }, radius: '12px', notes: '', default: false };
-    const { d, body } = shell(ds ? 'Edit design system' : 'New design system', { wide: true, sub: 'Pages, dashboards and slide decks made with it use these colours, fonts and rules.' });
-    const form = el('form', 'pj-form ds-form');
-    const lab = (t, input, help) => { const w = el('label', 'pj-field'); w.append(el('span', 'pj-label', t), input); if (help) w.appendChild(el('span', 'pj-help', help)); return w; };
-    const name = el('input', 'an-input'); name.value = cur.name; name.maxLength = 60; name.required = true; name.placeholder = 'e.g. Arcnave brand';
-    const colors = el('div', 'ds-colors');
-    const cin = {};
-    for (const k of ['primary', 'accent', 'background', 'surface', 'text', 'muted']) {
-      const w = el('label', 'ds-color');
-      const i = el('input'); i.type = 'color'; i.value = (cur.colors || {})[k] || '#888888'; cin[k] = i;
-      w.append(i, el('span', '', k[0].toUpperCase() + k.slice(1)));
-      colors.appendChild(w);
-    }
-    const fin = {};
-    const fonts = el('div', 'ds-fonts');
-    for (const k of ['heading', 'body', 'mono']) {
-      const i = el('input', 'an-input'); i.value = (cur.fonts || {})[k] || ''; i.placeholder = k === 'mono' ? 'Code font' : `${k[0].toUpperCase() + k.slice(1)} font`; fin[k] = i;
-      fonts.appendChild(i);
-    }
-    const radius = el('input', 'an-input'); radius.value = cur.radius || ''; radius.placeholder = 'e.g. 12px';
-    const notes = el('textarea', 'an-input'); notes.rows = 5; notes.maxLength = 4000; notes.value = cur.notes || '';
-    notes.placeholder = 'Components and rules, e.g. "Buttons: filled primary, 40 px tall. Cards: white on surface, 1 px line. Headings sentence case. Logo top left."';
-    const def = el('input', 'an-toggle'); def.type = 'checkbox'; def.checked = !!cur.default;
-    const defRow = el('label', 'pj-field pj-inline'); defRow.append(el('span', 'pj-label', 'Use by default for pages and decks'), def);
-    const preview = el('div', 'ds-preview');
-    const paint = () => {
-      preview.style.cssText = `--p:${cin.primary.value};--a:${cin.accent.value};--bg:${cin.background.value};--s:${cin.surface.value};--t:${cin.text.value};--m:${cin.muted.value};--r:${radius.value || '12px'};font-family:${fin.body.value || 'inherit'}`;
-      preview.innerHTML = '';
-      const h = el('div', 'ds-prev-h', 'Heading'); h.style.fontFamily = fin.heading.value || 'inherit';
-      const b = el('button', 'ds-prev-b', 'Button'); b.type = 'button';
-      preview.append(h, el('div', 'ds-prev-t', 'Body text and a muted line.'), b, el('span', 'ds-prev-chip', 'Accent'));
-    };
-    form.addEventListener('input', paint);
-    form.append(lab('Name', name), lab('Colours', colors), lab('Fonts', fonts, 'Font names; a page uses them if the font is on the computer or a font CDN is allowed (Web on).'),
-      lab('Corner radius', radius), lab('Components and rules', notes), defRow, lab('Preview', preview));
-    const bar = el('div', 'dlg-bar');
-    const no = el('button', 'an-btn an-btn--secondary', 'Cancel'); no.type = 'button';
-    const yes = el('button', 'an-btn an-btn--primary', 'Save'); yes.type = 'submit';
-    bar.append(no, yes); form.appendChild(bar);
-    body.appendChild(form);
-    paint();
-    let val = null;
-    no.addEventListener('click', () => d.close());
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const id = ds ? ds.id : 'ds_' + Math.random().toString(36).slice(2, 10);
-      const colorsOut = {}; for (const k in cin) colorsOut[k] = cin[k].value;
-      const fontsOut = {}; for (const k in fin) if (fin[k].value.trim()) fontsOut[k] = fin[k].value.trim();
-      try { val = await api(`/api/design-systems/${id}`, { method: 'PUT', body: { name: name.value.trim(), colors: colorsOut, fonts: fontsOut, radius: radius.value.trim(), notes: notes.value, default: def.checked } }); d.close(); }
-      catch (er) { toast(er.message); }
-    });
-    d.addEventListener('close', () => resolve(val));
-    d.showModal();
-    name.focus();
-  });
+/** A skill's files, read only (Claude: skill details and its files, ha-12512180:82-86). Moved from pages.js 2026-11-29. */
+export async function skillFilesDialog(name) {
+  const d = el('dialog', 'dlg dlg-wide');
+  const head = el('div', 'dlg-head'); const x = iconBtn('x', 'Close', { size: 18 }); x.addEventListener('click', () => d.close());
+  head.append(el('h2', 'dlg-title', name), x);
+  const bodyEl = el('div', 'dlg-body sk-files');
+  const list = el('ul', 'sk-list'), view = el('pre', 'sk-view');
+  bodyEl.append(list, view);
+  d.append(head, bodyEl);
+  d.addEventListener('close', () => d.remove());
+  document.body.appendChild(d); d.showModal();
+  let files = [];
+  try { files = (await api(`/api/skills/${encodeURIComponent(name)}/files`)).files || []; } catch (e) { view.textContent = e.message; return; }
+  const show = async (f) => {
+    list.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.p === f));
+    try { const r = await api(`/api/skills/${encodeURIComponent(name)}/file?path=${encodeURIComponent(f)}`); view.textContent = r.text ?? r.content ?? ''; } catch (e) { view.textContent = e.message; }
+  };
+  for (const f of files) {
+    const p = typeof f === 'string' ? f : f.path;
+    const b = el('button', 'sk-file', p); b.type = 'button'; b.dataset.p = p;
+    b.addEventListener('click', () => show(p));
+    const li = el('li'); li.appendChild(b); list.appendChild(li);
+  }
+  const first = files.map((f) => (typeof f === 'string' ? f : f.path)).find((p) => /SKILL\.md$/i.test(p)) || (files[0] && (files[0].path || files[0]));
+  if (first) show(first);
 }

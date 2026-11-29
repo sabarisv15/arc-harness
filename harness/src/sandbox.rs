@@ -713,7 +713,7 @@ impl Sandbox {
                 return false;
             }
         };
-        let res = run_argv(&prep, Duration::from_secs(60), self.max_output).await;
+        let res = run_argv(&prep, Duration::from_secs(60)).await;
         if let Some(d) = &prep.cleanup {
             let _ = std::fs::remove_dir_all(d);
         }
@@ -899,7 +899,7 @@ impl Sandbox {
         let mut domains: Vec<String> = vec![];
         if net {
             // WebFetch(domain:...) allow rules join the allowlist only while Web is on (CLAUDE.md "Stay offline")
-            for h in cfg.wsl_web_domains.iter().cloned().chain(self.web_hosts.lock().unwrap().iter().cloned())
+            for h in cfg.wsl_web_domains.iter().cloned().chain(self.web_hosts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned())
                 .chain(extra.allowed_domains.iter().cloned()) {
                 if !domains.contains(&h) {
                     domains.push(h);
@@ -1190,16 +1190,14 @@ impl Sandbox {
         let p = self.prepare(cmd, env)?;
         let t = timeout_s.unwrap_or(self.timeout_s);
         let limits = Limits { memory_mb: self.memory_mb, cpu_seconds: self.cpu_seconds, max_file_mb: self.max_file_mb };
-        let mut r = run_argv_limited(&p, Duration::from_secs(t), Some(limits)).await
+        // audit H9: only max_output characters of stdout (a quarter of that of stderr) are kept in memory while the
+        // pipes are drained; the result is the same head + "[truncated N chars]" + tail as before (see Capture)
+        let keep = Some((self.max_output, self.max_output / 4));
+        let mut r = run_argv_limited(&p, Duration::from_secs(t), Some(limits), keep).await
             .map_err(|e| SandboxUnavailable(format!("could not start the command: {e}")))?;
         if r.timed_out {
             r.stderr.push_str(&format!("\n[timeout after {t}s]"));
         }
-        let (o, t1) = truncate(&r.stdout, self.max_output);
-        let (e, t2) = truncate(&r.stderr, self.max_output / 4);
-        r.stdout = o;
-        r.stderr = e;
-        r.truncated = t1 || t2;
         Ok(r)
     }
 
@@ -1534,13 +1532,16 @@ pub fn kill_tree(child: &mut std::process::Child, argv: &[String], job: Option<&
     }
 }
 
-async fn run_argv(p: &Prepared, timeout: Duration, _max_output: usize) -> Result<ExecResult, String> {
-    run_argv_limited(p, timeout, None).await
+/// The WSL probe: its few marker lines are read whole (no output cap).
+async fn run_argv(p: &Prepared, timeout: Duration) -> Result<ExecResult, String> {
+    run_argv_limited(p, timeout, None, None).await
 }
 
 /// Run to the end or the timeout; at the timeout the whole process tree is killed and the output read so far kept
 /// (Python _run_nt / _run_posix: killing only the child left grandchildren holding the pipes). Output is UTF-8.
-async fn run_argv_limited(p: &Prepared, timeout: Duration, limits: Option<Limits>) -> Result<ExecResult, String> {
+/// `keep`: (stdout, stderr) character limits; None keeps all output (helpers that return JSON, git, the probe).
+async fn run_argv_limited(p: &Prepared, timeout: Duration, limits: Option<Limits>, keep: Option<(usize, usize)>)
+                          -> Result<ExecResult, String> {
     let mut c = command(p, limits);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let argv = p.argv.clone();
@@ -1555,29 +1556,102 @@ async fn run_argv_limited(p: &Prepared, timeout: Duration, limits: Option<Limits
     }
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _guard = CancelOnDrop(flag.clone());
-    tokio::task::spawn_blocking(move || run_blocking_c(c, &argv, timeout, Some(flag))).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || run_blocking_c(c, &argv, timeout, Some(flag), keep)).await.map_err(|e| e.to_string())?
+}
+
+/// Audit H9 (2026-11-29): a command's output was read whole into memory (a `yes` or a huge log could take all RAM)
+/// and only cut afterwards. Claude Code bounds the command output it keeps (bashOutputMaxChars /
+/// BASH_MAX_OUTPUT_LENGTH: "Claude receives up to 30,000 characters inline", Claude Code docs settings-reference.md:
+/// 2390-2404 in docs/reference/anthropic-raw/inv/raw/CC-20261125); here the bound is sandbox.max_output_chars. The
+/// pipe is still read to its end (so the child never blocks on a full pipe), but only the first and the last
+/// `4 * limit + 4` bytes are kept (room for `limit` UTF-8 characters on each side) and the characters in between
+/// are counted, so the result equals `truncate(full_output, limit)` for UTF-8 output.
+#[derive(Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    /// bytes kept on each side; None keeps everything in `head`
+    side: Option<usize>,
+    /// characters seen (UTF-8 lead bytes)
+    chars: usize,
+    dropped: bool,
+}
+
+impl Capture {
+    fn new(limit: Option<usize>) -> Self {
+        Capture { side: limit.map(|n| n.saturating_mul(4).saturating_add(4)), ..Default::default() }
+    }
+
+    fn push(&mut self, b: &[u8]) {
+        self.chars += b.iter().filter(|&&x| x & 0xC0 != 0x80).count();
+        let Some(side) = self.side else {
+            self.head.extend_from_slice(b);
+            return;
+        };
+        let room = side.saturating_sub(self.head.len()).min(b.len());
+        self.head.extend_from_slice(&b[..room]);
+        let rest = &b[room..];
+        if rest.len() >= side {
+            self.dropped |= !self.tail.is_empty() || rest.len() > side;
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - side..]);
+        } else {
+            let over = (self.tail.len() + rest.len()).saturating_sub(side);
+            if over > 0 {
+                self.dropped = true;
+                self.tail.drain(..over);
+            }
+            self.tail.extend(rest);
+        }
+    }
+
+    fn read_from(mut self, mut r: Box<dyn Read + Send>) -> Self {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => self.push(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        self
+    }
+
+    /// The text and whether it was cut: `truncate(text, limit)` when a limit was set, all of it when not.
+    fn finish(mut self, limit: Option<usize>) -> (String, bool) {
+        let Some(limit) = limit else { return (String::from_utf8_lossy(&self.head).into_owned(), false) };
+        if !self.dropped {
+            let mut all = std::mem::take(&mut self.head);
+            all.extend(self.tail.iter());
+            return truncate(&String::from_utf8_lossy(&all), limit);
+        }
+        let head: String = String::from_utf8_lossy(&self.head).chars().take(limit / 2).collect();
+        let tail_len = limit - limit / 2;
+        let t = String::from_utf8_lossy(self.tail.make_contiguous()).into_owned();
+        let skip = t.chars().count().saturating_sub(tail_len);
+        let tail: String = t.chars().skip(skip).collect();
+        (format!("{head}\n...[truncated {} chars]...\n{tail}", self.chars.saturating_sub(limit)), true)
+    }
 }
 
 /// Spawn `c`, read both pipes, and kill the whole tree at the timeout (exit code 124).
 fn run_blocking(c: Command, argv: &[String], timeout: Duration) -> Result<ExecResult, String> {
-    run_blocking_c(c, argv, timeout, None)
+    run_blocking_c(c, argv, timeout, None, None)
 }
 
-fn run_blocking_c(mut c: Command, argv: &[String], timeout: Duration, cancel: Option<Arc<std::sync::atomic::AtomicBool>>)
-                  -> Result<ExecResult, String> {
+fn run_blocking_c(mut c: Command, argv: &[String], timeout: Duration, cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+                  keep: Option<(usize, usize)>) -> Result<ExecResult, String> {
     {
         let t0 = Instant::now();
         let mut child = c.spawn().map_err(|e| e.to_string())?;
         let job = Job::new().filter(|j| j.assign(&child));
-        let read_all = |mut r: Box<dyn Read + Send>| {
-            std::thread::spawn(move || {
-                let mut b = vec![];
-                let _ = r.read_to_end(&mut b);
-                b
-            })
+        let (keep_out, keep_err) = (keep.map(|k| k.0), keep.map(|k| k.1));
+        let read_all = |r: Box<dyn Read + Send>, limit: Option<usize>| {
+            std::thread::spawn(move || Capture::new(limit).read_from(r))
         };
-        let out_t = read_all(Box::new(child.stdout.take().unwrap()));
-        let err_t = read_all(Box::new(child.stderr.take().unwrap()));
+        let out_t = read_all(Box::new(child.stdout.take().unwrap()), keep_out);
+        let err_t = read_all(Box::new(child.stderr.take().unwrap()), keep_err);
         let mut timed_out = false;
         let code = loop {
             match child.try_wait() {
@@ -1598,17 +1672,18 @@ fn run_blocking_c(mut c: Command, argv: &[String], timeout: Duration, cancel: Op
             }
         };
         // a process that left the tree may still hold a pipe: wait for the readers at most 10 s
-        let join = |t: std::thread::JoinHandle<Vec<u8>>| {
+        let join = |t: std::thread::JoinHandle<Capture>, limit: Option<usize>| {
             let t1 = Instant::now();
             while !t.is_finished() && t1.elapsed() < Duration::from_secs(10) {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            if t.is_finished() { t.join().unwrap_or_default() } else { vec![] }
+            let c = if t.is_finished() { t.join().unwrap_or_default() } else { Capture::default() };
+            c.finish(limit)
         };
-        let out = String::from_utf8_lossy(&join(out_t)).into_owned();
-        let err = String::from_utf8_lossy(&join(err_t)).into_owned();
+        let (out, t1) = join(out_t, keep_out);
+        let (err, t2) = join(err_t, keep_err);
         Ok(ExecResult { stdout: out, stderr: err, exit_code: code, duration_s: t0.elapsed().as_secs_f64(), timed_out,
-                        truncated: false })
+                        truncated: t1 || t2 })
     }
 }
 
@@ -1623,7 +1698,7 @@ pub fn run_program_sync(argv: Vec<String>, cwd: Option<String>, timeout: Duratio
 /// Run any program outside the sandbox (the browser and manim helpers) with the same tree-kill at the timeout.
 pub async fn run_program(argv: Vec<String>, cwd: Option<String>, timeout: Duration) -> Result<ExecResult, String> {
     let p = Prepared { argv, cwd, env: None, cleanup: None };
-    run_argv_limited(&p, timeout, None).await
+    run_argv_limited(&p, timeout, None, None).await
 }
 
 pub async fn make_sandbox(settings: Arc<Settings>, workdir: &str) -> Result<Sandbox, SandboxUnavailable> {

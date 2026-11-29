@@ -1,0 +1,273 @@
+/* ==================================================================================================================
+   ARCNAVE THEME SHEET — the one place the desktop app's look is decided (2026-11-29).
+   Owner 2026-11-29: "arcnave ku nu thani design theme brand sheet ethume ila, atha scattered ah iruku, ovoru screen um
+   athaum inline kondu va". Rules and the "which token for what" table: ../brand/THEME.md.
+
+   Order of the stylesheets (index.html):
+     ../brand/tokens.css   the owner's locked ArcNave brand base (verbatim, never edited here)
+     theme.css             THIS FILE: the app's choices on top of the brand (colours, font, layout, motion)
+     harness.css, comet.css, premium.css, parity.css, browserpane.css   screens: layout only, values from tokens
+
+   Rule for every screen file: no new :root token blocks, no raw font sizes or corner radii. Use
+     type    --text-micro 11 · --text-caption 12 · --text-label 13 · --text-ui 14 · --text-body 15 ·
+             --text-answer 16.5 · --text-h3 17 · --text-h2 21 · --text-h1 26 · --text-greeting 30   (brand/tokens.css)
+     radius  --radius-check 5 · --radius-badge 6 · --radius-btn-sm 7 · --radius-control 8 · --radius-code 10 ·
+             --radius-card 12 · --radius-composer-reply 14 · --radius-dialog 16 · --radius-surface-card 18 ·
+             --radius-surface-sheet 22 · --radius-pill 999                                       (brand/tokens.css)
+     space   --space-1 4 … --space-7 32                                                          (brand/tokens.css)
+     colour  the --color-* set below; tints/charts from brand/tokens.css
+   Method: Anthropic's frontend-design skill (harness/skills/frontend-design/SKILL.md:47 "a compact token system with
+   color, type, layout, and principles"; :67 "Cohesion and consistency are how people learn their way around").
+   The values below are exactly what the screens showed before the move (checked: computed custom properties before
+   and after, light and dark); they were spread over comet.css (two passes) and harness.css.
+   ================================================================================================================== */
+
+/* ------------------------------------------------------------------ fonts (2026-11-29, owner: "overall fonts um paathu
+   reasoning pani fix panu too plain ah iruku"; "app la paaka elame stock mari iruku"; new downloads OK'd the same day).
+   Inter (2026-11-16) is the default face of most apps, so the app read as stock. Anthropic's frontend-design skill
+   (harness/skills/frontend-design/SKILL.md:19-21): "Typography carries the personality", choose typefaces
+   "deliberately, not the default families", one or two families, clearly distinct.
+   The owner compared four pairs on the same answer (brand/font-options-20261129.jpg: Catamaran + Anek Tamil, Lexend,
+   Figtree + Bricolage Grotesque, Mukta Malar + Baloo Thambi 2) and chose Figtree + Bricolage Grotesque. Catamaran and
+   Mukta set numbers old-style (small, dropping below the line), which reads badly in maths and science answers.
+   - Figtree (Erik Kennedy; SIL OFL 1.1, ../brand/fonts/Figtree-OFL.txt): the UI and the answers. A clean geometric sans
+     with lining numbers and open shapes.
+   - Bricolage Grotesque (Mathieu Triay; SIL OFL 1.1, BricolageGrotesque-OFL.txt): display only (greeting, page and
+     dialog titles, headings in answers). Its optical-size axis draws headings with more character than body text.
+   - Tamil: Noto Sans Tamil (already bundled), as 'Arcnave Tamil' with size-adjust so Tamil letters sit at the same
+     visual size as Figtree's Latin (at 100 % Tamil looked a size larger beside it in the comparison).
+   Files from @fontsource-variable 5.3.0 (jsDelivr), Latin subset with Fontsource's unicode range. */
+@font-face {
+  font-family: 'Figtree Variable'; font-style: normal; font-display: swap; font-weight: 300 900;
+  src: url('../brand/fonts/figtree-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Figtree Variable'; font-style: italic; font-display: swap; font-weight: 300 900;
+  src: url('../brand/fonts/figtree-latin-wght-italic.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Bricolage Grotesque Variable'; font-style: normal; font-display: swap; font-weight: 200 800; font-stretch: 75% 100%;
+  src: url('../brand/fonts/bricolage-grotesque-latin-standard-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Arcnave Tamil'; font-style: normal; font-display: swap; font-weight: 100 900; size-adjust: 92%;
+  src: url('../brand/fonts/noto-sans-tamil-tamil-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0964-0965, U+0B82-0BFA, U+200C-200D, U+20B9, U+25CC;
+}
+/* 2026-11-29 owner ("font maathalam"): answer fonts the owner can try live in Settings > Appearance > Answer font
+   (look.css html[data-afont]). Reading: Lexend (Bonnie Shaver-Troup and Thomas Jockin; made from reading-fluency
+   research). Legible: Atkinson Hyperlegible Next (Braille Institute; letters told apart for low vision). SIL OFL 1.1,
+   @fontsource-variable 5.3.0. */
+@font-face {
+  font-family: 'Lexend Variable'; font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url('../brand/fonts/lexend-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Atkinson Hyperlegible Next Variable'; font-style: normal; font-display: swap; font-weight: 200 800;
+  src: url('../brand/fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2') format('woff2-variations');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+/* Inter stays registered for anything that still names it */
+@font-face {
+  font-family: 'Inter Variable'; font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url('../brand/fonts/inter-latin-wght-normal.woff2') format('woff2-variations');
+}
+
+/* ------------------------------------------------------------------ light */
+:root {
+  --font-ui: "Figtree Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-display: "Bricolage Grotesque Variable", "Figtree Variable", "Arcnave Tamil", system-ui, sans-serif;
+
+  /* 2026-11-29 owner: "theme perplexity mari light green than". The values sampled from the Perplexity Windows app
+     (screenshot pixels, 2026-11-01, harness.css "Perplexity pass" note): canvas/sheet #FAFCFB, cards #FFF, hover/bubble
+     #F3F3F3, lines #E3E5E4, text #0B1F22, secondary #4A595E, muted #808A89, teal accent/links #1D787D, main buttons
+     #232323. Changed on purpose: muted #808A89 is 3.45:1 on the canvas (WCAG AA needs 4.5), so muted is #62706F
+     (5.0:1); the greys get the canvas's green cast so the sidebar and cards read light green, not grey. The logo keeps
+     its leaf green (brand/tokens.css --color-logo-*); the teal is the accent: focus, links, "on", selected. */
+  --color-bg: #fafcfb;                                /* the main sheet (Perplexity canvas) */
+  --color-canvas: #fafcfb;
+  --color-raised: #ffffff;                            /* cards, menus, dialogs, composer */
+  --color-surface: #ffffff;
+  --color-sidebar: #f2f6f4;                           /* light green side bar */
+  --color-soft: #f2f6f4;                              /* cards on full pages */
+  --color-text: #0b1f22;
+  --color-text-2: #4a595e;
+  --color-muted: #62706f;
+  --color-placeholder: #677271;                       /* WCAG 2.2 SC 1.4.3 (placeholder is text): 4.97:1 on #fff,
+                                                         4.83 on the canvas, 4.56 on the side bar; was #808a89 3.45:1 */
+  --color-hover: rgba(11, 31, 34, 0.05);
+  --color-press: rgba(11, 31, 34, 0.09);
+  --color-selected: rgba(29, 120, 125, 0.11);         /* teal-tinted selected row */
+  --color-line: #e3e5e4;
+  --color-line-strong: #d3d9d7;
+  --color-field: #818f8b;                             /* input borders, switch track: WCAG 2.2 SC 1.4.11 needs 3:1;
+                                                         3.37 on #fff, 3.27 canvas, 3.09 side bar (was #a9b4b2 2.07:1).
+                                                         brand/tokens.css's own field is #7e918a "(3:1)" */
+  --color-brand: #1d787d;                             /* accent (Perplexity teal) */
+  --color-link: #1d787d;
+  --color-focus: #1d787d;                             /* 5.2:1 on #fff, 4.77 on the side bar (SC 1.4.11, 3:1) */
+  --focus-ring: 2px solid var(--color-focus);         /* THE keyboard focus ring (SC 2.4.7); screens use this token */
+  --color-on-brand: #ffffff;                          /* text on a --color-brand fill: 5.2:1 (SC 1.4.3) */
+  --color-ring: rgba(29, 120, 125, 0.22);
+  --color-selection: rgba(29, 120, 125, 0.18);
+  --color-primary: #232323;                           /* main buttons */
+  --color-primary-hover: #0b1f22;
+  --color-code-bg: #f2f6f4;
+  --color-cite-bg: rgba(29, 120, 125, 0.08);
+  --color-inverse-bg: #0b1f22;
+  --color-inverse-text: #fafcfb;
+  --color-on-primary: #ffffff;
+  --c-ring: 0 0 0 1px rgba(0, 0, 0, 0.12);
+  --c-popover: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 8px 24px rgba(0, 0, 0, 0.12), 0 2px 6px rgba(0, 0, 0, 0.08);
+  --shadow-1: 0 1px 2px rgba(11, 11, 11, 0.06), 0 2px 8px rgba(11, 11, 11, 0.08);
+  --shadow-2: 0 2px 4px rgba(11, 11, 11, 0.07), 0 6px 16px rgba(11, 11, 11, 0.08);
+  --shadow-3: 0 4px 8px rgba(11, 11, 11, 0.08), 0 12px 28px -2px rgba(11, 11, 11, 0.08);
+  --c-composer-shadow: 0 0 0 1px #e3e5e4, 0 2px 6px -2px rgba(11, 31, 34, .06);
+  /* the composer's focus ring (its text box has no outline of its own, so this ring is the focus indicator):
+     teal at 80% = 3.55:1 on #fff (WCAG 2.2 SC 1.4.11 / 2.4.7, 3:1); it was 45% = 1.93:1 */
+  --c-composer-shadow-focus: 0 0 0 1px rgba(29, 120, 125, .8), 0 4px 14px -6px rgba(11, 31, 34, .12);
+  --c-bubble: #eef4f1;                                /* the user's message */
+  --cm-tip-bg: #0b1f22;
+  --cm-tip-fg: #fafcfb;
+  --cm-send: #232323;
+
+  /* type: one step below the brand's caption, for counters and badges only */
+  --text-micro: 11px;
+
+  /* weights (2026-11-01 Perplexity pass), lighter than the brand's */
+  --weight-heading: 500; --weight-button: 500; --weight-label: 500; --weight-body: 400; --weight-menu: 400;
+  --weight-answer: 400;                               /* replies at regular weight (2026-11-18) */
+  --weight-answer-strong: 600;
+
+  /* motion (owner 2026-11-18 asked for motion). Settings > Reduce motion stops all of it; the OS setting does not
+     (harness.css keeps those blocks as `@media not all`), see ../brand/THEME.md "Motion" */
+  --cm-ease: cubic-bezier(.2, .8, .2, 1);
+  --cm-ease-io: cubic-bezier(.4, 0, .2, 1);
+  --cm-fast: 120ms;
+  --cm-med: 200ms;
+  --cm-slow: 280ms;
+  --c-dur-fast: 60ms; --c-dur-snap: 120ms; --c-dur-base: 200ms; --c-dur-sheet: 300ms; --c-dur-slow: 450ms;
+  --c-ease-out: cubic-bezier(.165, .84, .44, 1); --c-ease-snap: cubic-bezier(.32, .72, 0, 1); --c-ease-std: cubic-bezier(.4, 0, .2, 1);
+  --t-fast: var(--c-dur-snap); --t-med: var(--c-dur-base); --t-slow: var(--c-dur-sheet);
+  --ease-soft: var(--c-ease-out); --ease-spring: var(--c-ease-snap);
+
+  /* layout */
+  --cm-rail: 56px;
+  --cm-sb: 272px;
+  --col: 740px;                                       /* the answer column (Claude's ~750 px) */
+  --panel-w: 340px;                                   /* the right bar (Claude's ~340 px) */
+  --dock-pad: 16px;
+
+  /* large surfaces (composer, cards in the chat); the brand's --radius-* scale is for controls and cards */
+  --r-xs: 10px; --r-sm: 14px; --r-md: 18px; --r-lg: 24px; --r-xl: 28px; --r-2xl: 32px;
+}
+html.wide-chat { --col: 960px; }
+
+/* ------------------------------------------------------------------ dark */
+:root[data-theme="dark"] {
+  --color-bg: #1b1b1b;
+  --color-canvas: var(--color-bg);                    /* one value per alias (was #1a1a1a beside #1b1b1b) */
+  --color-raised: #242424;
+  --color-surface: var(--color-raised);               /* was #202020 beside #242424 */
+  --color-sidebar: #161616;
+  --color-soft: #202020;                              /* cards on full pages: a step above the sheet, unlike the side bar */
+  --color-code-bg: #151515;
+  --color-primary: #f9f9f9;
+  --color-primary-hover: #ffffff;
+  --color-on-primary: #0b0b0b;
+  --color-inverse-bg: #f9f9f9;
+  --color-inverse-text: #0b0b0b;
+  --color-field: rgba(255, 255, 255, 0.38);           /* SC 1.4.11: 3.56:1 on #1b1b1b, 3.48 on #242424 (was .3 = 2.69) */
+  --c-ring: 0 0 0 1px rgba(255, 255, 255, 0.12);
+  --c-popover: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 8px 24px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.3);
+  --shadow-1: 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-2: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 6px 16px rgba(0, 0, 0, 0.35);
+  --shadow-3: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 12px 28px rgba(0, 0, 0, 0.45);
+  --color-text: #f2f2f1;
+  --color-text-2: #d4d6d5;
+  --color-muted: #9da3a0;
+  --color-placeholder: #8a8f8c;
+  --color-hover: rgba(255, 255, 255, 0.06);
+  --color-press: rgba(255, 255, 255, 0.1);
+  --color-line: rgba(255, 255, 255, 0.08);
+  --color-line-strong: rgba(255, 255, 255, 0.12);
+  --c-composer-shadow: 0 0 0 1px rgba(255, 255, 255, .12);
+  --c-composer-shadow-focus: 0 0 0 1px rgba(63, 180, 191, .8);   /* SC 1.4.11: 4.53:1 on #242424 (was white 24% = 2.2) */
+  --c-bubble: #2b2b2b;
+  --cm-tip-bg: #f1f2f1;
+  --cm-tip-fg: #171918;
+  --cm-send: #eef1ef;
+  /* the same teal accent, lighter for dark surfaces (7:1 on #1b1b1b); Perplexity's dark mode was not sampled, so the
+     surfaces stay the neutral counterpart */
+  --color-brand: #3fb4bf;
+  --color-link: #5cc2cc;
+  --color-focus: #3fb4bf;                             /* 6.28:1 on #242424, 5.86 on a selected side-bar row */
+  --color-on-brand: #0b1f22;                          /* SC 1.4.3: white on #3fb4bf was 2.47:1; this ink is 6.89:1 */
+  --color-ring: rgba(63, 180, 191, 0.3);
+  --color-selection: rgba(63, 180, 191, 0.28);
+  --color-selected: rgba(63, 180, 191, 0.14);
+  --color-cite-bg: rgba(63, 180, 191, 0.12);
+}
+
+/* ------------------------------------------------------------------ page patterns shared by every full page
+   (Customize, Settings, Projects, Artifacts, Scheduled): page title, section heading (with an optional action on the
+   right), card grid, empty note. One spacing rhythm: 32 px between sections, 12 px heading to content. */
+.pg-section { margin: var(--space-7) 0 var(--space-3); font-size: var(--text-ui); line-height: var(--text-ui-line); font-weight: 600; color: var(--color-text); }
+.pg-body > .pg-section:first-child, .pg-body > .pg-sec-row:first-child > .pg-section { margin-top: 0; }
+.pg-sec-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3);
+  margin: var(--space-7) 0 var(--space-3); min-height: var(--size-button-sm); }
+.pg-sec-row > .pg-section { margin: 0; }
+.pg-sec-sub { margin: calc(-1 * var(--space-2)) 0 var(--space-3); font-size: var(--text-label); line-height: var(--text-label-line); color: var(--color-muted); }
+/* an empty section: one full-width quiet box, never squeezed into the first grid column */
+.pg-grid > .pg-note { grid-column: 1 / -1; margin: 0; padding: var(--space-4); border: 1px dashed var(--color-line-strong);
+  border-radius: var(--radius-card); font-size: var(--text-label); line-height: var(--text-label-line); color: var(--color-muted); }
+
+/* ------------------------------------------------------------------ controls: "on" is the accent (Perplexity's teal
+   switches), the knob stays white in both themes */
+.an-toggle:checked { background: var(--color-brand); }
+/* the switch was 36x22 (brand/base.css); 40x24 meets WCAG 2.2 SC 2.5.8 (24x24 target, technique C42) with the same
+   3 px knob inset; the off track is --color-field (3:1, SC 1.4.11) */
+.an-toggle { width: 40px; height: 24px; }
+.an-toggle::after { width: 18px; height: 18px; }
+.an-toggle:checked::after { left: 19px; }
+:root[data-theme="dark"] .an-toggle:checked::after { background: #ffffff; }
+
+/* ------------------------------------------------------------------ Settings > Skills (2026-11-29): the intro with
+   Add skill on its right, then the Settings row (tile · name + one-line description · switch and menu on one line) */
+.set-sec-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); margin: var(--space-3) 0 var(--space-1); }
+.set-sec-row > .set-help { margin: 0; }
+.set-sec-row > .an-btn { flex: none; }
+.set-skills { display: flex; flex-direction: column; }
+.set-skill-acts { display: flex; align-items: center; gap: var(--space-2); }
+.set-skill-acts .ib { width: var(--size-button-sm); height: var(--size-button-sm); }
+.set-clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.set-skill.is-off .set-tile, .set-skill.is-off .set-text { opacity: .55; }
+
+/* ------------------------------------------------------------------ Windows contrast themes (forced colours)
+   2026-11-29 audit T10. Source: MDN "forced-colors" and "forced-color-adjust", CSS Color Adjustment Module Level 1
+   (system colours Canvas, CanvasText, ButtonText, Highlight, HighlightText). In forced colours the browser drops
+   box-shadow and replaces fills, so rings drawn with box-shadow and states shown only by a tint vanish; outlines and
+   borders stay (and take the system colours). !important: these must beat every screen file in this mode only. */
+@media (forced-colors: active) {
+  :focus-visible { outline: 2px solid Highlight !important; }                       /* WCAG 2.2 SC 2.4.7 */
+  .composer-card:focus-within, .sb-search:focus-within, .pg-find:focus-within, .bp-addr:focus-within {
+    outline: 2px solid Highlight !important; outline-offset: 1px; }
+  /* menus, popovers and dialogs are edged only by a box-shadow, which forced colours removes: an outline keeps the edge */
+  [role="menu"], [role="dialog"], [role="listbox"], dialog, .menu, .sb-peek, .cite-card { outline: 1px solid CanvasText; }
+  /* buttons drawn with a fill only get a border, so they still read as buttons */
+  .c-send, .an-btn, .pg-primary, .bp-chip, .c-chip, .c-perm, .c-model, .chip { border: 1px solid ButtonText !important; }
+  /* selected / on: the tint is gone, so mark them with the system highlight */
+  .sb-item.active, .sb-folder.active > .sb-folder-head, .pg-tab.on, .menu-item.active, .sv-thumb.on,
+  [aria-selected="true"], [aria-pressed="true"], [role^="menuitem"][aria-checked="true"] {
+    forced-color-adjust: none; background: Highlight !important; color: HighlightText !important; }
+  .sb-item.active * { color: HighlightText !important; }
+  /* switches are drawn with appearance: none, so draw them in system colours */
+  .an-toggle { forced-color-adjust: none; background: Canvas !important; border: 1px solid ButtonText !important; }
+  .an-toggle::after { background: ButtonText !important; box-shadow: none; }
+  .an-toggle:checked { background: Highlight !important; border-color: Highlight !important; }
+  .an-toggle:checked::after { background: HighlightText !important; }
+}

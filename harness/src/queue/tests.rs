@@ -104,7 +104,7 @@ async fn queue_matches_python() {
     q.register("agent_task", Arc::new(move |p: Value| {
         let c = c2.clone();
         Box::pin(async move {
-            c.lock().unwrap().push(p.clone());
+            c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p.clone());
             let done = p.get("task").or(p.get("path")).cloned().unwrap_or(Value::Null);
             Ok(json!({"done": done, "தமிழ்": true}))
         }) as HandlerFuture
@@ -115,7 +115,7 @@ async fn queue_matches_python() {
         q.db().execute("UPDATE jobs SET status='running', attempts=attempts+1 WHERE id=?", &[jid.clone().into()]).unwrap();
         q.run_one(jid, &sem).await;
     }
-    assert_eq!(json!(*calls.lock().unwrap()), g["handler_calls"]);
+    assert_eq!(json!(*calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)), g["handler_calls"]);
     assert_eq!(json!([q.cancel(&j3, Some("owner")), q.cancel(&j3, Some("ravi")), q.cancel("nope", None)]), g["cancel"]);
     let py_ids: Vec<String> = serde_json::from_value(g["queue_ids"].clone()).unwrap();
     let ids = [j1.clone(), j2.clone(), j3.clone()];

@@ -92,11 +92,33 @@ function clamp(x){return x<0?0:x>1?1:x}
 function ease(p){p=clamp(p);return p<.5?4*p*p*p:1-Math.pow(-2*p+2,3)/2}
 function lerp(a,b,p){return a+(b-a)*p}
 function $(q){return typeof q==='string'?document.querySelector(q):q}
-function place(el,o){el=$(el);if(!el)return;o=o||{};var t='';
- if(o.x!=null||o.y!=null)t+='translate('+(+o.x||0).toFixed(2)+' '+(+o.y||0).toFixed(2)+')';
+// 2026-11-29 (owner's "AI na ena with illustration" chat t_78dfca39ea): a model put id and its drawn position on the same
+// element (<g id="outBox" transform="translate(470 255)">) and place() replaced that translate, so the box jumped to the
+// top-left corner and the cat and dog left the picture. The authored transform is kept once and the motion is added
+// after it (SVG transform attribute: a list applied in order, so the motion happens in the element's own frame).
+// Scale about the element's own centre (or about ox,oy when given), as CSS Transforms does for SVG with
+// transform-box: fill-box; transform-origin: center. 2026-11-29 (owner's "AI Pathi Ena?" chat t_c79af51ad9): scale
+// was about the drawing's 0,0 corner, so arrows drawn at x 380-530 and scaled 1.4 ran off the right edge and a box
+// drawn at x=200 jumped to the top; models write parts at their place in the drawing, not around 0,0.
+function mid(el){if(el.__akC==null){try{var b=el.getBBox();el.__akC=[b.x+b.width/2,b.y+b.height/2]}catch(e){el.__akC=[0,0]}}return el.__akC}
+// The drawing's own transform: models write place() both ways. Most give motion from where the part is drawn
+// (x: -35 -> 0 on <g transform="translate(140 130)">), so the drawn transform is kept and the motion added after it;
+// some repeat the drawn position (place('#mag', {x: 100, y: 180}) on translate(100 180)), so when the first x or y
+// given equals the drawn translate, x and y are read as the position itself. A sweep of 42 past pictures with the
+// checker: 17 had parts off the picture with the old kit, 10 when always keeping, 8 with this rule (the rest are
+// drawings that bleed past the edge on purpose or a needle translated twice in the drawing).
+function base(el){if(el.__akBase==null){el.__akBase=el.getAttribute&&el.getAttribute('transform')||'';el.__akP=null;
+ try{var l=el.transform.baseVal;if(l.numberOfItems===1&&l.getItem(0).type===2)el.__akP=[l.getItem(0).matrix.e,l.getItem(0).matrix.f]}catch(e){}}
+ return el.__akBase}
+function place(el,o){el=$(el);if(!el)return;o=o||{};var t='',b=base(el),p=el.__akP;
+ if(el.__akAbs==null&&(o.x!=null||o.y!=null))el.__akAbs=!!(p&&((o.x!=null&&Math.abs(o.x-p[0])<.6)||(o.y!=null&&Math.abs(o.y-p[1])<.6)));
+ if(el.__akAbs){b='';var q=el.__akXY||p;q=el.__akXY=[o.x!=null?+o.x:q[0],o.y!=null?+o.y:q[1]];
+  if(o.x!=null||o.y!=null||o.r!=null||o.s!=null)t+='translate('+q[0].toFixed(2)+' '+q[1].toFixed(2)+')'}
+ else if(o.x!=null||o.y!=null)t+='translate('+(+o.x||0).toFixed(2)+' '+(+o.y||0).toFixed(2)+')';
  if(o.r!=null)t+=' rotate('+(+o.r).toFixed(2)+(o.ox!=null?' '+o.ox+' '+o.oy:'')+')';
- if(o.s!=null)t+=' scale('+(+o.s).toFixed(3)+')';
- if(t)el.setAttribute('transform',t.trim());if(o.o!=null)el.style.opacity=clamp(o.o)}
+ if(o.s!=null){var c=o.ox!=null?[+o.ox,+o.oy||0]:mid(el);
+  t+=' translate('+c[0].toFixed(2)+' '+c[1].toFixed(2)+') scale('+(+o.s).toFixed(3)+') translate('+(-c[0]).toFixed(2)+' '+(-c[1]).toFixed(2)+')'}
+ if(t)el.setAttribute('transform',(b+' '+t).trim());if(o.o!=null)el.style.opacity=clamp(o.o)}
 function text(el,s){el=$(el);if(el&&el.textContent!==String(s))el.textContent=s}
 function fmt(n,d){return(+n).toFixed(d==null?0:d)}
 function paint(r){var lo=+r.min||0,hi=+r.max||100;r.style.setProperty('--p',((r.value-lo)/(hi-lo||1)*100)+'%')}
@@ -122,7 +144,8 @@ function label(target,s,o){target=$(target);if(!target||!target.getBBox)return n
  return grp}
 var ICON={play:'<svg viewBox="0 0 24 24"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.2-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>',
  pause:'<svg viewBox="0 0 24 24"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>',
- again:'<svg viewBox="0 0 24 24"><path d="M12 5a7 7 0 1 1-6.6 4.7l1.9.6A5 5 0 1 0 12 7v3L7.5 6 12 2z"/></svg>'};
+ again:'<svg viewBox="0 0 24 24"><path d="M12 5a7 7 0 1 1-6.6 4.7l1.9.6A5 5 0 1 0 12 7v3L7.5 6 12 2z"/></svg>',
+ next:'<svg viewBox="0 0 24 24"><path d="M6 5.5v13a1 1 0 0 0 1.5.86l9-6.5a1 1 0 0 0 0-1.72l-9-6.5A1 1 0 0 0 6 5.5z"/><rect x="16.5" y="5" width="2.6" height="14" rx="1.2"/></svg>'};
 function mm(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+('0'+s%60).slice(-2)}
 function film(opt){
  var sc=(opt.scenes||[]).filter(function(s){return s&&typeof s.at==='function'});
@@ -135,7 +158,13 @@ function film(opt){
   var a={};for(var i=0;i<e.attributes.length;i++)a[e.attributes[i].name]=e.attributes[i].value;snap.push({e:e,a:a})})});
  function restore(){snap.forEach(function(s){var e=s.e,k,i;for(i=e.attributes.length-1;i>=0;i--){k=e.attributes[i].name;if(!(k in s.a))e.removeAttribute(k)}
   for(k in s.a)if(e.getAttribute(k)!==s.a[k])e.setAttribute(k,s.a[k])})}
- sc.forEach(function(s){s.dur=Math.max(.5,+s.dur||3)});
+ // 2026-11-29 owner ("1st slide padikrakula 2nd ku poguthu"): a step lasts at least as long as its caption takes to
+ // read, at Netflix's subtitle reading speeds for children's programmes (Tamil Timed Text Style Guide: up to 18
+ // characters per second; English (USA): up to 17), and the player stops at the end of each step until the learner
+ // presses Next (Mayer's segmenting principle: learner-paced segments rather than one continuous stream).
+ sc.forEach(function(s){s.dur=Math.max(.5,+s.dur||3);var l=typeof s.say==='string'?s.say:'';
+  if(l)s.dur=Math.max(s.dur,l.length/(/[஀-௿]/.test(l)?18:17))});
+ var steps=!opt.loop&&opt.steps!==false,hold=false;
  var total=sc.reduce(function(a,s){return a+s.dur},0),T=0,run=false,last=null,rate=1,shown=-1,started=false;
  var box=document.createElement('div');box.className='ak-film';
  box.innerHTML='<div class="ak-sub" aria-live="polite"><span class="ak-n"></span><span class="ak-say"></span></div>'+
@@ -158,12 +187,15 @@ function film(opt){
   if(w.k!==shown){shown=w.k;n.textContent=(w.k+1)+'/'+sc.length;say.classList.remove('in');void say.offsetWidth;say.classList.add('in')}
   if(say.textContent!==line)say.textContent=line;
   tm.textContent=mm(T)+' / '+mm(total);
-  pb.innerHTML=run?ICON.pause:(T>=total?ICON.again:ICON.play);pb.setAttribute('aria-label',run?'Pause':T>=total?'Play again':'Play')}
- function frame(ts){if(!run)return;if(last==null)last=ts;T=Math.min(total,T+Math.min(.1,(ts-last)/1000)*rate);last=ts;
-  if(T>=total){if(opt.loop){T=0}else{run=false}}draw();if(run)requestAnimationFrame(frame)}
- function play(){if(T>=total)T=0;run=true;started=true;last=null;draw();requestAnimationFrame(frame)}
+  var nx=!run&&hold&&T<total;pb.innerHTML=run?ICON.pause:(T>=total?ICON.again:nx?ICON.next:ICON.play);
+  pb.setAttribute('aria-label',run?'Pause':T>=total?'Play again':nx?'Next step':'Play');pb.title=nx?'Next step':'';pb.classList.toggle('ak-next',nx)}
+ function end(k){var a=0;for(var i=0;i<=k;i++)a+=sc[i].dur;return a}
+ function frame(ts){if(!run)return;if(last==null)last=ts;var k=where(T).k,nt=Math.min(total,T+Math.min(.1,(ts-last)/1000)*rate);last=ts;
+  if(steps&&k<sc.length-1&&nt>=end(k)){T=end(k)-1e-4;run=false;hold=true;draw();return}
+  T=nt;if(T>=total){if(opt.loop){T=0}else{run=false}}draw();if(run)requestAnimationFrame(frame)}
+ function play(){if(T>=total)T=0;if(hold)T=end(where(T).k);hold=false;run=true;started=true;last=null;draw();requestAnimationFrame(frame)}
  function pause(){run=false;draw()}
- function seek(t){T=Math.max(0,Math.min(total,t));last=null;draw()}
+ function seek(t){T=Math.max(0,Math.min(total,t));hold=false;last=null;draw()}
  pb.onclick=function(){run?pause():play()};
  sp.onclick=function(){rate=rate===1?.5:1;sp.textContent=rate===1?'1x':'0.5x';sp.classList.toggle('on',rate!==1)};
  function at(e){var r=tr.getBoundingClientRect();seek(clamp((e.clientX-r.left)/r.width)*total)}

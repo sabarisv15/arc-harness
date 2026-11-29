@@ -96,7 +96,7 @@ async fn transcribe_pages_with_a_model_stub() {
             && r.contains("last row:  | 02-02 | 250 |"), "{r}");
     let p1 = std::fs::read_to_string(base.join("wd").join("rows").join("two").join("page_001.md")).unwrap();
     assert!(p1.contains("| 01-01 | 100 |"));
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let rec = st.scan_pages.values().next().unwrap();
     assert_eq!(rec.ocr.iter().copied().collect::<Vec<_>>(), vec![1, 2]);
     // web_fetch extraction call through the same stub: the model's answer replaces the page text

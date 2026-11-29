@@ -206,7 +206,7 @@ pub fn attach_image(ctx: &ToolContext, data: Vec<u8>, mime: &str, label: &str) -
     // inside an orchestrator call the images belong to that call; elsewhere (tests, the CLI) to the shared state
     let mut im = Some(im);
     if super::CALL_SCOPE.try_with(|s| s.borrow_mut().images.push(im.take().unwrap())).is_err() {
-        ctx.state.lock().unwrap().attach_images.push(im.take().unwrap());
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attach_images.push(im.take().unwrap());
     }
     t
 }
@@ -466,19 +466,19 @@ pub async fn page_rotation(ctx: &ToolContext, pdf: &Path, man: &Value, page: usi
     let key = (crate::sandbox::resolve(pdf).to_string_lossy().into_owned(),
                std::fs::metadata(pdf).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i128).unwrap_or(0),
                page);
-    if let Some(d) = ctx.state.lock().unwrap().page_rotation.get(&key) {
+    if let Some(d) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page_rotation.get(&key) {
         return *d;
     }
     let p = pdf.to_path_buf();
     let img = tokio::task::spawn_blocking(move || render_pdf_page_long_side(&p, page, ROTATE_LONG_SIDE)).await.ok().and_then(|r| r.ok());
     let deg = match img { Some(i) => upright_rotation(llm, &i, "image/jpeg", cfg.vlm_temperatures.first().copied().unwrap_or(0.1)).await, None => 0 };
-    ctx.state.lock().unwrap().page_rotation.insert(key, deg);
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page_rotation.insert(key, deg);
     deg
 }
 
 /// fixes.scan_record: pages of a file seen / OCRed / unclear in this run (the Z check reads it).
 pub fn scan_record(ctx: &ToolContext, path: &str, key: &str, pages: &[i64]) {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let rec = st.scan_pages.entry(path.into()).or_default();
     let set = match key { "ocr" => &mut rec.ocr, "unclear" => &mut rec.unclear, _ => &mut rec.seen };
     set.extend(pages.iter().copied());

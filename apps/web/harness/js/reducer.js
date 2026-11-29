@@ -62,7 +62,20 @@ export function reduce(run, ev) {
       run.plan = { text: ev.text || '', steps: ev.steps && ev.steps.length ? ev.steps : parsePlan(ev.text || '') };
       addItem(run, 'plan', 'plan');
       break;
+    // 2026-11-29: the picture drawn in the background (bridge picture.*, harness picture_progress): a live card under
+    // the answer while it is made (runview.js renderPicture)
+    case 'picture.started':
+      run.picture = { status: 'running', phase: 'thinking', round: 0, tokens: 0, start: ts, topic: ev.topic || '' };
+      break;
+    case 'picture.progress':
+      if (!run.picture) run.picture = { status: 'running', start: ts, topic: '' };
+      Object.assign(run.picture, { phase: ev.phase || run.picture.phase, round: ev.round || 0, tokens: ev.tokens || 0 });
+      break;
+    case 'picture.finished':
+      if (run.picture) { run.picture.status = ev.shown ? 'done' : 'failed'; run.picture.end = ts; }
+      break;
     case 'step.started':
+      if (run.answer) run.answerBreak = true;     // text after this step is a new block (answer.delta)
       run.steps[ev.step_id] = { id: ev.step_id, tool: ev.tool, title: ev.title || ev.tool, args: ev.args_preview || '',
         status: 'running', start: ts, duration: null, output: '', files: [] };
       addItem(run, 'step', ev.step_id);
@@ -133,11 +146,19 @@ export function reduce(run, ev) {
         page: ev.page_label, pdfPage: ev.pdf_page, snippet: ev.snippet || '', kind: ev.kind || 'textbook', url: ev.url || null });
       run.sources.sort((a, b) => a.n - b.n);
       break;
-    case 'answer.delta':
+    case 'answer.delta': {
       if (run.answerStart == null) run.answerStart = ev.ts0 || ts;
-      run.answer += ev.text || '';
+      // 2026-11-29 (owner's Faraday chat: "...inside the lamp.Pedalling faster..."): the text the model wrote before a
+      // tool call and the text after it were joined with nothing between. In the Claude API they are separate text
+      // blocks around the tool_use block, shown as separate paragraphs; here a break after a finished sentence, a
+      // space otherwise.
+      let t = ev.text || '';
+      if (run.answerBreak && t && run.answer && !/\s$/.test(run.answer) && !/^\s/.test(t)) t = (/[.!?:)\]]$/.test(run.answer) ? '\n\n' : ' ') + t;
+      if (t) run.answerBreak = false;
+      run.answer += t;
       run.streamChars = (run.streamChars || 0) + (ev.text || '').length;
       break;
+    }
     case 'answer.retract': {
       // the model's words before a tool call are narration, not the answer: move them to the timeline
       const t = ev.text || '';
@@ -171,6 +192,8 @@ export function reduce(run, ev) {
       if (i >= 0) run.artifacts[i] = a; else run.artifacts.push(a);
       break;
     }
+    // 2026-11-29: the run deleted a file it had made (a check render, chat t_7d46e63f49), so its card goes (bridge diff_files)
+    case 'artifact.removed': run.artifacts = run.artifacts.filter((a) => a.path !== ev.path); break;
     case 'run.completed':
       run.status = 'done'; run.endedAt = ts; run.receipt = ev.receipt || null; run.answerMsgId = ev.answer_msg_id || null;
       run.stoppedBy = ev.stopped_by || '';

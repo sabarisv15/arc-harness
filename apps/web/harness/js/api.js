@@ -91,7 +91,14 @@ async function readEvents(res, signal, onBlock, idleMs = 45000) {
 
 /**
  * Stream one run. Start it (path + body, POST) or attach to a running one (runId + lastSeq).
- * A dropped connection re-attaches with GET /api/runs/{id}/events + Last-Event-ID (4 tries: 1, 2, 4, 8 s); seen events are skipped.
+ * A dropped connection re-attaches with GET /api/runs/{id}/events + Last-Event-ID; seen events are skipped.
+ * 2026-11-29 audit X2: it kept trying only 4 times (1, 2, 4, 8 s) and then gave up while the run went on in the bridge,
+ * which left the answer orphaned (Retry then got 409 THREAD_BUSY). Now it reconnects as EventSource does (HTML spec,
+ * Server-sent events: a network error re-establishes the connection after the retry delay, "user agents might
+ * introduce an exponential backoff"; only an HTTP error status or a non-event-stream reply fails it), with the delay
+ * doubling from 1 s up to 15 s, until the run ends, the bridge answers with an error (404 RUN_LOST), or the caller
+ * aborts (Stop, another chat). Claude Code remote control: the client reconnects after drops and the session resumes
+ * without losing events (rule W034-4).
  * Resolves with the terminal event. Rejects with AbortError (detached by the caller) or ApiError.
  */
 export async function streamRun({ path, body, runId = null, lastSeq = 0, signal, onEvent, onReconnect, onConnected }) {
@@ -133,11 +140,11 @@ export async function streamRun({ path, body, runId = null, lastSeq = 0, signal,
       }
       if (st.terminal) return st.terminal;
     }
-    if (!st.rid || attempt >= 4) {
+    if (!st.rid) {
       throw new ApiError({ code: 'CONNECTION_LOST', message: 'Lost the connection to the harness.', retryable: true });
     }
     attempt += 1;
     onReconnect && onReconnect(attempt);
-    await sleep([1000, 2000, 4000, 8000][attempt - 1], signal);
+    await sleep(Math.min(15000, 1000 * 2 ** Math.min(attempt - 1, 4)), signal);
   }
 }

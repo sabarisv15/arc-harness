@@ -1,0 +1,145 @@
+/* 2026-11-29 page tidy (owner: "ella page la um heading ku mela oru line iruku, oru proper organized page mariye ila";
+   "incognito break aairuku icon"). Loaded last. Theme tokens only (../brand/THEME.md).
+
+   1. The line over every page heading was the top bar's border: comet.css `.main:not(.is-landing) .topbar` draws it
+      for every view that is not the home page, and it is loaded after harness.css, whose `.main.is-page .topbar
+      { border-bottom: 0 }` has the same specificity, so the border won. A page (Recents, Projects, Artifacts,
+      Scheduled, Customize) has no chat header to separate; Claude's and Perplexity's library pages have no rule
+      under the window bar either, the page title starts the page. Chats keep their header line.
+   2. On the desktop app the page started flush under the 48 px window bar (harness.css `.pg-in { padding-top: 0 }`),
+      so the title crowded the bar. A page now starts with the same room above its title on every page.
+   3. The incognito ghost on the home page was fixed at top 44px, just under the window bar, half behind the window
+      buttons' block. It now sits in the bar's own row, left of the window buttons (the area the window controls
+      overlay leaves free: env(titlebar-area-*), the same sum the top bar uses for its padding). */
+
+.main.is-page:not(.is-landing) .topbar { border-bottom: 0; }
+
+.pg-in { padding-top: var(--space-8, 40px); }
+html.is-desktop:not(.os-darwin) .pg-in { padding-top: var(--space-6, 24px); }
+.pg-head { margin-bottom: var(--space-5, 20px); }
+
+/* project cards: the star on the name's line */
+.pg-card-namerow { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pg-card-namerow .pg-card-name { min-width: 0; }
+.pg-card-namerow .pg-star { flex: none; margin-left: 0; vertical-align: 0; }
+
+/* the incognito ghost in the window bar's row */
+html.is-desktop:not(.os-darwin) .main.is-landing .tb-ghost {
+  top: 7px;
+  right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)) + 8px);
+  -webkit-app-region: no-drag; app-region: no-drag;
+}
+
+@media (max-width: 720px) {
+  .pg-in { padding-top: var(--space-5, 20px); }
+}
+
+/* ---- project cards (owner 2026-11-29: "project vanthu romba light ah iruku, TB ewaste elam konjam highlighted ah
+   therianum"). The card was a near-white fill on a near-white page with a grey name. Now a raised white card with a
+   hairline and a soft shadow, the name in the text colour at 600, and the tile in the brand green tint, so each
+   project reads as an object on the page (the same card language as the Connectors page below). */
+.pg-grid .pg-card { background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-line), var(--shadow-1);
+  transition: box-shadow .15s, transform .15s, background-color .15s; }
+.pg-grid .pg-card:hover, .pg-grid .pg-card:focus-within { background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line-strong), 0 6px 18px rgba(20, 35, 32, .08); }
+.pg-grid .pg-card-name { font-weight: 600; font-size: var(--text-ui); color: var(--color-text); }
+.pg-grid .pg-tile { background: var(--tint-green); color: var(--tint-green-fg); box-shadow: none; }
+
+/* ---- Connectors (owner 2026-11-29: "connector page paru oru premium UI mari ila"). Three service cards in a grid,
+   each with its mark on a tinted tile, then the user's connectors as rows in the same card language. */
+.con-page .pg-desc { max-width: 640px; }
+.con-sec + .con-sec { margin-top: var(--space-2); }
+.con-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--space-3); }
+.con-card { display: flex; flex-direction: column; gap: var(--space-2); min-height: 150px; padding: var(--space-4);
+  border-radius: var(--radius-card); background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line), var(--shadow-1); transition: box-shadow .15s; }
+.con-card:hover { box-shadow: 0 0 0 1px var(--color-line-strong), 0 6px 18px rgba(20, 35, 32, .08); }
+.con-card-top { display: flex; align-items: center; gap: var(--space-3); }
+.con-card-name { flex: 1; min-width: 0; font-weight: 600; font-size: var(--text-ui); color: var(--color-text); }
+.con-card-on { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--radius-pill);
+  background: var(--tint-green); color: var(--tint-green-fg); font-size: var(--text-caption); font-weight: 600; }
+.con-card-desc { flex: 1; margin: 0; font-size: var(--text-label); line-height: 1.45; color: var(--color-text-2); }
+.con-card-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.con-card-how { font-size: var(--text-caption); color: var(--color-muted); }
+
+.con-mark { flex: none; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 10px; }
+.con-mark-terracotta { background: var(--tint-terracotta); color: var(--tint-terracotta-fg); }
+.con-mark-sky { background: var(--tint-sky); color: var(--tint-sky-fg); }
+.con-mark-green { background: var(--tint-green); color: var(--tint-green-fg); }
+.con-mark-jamun { background: var(--tint-jamun); color: var(--tint-jamun-fg); }
+.con-mark-ink { background: var(--color-text); color: var(--color-raised); }
+
+.con-page .con-row { margin-bottom: 0; padding: var(--space-3) var(--space-4); background: var(--color-raised);
+  box-shadow: 0 0 0 1px var(--color-line), var(--shadow-1); }
+.con-page .con-list { gap: var(--space-2); }
+.con-text strong { font-weight: 600; color: var(--color-text); }
+.con-state { font-size: var(--text-label); color: var(--color-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.con-state.is-warn { color: var(--tint-marigold-fg); }
+.con-state.is-err { color: var(--color-err); }
+.con-custom { display: inline-flex; align-items: center; gap: 6px; }
+
+/* dialogs whose form sat flush against the dialog's edge (the Add / Connect connector forms): the form carries the
+   dialog's padding */
+.dlg > .pj-form { padding: var(--space-6); overflow: auto; }
+.con-dlg { width: min(520px, calc(100% - 32px)); }
+.con-dlg-head { display: flex; align-items: center; gap: var(--space-3); }
+.con-dlg-desc { margin: -6px 0 0; color: var(--color-text-2); font-size: var(--text-label); }
+.con-steps { margin: 0; padding: var(--space-3) var(--space-4) var(--space-3) calc(var(--space-4) + 16px); border-radius: var(--radius-card);
+  background: var(--color-soft); color: var(--color-text-2); font-size: var(--text-label); line-height: 1.5; display: grid; gap: var(--space-2); }
+.con-steps strong { color: var(--color-text); }
+.con-link { color: var(--color-primary); text-decoration: underline; text-underline-offset: 2px; }
+.con-copy { display: flex; align-items: center; gap: 4px; margin-top: 6px; padding: 4px 4px 4px 10px; border-radius: var(--radius-control);
+  background: var(--color-raised); box-shadow: inset 0 0 0 1px var(--color-line); }
+.con-copy code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-caption); }
+
+/* ---- memory (owner 2026-11-29: no on/off switch on the Memory page, as Claude). A paused memory shows a quiet note;
+   turning memory off in Settings offers Pause or Reset as two choice cards (Claude, ha-11817273:40-43). */
+.mem-state { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 12px; border-radius: var(--radius-control);
+  background: var(--tint-marigold); color: var(--tint-marigold-fg); font-size: var(--text-label); }
+.mem-state[hidden] { display: none; }
+.mem-off-opt { display: flex; flex-direction: column; gap: 4px; width: 100%; margin-bottom: var(--space-2); padding: var(--space-3) var(--space-4);
+  border: 0; border-radius: var(--radius-card); background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-line);
+  text-align: left; font: inherit; color: var(--color-text-2); font-size: var(--text-label); line-height: 1.45; cursor: pointer; }
+.mem-off-opt strong { color: var(--color-text); font-size: var(--text-ui); font-weight: 600; }
+.mem-off-opt:hover, .mem-off-opt:focus-visible { box-shadow: 0 0 0 1px var(--color-line-strong), var(--shadow-1); background: var(--color-soft); }
+.mem-off-opt.is-danger strong { color: var(--color-err); }
+.mem-top .mem-state { flex-basis: 100%; order: -1; }
+
+/* ---- 2026-11-29 (owner: "en again ella page la um mela gap iruku?"; "all projects with back symbol proper ah
+   reasoning pani place panu"; "project page la ye AI composer kaatanum, keela project chat kaatanumla?").
+   1. Gap: on the Windows app every page sat under the empty 48 px window bar plus 24 px of padding (rule 2 above), so
+      the title started ~90 px down. The window bar is the page's top margin already; the title now starts right under
+      it (4 px). In a browser or on macOS, where the bar is 8 px, the page keeps 24 px.
+   2. A page's way back ("← All projects") is in the window bar's leading edge, where a chat's back arrow is (Apple
+      HIG, Navigation bars: back at the leading edge; Material 3 top app bar: navigation icon first), not a separate row
+      above the title. The bar is 48 px on every platform while a page has one, so the link always has its row.
+   3. The project page's box (same styles as the home box, .hero-composer) under the name, the chats under it. */
+html.is-desktop:not(.os-darwin) .pg-in { padding-top: 4px; }
+.pg-in { padding-top: var(--space-6, 24px); }
+.main.is-page.has-pageback .topbar { height: 48px; padding: 0 10px; overflow: visible; }
+.tb-pageback { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px 0 8px; border-radius: var(--radius-control);
+  color: var(--color-text-2); font-size: var(--text-ui); font-weight: 500; text-decoration: none; white-space: nowrap;
+  -webkit-app-region: no-drag; app-region: no-drag; transition: background-color .15s, color .15s; }
+.tb-pageback[hidden] { display: none; }
+.tb-pageback:hover { background: var(--color-soft); color: var(--color-text); }
+.tb-pageback:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+.pj-composer { width: 100%; margin: 0 0 var(--space-6, 24px); }
+.pj-composer .composer { width: 100%; }
+@media (max-width: 720px) { .pg-in { padding-top: var(--space-4, 16px); } }
+
+/* ---- 2026-11-29 (owner, on a chat with a file open in the right bar: "intha page la rightside bar la irunthu close
+   pana option ye ila"). comet.css hid the bar's own X on wide windows, leaving the lit Files/Details button in the
+   header as the only way to close it, which nobody reads as "close". Claude's artifact panel and side panels have an X
+   in their own header beside the file's actions; the bar's X is back, at the end of its row. */
+@media (min-width: 1200px) {
+  .panel .pn-head > .ib:last-child { display: inline-flex; }
+}
+
+/* ---- 2026-11-29 computer use, docked (owner's Claude desktop screenshot: "computer use panum pothu screen ipadi
+   aairanum"). The window is a narrow panel on the right of the screen (main.cjs cuDock); the bar lies along its bottom
+   edge, full width, like Claude's "Claude is using your computer · Stop", and the chat ends above it. */
+html.is-cu-dock .cu-bar { top: auto; bottom: 0; left: 0; right: 0; transform: none; max-width: none; border-radius: 0;
+  padding: 8px 10px 8px 16px; box-shadow: 0 -1px 0 rgba(0,0,0,.08); animation: none; }
+html.is-cu-dock .cu-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+html.is-cu-dock .cu-act, html.is-cu-dock .cu-hint { display: none; }
+html.is-cu-dock .shell { padding-bottom: 44px; box-sizing: border-box; }

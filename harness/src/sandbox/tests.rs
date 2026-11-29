@@ -141,7 +141,7 @@ fn wsl_prepare_writes_command_and_settings() {
     let d = tmpdir("wsl");
     let s = settings(&d.join("data"));
     let mut sb = Sandbox::new(s, &d.join("wd").to_string_lossy(), Some("native"), Some(true));
-    sb.web_hosts.lock().unwrap().insert("example.org".into());
+    sb.web_hosts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert("example.org".into());
     let p = sb.wsl_prepare("echo hi 'x'", &[("FOO".into(), "a b".into()), ("BAD-NAME".into(), "x".into())], None).unwrap();
     let dir = p.cleanup.clone().unwrap();
     let script = std::fs::read_to_string(dir.join("cmd.sh")).unwrap();
@@ -387,4 +387,47 @@ async fn dropped_command_future_kills_the_process() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(!alive(pid.trim()), "process {pid} still running after its future was dropped");
+}
+
+/// Audit H9: the bounded capture gives the same text as truncating the whole output, ASCII and multibyte, in any chunking.
+#[test]
+fn h9_capture_matches_truncate_of_full_output() {
+    let samples: Vec<String> = vec![
+        String::new(),
+        "short".into(),
+        "a".repeat(1000),
+        (0..5000).map(|i| format!("line {i}\n")).collect(),
+        "தமிழ் Tanglish ok 😀 ".repeat(400),
+    ];
+    for s in &samples {
+        for limit in [0usize, 1, 7, 64, 300, 100_000] {
+            for chunk in [1usize, 3, 4096] {
+                let mut c = Capture::new(Some(limit));
+                for part in s.as_bytes().chunks(chunk) {
+                    c.push(part);
+                }
+                let kept = c.head.len() + c.tail.len();
+                assert!(kept <= 2 * (4 * limit + 4), "kept {kept} bytes for limit {limit}");
+                assert_eq!(c.finish(Some(limit)), truncate(s, limit), "limit {limit} chunk {chunk} len {}", s.len());
+            }
+        }
+        let mut all = Capture::new(None);
+        all.push(s.as_bytes());
+        assert_eq!(all.finish(None), (s.clone(), false));
+    }
+}
+
+/// Audit H9: a command printing far more than max_output keeps only the cut text (and still ends).
+#[test]
+fn h9_huge_output_is_bounded() {
+    // 20,000,000 chars of "y\n", then "END\n"
+    let sh = "yes | head -c 20000000; echo END".to_string();
+    let argv: Vec<String> = if cfg!(windows) { vec![git_bash(), "-c".into(), sh] } else { vec!["sh".into(), "-c".into(), sh] };
+    let p = Prepared { argv, cwd: None, env: None, cleanup: None };
+    let mut c = command(&p, None);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let r = run_blocking_c(c, &p.argv, Duration::from_secs(60), None, Some((1000, 250))).unwrap();
+    assert!(r.truncated, "{}", &r.stdout[..r.stdout.len().min(200)]);
+    assert!(r.stdout.len() < 1200, "{}", r.stdout.len());
+    assert!(r.stdout.contains("...[truncated 19999004 chars]...") && r.stdout.trim_end().ends_with("END"), "{}", r.stdout);
 }

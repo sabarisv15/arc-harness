@@ -13,7 +13,7 @@
 // The window only loads the backend's own origin or the bundled start page (CLAUDE.md "Stay offline").
 'use strict';
 const { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme, Menu, powerSaveBlocker, powerMonitor, protocol, net, globalShortcut,
-  session, Tray, Notification, nativeImage } = require('electron');
+  session, Tray, Notification, nativeImage, crashReporter } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -31,6 +31,12 @@ const MOCK = process.argv.includes('--mock') && !app.isPackaged;
 const DEV = app.isPackaged ? {} : { userData: process.env.ARCNAVE_DEV_USERDATA, uiPort: Number(process.env.ARCNAVE_DEV_UI_PORT) || 0,
   brokerPort: process.env.ARCNAVE_DEV_BROKER_PORT, hidden: !!process.env.ARCNAVE_DEV_HIDDEN };
 if (DEV.userData) app.setPath('userData', path.resolve(DEV.userData));
+// 2026-11-29 audit CR: crash dumps of every process, kept on this computer only (app.getPath('crashDumps')), nothing
+// sent anywhere (CLAUDE.md "Stay offline"). Electron crashReporter API + crash-reporting tutorial
+// (electronjs.org/docs/latest/tutorial/crash-reporting, "Setting up the crash reporter": call start() "as early as
+// possible, ideally before app.whenReady()"; "Collecting reports locally": with uploadToServer false "Reports are still
+// written to disk"). After the dev userData switch above, so test runs keep their dumps in their own profile.
+try { crashReporter.start({ uploadToServer: false }); } catch { /* started already */ }
 const BAR_H = 48;                                     // = the window-control row above the sheet (web/harness/harness.css)
 const COLORS = {                                      // web/brand/tokens.css: --color-bg / --color-text-2, light + dark
   // 2026-11-26 (owner: "maximize, minimize, close separate ah highlight aaguthu"): these were still the colours of
@@ -49,6 +55,38 @@ const COLORS = {                                      // web/brand/tokens.css: -
   'pond-light': { color: '#edf7f1', symbolColor: '#46554c' },
   'pond-dark': { color: '#0f1512', symbolColor: '#b3c0b8' },
 };
+// 2026-11-29 audit T11: the light pair above stayed #ffffff / #3b403e after the 2026-11-29 theme sheet moved the page to
+// --color-bg #fafcfb / --color-text-2 #4a595e (web/harness/theme.css), so the window buttons sat on a white block on
+// a light-green bar. The colours now come from theme.css itself (the last --color-bg / --color-text-2 of its `:root`
+// and `:root[data-theme="dark"]` blocks, as the cascade picks them), dimmed for an open dialog by its backdrop
+// (harness.css .dlg::backdrop rgba(0, 0, 0, .25)); the constants above stay as the fallback. Electron BrowserWindow
+// docs: titleBarOverlay {color, symbolColor, height} and win.setTitleBarOverlay(options) to change it at run time
+// (theme:set below, which the page calls when its theme changes, web/harness/js/desktop.js).
+const DIM = 0.25;
+let themeColors = null;
+function colors() {
+  if (themeColors) return themeColors;
+  themeColors = { ...COLORS };
+  try {
+    const css = fs.readFileSync(path.join(WEB, 'harness', 'theme.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const last = { light: {}, dark: {} };
+    for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const sel = m[1].trim().replace(/\s+/g, '').replace(/'/g, '"');
+      const k = sel === ':root' ? 'light' : sel === ':root[data-theme="dark"]' ? 'dark' : '';
+      if (!k) continue;
+      for (const d of m[2].matchAll(/(--color-bg|--color-text-2)\s*:\s*([^;]+)/g)) last[k][d[1]] = d[2].trim().toLowerCase();
+    }
+    const hex = (v) => (/^#[0-9a-f]{6}$/.test(v || '') ? v : '');
+    const dim = (h) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(h.slice(i, i + 2), 16) * (1 - DIM)).toString(16).padStart(2, '0')).join('');
+    for (const k of ['light', 'dark']) {
+      const bg = hex(last[k]['--color-bg']), fg = hex(last[k]['--color-text-2']);
+      if (!bg || !fg) continue;                       // not a plain colour: keep the fallback pair
+      themeColors[k] = { color: bg, symbolColor: fg };
+      themeColors[k + '-dim'] = { color: dim(bg), symbolColor: dim(fg) };
+    }
+  } catch { /* no theme.css: the constants */ }
+  return themeColors;
+}
 const START_PAGE = path.join(__dirname, 'start.html');
 
 let win = null;
@@ -105,7 +143,15 @@ function stopBackend() {
    The page may only open or reveal a folder the user chose in the native picker (kept in userData/folders.json). */
 const picked = new Set();
 
-ipcMain.handle('folder:pick', async () => {
+// 2026-11-29 audit U6: folder:*, vm:*, theme:set and power:keep-awake answered any sender. Electron security checklist
+// item 17 "Validate the sender of all IPC messages" (electronjs.org/docs/latest/tutorial/security#17-validate-the-sender-
+// of-all-ipc-messages): "You should be validating the sender of all IPC messages by default". Same check as auth:local,
+// quickask:set and app:busy below: only the main window's own webContents (a child window opened with "Open in a new
+// tab" may hold agent-written HTML).
+const fromMain = (e) => !!win && !win.isDestroyed() && !!e && e.sender === win.webContents;
+
+ipcMain.handle('folder:pick', async (e) => {
+  if (!fromMain(e)) return null;
   const r = await dialog.showOpenDialog(win, { title: 'Choose a folder for Arcnave to work in', properties: ['openDirectory', 'createDirectory'] });
   if (r.canceled || !r.filePaths.length) return null;
   const p = r.filePaths[0];
@@ -113,8 +159,8 @@ ipcMain.handle('folder:pick', async () => {
   return { path: p, name: path.basename(p) || p };
 });
 
-ipcMain.handle('folder:reveal', async (_e, p) => {
-  if (typeof p !== 'string' || !picked.has(p)) return false;
+ipcMain.handle('folder:reveal', async (e, p) => {
+  if (!fromMain(e) || typeof p !== 'string' || !picked.has(p)) return false;
   return (await shell.openPath(p)) === '';
 });
 
@@ -150,7 +196,7 @@ app.on('web-contents-created', (_e, contents) => {
   contents.setWindowOpenHandler(() => ({ action: 'deny' }));
 });
 
-ipcMain.handle('folder:exists', (_e, p) => typeof p === 'string' && picked.has(p) && fs.existsSync(p));
+ipcMain.handle('folder:exists', (e, p) => fromMain(e) && typeof p === 'string' && picked.has(p) && fs.existsSync(p));
 
 // ARCNAVE 2026-11-07 (audit F24): the local bridge's per-launch sign-in (local.cjs), given only to the app's own page
 ipcMain.handle('auth:local', (e) => {
@@ -195,32 +241,162 @@ ipcMain.on('app:busy', (e, on) => { if (win && e.sender === win.webContents) uiB
 // is done; its own window is excluded from screenshots. Here: a Windows notification, a global Esc while it runs that
 // tells the page to stop the answer, and setContentProtection (Electron: SetWindowDisplayAffinity
 // WDA_EXCLUDEFROMCAPTURE on Windows) so the agent's screenshots do not show Arcnave's own window.
+// 2026-11-29 (owner: "computer use panuchu but app ku return aagala ... app screen la using computer nu soluthu no
+// animation"): the agent brought Settings to the front, so the "using your computer" bar inside Arcnave's window was
+// covered, and when the answer ended Arcnave stayed behind. Claude Code computer use docs ("Apps are hidden while Claude
+// works"): "Your terminal window stays visible and is excluded from screenshots, so you can watch the session" and "When
+// Claude finishes the turn, hidden apps are restored"; "Stop at any time": "Claude stops ... and returns control to
+// you". Here: while it runs, a small always-on-top pill (pulsing, the current action, Esc to stop, Stop) that never takes
+// focus and is left out of screenshots (setContentProtection), and at the end Arcnave's window comes back to the front
+// if it was open when computer use started (not when the user had sent it to the tray).
+// 2026-11-29 (owner, with a screenshot of Claude desktop during computer use: "computer use panum pothu screen ipadi
+// aairanum"): Claude's window does not stay full size behind the apps it drives; it becomes a narrow panel docked on
+// the right edge of the screen, kept on top, with the chat (its steps and task list) and a "Claude is using your
+// computer · Stop" bar at the bottom, and the rest of the screen is left to the agent. Claude Code computer use docs:
+// "Your terminal window stays visible and is excluded from screenshots, so you can watch the session"; "When Claude
+// finishes the turn, hidden apps are restored". Here: a window that was open is docked the same way (always on top,
+// left out of the agent's screenshots by setContentProtection, never stealing focus from the app being driven) and
+// put back where it was (size, place, maximized) when the turn ends; the page gets 'computer:dock' to switch to its
+// compact layout. A window the user had sent to the tray stays hidden and the top pill is shown instead.
 let computerActive = false;
+let cuPill = null;
+let cuReturn = false;
+let cuDocked = null;                                  // { bounds, maximized } of the window before it was docked
+function cuDockRect() {
+  const { screen } = require('electron');
+  const wa = screen.getDisplayMatching(win.getBounds()).workArea;
+  const w = Math.round(Math.min(560, Math.max(420, wa.width * 0.3)));
+  return { x: wa.x + wa.width - w - 8, y: wa.y + 8, width: w, height: wa.height - 16 };
+}
+function cuDock(on) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    if (on) {
+      if (cuDocked) return;
+      cuDocked = { bounds: win.getNormalBounds ? win.getNormalBounds() : win.getBounds(), maximized: win.isMaximized() };
+      if (win.isFullScreen()) win.setFullScreen(false);
+      if (win.isMaximized()) win.unmaximize();
+      if (win.isMinimized()) win.restore();
+      win.setMinimumSize(380, 480);
+      win.setBounds(cuDockRect(), true);
+      win.setAlwaysOnTop(true, 'floating');
+      win.showInactive();
+    } else {
+      if (!cuDocked) return;
+      const prev = cuDocked; cuDocked = null;
+      win.setAlwaysOnTop(false);
+      win.setMinimumSize(720, 520);
+      win.setBounds(prev.bounds, true);
+      if (prev.maximized) win.maximize();
+    }
+    win.webContents.send('computer:dock', on);
+  } catch (er) { trace('computer-dock-error', String(er && er.message || er)); }
+  trace('computer-dock', on);
+}
 function computerUseActive(on) {
   if (on === computerActive || !win || win.isDestroyed()) return;
   computerActive = on;
   try { win.setContentProtection(on); } catch { /* older Windows */ }
   if (on) {
+    cuReturn = win.isVisible() && !win.isMinimized();
     try {
       globalShortcut.register('Escape', () => { if (win && !win.isDestroyed()) win.webContents.send('computer:stop'); computerUseActive(false); });
     } catch { /* taken by another app: the in-app Stop still works */ }
+    if (cuReturn && !DEV.hidden) cuDock(true); else showCuPill();
     notify('Arcnave is using your computer', 'Press Esc to stop.');
   } else {
     try { globalShortcut.unregister('Escape'); } catch { /* not registered */ }
+    hideCuPill();
+    cuDock(false);
+    if (cuReturn) bringBack();
     notify('Arcnave is done using your computer', 'You have the screen back.');
   }
   trace('computer', on);
 }
 ipcMain.on('computer:active', (e, on) => { if (win && e.sender === win.webContents) computerUseActive(!!on); });
+ipcMain.on('computer:action', (e, title) => {
+  if (!win || e.sender !== win.webContents || !cuPill || cuPill.isDestroyed()) return;
+  const t = String(title || '').slice(0, 120);
+  trace('computer-action', t);
+  cuPill.webContents.executeJavaScript(`window.setAct && window.setAct(${JSON.stringify(t)})`).catch(() => {});
+});
+
+// Electron BrowserWindow docs: moveTop() "moves window to top (z-order) regardless of focus"; Windows may refuse focus
+// to a background app (foreground lock), so the window is first put on top for a moment, the usual Electron pattern
+function bringBack() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  try { win.setAlwaysOnTop(true); win.moveTop(); } catch { /* older Electron */ }
+  win.focus();
+  setTimeout(() => { try { if (!win.isDestroyed()) win.setAlwaysOnTop(false); } catch { /* closed */ } }, 300);
+  trace('computer-return');
+}
+
+const CU_PILL_W = 460, CU_PILL_H = 56;
+const CU_PILL_HTML = `<!doctype html><meta charset="utf-8"><title>cu</title>
+<style>
+html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:600 13px "Segoe UI",system-ui,sans-serif;user-select:none}
+.p{position:absolute;inset:6px;display:flex;align-items:center;gap:9px;padding:0 6px 0 14px;border-radius:99px;color:#fff;
+ background:#9e1f15;box-shadow:0 4px 18px rgba(0,0,0,.28);overflow:hidden;animation:in .26s cubic-bezier(.2,.8,.2,1) both}
+.p::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+ background:linear-gradient(100deg,transparent 30%,rgba(255,255,255,.22) 50%,transparent 70%);background-size:250% 100%;animation:sweep 2.4s linear infinite}
+.p::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;box-shadow:inset 0 0 0 2px rgba(255,255,255,.5);animation:ring 1.6s ease-in-out infinite}
+.d{flex:none;width:9px;height:9px;border-radius:50%;background:#fff;box-shadow:0 0 0 0 rgba(255,255,255,.7);animation:pulse 1.4s ease-out infinite}
+.t{white-space:nowrap}.a{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;opacity:.88}
+.h{flex:none;font-weight:400;opacity:.75;white-space:nowrap}
+button{flex:none;position:relative;z-index:1;height:30px;padding:0 14px;border:0;border-radius:99px;font:inherit;color:#9e1f15;background:#fff;cursor:pointer}
+button:hover{background:#ffe9e7}
+@keyframes in{from{opacity:0;transform:translateY(-10px)}}
+@keyframes sweep{from{background-position:150% 0}to{background-position:-100% 0}}
+@keyframes ring{50%{opacity:.15}}
+@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(255,255,255,0)}100%{box-shadow:0 0 0 0 rgba(255,255,255,0)}}
+@media (prefers-reduced-motion:reduce){.p,.p::before,.p::after,.d{animation:none}}
+</style>
+<div class="p" role="status"><span class="d"></span><span class="t">Arcnave is using your computer</span><span class="a" id="a"></span>
+<span class="h">Esc to stop</span><button type="button" id="s">Stop</button></div>
+<script>window.setAct=function(t){document.getElementById('a').textContent=t?'\\u00b7 '+t:''};
+document.getElementById('s').onclick=function(){document.title='stop'};</script>`;
+
+function showCuPill() {
+  if (DEV.hidden) { trace('computer-pill', true); return; }       // test runs stay off screen
+  if (cuPill && !cuPill.isDestroyed()) return;
+  const { screen } = require('electron');
+  const wa = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+  cuPill = new BrowserWindow({
+    width: CU_PILL_W, height: CU_PILL_H, x: Math.round(wa.x + (wa.width - CU_PILL_W) / 2), y: wa.y + 8,
+    frame: false, transparent: true, resizable: false, movable: false, minimizable: false, maximizable: false,
+    fullscreenable: false, skipTaskbar: true, focusable: false, alwaysOnTop: true, hasShadow: false, show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: true },
+  });
+  try { cuPill.setAlwaysOnTop(true, 'screen-saver'); cuPill.setContentProtection(true); } catch { /* older Windows */ }
+  cuPill.webContents.on('will-navigate', (e) => e.preventDefault());
+  cuPill.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  cuPill.webContents.on('page-title-updated', (e, t) => {
+    if (t !== 'stop') return;
+    if (win && !win.isDestroyed()) win.webContents.send('computer:stop');
+    computerUseActive(false);
+  });
+  cuPill.once('ready-to-show', () => { if (cuPill && !cuPill.isDestroyed()) cuPill.showInactive(); });
+  cuPill.on('closed', () => { cuPill = null; });
+  cuPill.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(CU_PILL_HTML));
+}
+function hideCuPill() {
+  trace('computer-pill', false);
+  if (cuPill && !cuPill.isDestroyed()) cuPill.destroy();
+  cuPill = null;
+}
 
 // Settings > General > Keep computer awake: the system does not sleep while the app is open (the screen may)
 let awake = -1;
 let lastTheme = '';
-ipcMain.on('power:keep-awake', (_e, on) => {
+ipcMain.on('power:keep-awake', (e, on) => {
+  if (!fromMain(e)) return;                                   // audit U6 (Electron security checklist 17)
   if (on && awake < 0) awake = powerSaveBlocker.start('prevent-app-suspension');
   if (!on && awake >= 0) { powerSaveBlocker.stop(awake); awake = -1; }
 });
-ipcMain.on('theme:set', (_e, t, pref) => {
+ipcMain.on('theme:set', (e, t, pref) => {
+  if (!fromMain(e)) return;                                   // audit U6 (Electron security checklist 17)
   // remember the page's theme for the next launch's first paint (the window opened dark while the app was light)
   const base = String(t || '').replace(/-dim$/, '');
   if ((base === 'light' || base === 'dark') && base !== lastTheme) { lastTheme = base; writeJson(userFile('theme.json'), { theme: base }); }
@@ -232,15 +408,16 @@ ipcMain.on('theme:set', (_e, t, pref) => {
   // also drives prefers-color-scheme, which the page's System option reads, so it must not stay forced then).
   const src = pref === 'system' ? 'system' : base;
   if ((src === 'system' || src === 'light' || src === 'dark') && nativeTheme.themeSource !== src) nativeTheme.themeSource = src;
-  const c = COLORS[t] || COLORS.light;
+  const c = colors()[t] || colors().light;                      // audit T11: theme.css colours
   try { win.setTitleBarOverlay({ ...c, height: BAR_H }); } catch { /* not supported */ }
 });
 
 /* ------------------------------------------------------------------ VM switch */
-ipcMain.handle('vm:status', async () => (vm ? vm.status() : { state: 'none' }));
-ipcMain.handle('vm:start', async () => (vm ? vm.start() : { state: 'none' }));
-ipcMain.handle('vm:stop', async (_e, mode) => {
-  if (!vm) return { state: 'none' };
+// audit U6 (Electron security checklist 17): the start page (file://) and the app page both live in the main window
+ipcMain.handle('vm:status', async (e) => (fromMain(e) && vm ? vm.status() : { state: 'none' }));
+ipcMain.handle('vm:start', async (e) => (fromMain(e) && vm ? vm.start() : { state: 'none' }));
+ipcMain.handle('vm:stop', async (e, mode) => {
+  if (!fromMain(e) || !vm) return { state: 'none' };
   if (mode === 'vm') {
     const r = await dialog.showMessageBox(win, {
       type: 'warning', buttons: ['Stop the VM', 'Cancel'], defaultId: 1, cancelId: 1, title: 'Stop the VM?',
@@ -493,7 +670,7 @@ async function createWindow() {
   lastTheme = readJson(userFile('theme.json'), {}).theme || '';
   const dark = lastTheme ? lastTheme === 'dark' : nativeTheme.shouldUseDarkColors;
   const pond = !!b.local && b.local.ui === 'new';
-  const first = pond ? COLORS[dark ? 'pond-dark' : 'pond-light'] : COLORS[dark ? 'dark' : 'light'];
+  const first = pond ? COLORS[dark ? 'pond-dark' : 'pond-light'] : colors()[dark ? 'dark' : 'light'];   // audit T11
   win = new BrowserWindow({
     ...bounds, minWidth: 720, minHeight: 520, show: false, title: 'Arcnave',
     backgroundColor: first.color,
@@ -504,8 +681,11 @@ async function createWindow() {
     // backgroundThrottling off (Electron webPreferences: it also drives the Page Visibility API): Windows occlusion
     // detection marked the front, focused window "hidden" (2026-11-01), requestAnimationFrame stopped, and menus that
     // fade in on the next frame stayed invisible
+    // 2026-11-29 audit X8: the app version for the page's About dialog (preload.cjs arcnaveDesktop.version). Electron
+    // webPreferences.additionalArguments: "appended to process.argv in the renderer process ... Useful for passing
+    // small bits of data down to renderer process preload scripts" (the sandboxed preload has no app module).
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false, spellcheck: true,
-      backgroundThrottling: false },
+      backgroundThrottling: false, additionalArguments: ['--arcnave-version=' + app.getVersion()] },
   });
   // BrowserWindow.maximize() also shows the window, so the first frame the user sees is already full size
   win.once('ready-to-show', () => {
@@ -523,6 +703,7 @@ async function createWindow() {
   // the size kept is the window's un-maximized one (getNormalBounds), so un-maximizing after a restart gives it back
   const save = () => {
     if (win.isDestroyed() || win.isMinimized()) return;
+    if (cuDocked) return;              // docked for computer use (cuDock): the user's own size is the one kept
     writeJson(userFile('window.json'), { ...win.getNormalBounds(), maximized: win.isMaximized() });
   };
   win.on('resize', save); win.on('move', save); win.on('maximize', save); win.on('unmaximize', save);
@@ -579,7 +760,11 @@ async function createWindow() {
 
   if (b.local) {
     win.loadURL(splash(first.color));
-    localHarness = new Local(b.local);
+    // audit H4: a sidecar that restarted or gave up is told to the page (preload onLocalState) and logged by local.cjs
+    localHarness = new Local(b.local, { onState: (s) => {
+      trace('sidecar', s);
+      if (win && !win.isDestroyed()) { try { win.webContents.send('local:state', s); } catch { /* page gone */ } }
+    } });
     const ok = await localHarness.start();
     if (ok && localHarness.ui === 'new') useNewApp(localHarness);
     win.loadURL(ok ? appUrl() : startUrl(appUrl(), '&novm=1'));
@@ -621,6 +806,32 @@ function vendorThree() {
     return net.fetch(req, { bypassCustomProtocolHandlers: true });
   });
 }
+
+/* ------------------------------------------------------------------ crashed processes (2026-11-29 audit CR)
+   Electron crash-reporting tutorial, "Reacting to crashes at runtime" (electronjs.org/docs/latest/tutorial/
+   crash-reporting): listen for render-process-gone and child-process-gone in the main process, log reason and exit
+   code, skip clean-exit, reload the window while a counter is at most 3 and lower the counter 60 s after each crash
+   ("don't retry forever"). The log is userData/crash.log; the dumps are in app.getPath('crashDumps') (crashReporter at
+   the top). Only the main window is reloaded: the built-in browser's tabs (browser.cjs) and child windows are logged. */
+function logGone(kind, d) {
+  try { fs.appendFileSync(userFile('crash.log'), JSON.stringify({ at: new Date().toISOString(), kind, ...d }) + '\n'); } catch { /* no folder */ }
+  trace('gone', kind, d);
+}
+const pageOf = (wc) => { try { const u = new URL(wc.getURL()); return u.protocol === 'data:' ? 'data:' : u.origin + u.pathname; } catch { return ''; } };
+let rendererCrashes = 0;
+app.on('render-process-gone', (_e, contents, d) => {
+  const main = !!win && !win.isDestroyed() && contents === win.webContents;
+  logGone('renderer', { reason: d.reason, exitCode: d.exitCode, main, page: pageOf(contents) });
+  if (d.reason === 'clean-exit' || !main) return;
+  rendererCrashes += 1;
+  setTimeout(() => { rendererCrashes = Math.max(0, rendererCrashes - 1); }, 60000);
+  if (rendererCrashes <= 3) contents.reload();
+  else logGone('renderer', { gaveUp: true, crashes: rendererCrashes });
+});
+app.on('child-process-gone', (_e, d) => {
+  if (d.reason === 'clean-exit') return;
+  logGone('child', { type: d.type, reason: d.reason, exitCode: d.exitCode, name: d.name, serviceName: d.serviceName });
+});
 
 app.setName('Arcnave');
 if (!app.requestSingleInstanceLock()) app.quit();

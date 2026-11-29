@@ -189,7 +189,7 @@ fn mark_read(ctx: &ToolContext, p: &Path, data: Option<&[u8]>, whole: bool) {
         Some(d) => mtime_ns(p).map(|m| (m, sha1_hex(d))),
         None => std::fs::read(p).ok().and_then(|d| mtime_ns(p).map(|m| (m, sha1_hex(&d)))),
     };
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if whole {
         st.files_ranged.remove(&k);
     } else if !st.files_read.contains(&k) || st.files_ranged.contains(&k) || st.read_stamps.get(&k) != new.as_ref() {
@@ -207,7 +207,7 @@ fn mark_read(ctx: &ToolContext, p: &Path, data: Option<&[u8]>, whole: bool) {
 /// whose content on disk differs from the read are returned once per new content (`noted` keeps what was reported);
 /// the read stamps themselves are not touched, so edit's stale-read check still applies.
 pub async fn changed_since_read(ctx: &ToolContext, noted: &mut BTreeMap<String, Option<String>>) -> Vec<String> {
-    let stamps = ctx.state.lock().unwrap().read_stamps.clone();
+    let stamps = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_stamps.clone();
     let workdir = PathBuf::from(&ctx.sandbox.read().await.workdir);
     let shown = |p: &Path| -> String {
         match p.strip_prefix(&workdir) {
@@ -240,7 +240,7 @@ pub async fn changed_since_read(ctx: &ToolContext, noted: &mut BTreeMap<String, 
 }
 
 fn mark_partial(ctx: &ToolContext, p: &Path) {
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = key(p);
     if !st.files_read.contains(&k) {
         st.files_partial.insert(k);
@@ -248,7 +248,7 @@ fn mark_partial(ctx: &ToolContext, p: &Path) {
 }
 
 fn known(ctx: &ToolContext, p: &Path, whole: bool) -> bool {
-    let st = ctx.state.lock().unwrap();
+    let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let k = key(p);
     st.files_read.contains(&k) && (!whole || !st.files_ranged.contains(&k))
 }
@@ -466,7 +466,7 @@ async fn read(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     // long line range, comes in one call, "sized against the room left in the session's context window instead of the
     // default limits". Notebooks, images and PDFs keep their limits. Without a known window it changes nothing.
     let large_cap = if super::arg_true(&a, "allow_large") && ctx.settings.fixes.budget_context_fixes {
-        let room = ctx.state.lock().unwrap().context_room;
+        let room = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).context_room;
         room.map(|r| r - 2 * ctx.settings.budget.context_margin_tokens).filter(|r| *r > ctx.settings.budget.read_tool_max_tokens)
     } else { None };
     if !ranged && large_cap.is_none() && data.len() > WHOLE_FILE_MAX_BYTES {
@@ -498,7 +498,7 @@ async fn read(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     }
     let cap = large_cap.unwrap_or(base_cap);
     if large_cap.is_some() {
-        ctx.state.lock().unwrap().read_large_tokens = cap;
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_large_tokens = cap;
     }
     let lines = pystr::splitlines(&text);
     let total = lines.len();
@@ -598,7 +598,7 @@ fn run_write<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> 
 
 async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String> {
     let path = arg_str(&a, "path").unwrap_or_default();
-    if ctx.state.lock().unwrap().plan_mode {
+    if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode {
         return Ok(super::claude::PLAN_MODE_REFUSED.into());
     }
     if let Some(e) = super::path_chars_refused(&path) {
@@ -623,7 +623,7 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
                           path.trim_end_matches(['/', '\\'])));
     }
     if p.is_file() && !known(ctx, &p, true) {
-        let st = ctx.state.lock().unwrap();
+        let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let k = key(&p);
         if st.files_read.contains(&k) || st.files_partial.contains(&k) {
             return Ok(format!("[error] you have read only part of {path} (PARTIAL view), and write replaces the whole file. \
@@ -632,7 +632,7 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
         return Ok(format!("[error] {path} already exists and you have not read it in this chat. Read it first, then write \
                            the whole new content (or use edit for a partial change)."));
     }
-    if ctx.settings.fixes.patch_in_place && p.is_file() && ctx.state.lock().unwrap().written_this_run.contains(&key(&p)) {
+    if ctx.settings.fixes.patch_in_place && p.is_file() && ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).written_this_run.contains(&key(&p)) {
         return Ok(format!("[error] {path} was already written in this task, so it is not written whole again. Test it first \
                            (check_page for a page, run it with bash for a script), then fix what fails with edit, one change \
                            at a time. A full rewrite happens only when the user asks for one in a new message."));
@@ -645,7 +645,7 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
     ctx.checkpoint_before_write(&p);
     replace_file(&p, &data).map_err(|e| format!("OSError: {e}"))?; // LOG-01c-071 / LOG2E-W25-08
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.files_touched.insert(path.clone());
         st.written_this_run.insert(key(&p));
     }
@@ -698,7 +698,7 @@ fn security_note(ctx: &ToolContext, path: &str, added: &str) -> String {
     if hits.is_empty() {
         return String::new();
     }
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let new: Vec<&str> = hits.into_iter().filter(|h| st.security_warned.insert((h.to_string(), path.to_string()))).collect();
     if new.is_empty() {
         return String::new();
@@ -731,7 +731,7 @@ fn crlf_new(new: &str) -> String {
 
 async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String> {
     let path = arg_str(&a, "path").unwrap_or_default();
-    if ctx.state.lock().unwrap().plan_mode {
+    if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode {
         return Ok(super::claude::PLAN_MODE_REFUSED.into());
     }
     if let Some(e) = super::path_chars_refused(&path) {
@@ -755,7 +755,7 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
                    of the file); to replace the whole file use write.".into());
     }
     if !known(ctx, &p, false) {
-        if ctx.state.lock().unwrap().files_partial.contains(&key(&p)) {
+        if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_partial.contains(&key(&p)) {
             return Ok(format!("[error] your read of {path} was cut short at the read limit (PARTIAL view), so it does not \
                                count as reading it. Read the lines you will change with offset and limit, then edit."));
         }
@@ -774,7 +774,7 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
                            it could not decode, so the edit would save garbled text. Copy the text from its source instead, \
                            or remove those characters."));
     }
-    let stamp = ctx.state.lock().unwrap().read_stamps.get(&key(&p)).cloned();
+    let stamp = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_stamps.get(&key(&p)).cloned();
     let changed = stamp.as_ref().map(|s| s.1 != sha1_hex(&raw)).unwrap_or(false);
     let crlf = text.contains("\r\n");
     let old_crlf = crlf && old.contains('\n') && !old.contains('\r') && !text.contains(&old);
@@ -819,7 +819,7 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     ctx.checkpoint_before_write(&p);
     replace_file(&p, out.as_bytes()).map_err(|e| format!("OSError: {e}"))?; // LOG-01c-071 / LOG2E-W25-08
     {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.files_touched.insert(path.clone());
         if stamp.is_some() {
             if let Some(m) = mtime_ns(&p) {
@@ -1484,7 +1484,7 @@ fn nb_source(text: &str) -> Value {
 
 async fn notebook_edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String> {
     let path = arg_str(&a, "notebook_path").or_else(|| arg_str(&a, "path")).unwrap_or_default();
-    if ctx.state.lock().unwrap().plan_mode {
+    if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode {
         return Ok(super::claude::PLAN_MODE_REFUSED.into());
     }
     let p = ctx.sandbox.read().await.host_path(&path).map_err(perm)?;
@@ -1585,7 +1585,7 @@ async fn notebook_edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<Strin
     ctx.checkpoint_before_write(&p);
     std::fs::write(&p, &buf).map_err(|e| format!("OSError: {e}"))?;
     mark_read(ctx, &p, Some(&buf), true);
-    ctx.state.lock().unwrap().files_touched.insert(path.clone());
+    ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.insert(path.clone());
     Ok(done)
 }
 

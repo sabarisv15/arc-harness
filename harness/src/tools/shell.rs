@@ -306,7 +306,7 @@ fn cd_re() -> &'static regex::Regex {
 fn track(ctx: &ToolContext, cmd: &str) {
     static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let r = R.get_or_init(|| regex::Regex::new(r#"(?:>|>>|-o\s+|open\(['"])\s*(/work/[^\s'")]+|[\w./-]+\.(?:md|csv|xlsx|docx|pptx|pdf|png|json|txt|py))"#).unwrap());
-    let mut st = ctx.state.lock().unwrap();
+    let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for c in r.captures_iter(cmd) {
         if let Some(m) = c.get(1) {
             st.files_touched.insert(m.as_str().to_string());
@@ -433,7 +433,7 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     // CC2-24-146: a command that contains a capped substring runs at most that many times in this chat (substring
     // matching; fan-out through xargs or find -exec is not detected)
     if !cmd.is_empty() && !s.sandbox.script_caps.is_empty() {
-        let mut st = ctx.state.lock().unwrap();
+        let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (sub, cap) in &s.sandbox.script_caps {
             if !sub.is_empty() && cmd.contains(sub.as_str()) {
                 let n = st.script_runs.entry(sub.clone()).or_insert(0);
@@ -451,7 +451,7 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         }
         if !poll.is_empty() {
             let wait = arg_i64(&a, "wait_s").unwrap_or(10) as f64;
-            let dl = ctx.state.lock().unwrap().wall_deadline;
+            let dl = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline;
             // TOOLS-16-24: a background job's output is redacted like a foreground command's
             return Ok(crate::gates::redact_tokens(&ctx.jobs.lock().await.poll(&poll, wait, dl).await.0).0);
         }
@@ -475,7 +475,7 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         return Ok("[error] bash needs cmd".into());
     }
     let mut timeout_s = arg_i64(&a, "timeout_s").filter(|t| *t != 0).unwrap_or(120).clamp(1, 600);
-    if let Some(dl) = ctx.state.lock().unwrap().wall_deadline {
+    if let Some(dl) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline {
         timeout_s = timeout_s.min((dl - now()) as i64).max(1);
     }
     let supports = ctx.sandbox.read().await.supports_background();

@@ -412,7 +412,7 @@ export function deckControls(frame, { onSave, scripted = false, signal }) {
   const markDirty = () => { if (scripted) return; dirty = true; save.hidden = false; };
   prev.addEventListener('click', () => send({ deck: 'show', i: state.i - 1 }));
   next.addEventListener('click', () => send({ deck: 'show', i: state.i + 1 }));
-  pos.addEventListener('click', () => menu(pos, state.titles.map((t, k) => ({ label: `${k + 1}. ${t || 'Slide'}`, checked: k === state.i,
+  pos.addEventListener('click', () => menu(pos, state.titles.map((t, k) => ({ label: `${k + 1}. ${t || 'Slide'}`, radio: true, checked: k === state.i,   // menuitemradio (APG Menu, audit U7)
     hint: state.skipped[k] ? 'Skipped' : '', onClick: () => send({ deck: 'show', i: k }) }))));
   edit.addEventListener('click', () => { editing = !editing; edit.textContent = editing ? 'Done' : 'Edit'; send({ deck: 'edit', on: editing }); });
   const op = (o) => () => { send({ deck: 'op', op: o }); markDirty(); };
@@ -479,3 +479,84 @@ export function officeRendered(view, url) {
   });
 }
 let lastOfficeBlob = null;
+
+/** 2026-11-29 owner ("ppt is good, but artifact UI is like old school"): a .pptx opened as a raw PDF in the browser's
+ *  PDF viewer. Claude Slides (Help Center, Work with artifacts > Use Claude Slides with a keyboard, ha-17153992:86,
+ *  100-108, 189): the slide being viewed, a list of slide thumbnails, Left/Right or Page Up/Down change slides, Home/End
+ *  go to the first/last, and Present shows it full screen (Right or Space next, Left previous, Escape ends; focus
+ *  returns to Present). Pages are PNGs the bridge draws from the rendered PDF (/slides). Resolves to the Present button. */
+export async function slideViewer(view, surl, { signal } = {}) {
+  if (!document.getElementById('deck-preview-css')) {           // its own sheet, loaded on first use
+    const l = document.createElement('link');
+    l.id = 'deck-preview-css'; l.rel = 'stylesheet'; l.href = new URL('../deck-preview.css', import.meta.url).href;
+    document.head.appendChild(l);
+  }
+  const box = el('div', 'sv');
+  box.appendChild(el('p', 'set-help', 'Drawing the slides…'));
+  view.appendChild(box);
+  const r = await fetch(surl, { credentials: 'same-origin' });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || !d.count) throw new Error(d.message || `HTTP ${r.status}`);
+  const src = (k) => `/api/slides/${encodeURIComponent(d.key)}/${k + 1}.png`;
+  let i = 0;
+  const bar = el('div', 'deck-bar');
+  const prev = iconBtn('chevronLeft', 'Previous slide', { size: 16 });
+  const pos = el('span', 'deck-pos sv-pos');
+  const next = iconBtn('chevronRight', 'Next slide', { size: 16 });
+  const present = el('button', 'an-btn an-btn--primary an-btn--sm deck-present'); present.type = 'button';
+  present.append(icon('presentation', { size: 14 }), el('span', '', 'Present'));
+  bar.append(prev, pos, next, el('span', 'deck-space'), present);
+  const stage = el('div', 'sv-stage'); stage.tabIndex = 0;
+  stage.setAttribute('role', 'region'); stage.setAttribute('aria-roledescription', 'slide');
+  const img = el('img', 'sv-slide'); img.alt = '';
+  stage.appendChild(img);
+  const thumbs = el('div', 'sv-thumbs'); thumbs.setAttribute('role', 'listbox'); thumbs.setAttribute('aria-label', 'Slides');
+  const tb = [];
+  for (let k = 0; k < d.count; k++) {
+    const b = el('button', 'sv-thumb'); b.type = 'button'; b.setAttribute('role', 'option');
+    b.setAttribute('aria-label', `Slide ${k + 1}`);
+    const t = el('img'); t.src = src(k); t.alt = ''; t.loading = 'lazy';
+    b.append(t, el('span', 'sv-num', String(k + 1)));
+    b.addEventListener('click', () => show(k));
+    tb.push(b); thumbs.appendChild(b);
+  }
+  // Present: the slide alone on black, full screen
+  const show_ = el('div', 'sv-show'); show_.tabIndex = -1;
+  const simg = el('img', 'sv-show-img'); simg.alt = '';
+  show_.appendChild(simg);
+  const show = (k) => {
+    i = Math.max(0, Math.min(d.count - 1, k));
+    img.src = simg.src = src(i);
+    img.alt = simg.alt = `Slide ${i + 1} of ${d.count}`;
+    pos.textContent = `${i + 1} / ${d.count}`;
+    prev.disabled = i <= 0; next.disabled = i >= d.count - 1;
+    tb.forEach((b, k) => { b.setAttribute('aria-selected', String(k === i)); b.classList.toggle('on', k === i); });
+    tb[i].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  };
+  const keys = (e, presenting) => {
+    const m = { ArrowRight: 1, PageDown: 1, ArrowLeft: -1, PageUp: -1 };
+    if (presenting && e.key === ' ') m[' '] = 1;
+    if (e.key in m) { e.preventDefault(); show(i + m[e.key]); }
+    else if (e.key === 'Home') { e.preventDefault(); show(0); }
+    else if (e.key === 'End') { e.preventDefault(); show(d.count - 1); }
+  };
+  stage.addEventListener('keydown', (e) => keys(e, false));
+  thumbs.addEventListener('keydown', (e) => { keys(e, false); if (e.key in { ArrowRight: 1, ArrowLeft: 1, Home: 1, End: 1, PageUp: 1, PageDown: 1 }) tb[i].focus(); });
+  show_.addEventListener('keydown', (e) => keys(e, true));
+  show_.addEventListener('click', (e) => show(i + (e.clientX < innerWidth / 3 ? -1 : 1)));
+  prev.addEventListener('click', () => show(i - 1));
+  next.addEventListener('click', () => show(i + 1));
+  stage.addEventListener('click', () => stage.focus());
+  present.addEventListener('click', () => {
+    show_.requestFullscreen().then(() => show_.focus()).catch(() => {});
+  });
+  let presenting = false;
+  document.addEventListener('fullscreenchange', () => {
+    const now = document.fullscreenElement === show_;
+    if (presenting && !now && present.isConnected) present.focus();     // Escape ends; focus goes back to Present
+    presenting = now;
+  }, { signal });
+  box.replaceChildren(bar, stage, thumbs, show_);
+  show(0);
+  return present;
+}

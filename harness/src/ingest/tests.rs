@@ -34,7 +34,7 @@ async fn vision_stub(calls: Arc<std::sync::Mutex<Vec<Value>>>) -> String {
                 let body: Value = t.find("\r\n\r\n").and_then(|i| serde_json::from_str(&t[i + 4..]).ok()).unwrap_or(json!({}));
                 let text = body["messages"][0]["content"].as_array().and_then(|c| c.iter().find(|p| p["type"] == "text"))
                     .and_then(|p| p["text"].as_str()).unwrap_or("").to_string();
-                calls.lock().unwrap().push(json!({"lead": text.split(". ").next().unwrap_or(""), "temperature": body.get("temperature"),
+                calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(json!({"lead": text.split(". ").next().unwrap_or(""), "temperature": body.get("temperature"),
                                                   "max_tokens": body.get("max_tokens")}));
                 let content = match Regex::new(r"^This is page (\d+) of").unwrap().captures(&text) {
                     Some(c) => format!("## Page {}\nTranscribed text of page {} with a [Figure: bar chart] in it.", &c[1], &c[1]),
@@ -107,7 +107,7 @@ async fn ingest_matches_python() {
         files.sort();
         assert_eq!(json!(files), want["files"], "{key}: files");
     }
-    let got = calls.lock().unwrap().clone();
+    let got = calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let want = g["vlm_calls"].as_array().unwrap();
     assert_eq!(got.len(), want.len(), "vision calls");
     let mut gl: Vec<String> = got.iter().map(|c| c["lead"].as_str().unwrap().to_string()).collect();

@@ -23,6 +23,10 @@ export class AnswerView {
 
   /** streaming=true: only the safe prefix (no half-typed math, table or widget) is shown. */
   set(text, streaming) {
+    // 2026-11-29 owner ("files:none nu varuthu?"): the answer's closing "Files: a.pdf, b.xlsx" line is for the bridge,
+    // which turns the named files into download cards (offer_files); on screen it repeated the cards, and "Files: none"
+    // was noise. Claude shows file cards, not a file list in the text. The last such line is not drawn.
+    text = String(text || '').replace(/(?:^|\n)[ \t]*\**Files\**:[^\n]*\s*$/i, '');
     let segs = splitSegments(text || '', streaming);
     if (streaming) {
       const last = segs[segs.length - 1];
@@ -167,6 +171,45 @@ export class AnswerView {
     if (final) upgradeMermaidBlocks(node);
     // links open outside the app
     node.querySelectorAll('a[href]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
+    wrapEmoji(node);
+    // 2026-11-29 owner ("chat replies UI inume refine pananum"): the highlighter stroke (look.css) went under whole
+    // phrases ("current creates a circular magnetic field") and the page read heavy. NN/g, "How Users Read on the Web"
+    // and "Formatting Long-Form Content": highlight a few key words, not phrases or sentences. Bold of up to 4 words
+    // keeps the stroke (.kw); longer bold stays plain bold.
+    node.querySelectorAll('strong').forEach((b) => {
+      const words = (b.textContent || '').trim().split(/\s+/).filter(Boolean).length;
+      b.classList.toggle('kw', words > 0 && words <= 4 && (b.textContent || '').length <= 32);
+    });
+  }
+}
+
+/** 2026-11-29 owner ("modern trendy ah maathu, interactive emojis, seikram purinjukra mari"): each emoji in an answer
+ *  is its own span (.emo) that pops in once and bounces when hovered or tapped, like the animated emoji of Telegram and
+ *  Google's Noto Animated Emoji, done here with CSS on the system emoji so nothing is downloaded (CLAUDE.md: offline).
+ *  Not inside code, maths or links. The prompt asks for one emoji per heading or key point (prompts_rw.rs). */
+const EMOJI_RE = /\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic}️?|[\u{1F3FB}-\u{1F3FF}])*/gu;
+function wrapEmoji(node) {
+  const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (n.parentElement.closest('pre, code, .katex, .math-block, .math-inline, a, .emo, button') ? NodeFilter.FILTER_REJECT
+      : /\p{Extended_Pictographic}/u.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP),
+  });
+  const hits = [];
+  while (walker.nextNode()) hits.push(walker.currentNode);
+  for (const t of hits) {
+    const text = t.nodeValue, frag = document.createDocumentFragment();
+    let last = 0, m;
+    EMOJI_RE.lastIndex = 0;
+    while ((m = EMOJI_RE.exec(text))) {
+      if (/^[©®™‼⁉]$/u.test(m[0])) continue;      // ©, ®, ™, ‼, ⁉ stay text
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const s = el('span', 'emo', m[0]);
+      s.addEventListener('click', () => { s.classList.remove('is-tap'); void s.offsetWidth; s.classList.add('is-tap'); });
+      frag.appendChild(s);
+      last = m.index + m[0].length;
+    }
+    if (last === 0) continue;
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    t.parentNode.replaceChild(frag, t);
   }
 }
 

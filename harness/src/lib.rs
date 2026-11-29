@@ -1,9 +1,17 @@
 //! Arcnave harness, Rust port. Phase 1: configuration and the model client. The Python harness in
 //! D:\arcnave\harness stays the working one until every phase here passes its tests and the app is switched over.
+//!
+//! Locks (audit H3, 2026-11-29): every std Mutex / RwLock is taken with
+//! `.lock().unwrap_or_else(std::sync::PoisonError::into_inner)`, not `.unwrap()`. A panic while a guard is held
+//! poisons the lock, and with `.unwrap()` every later caller panicked too; Rust std docs (std::sync::PoisonError,
+//! "into_inner: consumes this error indicating that a lock is poisoned, returning the underlying guard to allow access
+//! regardless") document recovering the guard, which keeps the rest of the app working after one failed run.
 
 pub mod api;
+pub mod applog;
 pub mod checkpoints;
 pub mod approvals;
+pub mod automode;
 pub mod config;
 pub mod context;
 pub mod events;

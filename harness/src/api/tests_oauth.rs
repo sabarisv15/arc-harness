@@ -75,7 +75,7 @@ async fn fake(st: St) -> String {
                     ("POST", "/mcp") | ("DELETE", "/mcp") => {
                         let auth = hdr(&head, "authorization");
                         let tok = auth.strip_prefix("Bearer ").unwrap_or("").to_string();
-                        let ok = (tok == "AT1" || tok == "AT2") && !st.lock().unwrap().reject.contains(&tok);
+                        let ok = (tok == "AT1" || tok == "AT2") && !st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reject.contains(&tok);
                         if !ok {
                             let ch = format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\", scope=\"read\"");
                             resp("401 Unauthorized", "text/plain", &format!("WWW-Authenticate: {ch}\r\n"), "sign in")
@@ -86,7 +86,7 @@ async fn fake(st: St) -> String {
                             let id = v["id"].clone();
                             match v["method"].as_str().unwrap_or("") {
                                 "initialize" => {
-                                    st.lock().unwrap().init_params.push(v["params"].clone());
+                                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).init_params.push(v["params"].clone());
                                     rpc(&id, json!({"protocolVersion": "2025-06-18", "serverInfo": {"name": "board"}, "capabilities": {"tools": {}, "resources": {}}}))
                                 }
                                 "tools/list" => rpc(&id, json!({"tools": [
@@ -97,7 +97,7 @@ async fn fake(st: St) -> String {
                                     {"name": "secret_admin", "description": "Model only", "_meta": {"ui": {"visibility": ["model"]}}}]})),
                                 "tools/call" => {
                                     let name = v.pointer("/params/name").and_then(Value::as_str).unwrap_or("").to_string();
-                                    st.lock().unwrap().calls.push(format!("{name} {tok}"));
+                                    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).calls.push(format!("{name} {tok}"));
                                     let text = if name == "board" { "3 cards".to_string() } else { format!("moved {}", v.pointer("/params/arguments")
                                         .cloned().unwrap_or(Value::Null)) };
                                     rpc(&id, json!({"content": [{"type": "text", "text": text}], "structuredContent": null}))
@@ -121,12 +121,12 @@ async fn fake(st: St) -> String {
                         "response_types_supported": ["code"], "authorization_response_iss_parameter_supported": true}).to_string()),
                     ("POST", "/as/register") => {
                         let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                        st.lock().unwrap().registered_redirect = v["redirect_uris"][0].as_str().unwrap_or("").to_string();
+                        st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).registered_redirect = v["redirect_uris"][0].as_str().unwrap_or("").to_string();
                         resp("201 Created", "application/json", "", &json!({"client_id": "cid-1", "token_endpoint_auth_method": "none"}).to_string())
                     }
                     ("GET", "/as/authorize") => {
                         let redirect = q.get("redirect_uri").cloned().unwrap_or_default();
-                        let mut g = st.lock().unwrap();
+                        let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         g.authorize_query = q.clone();
                         g.codes.insert("C1".into(), (q.get("code_challenge").cloned().unwrap_or_default(), redirect.clone()));
                         let loc = format!("{redirect}?{}", crate::pyurl::urlencode(&[("code", "C1"), ("state", q.get("state").map(String::as_str).unwrap_or("")),
@@ -135,7 +135,7 @@ async fn fake(st: St) -> String {
                     }
                     ("POST", "/as/token") => {
                         let f: HashMap<String, String> = crate::pyurl::parse_qsl(&body).into_iter().collect();
-                        let mut g = st.lock().unwrap();
+                        let mut g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         g.token_forms.push(f.clone());
                         let good_res = f.get("resource").map(String::as_str) == Some(format!("{base}/mcp").as_str());
                         match f.get("grant_type").map(String::as_str) {
@@ -157,7 +157,7 @@ async fn fake(st: St) -> String {
                     }
                     ("POST", "/as/revoke") => {
                         let f: HashMap<String, String> = crate::pyurl::parse_qsl(&body).into_iter().collect();
-                        st.lock().unwrap().revoked.push(f.get("token").cloned().unwrap_or_default());
+                        st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoked.push(f.get("token").cloned().unwrap_or_default());
                         resp("200 OK", "text/plain", "", "")
                     }
                     _ => resp("404 Not Found", "text/plain", "", ""),
@@ -197,12 +197,12 @@ async fn m1_to_m4_oauth_sign_in_apps_and_directory() {
     let (st0, v) = say(&s, "oa1", "hi").await;
     assert_eq!(st0, 200, "{v}");
     let chat = s.app.chat("oa1").unwrap();
-    let row = chat.mcp.lock().unwrap().iter().find(|r| r["name"] == "board").cloned().unwrap();
+    let row = chat.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|r| r["name"] == "board").cloned().unwrap();
     assert_eq!(row["status"], "needs_auth", "{row}");
     assert!(row["error"].as_str().unwrap().starts_with("board needs you to sign in: Settings > Connectors"), "{row}");
-    assert!(super::tests::STUB_BODIES.lock().unwrap().iter().any(|b| b.contains("board needs you to sign in: Settings > Connectors")),
+    assert!(super::tests::STUB_BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|b| b.contains("board needs you to sign in: Settings > Connectors")),
             "the model got the needs-sign-in note");
-    let ext = st.lock().unwrap().init_params.len();
+    let ext = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).init_params.len();
     assert_eq!(ext, 0, "nothing reached initialize without a token");
     let (_, v) = s.req(M::GET, "/mcp/servers", "owner", None).await;
     let r = board_row(&v);
@@ -214,7 +214,7 @@ async fn m1_to_m4_oauth_sign_in_apps_and_directory() {
     let auth_url = v["authorize_url"].as_str().unwrap().to_string();
     let redirect = format!("http://127.0.0.1:{}/mcp/oauth/callback", settings.port);
     assert_eq!(v["redirect_uri"], json!(redirect));
-    assert_eq!(st.lock().unwrap().registered_redirect, redirect);
+    assert_eq!(st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).registered_redirect, redirect);
     let (_, v) = s.req(M::POST, "/mcp/servers/nope/auth/start", "owner", None).await;
     assert!(v["error"].as_str().unwrap().contains("no user or plugin server"), "{v}");
 
@@ -224,7 +224,7 @@ async fn m1_to_m4_oauth_sign_in_apps_and_directory() {
     assert_eq!(r.status().as_u16(), 302);
     let loc = r.headers()["location"].to_str().unwrap().to_string();
     {
-        let g = st.lock().unwrap();
+        let g = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let q = &g.authorize_query;
         assert_eq!((q["response_type"].as_str(), q["code_challenge_method"].as_str(), q["client_id"].as_str()), ("code", "S256", "cid-1"));
         assert_eq!(q["resource"], format!("{base}/mcp"));
@@ -242,7 +242,7 @@ async fn m1_to_m4_oauth_sign_in_apps_and_directory() {
     assert!(ok.text().await.unwrap().contains("Signed in, you can close this tab"));
     let again = nofollow.get(&loc).send().await.unwrap();
     assert_eq!(again.status().as_u16(), 400, "single use");
-    let tf = st.lock().unwrap().token_forms[0].clone();
+    let tf = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).token_forms[0].clone();
     assert_eq!((tf["grant_type"].as_str(), tf["code_verifier"].len()), ("authorization_code", 43));
     let stored = crate::mcp_oauth::load(&settings, &format!("{base}/mcp")).unwrap();
     assert_eq!(stored["tokens"]["access_token"], "AT1");
@@ -254,9 +254,9 @@ async fn m1_to_m4_oauth_sign_in_apps_and_directory() {
     // the next message connects it in the open chat (Bearer on every request); MCP Apps advertised at initialize
     let (code, _) = say(&s, "oa1", "show my board").await;
     assert_eq!(code, 200);
-    let row = chat.mcp.lock().unwrap().iter().find(|r| r["name"] == "board").cloned().unwrap();
+    let row = chat.mcp.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|r| r["name"] == "board").cloned().unwrap();
     assert_eq!(row["status"], "connected", "{row}");
-    let init = st.lock().unwrap().init_params.last().cloned().unwrap();
+    let init = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).init_params.last().cloned().unwrap();
     assert_eq!(init.pointer("/capabilities/extensions/io.modelcontextprotocol~1ui/mimeTypes/0"), Some(&json!("text/html;profile=mcp-app")), "{init}");
     {
         let o = chat.orch.lock().await;
@@ -269,7 +269,7 @@ async fn m1_to_m4_oauth_sign_in_apps_and_directory() {
     assert_eq!(board_row(&v)["status"], "connected", "{v}");
 
     // M3: a call of the tool with a UI resource -> mcp_app with the page, the CSP it declares (bad entries dropped)
-    let t = chat.tctx.mcp_tools.lock().unwrap().iter().find(|t| t.name == "mcp__board__board").cloned().unwrap();
+    let t = chat.tctx.mcp_tools.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|t| t.name == "mcp__board__board").cloned().unwrap();
     let (out, _) = crate::tools::in_call_scope_for("call_7", crate::mcp::run_tool(&t, &chat.tctx, Map::new())).await;
     assert_eq!(out, "3 cards");
     let ev = events("oa1", "mcp_app").pop().expect("an mcp_app event");
@@ -320,21 +320,21 @@ async fn m1_to_m4_oauth_sign_in_apps_and_directory() {
     assert!(events("oa1", "mcp_app_call").iter().any(|e| e["ok"] == true));
 
     // a rejected access token is refreshed once (RT1 -> AT2) and the call retried (mcp.md:1078)
-    st.lock().unwrap().reject.insert("AT1".into());
+    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reject.insert("AT1".into());
     let out = crate::mcp::run_tool(&t, &chat.tctx, Map::new()).await;
     assert_eq!(out, "3 cards", "{out}");
-    assert!(st.lock().unwrap().calls.iter().any(|c| c == "board AT2"));
+    assert!(st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).calls.iter().any(|c| c == "board AT2"));
     let stored = crate::mcp_oauth::load(&settings, &format!("{base}/mcp")).unwrap();
     assert_eq!((stored["tokens"]["access_token"].clone(), stored["tokens"]["refresh_token"].clone()), (json!("AT2"), json!("RT2")));
 
     // logout revokes (RFC 7009) and deletes the tokens and the client registration
     let (code, v) = s.req(M::POST, "/mcp/servers/board/logout", "owner", None).await;
     assert_eq!((code, v["revoked"].clone()), (200, json!(2)), "{v}");
-    assert_eq!(st.lock().unwrap().revoked, ["RT2", "AT2"]);
+    assert_eq!(st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).revoked, ["RT2", "AT2"]);
     assert!(crate::mcp_oauth::load(&settings, &format!("{base}/mcp")).is_none());
 
     // M4: the server now refuses the token and nothing can refresh it -> a clear tool error, and needs_auth
-    st.lock().unwrap().reject.insert("AT2".into());
+    st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reject.insert("AT2".into());
     let out = crate::mcp::run_tool(&t, &chat.tctx, Map::new()).await;
     assert!(out.starts_with("[error] mcp__board__board failed: board needs you to sign in: Settings > Connectors"), "{out}");
     let (_, v) = s.req(M::GET, "/mcp/servers", "owner", None).await;
@@ -345,10 +345,26 @@ async fn m1_to_m4_oauth_sign_in_apps_and_directory() {
     assert_eq!(code, 200);
     let rows = v["servers"].as_array().unwrap();
     assert!(rows.iter().all(|r| !r["source"].as_str().unwrap().is_empty() && r["url"].as_str().unwrap().starts_with("https://")));
-    let notion = rows.iter().find(|r| r["name"] == "notion").unwrap();
-    assert_eq!((notion["url"].clone(), notion["transport"].clone(), notion["auth"].clone()), (json!("https://mcp.notion.com/mcp"), json!("http"), json!("oauth")));
-    assert!(rows.iter().any(|r| r["name"] == "asana" && r["transport"] == "sse" && r["interactive"] == true));
+    // 2026-11-29 owner: Gmail, Google Drive and GitHub only
+    let names: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["gmail", "google-drive", "github"]);
+    let gmail = rows.iter().find(|r| r["name"] == "gmail").unwrap();
+    assert_eq!((gmail["url"].clone(), gmail["transport"].clone(), gmail["auth"].clone()),
+               (json!("https://gmailmcp.googleapis.com/mcp/v1"), json!("http"), json!("oauth_client")));
     assert!(rows.iter().any(|r| r["name"] == "github" && r["auth"] == "header"));
+    assert!(v["redirect_uri"].as_str().unwrap().starts_with("http://127.0.0.1:"), "{v}");
+
+    // a pre-registered client (mcp.md:1146-1190): the ID goes into the config, the secret only with the sign-in
+    let gurl = "https://gmailmcp.googleapis.com/mcp/v1";
+    let (code, v) = s.req(M::PUT, "/mcp/servers/gmail", "owner",
+                          Some(json!({"url": gurl, "oauth": {"clientId": "cid-1.apps"}, "client_secret": "sec-1"}))).await;
+    assert_eq!(code, 200, "{v}");
+    let cfg = crate::mcp::user_server(&settings, "gmail").unwrap();
+    assert_eq!(cfg.raw["oauth"], json!({"clientId": "cid-1.apps"}));
+    assert!(!cfg.raw.to_string().contains("sec-1"), "no secret in the config: {}", cfg.raw);
+    assert_eq!(crate::mcp_oauth::load(&settings, gurl).unwrap()["client_secret"], json!("sec-1"));
+    let (code, _) = s.req(M::PUT, "/mcp/servers/gmail2", "owner", Some(json!({"url": gurl, "oauth": {"clientId": "has space"}}))).await;
+    assert_eq!(code, 400);
 }
 
 /// The callback answers without the API token; every other route still needs it.

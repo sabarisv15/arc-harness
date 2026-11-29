@@ -4,50 +4,7 @@
    off-white surfaces, a sans heading, a rounded composer with chips inside it and a round dark send button, soft motion.
    Own CSS; the font is Inter (SIL OFL 1.1, ../brand/fonts/Inter-OFL.txt). */
 
-@font-face {
-  font-family: 'Inter Variable'; font-style: normal; font-display: swap; font-weight: 100 900;
-  src: url('../brand/fonts/inter-latin-wght-normal.woff2') format('woff2-variations');
-}
-
-/* ------------------------------------------------------------------ tokens */
-:root {
-  --font-ui: "Inter Variable", "Noto Sans Tamil Variable", system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --cm-ease: cubic-bezier(.2, .8, .2, 1);          /* fast out, soft landing */
-  --cm-ease-io: cubic-bezier(.4, 0, .2, 1);
-  --cm-fast: 120ms;
-  --cm-med: 200ms;
-  --cm-slow: 280ms;
-  --cm-rail: 56px;
-  --cm-sb: 272px;
-  --color-bg: #fcfcfa;
-  --color-sidebar: #f4f4f0;
-  --color-raised: #ffffff;
-  --color-hover: rgba(20, 30, 28, 0.055);
-  --color-press: rgba(20, 30, 28, 0.09);
-  --color-selected: rgba(20, 30, 28, 0.075);
-  --color-line: rgba(20, 30, 28, 0.08);
-  --color-line-strong: rgba(20, 30, 28, 0.12);
-  --c-composer-shadow: 0 0 0 1px rgba(20, 30, 28, .09), 0 1px 2px rgba(20, 30, 28, .04), 0 6px 20px -8px rgba(20, 30, 28, .10);
-  --c-composer-shadow-focus: 0 0 0 1px rgba(20, 30, 28, .18), 0 1px 2px rgba(20, 30, 28, .05), 0 10px 28px -10px rgba(20, 30, 28, .16);
-  --cm-tip-bg: #1b1f1e;
-  --cm-tip-fg: #f5f6f5;
-  --cm-send: #16201d;
-}
-:root[data-theme="dark"] {
-  --color-bg: #191a1a;
-  --color-sidebar: #1f2120;
-  --color-raised: #222423;
-  --color-hover: rgba(255, 255, 255, 0.06);
-  --color-press: rgba(255, 255, 255, 0.1);
-  --color-selected: rgba(255, 255, 255, 0.08);
-  --color-line: rgba(255, 255, 255, 0.08);
-  --color-line-strong: rgba(255, 255, 255, 0.12);
-  --c-composer-shadow: 0 0 0 1px rgba(255, 255, 255, .09), 0 8px 24px -10px rgba(0, 0, 0, .5);
-  --c-composer-shadow-focus: 0 0 0 1px rgba(255, 255, 255, .18), 0 10px 28px -10px rgba(0, 0, 0, .6);
-  --cm-tip-bg: #f1f2f1;
-  --cm-tip-fg: #171918;
-  --cm-send: #eef1ef;
-}
+/* fonts and tokens: theme.css (2026-11-29 theme sheet) */
 body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webkit-font-smoothing: antialiased; letter-spacing: -0.003em; }
 
 /* ------------------------------------------------------------------ sidebar ⇄ icon rail */
@@ -61,8 +18,8 @@ body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webk
 }
 .sb-rail-only { display: none !important; }
 .sb-top { gap: 2px; }
-.sb-word { font-family: var(--font-ui); font-size: 16px; font-weight: 650; letter-spacing: -0.02em; color: var(--color-text); text-decoration: none; padding: 0 6px; }
-.sb-toggle { position: relative; width: 32px; height: 32px; flex: none; border-radius: 9px; display: grid; place-items: center; }
+.sb-word { font-family: var(--font-ui); font-size: var(--text-answer); font-weight: 650; letter-spacing: -0.02em; color: var(--color-text); text-decoration: none; padding: 0 6px; }
+.sb-toggle { position: relative; width: 32px; height: 32px; flex: none; border-radius: var(--radius-control); display: grid; place-items: center; }
 .sb-toggle > span { grid-area: 1 / 1; display: grid; place-items: center; transition: opacity var(--cm-fast) var(--cm-ease), transform var(--cm-med) var(--cm-ease); }
 .sb-toggle-logo { opacity: 0; transform: scale(.8); }
 .sb-toggle-icon { opacity: 1; }
@@ -81,7 +38,7 @@ body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webk
   .sidebar.is-rail .sb-top { justify-content: center; padding: 0; }
   .sidebar.is-rail .sb-top-space { display: none; }
   .sidebar.is-rail .sb-word, .sidebar.is-rail .sb-top-space ~ .ib { position: absolute; }
-  .sidebar.is-rail .sb-navbtn, .sidebar.is-rail .sb-new { width: 40px; height: 40px; padding: 0; justify-content: center; gap: 0; border-radius: 10px; }
+  .sidebar.is-rail .sb-navbtn, .sidebar.is-rail .sb-new { width: 40px; height: 40px; padding: 0; justify-content: center; gap: 0; border-radius: var(--radius-code); }
   .sidebar.is-rail .sb-navbtn > svg, .sidebar.is-rail .sb-new > svg { width: 20px; height: 20px; }
   .sidebar.is-rail .sb-nav { align-items: center; gap: 4px; padding-top: 6px; }
   .sidebar.is-rail .sb-new { margin-bottom: 6px; background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-line-strong), 0 1px 2px rgba(0, 0, 0, .04); border-radius: 50%; }
@@ -94,9 +51,9 @@ body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webk
   .sidebar.is-rail .sb-user { width: 40px; height: 40px; padding: 0; justify-content: center; gap: 0; border-radius: 50%; }
   .sidebar.is-rail .sb-list { visibility: hidden; }
 }
-.sb-navbtn, .sb-row, .sb-folder-row, .sb-new { height: 34px; font-size: 14px; font-weight: 450; border-radius: 9px; }
+.sb-navbtn, .sb-row, .sb-folder-row, .sb-new { height: 34px; font-size: var(--text-ui); font-weight: 450; border-radius: var(--radius-control); }
 .sb-navbtn > svg, .sb-row > svg, .sb-new > svg { opacity: .82; }
-.sb-section-title, .sb-section-title.sb-static { font-size: 12px; font-weight: 500; color: var(--color-muted); letter-spacing: .01em; }
+.sb-section-title, .sb-section-title.sb-static { font-size: var(--text-caption); font-weight: 500; color: var(--color-muted); letter-spacing: .01em; }
 .sb-item.active, .sb-folder.active > .sb-folder-head, .sb-navbtn.active { background: var(--color-selected); }
 .sb-navbtn.active { font-weight: 550; }
 .sb-row { color: var(--color-text-2); }
@@ -105,7 +62,7 @@ body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webk
 .sb-avatar svg { color: #fff; }
 
 /* ------------------------------------------------------------------ tooltips: dark pill, a short slide in */
-.tip { background: var(--cm-tip-bg); color: var(--cm-tip-fg); font-size: 12.5px; font-weight: 500; line-height: 16px; padding: 6px 9px; border-radius: 8px;
+.tip { background: var(--cm-tip-bg); color: var(--cm-tip-fg); font-size: var(--text-label); font-weight: 500; line-height: 16px; padding: 6px 9px; border-radius: var(--radius-control);
   box-shadow: 0 4px 14px rgba(0, 0, 0, .18); transition: opacity var(--cm-fast) var(--cm-ease); }
 .tip.in { animation: cm-tip-in var(--cm-med) var(--cm-ease); }
 .tip[data-side="right"].in { animation-name: cm-tip-in-r; }
@@ -114,7 +71,7 @@ body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webk
 .hero { flex-direction: column; gap: 14px; margin-bottom: 26px; }
 .hero-logo { width: 40px; height: 40px; }
 .hero-title, .main.is-landing .hero-title {
-  font-family: var(--font-ui); font-weight: 560; font-size: 30px; line-height: 36px; letter-spacing: -0.025em; text-align: center; color: var(--color-text);
+  font-family: var(--font-ui); font-weight: 560; font-size: var(--text-greeting); line-height: 36px; letter-spacing: -0.025em; text-align: center; color: var(--color-text);
 }
 .main.is-landing .hero { animation: cm-rise 420ms var(--cm-ease) both; }
 .main.is-landing .hero-composer { animation: cm-rise 480ms var(--cm-ease) 60ms both; }
@@ -122,19 +79,19 @@ body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webk
 
 /* ------------------------------------------------------------------ composer: rounded card, chips inside, round send */
 .composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card {
-  border-radius: 22px; transition: box-shadow var(--cm-med) var(--cm-ease), background-color var(--cm-med);
+  border-radius: var(--radius-surface-sheet); transition: box-shadow var(--cm-med) var(--cm-ease), background-color var(--cm-med);
 }
 @supports (corner-shape: squircle) {
-  .composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card { corner-shape: round; border-radius: 22px; }
+  .composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card { corner-shape: round; border-radius: var(--radius-surface-sheet); }
 }
 .composer-card, .hero-composer .composer-card, .composer.is-agent .composer-card { padding: 10px 10px 10px 12px; }
-.hero-composer .c-input { min-height: 52px; font-size: 16px; line-height: 23px; padding: 6px 6px 4px; }
-.c-input { font-size: 15.5px; }
+.hero-composer .c-input { min-height: 52px; font-size: var(--text-answer); line-height: 23px; padding: 6px 6px 4px; }
+.c-input { font-size: var(--text-body); }
 .c-bar { margin-top: 6px; }
 .c-tool, .c-bar .ib, .c-below .ib { width: 34px; height: 34px; border-radius: 50%; transition: background-color var(--cm-fast), transform var(--cm-fast) var(--cm-ease); }
 .c-tool:active, .c-bar .ib:active { transform: scale(.94); }
 .c-right { gap: 6px; }
-.c-bar .c-agent, .c-bar .c-effort { height: 32px; padding: 0 12px; border-radius: 999px; font-size: 13.5px; font-weight: 500; color: var(--color-text-2);
+.c-bar .c-agent, .c-bar .c-effort { height: 32px; padding: 0 12px; border-radius: var(--radius-pill); font-size: var(--text-label); font-weight: 500; color: var(--color-text-2);
   background: transparent; transition: background-color var(--cm-fast), color var(--cm-fast); }
 .c-bar .c-agent:hover { background: var(--color-hover); color: var(--color-text); }
 .c-send, .c-stop { width: 36px; height: 36px; margin-left: 2px; border-radius: 50%; transition: background-color var(--cm-fast), transform var(--cm-med) var(--cm-ease), opacity var(--cm-fast); }
@@ -143,15 +100,15 @@ body { font-family: var(--font-ui); font-feature-settings: "cv11", "ss01"; -webk
 .c-send:active:not(:disabled) { transform: scale(.95); }
 .c-send:disabled, :root[data-theme="dark"] .c-send:disabled { background: var(--color-press); color: var(--color-muted); }
 .c-send svg { width: 17px; height: 17px; }
-.composer.is-followup .composer-card { border-radius: 26px; padding: 7px 7px 7px 10px; min-height: 50px; }
+.composer.is-followup .composer-card { border-radius: var(--radius-surface-sheet); padding: 7px 7px 7px 10px; min-height: 50px; }
 .c-below { margin-top: 10px; }
-.c-tray .c-folder, .c-folder-pill { height: 30px; border-radius: 999px; padding: 0 12px; font-size: 13.5px; color: var(--color-text-2); }
+.c-tray .c-folder, .c-folder-pill { height: 30px; border-radius: var(--radius-pill); padding: 0 12px; font-size: var(--text-label); color: var(--color-text-2); }
 .c-tray .c-folder:hover:not(:disabled) { color: var(--color-text); }
 
 /* ------------------------------------------------------------------ page and sign-in headings: the same sans as the home */
-.pg-title { font-family: var(--font-ui); font-size: 26px; line-height: 32px; font-weight: 600; letter-spacing: -0.022em; }
-.pg-empty-title { font-family: var(--font-ui); font-size: 18px; font-weight: 600; letter-spacing: -0.015em; }
-.login-title { font-family: var(--font-ui); font-weight: 600; font-size: 26px; letter-spacing: -0.022em; }
+.pg-title { font-family: var(--font-ui); font-size: var(--text-h1); line-height: 32px; font-weight: 600; letter-spacing: -0.022em; }
+.pg-empty-title { font-family: var(--font-ui); font-size: var(--text-h3); font-weight: 600; letter-spacing: -0.015em; }
+.login-title { font-family: var(--font-ui); font-weight: 600; font-size: var(--text-h1); letter-spacing: -0.022em; }
 
 /* ------------------------------------------------------------------ topbar: no hairline (Perplexity in Comet). The line
    stopped under the VM pill and left a step before the window buttons; the composer's fade already separates the
@@ -168,24 +125,24 @@ html.is-desktop:not(.os-darwin) .shell .panel .pn-head { padding-right: calc(100
 .tb-title { font-weight: 500; }
 
 /* ------------------------------------------------------------------ menus, dialogs, pages: soft scale + fade */
-.menu { border-radius: 14px; transform: translateY(-4px) scale(.98); transform-origin: top left;
+.menu { border-radius: var(--radius-composer-reply); transform: translateY(-4px) scale(.98); transform-origin: top left;
   transition: opacity var(--cm-fast) var(--cm-ease), transform var(--cm-med) var(--cm-ease); }
 .menu.in { transform: none; }
-.menu-item { border-radius: 8px; transition: background-color var(--cm-fast); }
+.menu-item { border-radius: var(--radius-control); transition: background-color var(--cm-fast); }
 dialog.dlg[open] { animation: cm-pop var(--cm-med) var(--cm-ease) both; }
 dialog.dlg::backdrop { animation: cm-fade var(--cm-med) ease both; }
 .pg > * { animation: cm-rise var(--cm-slow) var(--cm-ease) both; }
-.toast { border-radius: 12px; }
+.toast { border-radius: var(--radius-card); }
 
 /* ------------------------------------------------------------------ run steps (owner 2026-11-18, against Claude's app: "chats
    read, commands mari en matha words um faint aairuku"): what the model says between steps is ordinary text, in the
    answer's colour and size; only the step rows (Read 2 files, Ran a command, Thought for …) stay quiet */
-.tl-say-md, html.serif-answers .tl-say-md { color: var(--color-text); font-size: 15px; line-height: 23px; }
+.tl-say-md, html.serif-answers .tl-say-md { color: var(--color-text); font-size: var(--text-body); line-height: 23px; }
 .tl-say { padding: 8px 0; }
 
 /* ------------------------------------------------------------------ chat: new turns rise in; hovers ease */
 .turn-user { animation: cm-rise var(--cm-slow) var(--cm-ease) both; }
-.bubble { border-radius: 18px; }
+.bubble { border-radius: var(--radius-surface-card); }
 :is(.ib, .sb-navbtn, .sb-new, .sb-item, .sb-user, .menu-item, .c-folder, .tb-title, button) { transition-property: background-color, color, box-shadow, opacity, transform; transition-duration: var(--cm-fast); transition-timing-function: var(--cm-ease); }
 .boot img { animation: cm-breathe 1.6s var(--cm-ease-io) infinite; }
 
@@ -199,85 +156,61 @@ dialog.dlg::backdrop { animation: cm-fade var(--cm-med) ease both; }
 /* ================================================================== 2026-11-18 second pass (owner, with Claude's app beside it:
    "colors bright ah ila, 8K experience ila 144p mari iruku, colors white ah dominant ah vei", composer and file cards
    like Claude's, margins, plan like Claude Code's task list) */
-:root {
-  --color-bg: #ffffff;
-  --color-raised: #ffffff;
-  --color-sidebar: #f8f8f7;
-  --color-text: #141615;
-  --color-text-2: #3b403e;
-  --color-muted: #6a706d;
-  --color-placeholder: #8a8f8c;
-  --color-hover: rgba(0, 0, 0, 0.045);
-  --color-press: rgba(0, 0, 0, 0.08);
-  --color-selected: rgba(0, 0, 0, 0.065);
-  --color-line: rgba(0, 0, 0, 0.075);
-  --color-line-strong: rgba(0, 0, 0, 0.12);
-  --col: 740px;                                       /* Claude's text column (~750 px), was 760 + padding */
-  --c-composer-shadow: 0 0 0 1px rgba(0, 0, 0, .11), 0 2px 6px -2px rgba(0, 0, 0, .06);
-  --c-composer-shadow-focus: 0 0 0 1px rgba(0, 0, 0, .2), 0 4px 14px -6px rgba(0, 0, 0, .12);
-  --c-bubble: #f2f2f1;
-}
-:root[data-theme="dark"] {
-  --color-bg: #1b1b1b; --color-raised: #242424; --color-sidebar: #161616;
-  --color-text: #f2f2f1; --color-text-2: #d4d6d5; --color-muted: #9da3a0; --color-placeholder: #8a8f8c;
-  --c-composer-shadow: 0 0 0 1px rgba(255, 255, 255, .12); --c-composer-shadow-focus: 0 0 0 1px rgba(255, 255, 255, .24);
-  --c-bubble: #2b2b2b;
-}
-html.wide-chat { --col: 960px; }
+/* colours of this pass: theme.css */
 /* crisp text on Windows: no negative tracking on body text, a touch more weight, solid colours (no fade masks) */
 body { letter-spacing: 0; -webkit-font-smoothing: auto; }
 .sb-title { -webkit-mask-image: none; mask-image: none; text-overflow: ellipsis; }
 .sb-row { color: var(--color-text); }
-html:not(.serif-answers) .answer .md { font-size: 16px; line-height: 1.65; font-weight: 400; color: var(--color-text); }
+html:not(.serif-answers) .answer .md { font-size: var(--text-answer); line-height: 1.65; font-weight: 400; color: var(--color-text); }
 .answer .md strong { font-weight: 620; }
-.bubble { font-size: 15.5px; line-height: 23px; padding: 11px 16px; }
+.bubble { font-size: var(--text-body); line-height: 23px; padding: 11px 16px; }
 .main.is-landing { background: var(--color-bg); }
 
 /* tables in answers: Claude's look, hairlines, a bold header row, roomy cells */
-.answer .md table, .table-scroll table { border-collapse: collapse; font-size: 14.5px; line-height: 21px; }
+.answer .md table, .table-scroll table { border-collapse: collapse; font-size: var(--text-ui); line-height: 21px; }
 .answer .md th, .table-scroll th { font-weight: 600; text-align: left; border-bottom: 1px solid var(--color-line-strong); padding: 9px 14px; background: transparent; }
 .answer .md td, .table-scroll td { border-bottom: 1px solid var(--color-line); padding: 9px 14px; vertical-align: top; }
-.table-scroll { border: 1px solid var(--color-line); border-radius: 12px; }
+.table-scroll { border: 1px solid var(--color-line); border-radius: var(--radius-card); }
 .table-scroll tbody tr:last-child td { border-bottom: 0; }
 
 /* composer, Claude's way: a white box with a hairline, text and Send only in a chat; chips under it */
-.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card { border-radius: 18px; }
-.composer.is-followup .composer-card { border-radius: 18px; padding: 10px 10px 10px 14px; min-height: 56px; }
-.composer.is-followup .c-input { font-size: 15.5px; }
+.composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card { border-radius: var(--radius-surface-card); }
+.composer.is-followup .composer-card { border-radius: var(--radius-surface-card); padding: 10px 10px 10px 14px; min-height: 56px; }
+.composer.is-followup .c-input { font-size: var(--text-body); }
 .c-send:disabled, :root[data-theme="dark"] .c-send:disabled { background: transparent; color: var(--color-placeholder); }
 .c-below { margin-top: 8px; padding: 0 4px; }
-.c-below-r .c-agent { height: 30px; padding: 0 10px; border-radius: 8px; font-size: 13.5px; color: var(--color-text-2); }
+.c-below-r .c-agent { height: 30px; padding: 0 10px; border-radius: var(--radius-control); font-size: var(--text-label); color: var(--color-text-2); }
 .c-below-r .c-agent:hover { background: var(--color-hover); }
-.c-note { font-size: 12.5px; color: var(--color-muted); }
+.c-note { font-size: var(--text-label); color: var(--color-muted); }
 
 /* file cards, Claude's way: a roomy card, a big tinted type tile, the name on top, a download button and an Open button */
 .file-list, .file-list:has(.has-video) { display: flex !important; flex-direction: column; gap: 10px; max-width: 560px !important; }
-.file-card, .file-card:hover { display: block; width: 100%; max-width: 560px; box-sizing: border-box; padding: 0; border: 1px solid var(--color-line-strong); border-radius: 16px; background: var(--color-raised); overflow: hidden; }
+.file-card, .file-card:hover { display: block; width: 100%; max-width: 560px; box-sizing: border-box; padding: 0; border: 1px solid var(--color-line-strong); border-radius: var(--radius-dialog); background: var(--color-raised); overflow: hidden; }
 .file-card:hover { border-color: rgba(0, 0, 0, .2); box-shadow: 0 4px 16px -8px rgba(0, 0, 0, .15); }
 .file-row { gap: 8px; padding: 10px 12px 10px 10px; }
 .file-open, .file-open:hover { gap: 14px; padding: 0; background: none; }
-.file-open .tile { width: 56px !important; height: 56px !important; border-radius: 12px; }
+.file-open .tile { width: 56px !important; height: 56px !important; border-radius: var(--radius-card); }
 .file-open .tile svg { width: 24px; height: 24px; }
-.file-name { font-size: 15px; font-weight: 550; line-height: 20px; }
-.file-sub { font-size: 13px; color: var(--color-muted); }
+.file-name { font-size: var(--text-body); font-weight: 550; line-height: 20px; }
+.file-sub { font-size: var(--text-label); color: var(--color-muted); }
 .file-more { display: none; }
-.file-dl { width: 36px; height: 36px; justify-content: center; padding: 0; border: 1px solid var(--color-line-strong); border-radius: 10px; color: var(--color-text); }
+.file-dl { width: 36px; height: 36px; justify-content: center; padding: 0; border: 1px solid var(--color-line-strong); border-radius: var(--radius-code); color: var(--color-text); }
 .file-dl:hover { background: var(--color-hover); }
 .file-dl-label { display: none; }
-.file-pv { height: 36px; padding: 0 14px; border: 1px solid var(--color-line-strong); border-radius: 10px; background: var(--color-raised); color: var(--color-text); font: 500 14px var(--font-ui); cursor: pointer; }
+.file-pv { height: 36px; padding: 0 14px; border: 1px solid var(--color-line-strong); border-radius: var(--radius-code); background: var(--color-raised); color: var(--color-text); font: 500 14px var(--font-ui); cursor: pointer; }
 .file-pv:hover { background: var(--color-hover); }
 
 /* the plan (todo_write), in the chat as Claude Code's task list */
-.plan-card { margin: 4px 0 14px; max-width: 560px; border: 1px solid var(--color-line-strong); border-radius: 14px; background: var(--color-raised); overflow: hidden; animation: cm-rise var(--cm-med) var(--cm-ease) both; }
+.plan-card { margin: 4px 0 14px; max-width: 560px; border: 1px solid var(--color-line-strong); border-radius: var(--radius-composer-reply); background: var(--color-raised); overflow: hidden; animation: cm-rise var(--cm-med) var(--cm-ease) both; }
 .plan-head { display: flex; align-items: center; gap: 8px; width: 100%; height: 40px; padding: 0 14px; border: 0; background: transparent; color: var(--color-text-2); font: 500 13.5px var(--font-ui); cursor: pointer; text-align: left; }
 .plan-head:hover { background: var(--color-hover); }
 .plan-title { color: var(--color-text); font-weight: 600; }
 .plan-count { margin-right: auto; color: var(--color-muted); font-variant-numeric: tabular-nums; }
 .plan-list { list-style: none; margin: 0; padding: 2px 14px 10px; display: flex; flex-direction: column; gap: 2px; }
-.plan-item { display: flex; align-items: flex-start; gap: 10px; padding: 5px 0; font-size: 14.5px; line-height: 21px; color: var(--color-text); }
+.plan-item { display: flex; align-items: flex-start; gap: 10px; padding: 5px 0; font-size: var(--text-ui); line-height: 21px; color: var(--color-text); }
 .plan-mark { flex: none; width: 18px; height: 18px; margin-top: 1.5px; border-radius: 50%; display: grid; place-items: center; border: 1.5px dashed var(--color-muted); }
 .plan-item.now .plan-mark { border: 0; }
-.plan-item.done .plan-mark { border: 0; background: var(--color-brand); color: #fff; }
+.plan-item.done .plan-mark { border: 0; background: var(--color-brand); color: var(--color-on-brand); }   /* SC 1.4.11: white tick on the dark teal was 2.47:1 */
 .plan-item.done .plan-text { color: var(--color-muted); }
 .plan-item.now .plan-text { font-weight: 550; }
 
@@ -286,35 +219,35 @@ html:not(.serif-answers) .answer .md { font-size: 16px; line-height: 1.65; font-
   .panel { transition: width var(--cm-slow) var(--cm-ease); }
   .panel.is-wide { width: min(52vw, 820px); }
 }
-.ox-doc { padding: 4px 4px 24px; font-size: 14.5px; line-height: 1.6; }
+.ox-doc { padding: 4px 4px 24px; font-size: var(--text-ui); line-height: 1.6; }
 .ox-doc h2, .ox-doc h3, .ox-doc h4 { margin: 1em 0 .3em; }
 .ox-tabs { margin: 0 0 10px; flex-wrap: wrap; }
 .ox-grid { max-height: 70vh; overflow: auto; }
-.ox-grid table { font-size: 13px; line-height: 18px; }
+.ox-grid table { font-size: var(--text-label); line-height: 18px; }
 .ox-grid th, .ox-grid td { padding: 5px 10px; white-space: nowrap; border-right: 1px solid var(--color-line); }
 .ox-grid .ox-rn, .ox-grid .ox-cn { position: sticky; background: var(--color-sidebar); color: var(--color-muted); font-weight: 500; text-align: center; }
 .ox-grid .ox-cn { top: 0; z-index: 1; }
 .ox-grid .ox-rn { left: 0; }
 .ox-grid td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .ox-deck { display: flex; flex-direction: column; gap: 12px; padding-bottom: 20px; }
-.ox-slide { border: 1px solid var(--color-line-strong); border-radius: 12px; padding: 14px 16px; aspect-ratio: 16 / 9; overflow: auto; background: var(--color-raised); }
-.ox-slide-n { font-size: 11.5px; color: var(--color-muted); margin-bottom: 6px; }
-.ox-slide h3 { margin: 0 0 8px; font-size: 17px; font-weight: 650; }
-.ox-slide p { margin: 0 0 6px; font-size: 14px; }
+.ox-slide { border: 1px solid var(--color-line-strong); border-radius: var(--radius-card); padding: 14px 16px; aspect-ratio: 16 / 9; overflow: auto; background: var(--color-raised); }
+.ox-slide-n { font-size: var(--text-micro); color: var(--color-muted); margin-bottom: 6px; }
+.ox-slide h3 { margin: 0 0 8px; font-size: var(--text-h3); font-weight: 650; }
+.ox-slide p { margin: 0 0 6px; font-size: var(--text-ui); }
 
 /* sidebar rows: a chat that made files carries a files mark (Claude's sidebar marks its artifact chats) */
-.sb-files { flex: none; display: inline-flex; align-items: center; gap: 3px; color: var(--color-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.sb-files { flex: none; display: inline-flex; align-items: center; gap: 3px; color: var(--color-muted); font-size: var(--text-micro); font-variant-numeric: tabular-nums; }
 .sb-files svg { width: 14px; height: 14px; }
 .sb-item:hover .sb-files, .sb-item:focus-within .sb-files { visibility: hidden; }
-.sb-proj-tag { flex: none; max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--color-muted); }
+.sb-proj-tag { flex: none; max-width: 80px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-micro); color: var(--color-muted); }
 
 /* ================================================================== third pass (owner 2026-11-18, Claude's right bar beside it):
    "organised, meaningful information", "right side bar space romba perusa", composer "romba perusa unhighlighted" */
 /* the right bar: Claude's width (~340 px); a file preview still opens wider */
-:root { --panel-w: 340px; }
+/* --panel-w: theme.css */
 @media (min-width: 900px) { .panel.is-wide { width: min(46vw, 720px); } }
 .pn-head { gap: 4px; padding-left: 10px; border-bottom: 0; }
-.pn-title { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; color: var(--color-text); padding-left: 4px; }
+.pn-title { flex: 1; min-width: 0; font-size: var(--text-ui); font-weight: 600; color: var(--color-text); padding-left: 4px; }
 .pn-back[hidden] { display: none; }
 .pn-back:not([hidden]) + .pn-title { padding-left: 0; }
 .panel .pn-body { padding-top: 4px; }
@@ -324,8 +257,8 @@ html:not(.serif-answers) .answer .md { font-size: 16px; line-height: 1.65; font-
 
 .ov-group { padding: 6px 6px 10px; border-bottom: 1px solid var(--color-line); }
 .ov-group:last-child { border-bottom: 0; }
-.ov-title { padding: 8px 8px 6px; font-size: 13px; font-weight: 600; color: var(--color-text); }
-.ov-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 0 8px; border: 0; border-radius: 9px; background: transparent;
+.ov-title { padding: 8px 8px 6px; font-size: var(--text-label); font-weight: 600; color: var(--color-text); }
+.ov-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 0 8px; border: 0; border-radius: var(--radius-control); background: transparent;
   color: var(--color-text); font: 400 14px var(--font-ui); text-align: left; }
 .ov-row > svg:first-child { flex: none; color: var(--color-text-2); }
 .ov-row > svg:last-child:not(:first-child) { flex: none; color: var(--color-muted); }
@@ -341,9 +274,9 @@ html:not(.serif-answers) .answer .md { font-size: 16px; line-height: 1.65; font-
 .ov-plan { padding: 2px 8px 8px 36px; }
 
 /* the top bar's right side: one tidy cluster of equal buttons; the files count as a small number beside the icon */
-.topbar .tb-more, .topbar .tb-panel { width: 32px; height: 32px; border-radius: 9px; }
+.topbar .tb-more, .topbar .tb-panel { width: 32px; height: 32px; border-radius: var(--radius-control); }
 .tb-panel { position: relative; width: auto !important; min-width: 32px; padding: 0 6px; gap: 4px; display: inline-flex; align-items: center; }
-.tb-badge { position: static; min-width: 0; height: auto; padding: 0; background: none; color: var(--color-text-2); font-size: 12.5px; font-weight: 500; box-shadow: none; }
+.tb-badge { position: static; min-width: 0; height: auto; padding: 0; background: none; color: var(--color-text-2); font-size: var(--text-label); font-weight: 500; box-shadow: none; }
 .tb-badge:empty { display: none; }
 
 /* composer, crisp like Claude's: a visible hairline, a modest height, a darker ring on focus */
@@ -352,10 +285,10 @@ html:not(.serif-answers) .answer .md { font-size: 16px; line-height: 1.65; font-
 .composer-card:focus-within, .composer.is-agent .composer-card:focus-within { box-shadow: 0 0 0 3px rgba(0, 0, 0, .04); border-color: rgba(0, 0, 0, .32); }
 /* :is() takes its most specific selector, so dark beats the 4-class light rules above and below (the landing box was white in dark, 2026-11-18) */
 :root[data-theme="dark"] :is(.composer-card, .hero-composer .composer.is-agent .composer-card) { border-color: rgba(255, 255, 255, .16); background: var(--color-raised); }
-.composer.is-followup .composer-card { min-height: 0; padding: 6px 6px 6px 14px; border-radius: 16px; }
+.composer.is-followup .composer-card { min-height: 0; padding: 6px 6px 6px 14px; border-radius: var(--radius-dialog); }
 .composer.is-followup .c-input { padding-top: 6px; padding-bottom: 6px; line-height: 22px; }
 .composer.is-followup .c-send { width: 32px; height: 32px; }
-.hero-composer .composer-card { padding: 8px 8px 8px 12px; border-radius: 18px; }
+.hero-composer .composer-card { padding: 8px 8px 8px 12px; border-radius: var(--radius-surface-card); }
 .hero-composer .c-input { min-height: 44px; }
 .c-input::placeholder { color: #80868a; }
 
@@ -380,7 +313,7 @@ html:not(.serif-answers) .answer .md { font-size: 16px; line-height: 1.65; font-
 
 /* header panel buttons, Claude's cluster: equal 34 px squares, the open view's button lit, a count beside Sources/Files */
 .tb-group { display: inline-flex; align-items: center; gap: 2px; padding-left: 8px; margin-left: 4px; border-left: 1px solid var(--color-line); }
-.topbar .tb-group .tb-panel { min-width: 34px; height: 34px; padding: 0 8px; border-radius: 9px; color: var(--color-text-2); }
+.topbar .tb-group .tb-panel { min-width: 34px; height: 34px; padding: 0 8px; border-radius: var(--radius-control); color: var(--color-text-2); }
 .topbar .tb-group .tb-panel:hover { background: var(--color-hover); color: var(--color-text); }
 .topbar .tb-group .tb-panel.on { background: var(--color-selected); color: var(--color-text); }
 .tb-ptab .tb-badge { margin-left: 3px; }
@@ -551,37 +484,37 @@ dialog.dlg[open] { animation: cm-spring 380ms cubic-bezier(.34, 1.56, .64, 1) bo
 .activity > .plan-card { margin: 8px 0 12px; }
 /* the live line reads like Claude's: the moving picture, the work in hand, its time, a chevron to open the steps */
 .activity.live > .act-head { margin-top: 2px; padding: 4px 0; }
-.activity.live .act-label { font-size: 15px; }
+.activity.live .act-label { font-size: var(--text-body); }
 
 /* ===================================================================== pass 2026-11-18 (late): Claude's turn look
    Owner: "original reply kum commands kum fonts difference aprm color difference kaami", "tool expansion ... old
    school", "download cards inum palaya". Claude's app (owner's screenshot): the model's prose in a serif at full ink;
    step rows in the sans UI font, smaller and grey; an opened step group is one rounded box of rows; a command sits in
    a code block with coloured words and a copy button, its output under it, quieter. */
-html.serif-answers .tl-say-md { font-family: var(--font-answer); font-size: 16.5px; line-height: 1.65; color: var(--color-text); }
-html.serif-answers .answer .md { font-size: 16.5px; line-height: 1.7; }
+html.serif-answers .tl-say-md { font-family: var(--font-answer); font-size: var(--text-answer); line-height: 1.65; color: var(--color-text); }
+html.serif-answers .answer .md { font-size: var(--text-answer); line-height: 1.7; }
 html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-size: .8em; }
-.tl-ghead { font-family: var(--font-ui); font-size: 13.5px; color: var(--color-muted); }
+.tl-ghead { font-family: var(--font-ui); font-size: var(--text-label); color: var(--color-muted); }
 .tl-ghead:hover { color: var(--color-text); }
 
 /* the opened group: one box of rows */
-.tl-group.open > .timeline { margin: 4px 0 12px; padding: 4px 0; border: 1px solid var(--color-line); border-radius: 14px; background: var(--color-raised, #fff); max-width: 100%; box-sizing: border-box; }
+.tl-group.open > .timeline { margin: 4px 0 12px; padding: 4px 0; border: 1px solid var(--color-line); border-radius: var(--radius-composer-reply); background: var(--color-raised, #fff); max-width: 100%; box-sizing: border-box; }
 .tl-group.open > .timeline > .tl-item + .tl-item { border-top: 1px solid var(--color-line); }
 .tl-group .tl-item { padding: 0 14px; }
-.tl-group .tl-row { min-height: 40px; padding: 8px 0; font-family: var(--font-ui); font-size: 13.5px; color: var(--color-text-2); border-radius: 0; background: none; }
+.tl-group .tl-row { min-height: 40px; padding: 8px 0; font-family: var(--font-ui); font-size: var(--text-label); color: var(--color-text-2); border-radius: 0; background: none; }
 .tl-group button.tl-row:hover { background: none; color: var(--color-text); }
 .tl-group .tl-item[data-state="done"] .tl-dot, .tl-group .tl-item[data-state="note"] .tl-dot { display: none; }  /* Claude's rows carry no icons */
-.tl-group .tl-meta { font-size: 12px; color: var(--color-muted); }
+.tl-group .tl-meta { font-size: var(--text-caption); color: var(--color-muted); }
 .tl-group .tl-chev { color: var(--color-muted); }
 .tl-group .tl-row[aria-expanded="true"] .tl-chev { transform: rotate(90deg); }
 .tl-group .tl-body { margin: 0; padding: 0 0 12px; }
 
 /* the step's command and output */
-.tl-group .tl-io { border: 1px solid var(--color-line); border-radius: 10px; background: var(--color-code-bg, #f7f7f5); overflow: hidden; }
+.tl-group .tl-io { border: 1px solid var(--color-line); border-radius: var(--radius-code); background: var(--color-code-bg, #f7f7f5); overflow: hidden; }
 .tl-group .tl-args { position: relative; display: flex; gap: 10px; align-items: flex-start; padding: 10px 44px 10px 14px; border-bottom: 1px solid var(--color-line); white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: visible; font: 12.5px/20px var(--font-mono); color: var(--color-text); }
 .tl-group .tl-args:last-child { border-bottom: 0; }
 .tl-group .tl-prompt { color: var(--color-muted); user-select: none; }
-.tl-group .tl-copy { position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; border-radius: 8px; color: var(--color-muted); background: transparent; opacity: 0; transition: opacity 140ms; }
+.tl-group .tl-copy { position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; border-radius: var(--radius-control); color: var(--color-muted); background: transparent; opacity: 0; transition: opacity 140ms; }
 .tl-group .tl-io:hover .tl-copy, .tl-group .tl-copy:focus-visible, .tl-group .tl-copy.ok { opacity: 1; }
 .tl-group .tl-copy:hover { background: var(--color-hover); color: var(--color-text); }
 .tl-group .tl-out { max-height: 220px; padding: 10px 14px; font: 12px/19px var(--font-mono); color: var(--color-text-2); background: transparent; }
@@ -596,13 +529,13 @@ html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-s
 :root[data-theme="dark"] .sh-op, :root[data-theme="dark"] .sh-var { color: #ffb86b; }
 
 /* file card: the file as a small page */
-.file-card, .file-card:hover { max-width: 440px; border-radius: 14px; border-color: var(--color-line); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
+.file-card, .file-card:hover { max-width: 440px; border-radius: var(--radius-composer-reply); border-color: var(--color-line); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
 .file-card:hover { border-color: var(--color-line-strong); box-shadow: 0 6px 20px -10px rgba(0,0,0,.22); transform: translateY(-1px) !important; }
 .file-row { display: flex; align-items: center; gap: 8px; padding: 10px 12px 10px 10px; }
 .file-open, .file-open:hover { display: flex; align-items: center; gap: 14px; flex: 1; min-width: 0; padding: 0; background: none; }
 .file-open:hover .file-name { text-decoration: none; }
-.file-thumb { flex: none; display: grid; place-items: center; width: 56px; height: 64px; border-radius: 8px; background: var(--color-code-bg, #f7f7f5); border: 1px solid var(--color-line); overflow: hidden; }
-.file-thumb .tile, .file-thumb .tile.tile { width: 30px !important; height: 30px !important; border-radius: 7px; }
+.file-thumb { flex: none; display: grid; place-items: center; width: 56px; height: 64px; border-radius: var(--radius-control); background: var(--color-code-bg, #f7f7f5); border: 1px solid var(--color-line); overflow: hidden; }
+.file-thumb .tile, .file-thumb .tile.tile { width: 30px !important; height: 30px !important; border-radius: var(--radius-btn-sm); }
 .file-thumb.has-page { place-items: start; background: #fff; }
 :root[data-theme="dark"] .file-thumb.has-page { background: #232323; }
 .file-page { display: flex; flex-direction: column; gap: 1.5px; width: 100%; padding: 6px 5px; box-sizing: border-box; font: 500 4.6px/5.6px var(--font-mono); color: var(--color-text-2); -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent); mask-image: linear-gradient(to bottom, #000 70%, transparent); }
@@ -611,9 +544,9 @@ html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-s
 .fp-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); grid-auto-flow: column; border-bottom: .5px solid var(--color-line); padding: 1.2px 0; }
 .fp-head { font-weight: 700; color: var(--color-text); border-bottom-color: var(--color-line-strong); }
 .fp-cell { overflow: hidden; white-space: nowrap; padding-right: 2px; }
-.file-name { font-family: var(--font-ui); font-size: 14.5px; font-weight: 560; letter-spacing: -0.01em; }
-.file-sub { font-size: 12.5px; color: var(--color-muted); margin-top: 2px; }
-.file-dl { flex: none; width: 34px; height: 34px; border: 0; border-radius: 10px; color: var(--color-text-2); background: transparent; }
+.file-name { font-family: var(--font-ui); font-size: var(--text-ui); font-weight: 560; letter-spacing: -0.01em; }
+.file-sub { font-size: var(--text-label); color: var(--color-muted); margin-top: 2px; }
+.file-dl { flex: none; width: 34px; height: 34px; border: 0; border-radius: var(--radius-code); color: var(--color-text-2); background: transparent; }
 .file-dl:hover { background: var(--color-hover); color: var(--color-text); }
 
 /* ===================================================================== pass 2026-11-18 (later): stable task list,
@@ -621,7 +554,7 @@ html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-s
    poganum", "spacing uneven", "ivalo periya download card vendam". */
 
 /* Claude's task list: rows only, filled ticks, one soft box */
-.plan-card, .activity > .plan-card, .activity.live > .plan-card { max-width: 100%; margin: 4px 0 0; border: 1px solid var(--color-line); border-radius: 16px; background: var(--color-bg); box-shadow: 0 1px 2px rgba(0,0,0,.03); animation: cm-rise 220ms var(--cm-ease) both; }
+.plan-card, .activity > .plan-card, .activity.live > .plan-card { max-width: 100%; margin: 4px 0 0; border: 1px solid var(--color-line); border-radius: var(--radius-dialog); background: var(--color-bg); box-shadow: 0 1px 2px rgba(0,0,0,.03); animation: cm-rise 220ms var(--cm-ease) both; }
 .plan-list { padding: 14px 18px; gap: 6px; }
 .plan-item { gap: 12px; padding: 2px 0; font: 400 14.5px/22px var(--font-ui); color: var(--color-text-2); }
 .plan-mark { width: 18px; height: 18px; margin-top: 2px; border: 1.5px solid var(--color-line-strong); }
@@ -652,20 +585,20 @@ html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-s
 
 /* file cards: one small size for every format; a picture is just the picture */
 .file-list { display: flex; flex-direction: column; gap: 10px; }
-.file-card, .file-card:hover { max-width: 460px; border: 0; border-radius: 14px; background: var(--color-hover, #f4f4f2); box-shadow: none; transform: none !important; }
+.file-card, .file-card:hover { max-width: 460px; border: 0; border-radius: var(--radius-composer-reply); background: var(--color-hover, #f4f4f2); box-shadow: none; transform: none !important; }
 .file-card:hover { background: var(--color-line, #ececea); }
 .file-row { padding: 12px 12px 12px 14px; gap: 10px; }
 .file-open, .file-open:hover { gap: 12px; }
-.file-thumb, .file-thumb.has-page { width: 40px; height: 40px; border: 0; border-radius: 10px; background: var(--color-bg); place-items: center; }
+.file-thumb, .file-thumb.has-page { width: 40px; height: 40px; border: 0; border-radius: var(--radius-code); background: var(--color-bg); place-items: center; }
 .file-thumb .tile, .file-thumb .tile.tile { width: 22px !important; height: 22px !important; background: none !important; border-radius: 0; }
-.file-name { font-size: 14.5px; font-weight: 500; }
-.file-sub { font-size: 12.5px; margin-top: 1px; }
+.file-name { font-size: var(--text-ui); font-weight: 500; }
+.file-sub { font-size: var(--text-label); margin-top: 1px; }
 .file-dl { width: 32px; height: 32px; opacity: 0; transition: opacity 140ms; }
 .file-card:hover .file-dl, .file-dl:focus-visible { opacity: 1; }
-.file-card.is-image, .file-card.is-image:hover { width: fit-content; max-width: 340px; background: none; border-radius: 12px; overflow: hidden; }
+.file-card.is-image, .file-card.is-image:hover { width: fit-content; max-width: 340px; background: none; border-radius: var(--radius-card); overflow: hidden; }
 .file-card.is-image .file-row { display: none; }
-.file-card.is-image .file-pic { width: auto; height: auto; max-height: none; aspect-ratio: auto; display: block; padding: 0; border: 0; background: none; border-radius: 12px; overflow: hidden; }
-.file-card.is-image .file-pic img { display: block; max-width: 340px; max-height: 260px; width: auto; height: auto; object-fit: initial; border-radius: 12px; }
+.file-card.is-image .file-pic { width: auto; height: auto; max-height: none; aspect-ratio: auto; display: block; padding: 0; border: 0; background: none; border-radius: var(--radius-card); overflow: hidden; }
+.file-card.is-image .file-pic img { display: block; max-width: 340px; max-height: 260px; width: auto; height: auto; object-fit: initial; border-radius: var(--radius-card); }
 /* while it works, the turn is one column: steps and notes, then the text being written, then the task list, then the
    live line, so new text always lands above the task list ("answers tha task ku mela poganum") */
 .turn-ai.live { display: flex; flex-direction: column; }
@@ -682,16 +615,16 @@ html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-s
 
 /* 2026-11-18 owner ("claude small neat, namalodathu gigantic ah iruku images"): Claude's picture in a reply is a small
    thumbnail (about 200 px wide) that opens full size on click; the file card is short and narrow */
-.file-card.is-image, .file-card.is-image:hover { max-width: 210px; border-radius: 10px; }
-.file-card.is-image .file-pic, .file-card.is-image .file-pic img { max-width: 210px; max-height: 150px; border-radius: 10px; }
+.file-card.is-image, .file-card.is-image:hover { max-width: 210px; border-radius: var(--radius-code); }
+.file-card.is-image .file-pic, .file-card.is-image .file-pic img { max-width: 210px; max-height: 150px; border-radius: var(--radius-code); }
 .file-card.is-image .file-pic img { object-fit: cover; }
-.file-card, .file-card:hover { max-width: 360px; border-radius: 12px; }
+.file-card, .file-card:hover { max-width: 360px; border-radius: var(--radius-card); }
 .file-row { padding: 9px 10px 9px 10px; gap: 8px; }
 .file-open, .file-open:hover { gap: 10px; }
-.file-thumb, .file-thumb.has-page { width: 34px; height: 34px; border-radius: 8px; }
+.file-thumb, .file-thumb.has-page { width: 34px; height: 34px; border-radius: var(--radius-control); }
 .file-thumb .tile, .file-thumb .tile.tile { width: 18px !important; height: 18px !important; }
-.file-name { font-size: 13.5px; line-height: 18px; }
-.file-sub { font-size: 12px; line-height: 16px; }
+.file-name { font-size: var(--text-label); line-height: 18px; }
+.file-sub { font-size: var(--text-caption); line-height: 16px; }
 .file-list { gap: 8px; }
 .file-dl { width: 28px; height: 28px; }
 /* media first, pictures in one row; every other file on its own line under them */
@@ -726,25 +659,24 @@ html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-s
 .hero-logo { width: 44px; height: 44px; }
 .hero-title, .main.is-landing .hero-title {
   font-family: var(--font-answer); font-weight: 400; font-size: 44px; line-height: 52px; letter-spacing: -0.015em;
-  color: #1f1e1d; text-align: left;
+  color: var(--color-text); text-align: left;          /* theme token, so dark mode follows (was #1f1e1d) */
 }
-:root[data-theme="dark"] .hero-title, :root[data-theme="dark"] .main.is-landing .hero-title { color: var(--color-text); }
 .hero-composer .composer-card, .hero-composer .composer.is-agent .composer-card {
-  border: 1px solid #dcdcd8; border-radius: 22px; background: var(--color-bg);
+  border: 1px solid #dcdcd8; border-radius: var(--radius-surface-sheet); background: var(--color-bg);
   box-shadow: 0 1px 2px rgba(0, 0, 0, .03), 0 8px 28px -14px rgba(0, 0, 0, .14); padding: 14px 14px 12px 18px;
 }
 .hero-composer .composer-card:focus-within { border-color: #c9c9c4; box-shadow: 0 1px 2px rgba(0, 0, 0, .04), 0 10px 32px -14px rgba(0, 0, 0, .18); transform: none; }
-.hero-composer .c-input { min-height: 64px; font-size: 17px; line-height: 25px; font-weight: 400; padding: 4px 2px; }
-.c-input { font-weight: 400; color: #1f1e1d; }
-.c-input::placeholder { color: #8d8d89; font-weight: 400; opacity: 1; }
+.hero-composer .c-input { min-height: 64px; font-size: var(--text-h3); line-height: 25px; font-weight: 400; padding: 4px 2px; }
+.c-input { font-weight: 400; color: var(--color-text); }
+/* placeholder from the token: WCAG 2.2 SC 1.4.3 covers placeholder text; #8d8d89 was 3.33:1 on #fff, the token is 4.97 */
+.c-input::placeholder { color: var(--color-placeholder); font-weight: 400; opacity: 1; }
 .hero-composer .c-bar .ib svg, .hero-composer .c-tool svg { stroke-width: 1.6; }
 /* replies: the serif at regular weight, a little larger, near-black (Claude's reading text) */
-:root { --weight-answer: 400; }
-html.serif-answers .answer .md, html.serif-answers .tl-say-md { font-weight: 400; color: #1f1e1d; }
-html.serif-answers .answer .md { font-size: 17px; line-height: 1.68; letter-spacing: -0.003em; }
-html.serif-answers .tl-say-md { font-size: 17px; line-height: 1.65; }
+/* --weight-answer: theme.css */
+html.serif-answers .answer .md, html.serif-answers .tl-say-md { font-weight: 400; color: var(--color-text); }
+html.serif-answers .answer .md { font-size: var(--text-h3); line-height: 1.68; letter-spacing: -0.003em; }
+html.serif-answers .tl-say-md { font-size: var(--text-h3); line-height: 1.65; }
 html.serif-answers .answer .md strong { font-weight: 600; }
-html[data-theme="dark"] .answer .md, html[data-theme="dark"] .tl-say-md, html[data-theme="dark"] .c-input { color: var(--color-text); }
 
 /* ===================================================================== 2026-11-18 evening (owner, Arcnave beside
    Claude's app: "replies font maarala", "grey dot inume varuthu", "stop button romba perusa", "AI composer ku keela
@@ -754,11 +686,10 @@ html[data-theme="dark"] .answer .md, html[data-theme="dark"] .tl-say-md, html[da
 /* replies in Inter (owner picked it over the serif): the sans of Claude's desktop app, near-black, regular weight;
    harness.css set every answer in --font-answer whatever the setting, so Modern never showed */
 html:not(.serif-answers) .answer, html:not(.serif-answers) .answer .md, html:not(.serif-answers) .tl-say-md {
-  font-family: var(--font-ui); font-weight: 400; color: #1f1e1d; letter-spacing: -0.006em; }
-html:not(.serif-answers) .answer .md { font-size: 15.5px; line-height: 1.7; }
-html:not(.serif-answers) .tl-say-md { font-size: 15.5px; line-height: 1.68; }
+  font-family: var(--font-ui); font-weight: 400; color: var(--color-text); letter-spacing: -0.006em; }
+html:not(.serif-answers) .answer .md { font-size: var(--text-body); line-height: 1.7; }
+html:not(.serif-answers) .tl-say-md { font-size: var(--text-body); line-height: 1.68; }
 html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md strong { font-weight: 600; }
-:root[data-theme="dark"] .answer .md, :root[data-theme="dark"] .tl-say-md { color: var(--color-text); }
 
 /* no streaming dot (answer.js no longer adds one; this hides any left in a saved page) */
 .stream-dot { display: none !important; }
@@ -772,11 +703,11 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
    (the halo current AI apps put under their prompt box); on focus it lifts a little more */
 .composer-card, .hero-composer .composer-card, .composer.is-followup .composer-card, .composer.is-agent .composer-card,
 .hero-composer .composer.is-agent .composer-card {
-  background: #fff; border: 1px solid rgba(0, 0, 0, .12);
+  background: var(--color-raised); border: 1px solid rgba(0, 0, 0, .12);
   box-shadow: 0 1px 2px rgba(0, 0, 0, .05), 0 6px 16px -8px rgba(0, 0, 0, .12), 0 22px 44px -22px rgba(16, 60, 44, .22); }
 .composer-card:focus-within, .hero-composer .composer-card:focus-within, .composer.is-agent .composer-card:focus-within {
   border-color: rgba(0, 0, 0, .18); transform: translateY(-1px);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .05), 0 10px 22px -10px rgba(0, 0, 0, .16), 0 30px 60px -24px rgba(16, 60, 44, .30); }
+  box-shadow: var(--c-composer-shadow-focus), 0 10px 22px -10px rgba(0, 0, 0, .16), 0 30px 60px -24px rgba(16, 60, 44, .30); }
 .hero-composer, .dock .composer { position: relative; isolation: isolate; }
 .hero-composer::before, .dock .composer::before { content: ""; position: absolute; z-index: -1; pointer-events: none; border-radius: 50%;
   background: radial-gradient(closest-side, rgba(46, 139, 99, .16), rgba(124, 200, 238, .10) 55%, transparent);
@@ -785,14 +716,22 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .dock .composer::before { content: none; }   /* in a chat the shadow alone; a glow there read as a band over the box */
 .hero-composer:focus-within::before, .dock .composer:focus-within::before { opacity: 1; }
 :root[data-theme="dark"] :is(.composer-card, .hero-composer .composer.is-agent .composer-card) { background: var(--color-raised); border-color: rgba(255, 255, 255, .16); }
+/* 2026-11-29 audit T2: the composer's text box has no outline, so the card's ring is its keyboard focus indicator
+   (WCAG 2.2 SC 2.4.7; 3:1 per SC 1.4.11). The rules above replaced the theme's --c-composer-shadow-focus with a grey
+   shadow, and in dark the :is() rule above (5 classes) also won the border; this rule (same :is(), one more
+   pseudo-class) lets the token show in both themes. */
+:root :is(.composer-card, .hero-composer .composer.is-agent .composer-card):focus-within {
+  box-shadow: var(--c-composer-shadow-focus), 0 10px 22px -10px rgba(0, 0, 0, .16), 0 30px 60px -24px rgba(16, 60, 44, .30); }
+:root[data-theme="dark"] :is(.composer-card, .hero-composer .composer.is-agent .composer-card):focus-within {
+  box-shadow: var(--c-composer-shadow-focus), 0 18px 40px -14px rgba(0, 0, 0, .8); }
 :root[data-theme="dark"] .hero-composer::before, :root[data-theme="dark"] .dock .composer::before { opacity: .35; }
 
 /* less room under the chat box: the + / note / Agent row sits close under it and the dock ends right after */
 .dock { padding-bottom: 6px; }
 .composer.is-followup .c-below { margin-top: 3px; min-height: 26px; padding: 0 2px; }
 .composer.is-followup .c-below .c-tool:not(.c-agent) { width: 28px; height: 28px; }
-.composer.is-followup .c-below-r .c-agent { height: 26px; padding: 0 8px; font-size: 13px; }
-.composer.is-followup .c-note { font-size: 11.5px; }
+.composer.is-followup .c-below-r .c-agent { height: 26px; padding: 0 8px; font-size: var(--text-label); }
+.composer.is-followup .c-note { font-size: var(--text-micro); }
 
 /* the live mark: four dots that re-form for the work in hand and glide between formations (runview.js setGlyph).
    Thinking: they orbit and breathe. A command: a wave runs along a row. A file: a 2x2 block builds up. Reading: a
@@ -861,7 +800,7 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
   mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2.5px)); }
 .ov-ring.is-high { background: conic-gradient(var(--color-warn) calc(var(--p, 0) * 1%), color-mix(in srgb, var(--color-text) 12%, transparent) 0); }
 .ov-split { list-style: none; margin: 0 0 4px; padding: 0 8px 0 35px; display: grid; gap: 0; }
-.ov-split li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: 13px; color: var(--color-text-2); }
+.ov-split li { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; font-size: var(--text-label); color: var(--color-text-2); }
 .ov-split-v { color: var(--color-muted); font-variant-numeric: tabular-nums; }
 .ov-row.is-live .ov-value { color: var(--color-brand); }
 .ov-row > svg:last-child { transition: transform 220ms var(--cm-ease); }
@@ -891,7 +830,7 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 
 /* thought ghost: the model's latest thinking words drift past after the live status, the older end fading out */
 .act-ghost { display: none; flex: 0 1 340px; min-width: 0; max-width: 340px; margin-left: 12px; overflow: hidden; justify-content: flex-end;
-  font-size: 13px; font-style: italic; color: var(--color-muted);
+  font-size: var(--text-label); font-style: italic; color: var(--color-muted);
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 38%); mask-image: linear-gradient(90deg, transparent, #000 38%); }
 .act-ghost-t { flex: none; white-space: nowrap; }
 .activity.live .act-ghost.has, .turn-ai.live .act-ghost.has { display: inline-flex; animation: gh-in 400ms var(--cm-ease) both; }
@@ -903,11 +842,17 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
    the light used to move by background-position, which repaints the block on every frame. Now the band is a fixed
    gradient and the pseudo-element itself moves with transform + opacity only, which the compositor runs without
    repainting (web.dev "Stick to compositor-only properties and manage layer count"). */
-.answer .md .blk-in::after { content: ""; position: absolute; inset: -2px -6px; pointer-events: none; border-radius: 6px;
+.answer .md .blk-in::after { content: ""; position: absolute; inset: -2px -6px; pointer-events: none; border-radius: var(--radius-badge);
   background: linear-gradient(100deg, transparent 30%, rgba(124, 200, 238, .28) 46%, rgba(46, 139, 99, .20) 54%, transparent 70%);
   transform: translateX(-55%); opacity: 0; will-change: transform, opacity;
   animation: sw-light 1100ms cubic-bezier(.3, .6, .3, 1) calc(60ms + var(--age, 0ms)) both; }
 .answer .md li.blk-in::after, .answer .md ol.blk-in::after, .answer .md ul.blk-in::after { inset: -2px -6px -2px -22px; }
+/* 2026-11-29 (owner's screenshot "table la empty space neraya iruku", chat t_a73eb42f07): the table's frame is its own
+   scroll box, so the light inside it (ending at translateX(55%), inset -2px) widened what could be scrolled from 718 to
+   1126 px and added 2 px of height: an empty band to the right and a second scrollbar. CSS Overflow 3: a scroll
+   container's scrollable overflow includes the transformed boxes of its positioned descendants. No light inside a
+   scroll box. */
+.answer .md .table-scroll.blk-in::after { content: none; }
 @keyframes sw-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @keyframes sw-light { from { transform: translateX(-55%); opacity: 0; } 12% { opacity: 1; } 80% { opacity: 1; } to { transform: translateX(55%); opacity: 0; } }
 :root[data-theme="dark"] .answer .md .blk-in::after { mix-blend-mode: screen; }
@@ -1114,11 +1059,11 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
    (util.js lightbox). Files are row cards (ChatGPT): a coloured format square, the name, type and size. In the message
    box a picture is a 64 px square thumbnail. */
 .turn-user .u-media { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin: 0 0 8px; }
-.u-img { position: relative; display: block; padding: 0; border: 0; border-radius: 18px; overflow: hidden; cursor: zoom-in;
+.u-img { position: relative; display: block; padding: 0; border: 0; border-radius: var(--radius-surface-card); overflow: hidden; cursor: zoom-in;
   background: var(--color-hover); box-shadow: 0 0 0 1px rgb(0 0 0 / .06), 0 8px 24px -12px rgb(0 0 0 / .28);
   transition: transform .25s cubic-bezier(.2, .9, .25, 1), box-shadow .25s; }
 .u-img:hover { transform: translateY(-2px); box-shadow: 0 0 0 1px rgb(0 0 0 / .08), 0 14px 32px -14px rgb(0 0 0 / .36); }
-.u-img:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+.u-img:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
 .u-img img { display: block; opacity: 0; filter: blur(10px); transform: scale(1.03);
   transition: opacity .45s ease, filter .55s ease, transform .55s cubic-bezier(.2, .9, .25, 1); }
 .u-img.is-loaded img { opacity: 1; filter: none; transform: none; }
@@ -1130,43 +1075,43 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 
 /* file row cards, in the sent question and the message box */
 .u-atts .att-tile, .c-atts .att-tile:not(.has-thumb) { width: auto; height: auto; min-width: 180px; max-width: 280px;
-  flex-direction: row; align-items: center; justify-content: flex-start; gap: 10px; padding: 8px 14px 8px 8px; border-radius: 16px;
+  flex-direction: row; align-items: center; justify-content: flex-start; gap: 10px; padding: 8px 14px 8px 8px; border-radius: var(--radius-dialog);
   background: var(--color-raised); box-shadow: 0 0 0 1px var(--color-line), 0 4px 14px -10px rgb(0 0 0 / .25);
   transition: box-shadow .2s, transform .2s cubic-bezier(.2, .9, .25, 1); }
 .u-atts .att-tile:hover, .c-atts .att-tile:not(.has-thumb):hover { transform: translateY(-1px);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-text) 18%, var(--color-line)), 0 8px 20px -12px rgb(0 0 0 / .3); }
-.att-ico { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px; }
+.att-ico { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: var(--radius-code); }
 .att-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; text-align: left; }
-.att-body .att-tname { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; line-height: 17px; font-weight: 550; -webkit-line-clamp: unset; }
-.att-body .att-tsub { font-size: 11.5px; line-height: 15px; }
+.att-body .att-tname { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-label); line-height: 17px; font-weight: 550; -webkit-line-clamp: unset; }
+.att-body .att-tsub { font-size: var(--text-micro); line-height: 15px; }
 /* 2026-11-28 owner (screenshot of the Claude desktop app's message box, "intha mari irukanum"; before that "oru neat
    card ila ... looks like pure beta"): an attached file in the message box is a square tile as Claude shows it — the
    name wrapped over up to four lines, a small grey type badge at the bottom left, no coloured icon; a picture fills the
    same square. The remove button sits inside the tile (it sat at -6px outside a tile that clips, a cut black blob) and
    shows on hover; a failed file keeps it shown, says why in red under the name and marks the badge with a lock. */
 .c-atts .att-tile.sq { width: 120px; height: 120px; min-width: 0; max-width: none; flex-direction: column; align-items: stretch;
-  justify-content: space-between; gap: 6px; padding: 10px 10px 9px; border-radius: 12px; background: var(--color-raised);
+  justify-content: space-between; gap: 6px; padding: 10px 10px 9px; border-radius: var(--radius-card); background: var(--color-raised);
   box-shadow: 0 0 0 1px var(--color-line); }
 .c-atts .att-tile.sq:hover { transform: none; box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-text) 22%, var(--color-line)); }
 .c-atts .att-tile.sq .att-ico { display: none; }
 .c-atts .att-tile.sq .att-body { gap: 3px; min-height: 0; overflow: hidden; padding-right: 18px; }
 .c-atts .att-tile.sq .att-tname { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4; font-size: 12.5px; line-height: 16px; font-weight: 500; color: var(--color-text); }
-.c-atts .att-tile.sq .att-tsub { font-size: 11px; line-height: 14px; }
+  -webkit-line-clamp: 4; font-size: var(--text-label); line-height: 16px; font-weight: 500; color: var(--color-text); }
+.c-atts .att-tile.sq .att-tsub { font-size: var(--text-micro); line-height: 14px; }
 .att-pill { flex: none; align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px;
-  border-radius: 6px; background: color-mix(in srgb, var(--color-text) 6%, transparent); color: var(--color-muted);
-  font-size: 10.5px; font-weight: 600; letter-spacing: .03em; }
+  border-radius: var(--radius-badge); background: color-mix(in srgb, var(--color-text) 6%, transparent); color: var(--color-muted);
+  font-size: var(--text-micro); font-weight: 600; letter-spacing: .03em; }
 .att-pill.is-err { background: var(--color-err-bg); color: var(--color-err); }
 .c-atts .att-tile.sq .c-att-bar { left: 10px; right: 10px; bottom: 4px; }
 .c-atts .att-tile.sq.is-error { background: color-mix(in srgb, var(--color-err) 4%, var(--color-raised));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-err) 40%, var(--color-line)); }
 .c-atts .att-tile.sq.is-error .att-tname { -webkit-line-clamp: 2; }
 .c-atts .att-tile.sq.is-error .att-tsub { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
-.c-atts .att-tile.has-thumb { width: 120px; height: 120px; border-radius: 12px; box-shadow: 0 0 0 1px var(--color-line); }
+.c-atts .att-tile.has-thumb { width: 120px; height: 120px; border-radius: var(--radius-card); box-shadow: 0 0 0 1px var(--color-line); }
 .c-atts .att-tile.has-thumb .att-foot { padding: 22px 8px 7px; background: linear-gradient(transparent, rgb(0 0 0 / .7)); }
 /* the progress words over a picture stay white (the brand green on a photo could not be read: owner's screenshot) */
 .c-atts .att-tile.has-thumb.is-reading .att-tsub, .c-atts .att-tile.has-thumb .att-tsub { color: #fff; font-weight: 500; }
-.c-atts .att-tile.has-thumb .att-tsub { font-size: 10.5px; }
+.c-atts .att-tile.has-thumb .att-tsub { font-size: var(--text-micro); }
 /* 2026-11-28 owner ("cross symbol placement thapu", screenshots): the remove button was a bare x over the photo and a
    red x beside the name of a failed file, each in its own place. Now one button for every tile: a small white circle
    with a hairline ring inside the tile's top-right corner, level with the first line of the name; shown on hover or
@@ -1174,8 +1119,9 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
    border, and the red tile already says what is wrong); always shown on touch screens, which have no hover. */
 .c-atts .att-tile.c-att { overflow: visible; }
 .c-atts .att-tile.has-thumb .att-thumb { border-radius: inherit; }
-.c-atts .att-tile.has-thumb .att-foot { border-radius: 0 0 12px 12px; }
-.c-atts .att-tile .c-att-x { top: 7px; right: 7px; width: 20px; height: 20px; margin: 0; border-radius: 50%; corner-shape: round;
+.c-atts .att-tile.has-thumb .att-foot { border-radius: 0 0 var(--radius-card) var(--radius-card); }
+/* 24 px (was 20), same centre: WCAG 2.2 SC 2.5.8 target size >= 24x24 (technique C42, min size) */
+.c-atts .att-tile .c-att-x { top: 5px; right: 5px; width: 24px; height: 24px; margin: 0; border-radius: 50%; corner-shape: round;
   background: var(--color-raised); color: var(--color-text); box-shadow: 0 0 0 1px var(--color-line), 0 1px 3px rgb(0 0 0 / .18);
   z-index: 2; }
 .c-atts .att-tile .c-att-x:hover { background: color-mix(in srgb, var(--color-text) 8%, var(--color-raised)); }
@@ -1187,11 +1133,11 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .lightbox { position: fixed; inset: 0; z-index: 9000; display: grid; place-items: center; padding: 48px 24px 56px;
   background: rgb(10 12 11 / 0); backdrop-filter: blur(0); transition: background .25s, backdrop-filter .25s; cursor: zoom-out; }
 .lightbox.in { background: rgb(10 12 11 / .78); backdrop-filter: blur(6px); }
-.lb-img { max-width: min(92vw, 1600px); max-height: calc(100vh - 120px); border-radius: 12px; box-shadow: 0 24px 80px -20px rgb(0 0 0 / .6); cursor: default; }
+.lb-img { max-width: min(92vw, 1600px); max-height: calc(100vh - 120px); border-radius: var(--radius-card); box-shadow: 0 24px 80px -20px rgb(0 0 0 / .6); cursor: default; }
 .lb-close { position: absolute; top: 14px; right: 14px; width: 36px; height: 36px; border-radius: 50%; color: #fff;
   background: rgb(255 255 255 / .14); opacity: 0; transition: opacity .2s, background .2s; }
 .lb-close:hover { background: rgb(255 255 255 / .24); }
-.lb-cap { position: absolute; left: 0; right: 0; bottom: 18px; text-align: center; font-size: 13px; color: rgb(255 255 255 / .8); opacity: 0; transition: opacity .2s; }
+.lb-cap { position: absolute; left: 0; right: 0; bottom: 18px; text-align: center; font-size: var(--text-label); color: rgb(255 255 255 / .8); opacity: 0; transition: opacity .2s; }
 .lightbox.in .lb-close, .lightbox.in .lb-cap { opacity: 1; }
 @media (prefers-reduced-motion: reduce) { .u-img img, .u-img, .lightbox { transition: none; } }
 
@@ -1214,9 +1160,9 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 @keyframes ag-pulse { 0% { transform: scale(1); opacity: .55; } 70%, 100% { transform: scale(3); opacity: 0; } }
 .ov-agents { display: grid; gap: 1px; padding: 0 4px 6px 30px; }
 .ov-agents:not([hidden]) { animation: cm-rise 200ms var(--cm-ease) both; }
-.ag-card { position: relative; display: grid; gap: 0; padding: 5px 6px; border-radius: 7px; cursor: pointer; transition: background-color 140ms var(--cm-ease); }
+.ag-card { position: relative; display: grid; gap: 0; padding: 5px 6px; border-radius: var(--radius-btn-sm); cursor: pointer; transition: background-color 140ms var(--cm-ease); }
 .ag-card:hover { background: var(--color-hover); }
-.ag-card:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 0; }
+.ag-card:focus-visible { outline: var(--focus-ring); outline-offset: 0; }
 .ag-card.is-new { animation: ag-in 320ms var(--cm-ease) both; }
 /* 2026-11-20: the soft blur-in is back. It plays once per new card (320 ms), not in a loop, so it does not add to the
    frame cost while answers stream. */
@@ -1227,17 +1173,18 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .ag-mark { flex: none; width: 13px; height: 13px; display: grid; place-items: center; border-radius: 50%; }
 .ag-done .ag-mark { background: var(--color-text-2); color: var(--color-bg); }
 .ag-done .ag-mark svg { width: 8px; height: 8px; stroke-width: 3.5; }
-.ag-mark-sq { width: 6px; height: 6px; border-radius: 1.5px; background: var(--color-muted); }
+.ag-mark-sq { width: 6px; height: 6px; border-radius: 1.var(--radius-check); background: var(--color-muted); }
 .ag-error .ag-mark-sq { background: #d9534f; }
-.ag-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--color-text); }
-.ag-time { flex: none; font-size: 11px; color: var(--color-muted); font-variant-numeric: tabular-nums; }
-.ag-stop { flex: none; width: 18px; height: 18px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%;
+.ag-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-label); font-weight: 500; color: var(--color-text); }
+.ag-time { flex: none; font-size: var(--text-micro); color: var(--color-muted); font-variant-numeric: tabular-nums; }
+/* 24 px (was 18): WCAG 2.2 SC 2.5.8 target size >= 24x24 (technique C42, min size) */
+.ag-stop { flex: none; width: 24px; height: 24px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%;
   background: transparent; color: var(--color-text-2); cursor: pointer; transition: background-color 120ms var(--cm-ease), color 120ms, transform 120ms var(--cm-ease); }
 .ag-stop:hover { background: var(--color-press, var(--color-hover)); color: var(--color-text); transform: scale(1.1); }
 .ag-stop:active { transform: scale(.92); }
 .ag-stop:disabled { opacity: .4; cursor: default; transform: none; }
-.ag-stop-sq { width: 7px; height: 7px; border-radius: 1.5px; background: currentColor; }
-.ag-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding-left: 20px; font-size: 11.5px; line-height: 16px; }
+.ag-stop-sq { width: 7px; height: 7px; border-radius: 1.var(--radius-check); background: currentColor; }
+.ag-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding-left: 20px; font-size: var(--text-micro); line-height: 16px; }
 .ag-act { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-2); }
 /* 2026-11-20: the shimmer is back as a light band that slides across the live line. The old one moved
    background-position on clipped text, which repainted every frame for every running agent. Now a pseudo-element moves
@@ -1253,7 +1200,7 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .ag-card.is-stopping .ag-act::after { display: none; }
 .ag-meta { flex: none; color: var(--color-muted); font-variant-numeric: tabular-nums; }
 .ag-meta::before { content: '· '; }
-.ag-task { margin: 4px 0 2px 20px; padding: 6px 8px; border-radius: 6px; background: var(--color-hover); font-size: 11.5px; line-height: 16px;
+.ag-task { margin: 4px 0 2px 20px; padding: 6px 8px; border-radius: var(--radius-badge); background: var(--color-hover); font-size: var(--text-micro); line-height: 16px;
   color: var(--color-text-2); white-space: pre-wrap; max-height: 180px; overflow: auto; animation: cm-rise 180ms var(--cm-ease) both; }
 :root[data-motion="reduced"] .ov-pulse, :root[data-motion="reduced"] .ag-card, :root[data-motion="reduced"] .ag-act.is-live,
 :root[data-motion="reduced"] .ag-mark { animation: none !important; }
@@ -1261,7 +1208,7 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 /* ======================================================================== 2026-11-25 model + effort picker
    owner: "agent ku bathila models and efforts vei" + "premium ah maathu". Claude desktop: the model chip beside Send
    opens one panel with the models (name + one line) and the effort levels. */
-.c-bar .c-model { height: 32px; padding: 0 10px 0 12px; gap: 6px; border-radius: 999px; font-size: 13.5px; font-weight: 500;
+.c-bar .c-model { height: 32px; padding: 0 10px 0 12px; gap: 6px; border-radius: var(--radius-pill); font-size: var(--text-label); font-weight: 500;
   color: var(--color-text); background: transparent; border: 0; cursor: pointer;
   transition: background-color 140ms var(--cm-ease), color 140ms; }
 .c-bar .c-model:hover, .c-bar .c-model[aria-expanded="true"] { background: var(--color-hover); }
@@ -1272,46 +1219,47 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .c-model[aria-expanded="true"] > svg { transform: rotate(180deg); }
 @media (max-width: 720px) { .c-bar .c-model > span { display: inline !important; } .c-model .cm-effort { display: none !important; } }
 
-.model-menu { width: 320px; max-width: calc(100vw - 16px); padding: 6px; border-radius: 14px; background: var(--color-raised);
+.model-menu { width: 320px; max-width: calc(100vw - 16px); padding: 6px; border-radius: var(--radius-composer-reply); background: var(--color-raised);
   box-shadow: 0 0 0 1px var(--color-line-strong), 0 12px 32px -8px rgba(0, 0, 0, .18), 0 2px 6px rgba(0, 0, 0, .05);
   transform: translateY(4px) scale(.985); transform-origin: bottom right;
   transition: opacity 140ms var(--cm-ease), transform 160ms var(--cm-ease); }
 .model-menu.in { opacity: 1; transform: none; }
 .model-menu .menu-sep { height: 1px; margin: 6px 4px; background: var(--color-line); }
-.mm-head { padding: 6px 10px 4px; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--color-muted); }
+.mm-head { padding: 6px 10px 4px; font-size: var(--text-micro); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--color-muted); }
 .mm-head-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.mm-effort-note { font-size: 12px; font-weight: 450; letter-spacing: 0; text-transform: none; color: var(--color-text-2); }
-.mm-empty { padding: 8px 10px; font-size: 13px; color: var(--color-muted); }
-.mm-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 0; border-radius: 9px;
+.mm-effort-note { font-size: var(--text-caption); font-weight: 450; letter-spacing: 0; text-transform: none; color: var(--color-text-2); }
+.mm-empty { padding: 8px 10px; font-size: var(--text-label); color: var(--color-muted); }
+.mm-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 0; border-radius: var(--radius-control);
   background: transparent; color: var(--color-text); text-align: left; cursor: pointer; font: inherit;
   transition: background-color 120ms var(--cm-ease); }
-.mm-row:hover, .mm-row:focus-visible { background: var(--color-hover); outline: 0; }
+.mm-row:hover { background: var(--color-hover); outline: 0; }
+.mm-row:focus-visible { background: var(--color-hover); --focus-offset: -2px; outline: var(--focus-ring); outline-offset: var(--focus-offset); box-shadow: none; }   /* focus differs from hover: WCAG 2.2 SC 2.4.7 / 1.4.11 */
 .mm-row.on { background: var(--color-selected); }
-.mm-mark { flex: none; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 8px; font-size: 12.5px;
+.mm-mark { flex: none; width: 26px; height: 26px; display: grid; place-items: center; border-radius: var(--radius-control); font-size: var(--text-label);
   font-weight: 650; color: #fff; letter-spacing: 0; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18); }
 .mm-anthropic { background: linear-gradient(135deg, #d97757, #b85c3e); }
 .mm-deepseek { background: linear-gradient(135deg, #5b7cfa, #3b5bdb); }
 .mm-qwen { background: linear-gradient(135deg, #8b5cf6, #6d3fd8); }
 .mm-other { background: linear-gradient(135deg, #6a706d, #4a4f4d); }
 .mm-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.mm-label { font-size: 14px; font-weight: 520; line-height: 19px; }
-.mm-note { font-size: 12px; line-height: 16px; color: var(--color-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mm-label { font-size: var(--text-ui); font-weight: 520; line-height: 19px; }
+.mm-note { font-size: var(--text-caption); line-height: 16px; color: var(--color-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mm-check { flex: none; color: var(--color-brand); }
-.mm-seg { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; margin: 2px 4px 4px; padding: 3px; border-radius: 10px;
+.mm-seg { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; margin: 2px 4px 4px; padding: 3px; border-radius: var(--radius-code);
   background: var(--color-hover); }
-.mm-seg-btn { height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--color-text-2); font: inherit;
-  font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color 140ms var(--cm-ease), color 140ms, box-shadow 140ms; }
+.mm-seg-btn { height: 30px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--color-text-2); font: inherit;
+  font-size: var(--text-label); font-weight: 500; cursor: pointer; transition: background-color 140ms var(--cm-ease), color 140ms, box-shadow 140ms; }
 .mm-seg-btn:hover { color: var(--color-text); }
-.mm-seg-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--color-brand) 55%, transparent); outline-offset: 1px; }
+.mm-seg-btn:focus-visible { outline: var(--focus-ring); outline-offset: 1px; }   /* was brand at 55%: below 3:1 (WCAG 2.2 SC 2.4.7 / 1.4.11) */
 .mm-seg-btn.on { background: var(--color-raised); color: var(--color-text); font-weight: 600;
   box-shadow: 0 0 0 1px var(--color-line-strong), 0 1px 3px rgba(0, 0, 0, .08); }
 :root[data-motion="reduced"] .model-menu, :root[data-motion="reduced"] .c-model > svg { transition: none; transform: none; }
 /* the model that wrote an answer, quiet at the end of its action row */
-.ai-model { flex: none; margin-right: 4px; font-size: 12px; font-weight: 500; color: var(--color-muted); white-space: nowrap; cursor: default; }
+.ai-model { flex: none; margin-right: 4px; font-size: var(--text-caption); font-weight: 500; color: var(--color-muted); white-space: nowrap; cursor: default; }
 
 /* 2026-11-28 owner (screenshots of Claude's answer row): the answer's time sits after the buttons, quiet, only while
    the pointer is over the answer; its tip holds the full date and time */
-.ai-time { margin-left: 6px; font-size: 13px; color: var(--color-text-2); font-variant-numeric: tabular-nums; opacity: 0;
+.ai-time { margin-left: 6px; font-size: var(--text-label); color: var(--color-text-2); font-variant-numeric: tabular-nums; opacity: 0;
   transition: opacity .15s; cursor: default; }
 .turn-ai:hover .ai-time, .turn-ai:focus-within .ai-time { opacity: 1; }
 @media (hover: none) { .ai-time { opacity: 1; } }
@@ -1323,40 +1271,40 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .panel .pn-body:has(> .ov-stats) { padding: 6px 14px 18px; }
 .ov-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 2px 0 6px; }
 .ov-stat { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 11px 12px 10px; text-align: left; font: inherit;
-  color: var(--color-text); border: 1px solid var(--color-line); border-radius: 14px;
+  color: var(--color-text); border: 1px solid var(--color-line); border-radius: var(--radius-composer-reply);
   background: linear-gradient(180deg, color-mix(in srgb, var(--color-brand) 5%, var(--color-surface)), var(--color-surface)); }
 .ov-stat.is-link { cursor: pointer; transition: border-color 160ms var(--cm-ease), transform 160ms var(--cm-ease), box-shadow 160ms var(--cm-ease); }
 .ov-stat.is-link:hover { border-color: color-mix(in srgb, var(--color-brand) 40%, var(--color-line)); box-shadow: 0 2px 10px color-mix(in srgb, var(--color-text) 6%, transparent); }
 .ov-stat.is-link:active { transform: scale(.98); }
 .ov-stat.open { border-color: color-mix(in srgb, var(--color-brand) 55%, var(--color-line)); }
 .ov-stat-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 18px; }
-.ov-stat-label { font-size: 11.5px; font-weight: 500; letter-spacing: .02em; color: var(--color-muted); }
-.ov-stat-value { font-size: 19px; font-weight: 650; line-height: 1.15; letter-spacing: -.01em; font-variant-numeric: tabular-nums;
+.ov-stat-label { font-size: var(--text-micro); font-weight: 500; letter-spacing: .02em; color: var(--color-muted); }
+.ov-stat-value { font-size: var(--text-h3); font-weight: 650; line-height: 1.15; letter-spacing: -.01em; font-variant-numeric: tabular-nums;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ov-stat-sub { font-size: 11.5px; color: var(--color-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ov-stat-sub { font-size: var(--text-micro); color: var(--color-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ov-stat.is-link .ov-stat-sub { color: var(--color-brand); }
 .ov-stat.is-empty .ov-stat-value { color: var(--color-muted); }
 .ov-stat.is-live .ov-stat-value { color: var(--color-brand); }
 .ov-ring--lg { width: 18px; height: 18px; }
-.panel .ov-split { margin: 0 0 6px; padding: 8px 12px; border-radius: 12px; background: color-mix(in srgb, var(--color-text) 4%, transparent); }
+.panel .ov-split { margin: 0 0 6px; padding: 8px 12px; border-radius: var(--radius-card); background: color-mix(in srgb, var(--color-text) 4%, transparent); }
 .panel .ov-group { padding: 12px 0 0; border-bottom: 0; }
-.panel .ov-title { padding: 0 4px 7px; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--color-muted); }
-.ov-card { border: 1px solid var(--color-line); border-radius: 14px; background: var(--color-surface); padding: 4px; overflow: hidden; }
-.ov-card .ov-row { min-height: 42px; padding: 0 10px 0 6px; border-radius: 10px; gap: 10px; }
+.panel .ov-title { padding: 0 4px 7px; font-size: var(--text-micro); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--color-muted); }
+.ov-card { border: 1px solid var(--color-line); border-radius: var(--radius-composer-reply); background: var(--color-surface); padding: 4px; overflow: hidden; }
+.ov-card .ov-row { min-height: 42px; padding: 0 10px 0 6px; border-radius: var(--radius-code); gap: 10px; }
 .ov-card .ov-row + .ov-row, .ov-card .ov-plan + .ov-row, .ov-card .ov-agents + .ov-row { box-shadow: 0 -1px 0 color-mix(in srgb, var(--color-line) 70%, transparent); }
 .ov-card .ov-row.is-link:hover, .ov-card .ov-row.is-link:hover + .ov-row { box-shadow: none; }
-.ov-ic { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px;
+.ov-ic { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: var(--radius-control);
   color: var(--color-brand); background: color-mix(in srgb, var(--color-brand) 11%, transparent); }
 .ov-row.is-empty .ov-ic { color: var(--color-muted); background: color-mix(in srgb, var(--color-text) 6%, transparent); opacity: 1; }
 .ov-card .ov-value { color: var(--color-text-2); font-weight: 550; }
 .ov-card .ov-row.is-empty .ov-value { color: var(--color-muted); font-weight: 400; }
-.ov-bar { flex: none; width: 44px; height: 5px; border-radius: 99px; overflow: hidden;
+.ov-bar { flex: none; width: 44px; height: 5px; border-radius: var(--radius-pill); overflow: hidden;
   background: linear-gradient(90deg, var(--color-brand) calc(var(--p, 0) * 1%), color-mix(in srgb, var(--color-text) 10%, transparent) 0); }
 .ov-card .ov-plan { padding: 2px 10px 10px 44px; }
 .ov-card .ov-agents { padding: 0 4px 6px 40px; }
 .ov-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.ov-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 28px; padding: 0 11px; font: inherit; font-size: 12.5px;
-  color: var(--color-muted); border: 1px solid var(--color-line); border-radius: 99px; background: transparent; white-space: nowrap; }
+.ov-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 28px; padding: 0 11px; font: inherit; font-size: var(--text-label);
+  color: var(--color-muted); border: 1px solid var(--color-line); border-radius: var(--radius-pill); background: transparent; white-space: nowrap; }
 .ov-chip > span:last-child { overflow: hidden; text-overflow: ellipsis; }
 .ov-chip.is-on { color: var(--color-text-2); border-color: color-mix(in srgb, var(--color-brand) 30%, var(--color-line));
   background: color-mix(in srgb, var(--color-brand) 8%, transparent); }
@@ -1367,7 +1315,7 @@ button.ov-chip:hover { background: var(--color-hover); }
 
 /* ---- 2026-11-28 computer use bar (Claude Code computer use: "using your computer · press Esc to stop") */
 .cu-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 8px;
-  max-width: min(640px, calc(100vw - 32px)); padding: 6px 6px 6px 14px; border-radius: 99px; font-size: 13px; color: #fff;
+  max-width: min(640px, calc(100vw - 32px)); padding: 6px 6px 6px 14px; border-radius: var(--radius-pill); font-size: var(--text-label); color: #fff;
   background: color-mix(in srgb, #b42318 88%, #000); box-shadow: 0 6px 24px rgba(0,0,0,.18); animation: cm-rise 220ms var(--cm-ease) both; }
 .cu-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #fff; animation: cu-pulse 1.4s ease-in-out infinite; }
 @keyframes cu-pulse { 50% { opacity: .35; } }
@@ -1375,7 +1323,7 @@ button.ov-chip:hover { background: var(--color-hover); }
 .cu-act { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .85; }
 .cu-hint { flex: none; opacity: .75; white-space: nowrap; }
 .cu-hint:empty { display: none; }
-.cu-stop { flex: none; height: 26px; padding: 0 12px; border: 0; border-radius: 99px; font: inherit; font-weight: 600; cursor: pointer;
+.cu-stop { flex: none; height: 26px; padding: 0 12px; border: 0; border-radius: var(--radius-pill); font: inherit; font-weight: 600; cursor: pointer;
   color: #b42318; background: #fff; }
 .cu-stop:hover { background: #ffe9e7; }
 :root[data-motion="reduced"] .cu-dot { animation: none; }

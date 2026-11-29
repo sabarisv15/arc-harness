@@ -291,6 +291,11 @@ pub enum Mode {
     DontAsk,
     /// everything runs except deny rules, ask rules and gates.always_ask actions (permission-modes.md:32-44, 680)
     BypassPermissions,
+    /// auto mode (permission-modes.md:327-356, 576-600): edits in the working folder and read-only calls run; every
+    /// other call that would ask is reviewed by a second model call (automode.rs) instead of the user. Ask rules,
+    /// critical-path removals, must-ask tools and gates.always_ask actions still ask the user. Other confirmations
+    /// (plan approval, computer control) ask as in default mode.
+    Auto,
 }
 
 #[allow(non_upper_case_globals)]
@@ -299,8 +304,7 @@ impl Mode {
     pub const AutoAllow: Mode = Mode::BypassPermissions;
     pub const DenyAll: Mode = Mode::DontAsk;
 
-    /// A `permissions.default_mode` value; `manual` is Claude Code's alias of default (permission-modes.md:26). None for
-    /// values this harness does not run (`auto`).
+    /// A `permissions.default_mode` value; `manual` is Claude Code's alias of default (permission-modes.md:26).
     pub fn parse(s: &str) -> Option<Mode> {
         match s.trim() {
             "" | "default" | "manual" | "interactive" => Some(Mode::Default),
@@ -308,13 +312,14 @@ impl Mode {
             "plan" => Some(Mode::Plan),
             "dontAsk" | "dont_ask" | "deny_all" => Some(Mode::DontAsk),
             "bypassPermissions" | "bypass_permissions" | "auto_allow" => Some(Mode::BypassPermissions),
+            "auto" => Some(Mode::Auto),
             _ => None,
         }
     }
 
     /// Someone can answer a prompt in this mode.
     pub fn prompts(self) -> bool {
-        matches!(self, Mode::Default | Mode::AcceptEdits | Mode::Plan)
+        matches!(self, Mode::Default | Mode::AcceptEdits | Mode::Plan | Mode::Auto)
     }
 }
 
@@ -353,15 +358,14 @@ pub struct ApprovalGate {
 
 /// R3: the message box's permission picker values (body `permission_mode`) as gate modes. Source: Claude Code
 /// permission-modes.md:17-23 (default = Manual "ask", acceptEdits, plan, auto) and the Claude apps' Manual / Auto
-/// picker (ha-16761823.txt:36-39, ha-13345190.txt:65-89). This harness has no auto-mode classifier
-/// (permission-modes.md:9), so "auto" runs as bypassPermissions, which keeps what no mode auto-approves (:33-46):
-/// deny and ask rules, gates.always_ask actions (deletes outside the sandboxed workspace, send), critical-path
-/// removals, and the fall-back to asking when the shell is not isolated (ENG2-12-15). None = not a picker value.
+/// picker (ha-16761823.txt:36-39, ha-13345190.txt:65-89). 2026-11-29: "auto" is Claude Code's auto mode with its
+/// reviewing model call (Mode::Auto, automode.rs; permission-modes.md:9, 327), no longer bypassPermissions. Like
+/// Claude's, it needs no isolated shell (the sandbox adds defence in depth, :57). None = not a picker value.
 pub fn picker_mode(v: &str) -> Option<Mode> {
     match v.trim() {
         "ask" | "default" | "manual" => Some(Mode::Default),
         "accept_edits" | "acceptEdits" => Some(Mode::AcceptEdits),
-        "auto" => Some(Mode::BypassPermissions),
+        "auto" => Some(Mode::Auto),
         "plan" => Some(Mode::Plan),
         _ => None,
     }
@@ -372,7 +376,8 @@ pub fn picker_name(m: Mode) -> &'static str {
     match m {
         Mode::Default => "ask",
         Mode::AcceptEdits => "accept_edits",
-        Mode::BypassPermissions => "auto",
+        Mode::Auto => "auto",
+        Mode::BypassPermissions => "bypass",
         Mode::Plan => "plan",
         Mode::DontAsk => "dont_ask",
     }
@@ -400,7 +405,7 @@ impl ApprovalGate {
     /// an unisolated chat falls back to default mode; the warning is returned the first time, for the user.
     pub fn note_isolation(&self, session: &str, safe: bool) -> Option<&'static str> {
         let root = self.root(session);
-        let mut u = self.unisolated.lock().unwrap();
+        let mut u = self.unisolated.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if safe {
             u.remove(&root);
             return None;
@@ -413,8 +418,8 @@ impl ApprovalGate {
     /// where the shell is not isolated.
     pub fn mode_for(&self, session: &str) -> Mode {
         let root = self.root(session);
-        let m = self.session_mode.lock().unwrap().get(&root).copied().unwrap_or(self.mode);
-        if m == Mode::BypassPermissions && self.unisolated.lock().unwrap().contains(&root) {
+        let m = self.session_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&root).copied().unwrap_or(self.mode);
+        if m == Mode::BypassPermissions && self.unisolated.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&root) {
             return Mode::Default;
         }
         m
@@ -426,26 +431,26 @@ impl ApprovalGate {
         let root = self.root(session);
         let before = self.mode_for(&root);
         match m {
-            Some(m) => { self.session_mode.lock().unwrap().insert(root.clone(), m); }
-            None => { self.session_mode.lock().unwrap().remove(&root); }
+            Some(m) => { self.session_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.clone(), m); }
+            None => { self.session_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&root); }
         }
-        (before, self.unisolated.lock().unwrap().contains(&root))
+        (before, self.unisolated.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&root))
     }
 
     /// R3: this chat's own mode, if the picker set one.
     pub fn session_mode(&self, session: &str) -> Option<Mode> {
-        self.session_mode.lock().unwrap().get(&self.root(session)).copied()
+        self.session_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&self.root(session)).copied()
     }
 
     /// A subagent's approval events are also emitted on the session the user is watching.
     pub fn link(&self, child: &str, parent: &str) {
         if !child.is_empty() && !parent.is_empty() && child != parent {
-            self.parent.lock().unwrap().insert(child.into(), parent.into());
+            self.parent.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(child.into(), parent.into());
         }
     }
 
     pub fn root(&self, session: &str) -> String {
-        let p = self.parent.lock().unwrap();
+        let p = self.parent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut s = session.to_string();
         let mut seen = HashSet::from([s.clone()]);
         while let Some(up) = p.get(&s) {
@@ -471,22 +476,22 @@ impl ApprovalGate {
 
     /// This chat's session allow rules (from its "always" answers).
     pub fn session_rules(&self, session: &str) -> Vec<String> {
-        self.session_rules.lock().unwrap().get(&self.root(session)).cloned().unwrap_or_default()
+        self.session_rules.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&self.root(session)).cloned().unwrap_or_default()
     }
 
     pub fn always_allowed(&self, session: &str, kind: &str) -> bool {
-        self.always.lock().unwrap().contains(&(self.root(session), kind.to_string()))
+        self.always.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&(self.root(session), kind.to_string()))
     }
 
     /// The root session that asked request `rid` (the API checks that its owner answers).
     pub fn owner_of(&self, rid: &str) -> Option<String> {
-        self.pending.lock().unwrap().get(rid).map(|p| p.root.clone())
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(rid).map(|p| p.root.clone())
     }
 
     fn register(&self, session: &str, kind: &'static str) -> (String, oneshot::Receiver<Value>) {
         let (tx, rx) = oneshot::channel();
         let id = rid();
-        self.pending.lock().unwrap().insert(id.clone(), Pending { tx: Some(tx), root: self.root(session), kind });
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone(), Pending { tx: Some(tx), root: self.root(session), kind });
         (id, rx)
     }
 
@@ -500,13 +505,13 @@ impl ApprovalGate {
             Some(t) => tokio::time::timeout(t, rx).await.ok().and_then(|r| r.ok()),
             None => rx.await.ok(),
         };
-        self.pending.lock().unwrap().remove(id);
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
         ans
     }
 
     /// The kind ("confirm" or "question") of waiting request `rid`.
     pub fn kind_of(&self, rid: &str) -> Option<&'static str> {
-        self.pending.lock().unwrap().get(rid).map(|p| p.kind)
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(rid).map(|p| p.kind)
     }
 
     /// always_keys: what "always" would allow (kinds such as "edit", or bash command-prefix keys).
@@ -562,8 +567,8 @@ impl ApprovalGate {
         if ok && plain.as_str().map(|s| s.trim().to_lowercase() == "always").unwrap_or(false) {
             if let Some(keys) = always_keys {
                 let root = self.root(session);
-                let mut a = self.always.lock().unwrap();
-                let mut sr = self.session_rules.lock().unwrap();
+                let mut a = self.always.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut sr = self.session_rules.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let rules = sr.entry(root.clone()).or_default();
                 for k in keys {
                     if let Some(r) = crate::permrules::rule_for_key(&k) {
@@ -609,7 +614,7 @@ impl ApprovalGate {
     /// Answer a waiting request. With a session, only the session that asked (or its parent chat) may answer.
     pub fn resolve(&self, request_id: &str, value: Value, session: Option<&str>) -> bool {
         let root = session.map(|s| self.root(s));
-        let mut p = self.pending.lock().unwrap();
+        let mut p = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = p.get_mut(request_id) else { return false };
         if let Some(r) = root {
             if entry.root != r {
@@ -624,7 +629,7 @@ impl ApprovalGate {
 
     pub fn pending_for(&self, session: &str) -> Vec<String> {
         let root = self.root(session);
-        self.pending.lock().unwrap().iter().filter(|(_, p)| p.root == root && p.tx.is_some())
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|(_, p)| p.root == root && p.tx.is_some())
             .map(|(k, _)| k.clone()).collect()
     }
 
@@ -632,7 +637,7 @@ impl ApprovalGate {
     pub fn cancel_session(&self, session: &str) -> usize {
         let root = self.root(session);
         let mut n = 0;
-        for p in self.pending.lock().unwrap().values_mut() {
+        for p in self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values_mut() {
             if p.root == root {
                 if let Some(tx) = p.tx.take() {
                     let v = if p.kind == "confirm" { json!(false) } else { Value::Null };
@@ -770,8 +775,8 @@ mod tests {
                        ("dontAsk", Mode::DontAsk), ("bypassPermissions", Mode::BypassPermissions)] {
             assert_eq!(Mode::parse(s), Some(m), "{s}");
         }
-        assert_eq!(Mode::parse("auto"), None);
-        assert!(Mode::AcceptEdits.prompts() && Mode::Plan.prompts() && !Mode::DontAsk.prompts() && !Mode::BypassPermissions.prompts());
+        assert_eq!(Mode::parse("auto"), Some(Mode::Auto));
+        assert!(Mode::AcceptEdits.prompts() && Mode::Plan.prompts() && Mode::Auto.prompts() && !Mode::DontAsk.prompts() && !Mode::BypassPermissions.prompts());
     }
 
     #[tokio::test]

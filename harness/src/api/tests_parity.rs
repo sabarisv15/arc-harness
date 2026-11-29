@@ -37,7 +37,7 @@ async fn parity_switches_thinking_files_permission_research() {
         assert!(!o.switches.hides("conversation_search"), "past chats on by default");
     }
     // the model request carried the template's thinking-off switch (llm.rs build_request, template qwen)
-    let sent = super::tests::STUB_BODIES.lock().unwrap().iter().filter(|b| b.contains("photosynthesis notes please")
+    let sent = super::tests::STUB_BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|b| b.contains("photosynthesis notes please")
         && b.contains("file creation and code execution off")).cloned().collect::<Vec<_>>();
     assert!(!sent.is_empty() && sent.iter().all(|b| b.contains(r#""enable_thinking":false"#)), "{sent:?}");
     let (_, d) = s.req(M::GET, "/sessions/pa1-g1", "owner", None).await;
@@ -63,7 +63,7 @@ async fn parity_switches_thinking_files_permission_research() {
     assert_eq!(st, 200);
     {
         let c = s.app.chat("pa2-g1").unwrap();
-        assert!(c.orch.lock().await.tctx.state.lock().unwrap().plan_mode, "plan turns plan mode on");
+        assert!(c.orch.lock().await.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode, "plan turns plan mode on");
     }
     let (_, d) = s.req(M::GET, "/sessions/pa2-g1", "owner", None).await;
     assert!(task_of(&d).contains("This chat is in plan mode"));
@@ -71,9 +71,9 @@ async fn parity_switches_thinking_files_permission_research() {
     assert_eq!(st, 200);
     {
         let c = s.app.chat("pa2-g1").unwrap();
-        assert!(!c.orch.lock().await.tctx.state.lock().unwrap().plan_mode, "leaving plan turns plan mode off");
+        assert!(!c.orch.lock().await.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode, "leaving plan turns plan mode off");
     }
-    assert_eq!(s.app.gate.session_mode("pa2-g1"), Some(crate::approvals::Mode::BypassPermissions));
+    assert_eq!(s.app.gate.session_mode("pa2-g1"), Some(crate::approvals::Mode::Auto));
     // R7: mcp_off hides that server's tools
     let (st, _) = chat(&s, "pa3-g1", json!({"mcp_off": ["github"]})).await;
     assert_eq!(st, 200);
@@ -93,7 +93,7 @@ async fn parity_past_chats_incognito_and_project_memory() {
         let c = s.app.chat("t_ghost-g1").unwrap();
         let o = c.orch.lock().await;
         assert!(o.switches.hides("conversation_search") && o.switches.hides("memory"), "incognito: no past chats, no memory");
-        assert!(o.tctx.state.lock().unwrap().past_chats.is_none());
+        assert!(o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).past_chats.is_none());
     }
     assert!(crate::tools::pastchats::is_incognito(&s.app.settings, "t_ghost-g1"));
     let (st, _) = chat(&s, "t_new-g1", json!({})).await;
@@ -101,7 +101,7 @@ async fn parity_past_chats_incognito_and_project_memory() {
     let scope = {
         let c = s.app.chat("t_new-g1").unwrap();
         let o = c.orch.lock().await;
-        let sc = o.tctx.state.lock().unwrap().past_chats.clone().unwrap();
+        let sc = o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).past_chats.clone().unwrap();
         sc
     };
     assert_eq!(scope.chat_id, "t_new");
@@ -122,7 +122,7 @@ async fn parity_past_chats_incognito_and_project_memory() {
     let pdir = {
         let c = s.app.chat("t_p-g1").unwrap();
         let o = c.orch.lock().await;
-        let d = o.tctx.state.lock().unwrap().memory_dir.clone().unwrap();
+        let d = o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).memory_dir.clone().unwrap();
         d
     };
     assert!(pdir.display().to_string().contains("memory_projects") && pdir.ends_with("bio1"), "{}", pdir.display());

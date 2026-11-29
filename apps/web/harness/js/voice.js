@@ -4,7 +4,7 @@
 //   listen (microphone, stops after ~1.2 s of quiet once you have spoken) -> local Whisper (/api/transcribe)
 //   -> the message is sent like a typed one (the safety screen first, in the bridge) -> the answer is read aloud with
 //   the system's voices (speechSynthesis) -> listen again. Tap the orb to skip waiting; End closes it.
-import { el, iconBtn, toast } from './util.js';
+import { el, iconBtn, toast, modalKeys } from './util.js';
 import { icon } from './icons.js';
 import { api } from './api.js';
 
@@ -23,13 +23,15 @@ export function startVoice({ send, isBusy }) {
   const x = iconBtn('x', 'End voice mode', { size: 20, cls: 'ib voice-x' });
   ov.append(x, orb, status, heard, end);
   document.body.appendChild(ov);
+  // 2026-11-29 audit U7: a modal dialog by the WAI-ARIA APG Dialog (Modal) pattern: Tab stays inside, Esc ends voice
+  // mode, and the focus goes back to the button that opened it (modalKeys, util.js)
+  const release = modalKeys(ov, { onEscape: () => close() });
   let alive = true, rec = null, stage = 'idle';
   const say = (t) => { status.textContent = t; };
 
   const stopRec = () => { if (!rec) return null; const r = rec; rec = null; clearInterval(r.tick); r.proc.disconnect(); r.src.disconnect(); r.stream.getTracks().forEach((t) => t.stop()); r.ac.close(); return r; };
-  const close = () => { alive = false; stopRec(); speechSynthesis.cancel(); removeEventListener('arcnave:answer', onAnswer); ov.remove(); open = null; };
+  const close = () => { if (!alive) return; alive = false; stopRec(); speechSynthesis.cancel(); removeEventListener('arcnave:answer', onAnswer); ov.remove(); open = null; release(); };
   end.addEventListener('click', close); x.addEventListener('click', close);
-  ov.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
 
   async function listen() {
     if (!alive) return;

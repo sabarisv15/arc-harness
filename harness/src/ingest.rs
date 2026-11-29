@@ -761,12 +761,12 @@ impl Ingestor {
                 }.await;
                 match r {
                     Ok(pp) if !strip(&pp.markdown).is_empty() => {
-                        parsed.lock().unwrap().insert(pg, pp);
+                        parsed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(pg, pp);
                     }
                     Ok(_) => {}
                     Err(e) => self.emit(sid, json!({"file": srcname, "status": "parser_fallback", "page": pg, "error": e.chars().take(200).collect::<String>()})),
                 }
-                let d = parsed.lock().unwrap().len();
+                let d = parsed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
                 self.emit(sid, json!({"file": srcname, "status": parser.name(), "done": d, "total": n}));
             }
         });
