@@ -79,8 +79,10 @@
 
 /* ------------------------------------------------------------------ light */
 :root {
-  --font-ui: "Figtree Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --font-display: "Bricolage Grotesque Variable", "Figtree Variable", "Arcnave Tamil", system-ui, sans-serif;
+  /* 2026-11-29 evening owner ("vera font mathalam", picked Inter from the bundled fonts): Inter (Rasmus Andersson; SIL
+     OFL 1.1, ../brand/fonts/Inter-OFL.txt) for the UI and the answers; headings keep Bricolage Grotesque */
+  --font-ui: "Inter Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-display: "Bricolage Grotesque Variable", "Inter Variable", "Arcnave Tamil", system-ui, sans-serif;
 
   /* 2026-11-29 owner: "theme perplexity mari light green than". The values sampled from the Perplexity Windows app
      (screenshot pixels, 2026-11-01, harness.css "Perplexity pass" note): canvas/sheet #FAFCFB, cards #FFF, hover/bubble

@@ -217,10 +217,10 @@ html:is(.serif-answers, :not(.serif-answers)) .answer .md blockquote :is(p, li) 
 
 /* ---- answer font choices (Settings > Appearance > Answer font; theme.css registers them). Only the answer text
    changes; headings keep the display face so every choice still reads as Arcnave. Tamil stays 'Arcnave Tamil'. */
-html[data-afont="reading"] .answer .md { font-family: "Lexend Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, sans-serif; }
+html[data-afont="reading"] :is(.answer .md, .activity .tl-say-md) { font-family: "Lexend Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, sans-serif; }
 html[data-afont="reading"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 350; letter-spacing: -0.005em; }
 html[data-afont="reading"]:is(.serif-answers, :not(.serif-answers)) .answer .md strong { font-weight: 600; }
-html[data-afont="legible"] .answer .md { font-family: "Atkinson Hyperlegible Next Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, sans-serif; }
+html[data-afont="legible"] :is(.answer .md, .activity .tl-say-md) { font-family: "Atkinson Hyperlegible Next Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, sans-serif; }
 html[data-afont="legible"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 400; }
 
 /* ---- the lead (2026-11-29, owner's Maxwell answer: the model opened with a plain paragraph, not the "> 💡" card).
@@ -241,3 +241,23 @@ html:is(.serif-answers, :not(.serif-answers)) .answer > .md:first-child > p:firs
 :root :is(.c-stop .c-stop-sq, .c-stop-sq), :root[data-theme] :is(.c-stop .c-stop-sq, .c-stop-sq) {
   width: 11px; height: 11px; border-radius: 2px; background: currentColor;
 }
+
+/* 2026-11-29 owner ("composer la type panra letters konjam thick ah irukanum"): the words typed in the message box a
+   step heavier than the 400 they had (the answer is 450, Tamil answers 500); the placeholder stays at 400 */
+:root .c-input, :root .hero-composer .c-input, :root .composer.is-followup .c-input { font-weight: 500; }
+:root .c-input::placeholder { font-weight: 400; }
+
+/* 2026-11-29 owner ("answer text tool step ah maarum podhu ~65px shift, fix panu"): the words the model writes before
+   a tool call stream into the answer at 16.5/1.65, then move into the steps as narration, which was 15 px/25 px and
+   rose in again from 8 px below: the same lines shrank, re-wrapped and jumped (measured on a fake run). Claude shows
+   every assistant text block alike, before a tool call or at the end (Messages API: text blocks around tool_use), so
+   narration now takes the answer's own type and gaps, and text already on screen does not play the rise again. */
+:root:is(.serif-answers, :not(.serif-answers)) .activity .tl-say-md {
+  font-size: var(--text-answer); line-height: 1.65; font-weight: var(--weight-answer, 450); color: var(--color-text);
+  letter-spacing: -0.006em; text-wrap: pretty; overflow-wrap: anywhere;
+}
+:root:is(.serif-answers, :not(.serif-answers)) .activity .tl-say-md[lang="ta"] { line-height: 1.8; font-weight: var(--weight-answer-tamil, 500); }
+:root:is(.serif-answers, :not(.serif-answers)) .activity .tl-say-md > * + * { margin-top: .8em; }
+:root .activity .tl-say-md p { margin: 0; }
+:root:is(.serif-answers, :not(.serif-answers)) .activity .tl-say-md > p + p { margin-top: .75em; }
+:root .activity .tl-say { animation: none; }

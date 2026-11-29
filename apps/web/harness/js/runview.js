@@ -387,7 +387,7 @@ export class RunView {
     // it works: steps and notes come in above it, the live line under it); comet.css orders them while live
     this.actEl.appendChild(this.todoEl);
     this.el.append(this.actEl, this.approvalEl, this.sourcesEl, this.answerEl, this.pictureEl, this.filesEl, this.noteEl, this.actionsEl, this.liveEl);
-    if (this.live) this.timer = setInterval(() => { this.renderHead(); this.tickStep(); this.renderPicture(); }, 1000);
+    if (this.live) this.timer = setInterval(() => { this.renderHead(); this.syncWriting(); this.tickStep(); this.renderPicture(); }, 1000);
     this.renderNow();
   }
 
@@ -1191,8 +1191,20 @@ export class RunView {
     // and then the live line, not a lone dot, says it is working (owner 2026-11-18 "antha grey point inu blink aaguthu")
     const drawn = this.answer.segs.length > 0;
     this.answerEl.hidden = !drawn;
-    this.el.classList.toggle('is-writing', streaming && drawn);
+    if (target.length !== this.textLen) { this.textLen = target.length; this.textAt = performance.now(); }
+    this.writingDrawn = streaming && drawn;
+    this.syncWriting();
     if (this.shown < target.length) this.update();
+  }
+
+  /** 2026-11-29 owner ("loading animations kaanom plain ah iruku chat la harness work panrapa"): the live line stepped
+   *  aside for the whole time answer text was on screen, so while the model built its next tool call the chat sat still
+   *  with nothing moving. Claude Code keeps its spinner line for the whole turn and marks a stream that has gone quiet
+   *  (no tokens for a few seconds); here the line steps aside only while words are actually arriving, and comes back
+   *  once they have stopped for 1.5 s while the run still works. */
+  syncWriting() {
+    const flowing = this.writingDrawn && this.run.status === 'running' && performance.now() - (this.textAt || 0) < 1500;
+    this.el.classList.toggle('is-writing', !!flowing);
   }
 
   /* ---------------- the plan (todo_write) */

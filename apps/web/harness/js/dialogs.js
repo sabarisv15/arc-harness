@@ -205,7 +205,7 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     head('Appearance');
     row('sun', 'Theme', 'Choose how Arcnave looks on this device.', select([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], getTheme(), (v) => setTheme(v)));
     // 2026-11-29 owner ("font maathalam"): more answer fonts to try live; the change shows at once in the open chat
-    row('bookOpen', 'Answer font', 'Modern: Figtree. Reading: Lexend, made from reading research. Legible: Atkinson Hyperlegible, letters easy to tell apart. Classic: a book-style serif.',
+    row('bookOpen', 'Answer font', 'Modern: Inter. Reading: Lexend, made from reading research. Legible: Atkinson Hyperlegible, letters easy to tell apart. Classic: a book-style serif.',
       select([['modern', 'Modern'], ['reading', 'Reading'], ['legible', 'Legible'], ['classic', 'Classic']], store.get('answerFont2', 'modern'), (v) => { store.set('answerFont2', v); applyMotion(); }));
     row('scanText', 'Text size', 'Size of answers and messages. Small fits the most on screen.',
       select([['sm', 'Small'], ['md', 'Default'], ['lg', 'Large']], store.get('textSize', 'md'), (v) => { store.set('textSize', v); applyMotion(); }));

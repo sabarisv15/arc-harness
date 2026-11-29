@@ -4,16 +4,30 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
 `apps\docs\status-history-to-20261129.md` (1,724 lines). Older history: `apps\docs`.
 
 ## Where things stand
-- **Git:** branch `security-audit-20261125`, last commit 73b25e4 (2026-11-29 ~15:10: everything below, the 11-29
-  morning and afternoon work), pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json,
+- **Git:** branch `security-audit-20261125`; the 2026-11-29 evening fixes are committed on top of 73b25e4 (the 11-29
+  morning and afternoon work) and pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json,
   worktrees) and the test kit in `D:\Testing arcnaves\reply-tests`.
-- **Installed app:** 2026-11-29 ~15:00 (owner: "Yes, install"): everything below, the table gap / picture claim /
-  research cards fixes included. 37 UI modules parsed as ESM, `npm run dist` (old installer kept as
-  `...before-tablegap-20261129.exe`; earlier `...before-pictures-20261129.exe`), normal window close (harness and bridge
-  stopped with it), harness exe copied (sha1 7166448; old kept as `arc-harness.old-20261129-tablegap.exe`, 3cffae1c;
-  before that `...-pictures.exe` 53fce8d1 and `...-shape.exe` 96b4b681), `/S /allusers` exit 0, opened from the Start
-  menu: window responding, :47861 serves the new comet.css, harness /health 200, bridge restarted (:47866) with the
-  Files-line rule. No chat sent in the real window after it.
+- **Installed app:** 2026-11-29 ~16:20 (owner: "Install it", then "Stop it, install" over a running chat): the
+  evening fixes below. 41 UI modules parsed as ESM, `npm run dist` (old installer kept as
+  `...before-mic-20261129.exe`), app and its servers stopped (a chat was running, so the window had gone to the tray),
+  `/S /allusers`, opened through explorer: harness /health 200, :47861/:47866/:18100 up, Inter on screen, the mic
+  records ("Listening… 1s"). Harness exe unchanged (sha1 7166448).
+
+## 2026-11-29 evening: live line, scrolling, narration, research cards, dictation, Inter (installed ~16:20, committed)
+- **Live line while text pauses** (owner: "loading animations kaanom"): the status line hid for as long as answer text
+  was on screen, so while the model built a tool call nothing moved. It now hides only while words arrive and comes
+  back after 1.5 s of quiet (runview.js syncWriting; Claude Code keeps its spinner line all turn).
+- **Scroll glide** (owner, touchpad: "jumping at end ... fast scrolling"): a scroll recorder on the owner's touchpad
+  showed the page following the fingers 1:1; the only self-moves were the stick-to-bottom spring gliding ~3,000 px when
+  the thread changed height (window/pane resize, a picture iframe settling 525->422 px). Not streaming = keep the bottom
+  instantly (main.js ResizeObserver; use-stick-to-bottom's separate `resize` animation).
+- **Narration shift**: text written before a tool call moved from the answer (16.5/1.65) into the steps (15/25 px) and
+  rose in again; narration now uses the answer's type and no rise (look.css). Fake run: 4 px instead of a re-wrap.
+- **Research cards**: the subagents' notes in `research/` no longer get file cards (bridge is_deliverable); the report
+  in `outputs/` does. Chat t_9dc04e621f had 5 equal .md cards and no Files line.
+- **Mic = dictation, voice mode removed** (owner, reversing the morning's "dictation vendam"): the mic beside Send
+  records and puts the words in the box (local Whisper); voice.js deleted.
+- **Fonts**: composer text weight 500; UI and answers in Inter (owner picked from the bundled fonts), headings Bricolage.
 
 ## 2026-11-29 afternoon: answers shaped by the kind of question, picture place() fix (installed 13:20, committed 73b25e4)
 Owner: "ellathukume ore mari behave panuthu" (JOLT chat vs Claude's reply). Test kit `D:\Testing arcnaves\reply-tests`

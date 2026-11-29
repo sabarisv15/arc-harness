@@ -178,12 +178,14 @@ export class Composer {
     const sq = el('span', 'c-stop-sq'); this.stop.appendChild(sq);
     this.stop.hidden = true;
     this.stop.addEventListener('click', () => this.onStop());
-    // 2026-11-29 owner: "dictation vendam, microphone irukatum": the Dictate button is gone; the one microphone beside
-    // Send is voice mode (talk, and hear the answer; Claude's voice button beside the message box)
-    this.voiceBtn = iconBtn('mic', 'Voice mode', { size: 18, cls: 'ib c-tool c-voice' });
-    this.voiceBtn.dataset.tip = 'Voice mode: talk, and hear the answer';
-    this.voiceBtn.addEventListener('click', () => this.onVoice && this.onVoice());
-    right.append(this.hint, this.voiceBtn, this.file, this.send, this.stop);
+    // 2026-11-29 evening owner ("microphone click pana voice mode ku poguthu, thapa wire airuku"; then "Mic = dictation,
+    // voice mode remove"): the microphone beside Send dictates again, as Claude desktop's does: speak, click again, and
+    // the words land in the message box (local Whisper through /api/transcribe; nothing leaves the computer). Voice mode
+    // is gone from the box.
+    this.micBtn = iconBtn('mic', 'Dictate', { size: 18, cls: 'ib c-tool c-mic' });
+    this.micBtn.dataset.tip = 'Dictate (speak, then click again)';
+    this.micBtn.addEventListener('click', () => this.toggleDictation());
+    right.append(this.hint, this.micBtn, this.file, this.send, this.stop);
     bar.append(left, right);
 
     // the + list opens inside the box, under the controls (Perplexity), and the + turns into ×
@@ -301,6 +303,7 @@ ${add}` : add;
   // ARCNAVE-DESKTOP 2026-11-02: an unsent draft (text and files) stays with its chat, as in the Claude apps; main.js
   // takes it when leaving a chat (or the new-chat page) and puts it back on return
   takeDraft() {
+    if (this.rec) this.stopDictation(); else if (this.recStarting) this.recCancel = true;
     const d ={ text: this.input.value, atts: this.atts };
     this.input.value = ''; this.atts = []; this.renderAtts(); this.grow(); this.sync();
     return d;
@@ -840,6 +843,70 @@ ${add}` : add;
     if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); this.pickSlash(this.slashAt); return true; }
     if (e.key === 'Escape') { e.preventDefault(); this.closeSlash(); return true; }
     return false;
+  }
+
+  // ---- dictation: microphone -> 16 kHz mono WAV -> /api/transcribe (local whisper.cpp, nothing leaves the computer)
+  async toggleDictation() {
+    if (this.rec) { this.stopDictation(); return; }
+    if (this.recStarting) return;                      // a second click while the microphone opens
+    this.recStarting = true;
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+    catch (e) { this.recStarting = false; toast('Could not use the microphone: ' + (e.message || e.name)); return; }
+    this.recStarting = false;
+    if (this.recCancel) { this.recCancel = false; stream.getTracks().forEach((t) => t.stop()); return; }
+    const ac = new AudioContext();
+    const src = ac.createMediaStreamSource(stream);
+    const proc = ac.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    // 2026-11-28 (owner: "mike enable aagalanu nenaikren"): the button shows the live input level, and the loudest
+    // moment is kept, so a take with no speech is not sent to Whisper (Whisper writes "you" for silence)
+    const level = { max: 0 };
+    proc.onaudioprocess = (ev) => {
+      const d = ev.inputBuffer.getChannelData(0);
+      chunks.push(new Float32Array(d));
+      let e = 0; for (let k = 0; k < d.length; k += 2) e += d[k] * d[k];
+      const rms = Math.sqrt(e / (d.length / 2));
+      if (rms > level.max) level.max = rms;
+      this.micBtn.style.setProperty('--lvl', Math.min(1, rms * 14).toFixed(2));
+    };
+    src.connect(proc); proc.connect(ac.destination);
+    const t0 = Date.now();
+    const dev = (stream.getAudioTracks()[0] || {}).label || 'microphone';
+    this.rec = { stream, ac, proc, src, chunks, rate: ac.sampleRate, level, dev,
+      timer: setInterval(() => { this.hint.textContent = `Listening… ${Math.round((Date.now() - t0) / 1000)}s`; }, 500) };
+    this.hint.textContent = 'Listening…';
+    this.hint.title = `Microphone: ${dev}`;
+    this.micBtn.classList.add('is-rec'); this.micBtn.setAttribute('aria-pressed', 'true'); this.micBtn.dataset.tip = 'Stop and turn into text';
+    this.recLimit = setTimeout(() => this.stopDictation(), 120000);   // two minutes at most per take
+  }
+
+  async stopDictation() {
+    const r = this.rec; if (!r) return;
+    this.rec = null; clearTimeout(this.recLimit); clearInterval(r.timer);
+    r.proc.disconnect(); r.src.disconnect(); r.stream.getTracks().forEach((t) => t.stop()); r.ac.close();
+    this.micBtn.classList.remove('is-rec'); this.micBtn.setAttribute('aria-pressed', 'false'); this.micBtn.dataset.tip = 'Dictate (speak, then click again)';
+    this.micBtn.style.removeProperty('--lvl');
+    const wav = toWav16k(r.chunks, r.rate);
+    if (wav.byteLength < 16000) { this.hint.textContent = ''; return; }       // under half a second: nothing said
+    if (r.level.max < 0.012) {
+      this.hint.textContent = '';
+      toast(`I could not hear you. The microphone in use is “${r.dev}”: check it is the right one and not muted (Windows Settings > Sound > Input).`, { ms: 7000 });
+      return;
+    }
+    this.hint.textContent = 'Turning speech into text…';
+    this.micBtn.disabled = true;
+    try {
+      const d = await api('/api/transcribe', { method: 'POST', raw: true, body: wav, headers: { 'Content-Type': 'audio/wav' } });
+      const text = (d && d.text || '').trim();
+      if (text) {
+        const v = this.input.value, at = this.input.selectionStart ?? v.length;
+        const pre = v.slice(0, at), post = v.slice(at);
+        this.input.value = pre + (pre && !/\s$/.test(pre) ? ' ' : '') + text + post;
+        this.grow(); this.sync(); this.focus();
+      } else toast('No speech was heard.');
+    } catch (e) { toast('Dictation failed: ' + e.message); }
+    finally { this.micBtn.disabled = false; this.hint.textContent = ''; this.sync(); }
   }
 
   togglePlusOld(force) {

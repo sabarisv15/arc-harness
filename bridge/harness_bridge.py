@@ -346,6 +346,13 @@ def is_deliverable(p: str) -> bool:
     parts = Path(p).parts
     if any(x.startswith((".", "_")) or x.lower() in ("tmp", "temp", "scratch", "cache", "node_modules") for x in parts[:-1]):
         return False
+    # 2026-11-29 (owner, chat t_9dc04e621f "research results epadi irukanumnu claude paaru"): a research run showed five
+    # equal .md cards, the four subagent evidence notes beside the report. The deep-research skill keeps its working
+    # notes in research/ (plan.md, <nn>-<topic>.md) and writes the report to outputs/; Claude presents only the
+    # deliverable, never routine working files (Claude Code SendUserFile: "Do NOT send routine working files"; Claude's
+    # research hands over one report). A file there still gets a card when the answer or the user names it (offer_files).
+    if parts[:1] and parts[0].lower() == "research" and len(parts) > 1:
+        return False
     name = Path(p).name.lower()
     if name in ("readme.md", "notes.md", "todo.md", "plan.md", "requirements.txt"):
         return False

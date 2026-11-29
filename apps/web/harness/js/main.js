@@ -13,7 +13,6 @@ import { icon, logo, wordmark } from './icons.js';
 import { desktop, initDesktop, pickFolder, forgetFolder, folderName, vmSwitch } from './desktop.js';
 import { gatherBurst } from './fx.js';
 import { mountBrowserPane, toggleBrowserPane, isBrowserPaneOpen } from './browserpane.js';
-import { startVoice } from './voice.js';   // 2026-11-28 parity: voice mode   // 2026-11-28 parity: the built-in browser (ha-16607400)
 import { setTheme } from '../../brand/js/theme.js';
 
 const $root = document.getElementById('root');
@@ -374,8 +373,6 @@ function startApp(me) {
       else if (s && s.state === 'failed') toast(`${who} stopped and could not be restarted. Close and reopen Arcnave.`, { kind: 'error', ms: 15000 });
     });
   } catch { /* older app */ }
-  // voice mode sends with the box's switches (folder, memory, research, browser...), as a typed message would
-  composer.onVoice = () => startVoice({ send: (text) => send({ ...composer.messageOpts(text), attachments: [] }), isBusy: () => !!S.live });
   const drop = el('div', 'drop');
   const dropCard = el('div', 'drop-card');
   dropCard.append(icon('upload', { size: 28 }), el('strong', '', 'Drop files to add them'), el('span', '', 'PDF, images, Office and OpenDocument files, EPUB, text and code · up to 30 MB each'));
@@ -435,7 +432,13 @@ function startApp(me) {
     S.autoScrolling = false;
     ui.jump.hidden = S.stick || !S.tid || gap <= 4;
   }, { passive: true });
-  new ResizeObserver(() => { if (S.stick) scrollToEnd(); }).observe(thread);
+  // 2026-11-29 owner (touchpad, "jumping at end in reply end, artifact irukra edathula fast scrolling"): a scroll recorder
+  // on the owner's touchpad showed the page following the fingers 1:1, and the only moves of its own came when the
+  // thread changed height while stuck to the bottom (a picture iframe settling 525->422 px, the window or a side pane
+  // resizing the column: 3558->7059 px), when the spring glided 3,000 px down on its own. use-stick-to-bottom keeps
+  // its spring for streamed growth and takes a separate `resize` animation that can be 'instant'; here a height change
+  // while no answer streams keeps the bottom at once, and only a streaming answer still glides.
+  new ResizeObserver(() => { if (S.stick) scrollToEnd(!S.live); }).observe(thread);
 
   // "Save as artifact" under a visual: the file goes into this chat's files (ha-13979539:20)
   addEventListener('arcnave:save-visual', async (e) => {
