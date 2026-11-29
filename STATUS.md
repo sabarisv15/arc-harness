@@ -4,10 +4,9 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
 `apps\docs\status-history-to-20261129.md` (1,724 lines). Older history: `apps\docs`.
 
 ## Where things stand
-- **Git:** branch `security-audit-20261125`, last commit 7dbfb4a (2026-11-29 00:00: parity pass, approvals, research
-  skill, audit fixes). Uncommitted in the working tree: the 11-29 deck preview / "+" menu work, the theme sheet
-  (`theme.css`, `composer-tidy.css`, `deck-preview.css`, `brand\THEME.md`, `brand\sheet.html`), the 11-29 fix pass below,
-  and the composer / auto mode / pages / connectors pass below.
+- **Git:** branch `security-audit-20261125`, last commit 73b25e4 (2026-11-29 ~15:10: everything below, the 11-29
+  morning and afternoon work), pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json,
+  worktrees) and the test kit in `D:\Testing arcnaveseply-tests`.
 - **Installed app:** 2026-11-29 ~15:00 (owner: "Yes, install"): everything below, the table gap / picture claim /
   research cards fixes included. 37 UI modules parsed as ESM, `npm run dist` (old installer kept as
   `...before-tablegap-20261129.exe`; earlier `...before-pictures-20261129.exe`), normal window close (harness and bridge
@@ -16,7 +15,7 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
   menu: window responding, :47861 serves the new comet.css, harness /health 200, bridge restarted (:47866) with the
   Files-line rule. No chat sent in the real window after it.
 
-## 2026-11-29 afternoon: answers shaped by the kind of question, picture place() fix (installed 13:20, NOT committed)
+## 2026-11-29 afternoon: answers shaped by the kind of question, picture place() fix (installed 13:20, committed 73b25e4)
 Owner: "ellathukume ore mari behave panuthu" (JOLT chat vs Claude's reply). Test kit `D:\Testing arcnaves\reply-tests`
 (cases.py 45 cases: greeting, facts, sums, trick/riddle, false premises, fake book, sycophancy, code, poem/story,
 translation, feelings, advice, explanations, how-to, comparison, format override, Tamil script, refusal, identity,
@@ -61,7 +60,7 @@ render.html draws replies with the app's own answer.js + CSS via `.claude\launch
   Checked in Chromium: after step 1 it waits on "1/4 · Next step"; Next plays step 2. A Tanglish question now asks the
   picture for Tanglish captions (make_picture lang "tanglish"; was "ta" = Tamil script). Prompt says scale is about the
   part's centre (Rust-side wording, external.rs PIC_SCALE_*). Harness tests 354/354.
-- **Table gap, picture idea, research cards (owner's screenshots ~14:40; installed ~15:00, NOT committed):**
+- **Table gap, picture idea, research cards (owner's screenshots ~14:40; installed ~15:00, committed 73b25e4):**
   - Table "empty space": the streaming light (`comet.css` `.blk-in::after`) sits inside the table's own scroll box and
     ends at translateX(55%), so the scroll width grew 718 -> 1126 px (+2 px height = a 2nd scrollbar). Measured in the
     app's CSS with the owner's answer; `.table-scroll.blk-in::after { content: none }` -> 718/718. Source: CSS
