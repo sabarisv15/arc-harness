@@ -222,6 +222,10 @@ html[data-afont="reading"]:is(.serif-answers, :not(.serif-answers)) .answer .md 
 html[data-afont="reading"]:is(.serif-answers, :not(.serif-answers)) .answer .md strong { font-weight: 600; }
 html[data-afont="legible"] :is(.answer .md, .activity .tl-say-md) { font-family: "Atkinson Hyperlegible Next Variable", "Arcnave Tamil", "Noto Sans Tamil Variable", system-ui, sans-serif; }
 html[data-afont="legible"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 400; }
+/* 2026-11-29 owner picked Lora (new download) for answers; Tamil falls back to Noto Serif Tamil */
+html[data-afont="lora"] :is(.answer .md, .activity .tl-say-md) { font-family: "Lora Variable", "Noto Serif Tamil Variable", Georgia, serif; }
+html[data-afont="lora"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 400; }
+html[data-afont="lora"]:is(.serif-answers, :not(.serif-answers)) .answer .md strong { font-weight: 650; }
 
 /* ---- the lead (2026-11-29, owner's Maxwell answer: the model opened with a plain paragraph, not the "> 💡" card).
    When an answer has more than one block, its first paragraph is the main point (the prompt asks for it first): it is

@@ -206,7 +206,7 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     row('sun', 'Theme', 'Choose how Arcnave looks on this device.', select([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], getTheme(), (v) => setTheme(v)));
     // 2026-11-29 owner ("font maathalam"): more answer fonts to try live; the change shows at once in the open chat
     row('bookOpen', 'Answer font', 'Modern: Inter. Reading: Lexend, made from reading research. Legible: Atkinson Hyperlegible, letters easy to tell apart. Classic: a book-style serif.',
-      select([['modern', 'Modern'], ['reading', 'Reading'], ['legible', 'Legible'], ['classic', 'Classic']], store.get('answerFont3', 'classic'), (v) => { store.set('answerFont3', v); applyMotion(); }));
+      select([['lora', 'Lora'], ['modern', 'Modern'], ['reading', 'Reading'], ['legible', 'Legible'], ['classic', 'Classic']], store.get('answerFont3', 'lora'), (v) => { store.set('answerFont3', v); applyMotion(); }));
     row('scanText', 'Text size', 'Size of answers and messages. Small fits the most on screen.',
       select([['sm', 'Small'], ['md', 'Default'], ['lg', 'Large']], store.get('textSize', 'md'), (v) => { store.set('textSize', v); applyMotion(); }));
     row('panelRight', 'Wide chat column', 'Use more of a large screen for answers and tables.',
@@ -522,10 +522,11 @@ export function applyMotion() {
   // default now, under a new key so an earlier saved "classic" does not keep the serif
   // 2026-11-29 owner ("fonts maathu ... romba plain", picked Source Serif 4 for answers, as Claude's app sets its replies
   // in a serif while menus stay sans): Classic is the default again, under a new key so a saved "modern" does not keep
-  // the sans
-  document.documentElement.classList.toggle('serif-answers', store.get('answerFont3', 'classic') === 'classic');
-  const af = store.get('answerFont3', 'classic');
-  if (af === 'reading' || af === 'legible') document.documentElement.dataset.afont = af; else delete document.documentElement.dataset.afont;
+  // the sans. Later the same day the owner picked Lora (new download, brand/fonts.css) from a comparison: it is the
+  // default, set out like Classic (serif sizes) with its own family (look.css html[data-afont="lora"])
+  const af = store.get('answerFont3', 'lora');
+  document.documentElement.classList.toggle('serif-answers', af === 'classic' || af === 'lora');
+  if (af === 'reading' || af === 'legible' || af === 'lora') document.documentElement.dataset.afont = af; else delete document.documentElement.dataset.afont;
   const size = store.get('textSize', 'md');
   document.documentElement.classList.toggle('text-sm', size === 'sm');
   document.documentElement.classList.toggle('text-lg', size === 'lg');

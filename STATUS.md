@@ -14,6 +14,19 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
   sha1 771f270 (old kept as `arc-harness.old-20261129-noclaude.exe`). Checked: /health 200 with page-design,
   :47861/:47866/:18100 up, picker shows "Sonnet 5.5", an old chat's answer shows in Source Serif 4. The ~17:00 page
   flow was also seen in the real app (chat t_dff0b43783: load_skill, one write, page ran with no error).
+  Re-installed ~18:50 for Lora (UI only, harness exe unchanged; old installer `...before-lora-20261129.exe`): an old
+  chat's answer shows in Lora on screen.
+
+## 2026-11-29 ~18:40: Lora answers, DeepSeek V4.1 Flash checked (installed ~18:50, committed)
+- **Lora** (owner: "vera font", "pudhu download", picked from a 15-font side-by-side of 8 downloaded + 7 bundled):
+  `@fontsource-variable/lora` 5.3.0 (OFL) normal + italic woff2 copied unchanged into `apps/web/brand/fonts`
+  (`Lora-OFL.txt`), `@font-face` in `brand/fonts.css`, `html[data-afont="lora"]` in `harness/look.css`, Settings >
+  Answer font > "Lora" (default; `answerFont3`; Classic/Modern/Reading/Legible kept). Tamil falls back to Noto Serif
+  Tamil. The other 7 downloads stay in the session scratchpad only.
+- **DeepSeek V4.1 Flash on Qwen Cloud** (owner: "deepseek 4.1 flash connect panu qwen cloud moolama"): already a row
+  (`deepseek-v4.1-flash-1017`, Token Plan ap-southeast-1, `~/.arcnave/qwencloud_api_key`); key works (direct call),
+  the harness answered a Tanglish question (6.9 s) and made a page with 2 tool calls on it; the app picker lists it.
+  Nothing changed for it.
 
 ## 2026-11-29 ~18:00: no "Claude" in what the model or user sees, page look, short replies (installed ~18:16)
 Owner: "fonts maathu, chat UI maathu, romba plain", "model en thevai ilathatha soluthu", "claude ngra word arcnave la
