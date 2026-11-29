@@ -143,7 +143,9 @@ export function pageCsp(web) {
     `script-src 'unsafe-inline' 'unsafe-eval' blob:${cdn}; ` +
     `style-src 'unsafe-inline'${cdn}${web ? ' https://fonts.googleapis.com' : ''}; ` +
     `img-src data: blob:${cdn}; font-src data:${cdn}${web ? ' https://fonts.gstatic.com' : ''}; ` +
-    "media-src data: blob:; worker-src blob:; webrtc 'block'";
+    // form-action 'none' (2026-11-29): page frames may get allow-forms for submit events (artifacts2.js pageFrame);
+    // a real submission still goes nowhere (CSP form-action, MDN)
+    "media-src data: blob:; worker-src blob:; webrtc 'block'; form-action 'none'";
 }
 /** The page's HTML with the CSP meta first (kept after a leading <!doctype> so the page keeps standards mode). */
 export function pageSrcdoc(html, web) {

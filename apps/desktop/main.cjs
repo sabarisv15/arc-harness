@@ -599,6 +599,10 @@ function appPermission(wc, perm, url, media, mainFrame) {
   const own = (() => { try { return !!local && new URL(url).origin === local; } catch { return false; } })();
   const mainWin = !!win && !win.isDestroyed() && wc === win.webContents;
   if (perm === 'media') return mainWin && own && mainFrame !== false && media.length > 0 && media.every((m) => m === 'audio' || m === 'unknown');
+  // 2026-11-29: a page in the main window's panel (sandboxed frame, iframe allow="clipboard-write") may copy text from a
+  // click, as the artifact viewer lets a page's copy button call navigator.clipboard.writeText (artifact-design page
+  // contract); write only, never read. Chromium still needs the frame focused (Clipboard API, MDN)
+  if (perm === 'clipboard-sanitized-write' && mainWin && mainFrame === false) return true;
   if (['notifications', 'clipboard-sanitized-write', 'clipboard-read', 'persistent-storage'].includes(perm)) return own;
   if (perm === 'fullscreen' || perm === 'pointerLock') return mainWin;
   return false;

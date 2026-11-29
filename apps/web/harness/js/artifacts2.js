@@ -292,9 +292,85 @@ export const API_SHIM = '<script data-arcnave="1">(function(){var n=0,w={};' +
   'delete:function(k,s){return c("delete",{key:k,shared:!!s}).then(function(){return{key:k,deleted:true,shared:!!s}})},' +
   'list:function(p,s){return c("list",{prefix:p||"",shared:!!s}).then(function(r){return{keys:r.keys,prefix:p,shared:!!s}})}};})()<\/script>';
 
-/** Insert the hook scripts right after the CSP meta (the error hook and, for files of a chat, the model/storage shim). */
-export function withHooks(srcdoc, { api = false } = {}) {
-  const add = ERROR_HOOK.replace('<script>', '<script data-arcnave="1">') + (api ? API_SHIM : '');
+/* ------------------------------------------------------------------ what a page frame allows (2026-11-29)
+   Owner: "panel la velai seiyatha rule ah harness la intro panu aprm atha rule ah seru". The page contract of the
+   artifact viewer (the artifact-design skill's "What the viewer's frame allows" and "Browser storage"; Claude Code docs
+   code.claude.com/docs/en/artifacts "Page constraints") lets a page: handle form submit events in script, copy text
+   from a click, go full screen / lock the pointer from a click, open real links outside the page, keep per-viewer data
+   in localStorage (it can come back empty), and jump to #name anchors. Probed 2026-11-29 in a frame with this panel's
+   sandbox="allow-scripts" and CSP: submit events never fired, localStorage threw SecurityError, clipboard.writeText
+   NotAllowedError, requestFullscreen TypeError, requestPointerLock SecurityError, window.open null. Fixes:
+   - sandbox allow-forms (submit events fire; CSP form-action 'none' and the app's frame-navigation guard still stop a
+     real submission) and allow-pointer-lock; allow="fullscreen; clipboard-write" (Permissions Policy, MDN <iframe>
+     allow); the desktop app grants clipboard-sanitized-write to the main window's subframes (main.cjs appPermission).
+   - Links: a trusted click on an http(s) link goes to the app, which opens it only while the click's user activation
+     is live (MDN navigator.userActivation; the same check as arcnaveAsk in js/sandbox.js) through window.open, the
+     route MCP Apps' ui/open-link already uses (mcpapp.js) -> main.cjs setWindowOpenHandler -> openLink (system browser
+     or the Arcnave browser, Settings > Open links in). Scripted window.open still returns null, as in the viewer.
+   - Storage: an opaque-origin frame has no Web Storage, so localStorage / sessionStorage are replaced by in-memory
+     Storage objects (getItem / setItem / removeItem / clear / key / length / property access). localStorage of a page
+     in a chat is kept per page in the app's own localStorage (this computer only, as the viewer keeps it in that
+     viewer's browser), at most 2,000,000 characters; sessionStorage lasts while the page is open.
+   Left as the viewer has them: alert / confirm / prompt / print do nothing, no downloads, no device APIs. */
+const STORE_MAX = 2000000;
+const storeName = (key) => 'arcnave.pageStore.' + key;
+/** The kept localStorage of one page (`threadId|path`), {} when none. */
+export function readPageStore(key) {
+  try { const v = JSON.parse(localStorage.getItem(storeName(key)) || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; }
+  catch { return {}; }
+}
+/** The script put first in a page frame: Storage objects (kept when `stored` is an object) and links that open outside. */
+export function panelShim(stored) {
+  const seed = stored && typeof stored === 'object' ? JSON.stringify(stored).replace(/</g, '\\u003c') : 'null';
+  return '<script data-arcnave="1">(function(){' +
+    'function mk(seed){var m=Object.create(null),t=0;if(seed)for(var k in seed)m[k]=String(seed[k]);' +
+    'function save(){if(!seed)return;clearTimeout(t);t=setTimeout(function(){try{parent.postMessage({arcnaveStore:Object.assign({},m)},"*")}catch(e){}},150)}' +
+    'var o={getItem:function(k){k=String(k);return k in m?m[k]:null},setItem:function(k,v){m[String(k)]=String(v);save()},' +
+    'removeItem:function(k){delete m[String(k)];save()},clear:function(){for(var k in m)delete m[k];save()},' +
+    'key:function(i){var a=Object.keys(m);return i>=0&&i<a.length?a[i]:null}};' +
+    'return new Proxy(o,{get:function(x,p){if(p==="length")return Object.keys(m).length;if(p in x)return x[p];return typeof p==="string"&&p in m?m[p]:undefined},' +
+    'set:function(x,p,v){m[String(p)]=String(v);save();return true},deleteProperty:function(x,p){delete m[String(p)];save();return true},' +
+    'has:function(x,p){return p in x||p in m},ownKeys:function(){return Object.keys(m)},' +
+    'getOwnPropertyDescriptor:function(x,p){return typeof p==="string"&&p in m?{value:m[p],enumerable:true,configurable:true,writable:true}:undefined}})}' +
+    `var L=mk(${seed}),S=mk(null);` +
+    'try{Object.defineProperty(window,"localStorage",{configurable:true,enumerable:true,get:function(){return L}})}catch(e){}' +
+    'try{Object.defineProperty(window,"sessionStorage",{configurable:true,enumerable:true,get:function(){return S}})}catch(e){}' +
+    'addEventListener("click",function(e){if(!e.isTrusted||e.defaultPrevented||e.button!==0)return;' +
+    'var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(!a||a.hasAttribute("download"))return;' +
+    'var u;try{u=new URL(a.getAttribute("href"))}catch(x){return}if(!/^https?:$/.test(u.protocol))return;' +
+    'e.preventDefault();try{parent.postMessage({arcnaveOpenLink:u.href},"*")}catch(x){}});' +
+    '})()<\/script>';
+}
+/** Give a page frame the panel's sandbox: scripts, form events and pointer lock; full screen and copy by permission. */
+export function pageFrame(fr) {
+  fr.setAttribute('sandbox', 'allow-scripts allow-forms allow-pointer-lock');   // still no same-origin, popups, downloads, top navigation
+  fr.setAttribute('allow', 'fullscreen; clipboard-write');
+  fr.setAttribute('referrerpolicy', 'no-referrer');
+  return fr;
+}
+/** Answer one page frame's link clicks and keep its localStorage (`storeKey` = threadId|path, '' = not kept). */
+export function attachPageBridge(frame, { storeKey = '', signal } = {}) {
+  const on = (e) => {
+    if (e.source !== frame.contentWindow || !e.data || typeof e.data !== 'object') return;
+    const d = e.data;
+    if (typeof d.arcnaveOpenLink === 'string') {
+      const ua = navigator.userActivation;                          // a click in the frame activates its ancestors
+      if (!(ua && ua.isActive)) return;
+      let u; try { u = new URL(d.arcnaveOpenLink); } catch { return; }
+      if (u.protocol === 'http:' || u.protocol === 'https:') window.open(u.href, '_blank', 'noopener,noreferrer');
+    } else if (storeKey && d.arcnaveStore && typeof d.arcnaveStore === 'object') {
+      const s = JSON.stringify(d.arcnaveStore);
+      if (s.length > STORE_MAX) return;
+      try { localStorage.setItem(storeName(storeKey), s); } catch { /* full or blocked: the page keeps it in memory */ }
+    }
+  };
+  addEventListener('message', on, { signal });
+}
+
+/** Insert the hook scripts right after the CSP meta: the error hook, the panel shim (storage, links) and, for files of
+ *  a chat, the model/storage API. `store` = the page's kept localStorage, or null to keep nothing. */
+export function withHooks(srcdoc, { api = false, store = null } = {}) {
+  const add = ERROR_HOOK.replace('<script>', '<script data-arcnave="1">') + panelShim(store) + (api ? API_SHIM : '');
   const i = srcdoc.indexOf('>', srcdoc.indexOf('Content-Security-Policy'));
   return i > 0 ? srcdoc.slice(0, i + 1) + add + srcdoc.slice(i + 1) : add + srcdoc;
 }

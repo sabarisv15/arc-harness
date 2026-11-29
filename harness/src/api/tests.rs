@@ -482,3 +482,53 @@ fn unknown_slash_command() {
     assert_eq!(unknown_command("/goal tests pass", &sk), None);
     assert_eq!(unknown_command("hello /x", &sk), None);
 }
+
+/// fixes.background_wake: a background job of an idle chat that exits makes GET /sessions/{id}/wake say "due"; POST
+/// starts one wake-up turn whose task is the harness note (recorded as wake, not as the user's text); a second POST has
+/// nothing to wake; stop_background ends what runs and nothing wakes after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_wake_endpoints() {
+    use reqwest::Method as M;
+    let s = server_with(|s| {
+        s.fixes.background_wake = true;
+        s.fixes.cwd_job_progress_notes = true;
+    }).await;
+    let sid = format!("bw{}", hex(4));
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "session_id": sid, "web": false});
+    assert_eq!(s.req(M::POST, "/v1/chat/completions", "owner", Some(body)).await.0, 200);
+    let (st, v) = s.req(M::GET, &format!("/sessions/{sid}/wake?wait_s=0"), "owner", None).await;
+    assert_eq!((st, v["due"].clone(), v["background"].clone()), (200, json!(false), json!(0)), "{v}");
+    let chat = s.app.chat(&sid).unwrap();
+    let r = {
+        let sb = chat.tctx.sandbox.read().await;
+        chat.tctx.jobs.lock().await.start(&sb, "sleep 1; echo wake-me")
+    };
+    assert!(r.starts_with("started background job job1") && r.contains("keeps running after this turn ends"), "{r}");
+    let (st, v) = s.req(M::GET, &format!("/sessions/{sid}/wake?wait_s=15"), "owner", None).await;
+    assert_eq!((st, v["due"].clone()), (200, json!(true)), "{v}");
+    assert_eq!(s.req(M::GET, &format!("/sessions/{sid}/wake"), "intruder", None).await.0, 403);
+    let (st, v) = s.req(M::POST, &format!("/sessions/{sid}/wake"), "owner", None).await;
+    assert_eq!(st, 200);
+    let t = v.as_str().unwrap_or_default().to_string();
+    assert!(t.contains("\"wake\":true") && t.contains("[DONE]"), "{t}");
+    let (st, v) = s.req(M::POST, &format!("/sessions/{sid}/wake"), "owner", None).await;
+    assert_eq!((st, v["error"]["type"].clone()), (409, json!("nothing_to_wake")), "{v}");
+    let (_, v) = s.req(M::GET, &format!("/sessions/{sid}"), "owner", None).await;
+    let tasks: Vec<&Value> = v["records"].as_array().unwrap().iter().filter(|r| r["kind"] == "task").collect();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let note = tasks[1]["text"].as_str().unwrap_or_default();
+    assert!(tasks[1]["wake"] == json!(true) && note.starts_with("[Harness note] Background job job1 exited with code 0")
+            && note.contains("wake-me"), "{:?}", tasks[1]);
+    let texts = chat.tctx.state.lock().unwrap().user_texts.clone().unwrap_or_default();
+    assert!(texts.iter().all(|t| !t.contains("Harness note")), "{texts:?}");
+    // stop_background: a running job stops and does not wake the chat
+    {
+        let sb = chat.tctx.sandbox.read().await;
+        chat.tctx.jobs.lock().await.start(&sb, "sleep 30");
+    }
+    let (st, v) = s.req(M::POST, &format!("/sessions/{sid}/stop_background"), "owner", None).await;
+    assert_eq!((st, v["ok"].clone()), (200, json!(true)), "{v}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let (_, v) = s.req(M::GET, &format!("/sessions/{sid}/wake?wait_s=2"), "owner", None).await;
+    assert_eq!((v["due"].clone(), v["background"].clone()), (json!(false), json!(0)), "{v}");
+}

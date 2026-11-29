@@ -380,13 +380,21 @@ export class RunView {
     this.pictureEl = el('div', 'pic-live'); this.pictureEl.hidden = true;
     this.filesEl = el('section', 'made-files');
     this.noteEl = el('div', 'turn-note');
+    this.nextEl = el('section', 'next-step'); this.nextEl.hidden = true;   // the turn-end box (renderNextStep)
     this.actionsEl = el('div', 'turn-actions ai-actions');
     this.liveEl = el('span', 'an-sr'); this.liveEl.setAttribute('aria-live', 'polite');
 
     // the plan sits at the end of the steps, just above the live line (Claude's task list stays pinned there while
     // it works: steps and notes come in above it, the live line under it); comet.css orders them while live
     this.actEl.appendChild(this.todoEl);
-    this.el.append(this.actEl, this.approvalEl, this.sourcesEl, this.answerEl, this.pictureEl, this.filesEl, this.noteEl, this.actionsEl, this.liveEl);
+    // 2026-11-29: a wake-up turn (the bridge started it when a background task of this chat finished) has no question
+    // above it; a small line says why it started, in place of a user bubble (Claude Code desktop harness, 2026-11-29
+    // audit: the finished task's turn appears in the open conversation)
+    if (run.wake) {
+      const w = el('div', 'wake-label'); w.append(icon('check', { size: 14 }), el('span', '', 'Background task finished'));
+      this.el.classList.add('turn-wake'); this.el.appendChild(w);
+    }
+    this.el.append(this.actEl, this.approvalEl, this.sourcesEl, this.answerEl, this.pictureEl, this.filesEl, this.noteEl, this.nextEl, this.actionsEl, this.liveEl);
     if (this.live) this.timer = setInterval(() => { this.renderHead(); this.syncWriting(); this.tickStep(); this.renderPicture(); }, 1000);
     this.renderNow();
   }
@@ -546,7 +554,37 @@ export class RunView {
     this.renderPicture();
     this.renderFiles();
     this.renderNote();
+    this.renderNextStep();
     this.renderActions();
+  }
+
+  /** 2026-11-29 the turn-end next-step box (Claude Code desktop next-step box, 2026-11-29 audit): the model's wrap_up
+   *  call at the end of a working turn leaves a short recap, one question for the user and 1-2 answers to it. Drawn
+   *  under the closing message once it is written, only when there is a question (a recap alone draws nothing; the
+   *  answer says it in full). A button sends its label as the user's next message; buttons show on the last turn only. */
+  renderNextStep() {
+    const r = this.run, b = r.nextStep;
+    const on = !!(b && b.ask) && r.status === 'done' && this.shown >= r.answer.length;
+    const last = !!this.ctx.isLast(this);
+    const sig = on ? [b.recap, b.ask, b.actions.join('|'), last, !!this.nextUsed].join('\u0001') : '';
+    if (this.nextEl.dataset.sig === sig) return;
+    this.nextEl.dataset.sig = sig;
+    this.nextEl.textContent = '';
+    this.nextEl.hidden = !on;
+    if (!on) return;
+    this.nextEl.setAttribute('aria-label', 'Next step');
+    this.nextEl.append(el('p', 'ns-recap', b.recap), el('p', 'ns-ask', b.ask));
+    if (!last || this.nextUsed || !b.actions.length) return;
+    const acts = el('div', 'ns-acts');
+    b.actions.forEach((label, i) => {
+      const btn = el('button', 'an-btn an-btn--sm ' + (i === 0 ? 'an-btn--primary' : 'an-btn--secondary'), label);
+      btn.type = 'button';
+      btn.addEventListener('click', () => {
+        if (this.ctx.onNextStep && this.ctx.onNextStep(label) !== false) { this.nextUsed = true; this.renderNextStep(); }
+      });
+      acts.appendChild(btn);
+    });
+    this.nextEl.appendChild(acts);
   }
 
   /** 2026-11-29 owner ("ipa picture load aagrapa live widget varanum ethume kaatala loading creating mari"): while the

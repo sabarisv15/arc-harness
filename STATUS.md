@@ -17,6 +17,123 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
   Re-installed ~18:50 for Lora (UI only, harness exe unchanged; old installer `...before-lora-20261129.exe`): an old
   chat's answer shows in Lora on screen.
 
+## 2026-11-29 ~21:00: line-by-line audit of what a Claude Code desktop session loads vs Arcnave (rounds 1-4; installed ~21:25, committed and pushed)
+Owner: "tools,skills,orchestrator etc elam arambi", "na nee load panratha line by line paaka sonen". Source = the tools,
+skills and instructions this Claude Code session loads (not the Piebald copy, which was copied to
+`docs/reference/anthropic-raw/piebald-v2.1.331` for later). Arcnave side = the exact request its model gets (traced with
+fixes.full_trace on a test harness: 19 tools + 13 deferred, 44,350-char system prompt). Reports (own words) in
+`docs/reference/anthropic-rules/audit-20261129/` (01 tools, 02 orchestration, 4 skill files from read-only subagents).
+- **Tool texts** (fs.rs, shell.rs, claude.rs, misc.rs, subagents.rs, search.rs, web.rs, memory.rs + both schema golden
+  fixtures): read only the part you need, no re-read after edit/write; bash output is not seen by the user, wait with
+  an until-loop; PowerShell 5.1 rules (operators, 2>&1, encodings, Unix-command equivalents, interactive cmdlets,
+  ErrorAction, here-strings, aliases); Monitor (one note -> background bash, line-buffered, match failures, filter);
+  ask_user (Recommended first, questions stand alone, not for plan approval); load_skill (kinds of work too);
+  TaskCreate (with the first tool call, no list in the answer); run_subagent (do small work yourself, ruled-out list,
+  material not conclusion for reviews, no double work, relay the report, check claims); web_search (date in recent
+  queries, parallel searches); web_fetch (signed-in pages fail, do not refetch a failed site); memory (what to save,
+  Why/How to apply, not chat-only or file-derived facts, absolute dates, check stale memories).
+- **System prompt** (prompts_rw.rs): "Anthropic" removed twice (owner's no-vendor-names rule); `<safety>` adds untrusted
+  downloads, no personal details in URLs/outside requests, ask before purchase/account/terms/consent/web-form data;
+  `<conduct>` adds they/them for unknown pronouns.
+- **Skills:** docx/pptx unpack and repack with Python zipfile (`zip` exists neither in Git Bash nor WSL, `unzip` not in
+  WSL; round-trip of a real docx byte-identical, both validators pass); pdf: `check_fillable_fields.py` name, Pillow
+  crop instead of magick/convert, pypdfium2 `get_textpage().get_text_range()`, lowercase forms.md/reference.md links;
+  deep-research: no `wide_research` (not in the app), one folder per research, Web-off and no-subagent fallbacks, one
+  extra round at most; computer-use: trades/gambling/investment advice a hard no, money needs amount + payee, no clicking
+  on-screen links, no screen-click fallback; skill-creator: "Cowork" removed.
+- **Code:** browser tool now accepts workflows_list / workflow_get (the broker served them; the harness list refused).
+- Tests: 354 passed after the tool/prompt changes (rerun after the skill and browser changes in progress).
+- **Round 2 (done, ~22:00, owner "Aama, round 2"):** 4 subagents, each on its own folder, then checked here.
+  - xlsx: newer Apache recalc.py (LibreOffice recalculates a temporary copy, only values go back; reports not_computed),
+    soffice.py (cuts local/network links before rendering), validate.py + helpers; SKILL.md own words: number format
+    for every formula, chart settings, saving drops shapes/text boxes/slicers, rich_text and malformed-workbook
+    gotchas, recalc works only in the WSL sandbox (native Windows Python has no AF_UNIX: tested, file left unchanged).
+    WSL test: A3=A1*A2 -> 6, #DIV/0! and not_computed reported, only sheet1.xml values added.
+  - pptx: deck content and flow, 14/10 pt floor, style rules, slide_text.py instead of markitdown, two visual checks,
+    apply_theme.js + structured decks (node is in WSL), gotchas, validator-pass-is-not-proof; docx: fitting a page
+    limit, style every heading level; both: newer office/ scripts (UTF-8 parsing, drive-letter guard, link blanking,
+    folder-entry repair). Sample deck and Tamil docx round-trips validate.
+  - New skills: chart-design (own words; Arcnave's own 6-colour palette, contrast 3.16-8.08:1; own checker
+    scripts/check_palette.py: WCAG contrast, CIEDE2000, colour-vision simulation, self-test matches published values)
+    and memory-tidy (user-asked pass over /memories with the memory tool; backup folder backup-YYYY-MM-DD since dotted
+    names are refused). page-design: Diagrams block + load chart-design for charts. browser-use: panel pages, http(s)
+    only, no sign-out, tabs_list first, close own tabs, no page dialogs, stop after 2-3 failures, recorded workflows.
+  - Output notes (api/manage.rs): Web page / Dashboard now load page-design (were frontend-design only, so the panel
+    rules were skipped) and chart-design; Spreadsheet loads chart-design for charts; Diagram gets the diagram rules.
+  - Bridge: the daily consolidate_memory job is cancelled when the memory tool is on (it only answered "skipped");
+    the memory mode is learned before scheduling.
+  - deep-research examples name no vendor.
+  - Tests: 354 pass; web_fetch_end_to_end_on_a_stub failed once in the full run and passes alone twice (flaky under
+    parallel tests). Traced chat on the new build: "bar chart page" -> load_skill page-design, chart-design, one write,
+    page with hover tooltips and a table view, reply in Tanglish.
+- **Round 3, orchestrator + code (done, ~23:30, owner "4 um panu"):** 3 subagents on separate files, then checked here.
+  - System prompt (prompts_rw.rs), line by line against this session's instructions: git (commit/push only when
+    asked, no secret files, no interactive -i), no re-arguing a user's decision or describing options not pursued,
+    "done and checked" said plainly, look at a file before deleting/overwriting, a user's hook that blocks a call is
+    their instruction, when to call wrap_up. Kept on purpose: "recommend and get a yes" (earlier P1_CLARIFY rule).
+  - Loop (orchestrator.rs + shell.rs, fixes.cwd_job_progress_notes, on in config.desktop.yaml): bash cd carries over
+    in the main chat while inside the folder (failure/outside/timeout resets, `[cwd reset]` line); a background job that
+    exits gives a note between steps (exit code, time, output file, last 20 lines); after 8 silent tool steps or 90 s a
+    note asks for a few words to the user (thresholds are Arcnave's choice); a message sent while the model works is
+    labelled with how to take it. Deletes are never auto-allowed while a carried directory is in use (approvals read
+    relative paths from the folder root).
+  - Computer use (desktop.rs): per-app limits checked before each action: web browsers read-only, terminals and code
+    editors click/scroll only, others full; keys check the foreground app, clicks the window under the point (Win32 in
+    the existing C# helper). Unit-tested; not yet tried live on a browser or terminal.
+  - Turn-end box: new wrap_up tool (claude.rs; recap <= 300, one question <= 100, 1-2 buttons) + UI (reducer.js,
+    runview.js, main.js, look.css: box under the answer, first button primary, click sends the label) + bridge
+    forwards next_step. Not seen in the real app yet.
+  - Audit files 03-loop-and-subagents.md. Tests 369 passed; release built. Traced: "create src, cd, write and run
+    hello.py" -> one bash call + wrap_up; next message "pwd" -> .../src (carried). Replies still come in Tamil script for
+    Tanglish input (DeepSeek, earlier issue p19).
+- **Round 4 (owner "elame paniru, memory um ithe mari paniru"):**
+  - Cross-turn wake-up + background subagents (fixes.background_wake, on in config.desktop.yaml): main-chat bash jobs
+    outlive the turn (2 h limit, stopped by Stop/delete/quit); when one ends and the chat is idle the bridge starts a
+    turn with the job note (harness GET/POST /sessions/{id}/wake, POST stop_background; one wake per item); run_subagent
+    run_in_background returns an id at once and the report arrives as a note. UI: bridge SSE GET /api/events with
+    thread.run_started; the open chat shows the turn live under "Background task finished". Tested with a fake harness.
+  - Memory (04-memory.md): new memory files get front matter (name, description, metadata.type user/feedback/project/
+    reference), [[links]], "ask what was non-obvious", no memory details in outside requests; start-of-chat block
+    (prompts.rs memory_tool_block) says recalled memory is background and to check named files still exist. Settings
+    -added memories still go to MEMORY.md as plain lines (memory-tidy moves them).
+  - Tanglish: a Tanglish message (no Tamil letters, >= 2 common Tanglish words) gets a script line last in the message
+    (prompts_p0b::tanglish_line). Before: 2 of 3 traced Tanglish chats answered in Tamil script; after: 3 of 3 in
+    English letters.
+  - Tests 378 passed (cjp_background_job_exit_note flaky once, timing). Release built. Installer rebuilt (old kept as
+    Arcnave-Setup-0.1.0.before-audit-20261129.exe).
+- **Installed ~21:25** (owner "Install pannitten"): harness exe 56C57F6B in toolsrc-harness (old kept as
+  arc-harness.old-20261129-audit.exe), installer 21:22 (old kept as Arcnave-Setup-0.1.0.before-audit-20261129.exe).
+  Checked on the installed exe (test port, scratch data): a background job "sleep 20; echo build-done" -> wake poll
+  due after ~21 s -> wake turn got the job note and answered "Job1 mudinjadhu ... build-done" in Tanglish. Not
+  checked in the window (the screen was locked): recap box, live wake-up turn, computer-use app limits.
+- **Open:** a read-only planning subagent kind; approvals reading the carried directory instead of refusing auto-allow;
+  live checks in the real app (recap box, app limits, wake-up turn).
+
+## 2026-11-29 ~20:00: page panel does what the page rules say; page-design rewritten line by line (installed ~21:25)
+Owner: "claude artifact skill ah ila guidelines?", "ama seru elathaum line by line padichu seru", "panel la velai
+seiyatha rule ah harness la intro panu aprm atha rule ah seru".
+- **Panel probe** (frame with the panel's `sandbox="allow-scripts"` + CSP, built-in browser): submit events never fired,
+  localStorage threw SecurityError, clipboard.writeText NotAllowedError, requestFullscreen TypeError, pointer lock
+  SecurityError, link clicks went nowhere (frame navigation and popups blocked). Already fine: blob workers, file
+  picker, sound after a click, CDN scripts, no device APIs, print/alert do nothing.
+- **Panel fixes** (`artifacts2.js` pageFrame / panelShim / attachPageBridge, `panel.js` HTML and JSX frames,
+  `sandbox.js` CSP `form-action 'none'`, `main.cjs` clipboard-sanitized-write for the main window's subframes): sandbox
+  `allow-scripts allow-forms allow-pointer-lock`, `allow="fullscreen; clipboard-write"`; a trusted http(s) link click
+  goes to the app, which opens it (system browser / Arcnave browser per Settings) only while the click's user
+  activation is live, the MCP Apps ui/open-link route; in-memory localStorage/sessionStorage, localStorage of a chat's
+  page kept per page in the app's own localStorage (2,000,000 chars max). Re-probed: submit fires, storage set/get/
+  property/keys work and reach the parent, the link reached the parent with activation true, fullscreenEnabled true.
+  Copy, full screen and pointer lock not yet seen working (the built-in browser pane was hidden, no focus): to check in
+  the real app after install.
+- **page-design skill rewritten** (`harness/skills/page-design/SKILL.md`, 15 KB): every point of the artifact-design
+  skill this Claude Code session loads, checked against page-design + frontend-design; added treatment choice,
+  existing design system, subject detail, type defaults, tinted neutrals, layout (`gap`, `min-width: 0`), repeated
+  items, cards by role, charts to scale, dashboards, complete at rest, build cleanly, copy, title naming, plan in
+  `:root`, chart/logic checks; section 4 now matches the panel (forms, copy, links, storage, workers, no device APIs)
+  and tells the model about the page API that existed but no prompt mentioned (`window.storage`,
+  `window.arcnave.complete`). No vendor names; sources in `skills/SOURCES.md`. Takes effect on the next load_skill.
+- Installer built from this (old kept as `...before-panelrules-20261129.exe`); install needs the owner (UAC).
+
 ## 2026-11-29 ~18:40: Lora answers, DeepSeek V4.1 Flash checked (installed ~18:50, committed)
 - **Lora** (owner: "vera font", "pudhu download", picked from a 15-font side-by-side of 8 downloaded + 7 bundled):
   `@fontsource-variable/lora` 5.3.0 (OFL) normal + italic woff2 copied unchanged into `apps/web/brand/fonts`

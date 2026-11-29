@@ -14,10 +14,10 @@ they bring back, and write the report yourself.
 
 ## 1. Read the request
 
-- Short or vague requests ("jolt perplexity deep research") are normal. Before you plan, settle what the words mean
+- Short or vague requests ("jolt aurora deep research") are normal. Before you plan, settle what the words mean
   (the lead prompt's "assessment and breakdown", done yourself before any subagent):
-  1. Search the user's words **together** as one query (`jolt perplexity`), not each word alone: names that appear
-     together usually mean one thing (here, Perplexity's JOLT paper), and a word searched alone finds unrelated
+  1. Search the user's words **together** as one query (`jolt aurora`), not each word alone: names that appear
+     together usually mean one thing (here, one lab's JOLT paper), and a word searched alone finds unrelated
      namesakes.
   2. If `conversation_search` or `recent_chats` is in your tools, look for the same words in the user's earlier chats;
      what they were reading recently is the likeliest meaning.
@@ -39,9 +39,19 @@ they bring back, and write the report yourself.
 Guide: simple fact-finding is about 3-10 tool calls; a direct comparison is 2-4 subagents with
 10-15 calls each. More subagents cost more and add overhead; add one only when it covers something the others do not.
 
+- **One folder per research.** `<topic>` is a short name for this request (`research/jolt-paper/`), so a second
+  research in the same chat does not overwrite the first. If `research/` already holds a report on the same topic,
+  read it first and build on it instead of starting over.
+- **Web off.** Research subagents get no web tools while Web is off. Say in one line that the answer can use only the
+  files here and what you already know, and that turning Web on allows a sourced report; then answer from the files,
+  marking what is not from a source.
+- **No subagents** (the light effort, or run_subagent missing from your tools): work the sub-questions yourself, one
+  after another, with the same plan file and the same notes files.
+- At most one extra round: if the first round leaves a gap, send one more set of subagents for it, then write.
+
 ## 3. Save the plan
 
-Before the subagents start, create a task for each sub-question (TaskCreate) and write the plan to `research/plan.md`
+Before the subagents start, create a task for each sub-question (TaskCreate) and write the plan to `research/<topic>/plan.md`
 **in the chat's work folder** (a relative path, never the scratchpad or a temp folder, so the user sees it under
 Files): the reading of the request, the query type, each sub-question with the subagent that owns it, and what "done"
 means. Long research can be compacted; the plan file survives that.
@@ -49,11 +59,11 @@ means. Long research can be compacted; the plan file survives that.
 ## 4. Brief the subagents, all in one turn
 
 Call `run_subagent` with `kind: research` once per sub-question, **all in the same turn** so they run in parallel
-(use `wide_research` instead when the same question is asked of each item in a list). Each subagent knows only its
+(for the same question asked of each item in a list, one subagent per item or group). Each subagent knows only its
 brief, so every brief states:
 
 1. **Objective**: one core question, with the background it needs ("part of a report on X; your part is Y").
-2. **Output**: `output_file: research/<nn>-<topic>.md` (relative, in the chat's work folder) holding a dense fact list. Each fact carries its source URL,
+2. **Output**: `output_file: research/<topic>/<nn>-<angle>.md` (relative, in the chat's work folder) holding a dense fact list. Each fact carries its source URL,
    page or section, and a short quote of 25 words or fewer copied from the source.
 3. **Sources**: which are strong for this task (paper, official docs, filings, the vendor's own page, peer-reviewed
    work) and which to treat with care (aggregators, SEO blogs, press-release rewrites, forums).
@@ -69,7 +79,7 @@ can be resumed with its handle; one that fails leaves a gap you name in the repo
 
 ## 5. Check and fill gaps
 
-Read every `research/*.md` file. For each key number, date and claim:
+Read every `research/<topic>/*.md` file. For each key number, date and claim:
 
 - Is it from a primary source? Replace a blog or aggregator with the paper, filing or official page behind it when
   you can; otherwise say the claim rests on a secondary source.
@@ -92,8 +102,8 @@ Keep it as long as the question needs; dense facts over padding.
 
 **Always deliver the report as a document**: write the full report to `outputs/<topic>-report.md` in the chat's work
 folder (or the format the user asked for, e.g. .docx or .pdf with that skill). Research tools hand over a report the
-user can open, keep and export (Perplexity Deep Research: a report exportable to PDF or a document; long work goes
-to a file in the side panel). Then answer in chat with the summary, the 3-6 key findings with their
+user can open, keep and export (a report exportable to PDF or a document; long work goes to a file in the side
+panel). Then answer in chat with the summary, the 3-6 key findings with their
 sources, the confidence-and-gaps lines, and the file's name. The chat answer is not a substitute for the file.
 
 ## 7. Before you send

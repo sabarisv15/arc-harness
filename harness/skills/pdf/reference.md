@@ -39,7 +39,7 @@ import pypdfium2 as pdfium
 
 pdf = pdfium.PdfDocument("document.pdf")
 for i, page in enumerate(pdf):
-    text = page.get_text()
+    text = page.get_textpage().get_text_range()
     print(f"Page {i+1} text length: {len(text)} chars")
 ```
 

@@ -7,7 +7,8 @@ import { renderTextInto } from '../../js/markdown.js';
 import { highlight } from './answer.js';
 import { officePreview } from './ooxml.js';
 import { renderMermaid, jsxSrcdoc, withErrorHook, withHooks, watchFrameErrors, versionsButton, canEdit, openEditor, selectionEdit,
-  attachArtifactApi, isDeck, deckSrcdoc, deckControls, officeRendered, slideViewer } from './artifacts2.js';
+  attachArtifactApi, isDeck, deckSrcdoc, deckControls, officeRendered, slideViewer, pageFrame, attachPageBridge, readPageStore,
+  panelShim, ERROR_HOOK } from './artifacts2.js';
 import { confirmDialog } from './dialogs.js';
 import { API_SHIM as API_SHIM_TAG } from './artifacts2.js';
 import { api } from './api.js';
@@ -267,13 +268,13 @@ export class Panel {
         catch (e) { view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
         if (!view.isConnected) return;
         const web = this.webOn();
-        const fr = el('iframe', 'pn-htmlpage');
-        fr.setAttribute('sandbox', 'allow-scripts');            // no same-origin, popups, forms or top navigation
-        fr.setAttribute('referrerpolicy', 'no-referrer');
+        // no same-origin, popups or top navigation; form events, pointer lock, full screen and copy (artifacts2.js pageFrame)
+        const fr = pageFrame(el('iframe', 'pn-htmlpage'));
         // a page whose script throws shows the error and "Try fixing" (Claude artifacts, ha-17153992:83)
         // a page of this chat may also call the model and keep data (ha-17153992:218-236); an attached file may not
         const own = !f.upload && this.threadId;
-        let doc = withHooks(pageSrcdoc(html, web), { api: !!own });
+        const storeKey = own ? `${this.threadId}|${f.path}` : '';
+        let doc = withHooks(pageSrcdoc(html, web), { api: !!own, store: storeKey ? readPageStore(storeKey) : null });
         // a slide deck (slides = elements with class "slide") gets the deck editor and Present (ha-17153992:84-200)
         if (own && isDeck(html)) {
           doc = deckSrcdoc(doc);
@@ -290,6 +291,7 @@ export class Panel {
         fr.title = f.path; fr.srcdoc = doc;
         view.appendChild(fr);
         watchFrameErrors(fr, f.path, { signal, tid: own ? this.threadId : '' });
+        attachPageBridge(fr, { storeKey, signal });
         if (own) attachArtifactApi(fr, { threadId: this.threadId, path: f.path, signal, confirm: (title, text) => confirmDialog({ title, text, confirm: 'Allow', danger: false }) });
       };
       bPrev.addEventListener('click', showPage);
@@ -318,12 +320,17 @@ export class Panel {
         try { const r = await fetch(url, { credentials: 'same-origin' }); if (!r.ok) throw new Error(r.status); src = await r.text(); }
         catch (e) { view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
         if (isMmd) { const box = el('div', 'mmd-view pn-mmd'); view.appendChild(box); renderMermaid(box, src); return; }
-        const fr = el('iframe', 'pn-htmlpage');
-        fr.setAttribute('sandbox', 'allow-scripts'); fr.setAttribute('referrerpolicy', 'no-referrer'); fr.title = f.path;
+        const fr = pageFrame(el('iframe', 'pn-htmlpage')); fr.title = f.path;
         view.appendChild(fr);
+        const jsxKey = (!f.upload && this.threadId) ? `${this.threadId}|${f.path}` : '';
         watchFrameErrors(fr, f.path, { signal, tid: (!f.upload && this.threadId) || '' });
+        attachPageBridge(fr, { storeKey: jsxKey, signal });
         if (!f.upload && this.threadId) attachArtifactApi(fr, { threadId: this.threadId, path: f.path, signal, confirm: (title, text) => confirmDialog({ title, text, confirm: 'Allow', danger: false }) });
-        try { const d = await jsxSrcdoc(src, this.webOn()); fr.srcdoc = (!f.upload && this.threadId) ? d.replace('<div id="root">', API_SHIM_TAG + '<div id="root">') : d; }
+        try {
+          let d = await jsxSrcdoc(src, this.webOn());
+          d = d.replace(ERROR_HOOK, ERROR_HOOK + panelShim(jsxKey ? readPageStore(jsxKey) : null));   // storage, links
+          fr.srcdoc = (!f.upload && this.threadId) ? d.replace('<div id="root">', API_SHIM_TAG + '<div id="root">') : d;
+        }
         catch (e) {
           fr.remove();
           const bar = el('div', 'pn-fixbar');

@@ -521,6 +521,8 @@ class Run:
         self.saw_receipt = asyncio.Event()
         self.saved_n = 0             # events already appended to runs/<id>.jsonl (persist)
         self.after: list[dict] = []  # messages sent during this run that the harness could not queue: run next
+        self.wake = False            # a wake-up turn the harness asked for (background work finished), no user message
+        self.wake_open = False       # the harness took that wake-up turn (POST /wake 200): the UI may show it
 
     async def web_sources(self, out: str) -> None:
         """2026-11-25 (UI audit B4): each web_search hit becomes a numbered source of the answer, as Perplexity lists
@@ -652,6 +654,9 @@ class Run:
             todos = [{"content": str(x.get("content", ""))[:200], "status": str(x.get("status", "pending"))}
                      for x in (ev.get("todos") or []) if isinstance(x, dict)]
             await self.emit("todos", todos=todos[:30])
+        elif t == "next_step":        # 2026-11-29: the turn-end box (harness wrap_up tool; the UI also reads the tool result)
+            acts = [str(x)[:24] for x in (ev.get("actions") or []) if isinstance(x, str)][:2]
+            await self.emit("next_step", recap=str(ev.get("recap") or "")[:300], ask=str(ev.get("ask") or "")[:100], actions=acts)
         elif t == "memory":           # 2026-11-28: the model saved, changed or removed a memory (harness memory tool)
             await self.emit("memory.updated", action=str(ev.get("action") or "added"), id=str(ev.get("path") or ""),
                             text=str(ev.get("text") or "")[:300])
@@ -980,7 +985,61 @@ class Run:
             out.append(m)
         return out[::-1]
 
+    async def play_wake(self) -> None:
+        """2026-11-29 (harness fixes.background_wake; Claude Code desktop harness, 2026-11-29 audit: when a background
+        command or subagent finishes after the turn ended, the harness starts a new turn with a note, the user types
+        nothing). The harness builds the note itself (POST /sessions/{id}/wake); this run only follows that turn on the
+        event bus like any other, so the chat shows it. Nothing the user typed is sent, so there is nothing to screen."""
+        tid = self.thread["id"]
+        self.route = "agent"
+        self.files_before = await asyncio.to_thread(snapshot, tid)
+        headers = {"X-User": LOGIN, **HHEAD}
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=10, read=None, write=60, pool=10)) as c:
+            started = asyncio.Event()
+            bus_task = asyncio.create_task(self.follow_bus(c, started))
+            opened = asyncio.create_task(started.wait())
+            await asyncio.wait({opened, bus_task}, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+            if not started.is_set():
+                opened.cancel()
+                bus_task.cancel()
+                self.status = "skipped"
+                return
+            self.t_bus_min = now() - 0.5
+            await self.emit("run.started", thread_id=tid, run_id=self.id, user_msg_id=None, mode=self.mode,
+                            model=self.thread.get("model") or "", wake=True)
+            try:
+                async with c.stream("POST", f"{HARNESS}/sessions/{self.session}/wake", headers=headers) as r:
+                    if r.status_code != 200:
+                        await r.aread()
+                        self.status = "skipped"      # busy (that turn gets the note) or nothing due: no turn here
+                        return
+                    # no window sent anything for this turn, so none has its stream open: tell every window (GET
+                    # /api/events); the one showing this chat attaches to the run, the others mark the chat as updated
+                    self.wake_open = True
+                    await ui_publish("thread.run_started", thread_id=tid, run_id=self.id, wake=True)
+                    await self.emit("run.status", phase="thinking")
+                    async for _ in r.aiter_raw():
+                        pass
+            finally:
+                if self.status != "skipped":
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self.saw_receipt.wait(), 20)
+                    await asyncio.sleep(0.3)
+                bus_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await bus_task
+        await self.close_verify()
+        if self.stopped_by == "error":
+            raise HarnessError(*run_error(getattr(self, "receipt_text", "")))
+        if not self.answer.strip() and self.final_text:
+            await self.say(self.final_text)
+        await self.diff_files()
+        await self.offer_files()
+        await self.finish()
+
     async def play(self) -> None:
+        if self.wake:
+            return await self.play_wake()
         tid = self.thread["id"]
         await self.emit("run.started", thread_id=tid, run_id=self.id, user_msg_id=self.user_msg_id, mode=self.mode,
                         model=self.thread.get("model") or "")
@@ -1148,6 +1207,15 @@ class Run:
             await self.emit("error", code="INTERNAL", message=f"{type(e).__name__}: {e}"[:300], retryable=True)
         finally:
             t = self.thread
+            if self.status == "skipped":
+                # a wake-up the harness did not start (a turn was running, or nothing was due): no bubble, no run
+                RUNS.pop(self.id, None)
+                if t.get("running_run") == self.id:
+                    t["running_run"] = None
+                    save(t)
+                if not t.get("deleted"):
+                    watch_background(t, self.session)
+                return
             if not any(m.get("run_id") == self.id for m in t["messages"]):
                 t["messages"].append({"id": new_id("m_"), "role": "assistant", "text": self.answer, "run_id": self.id,
                                       "created_at": now(), "stopped": self.status == "cancelled",
@@ -1164,6 +1232,106 @@ class Run:
                 # messages sent during this run that the harness could not add to it: the first runs now as a normal
                 # message, the others wait behind it
                 start_followup(t, self.after[0], self.after[1:])
+            elif self.status == "done" and not t.get("deleted"):
+                watch_background(t, self.session)
+
+
+# 2026-11-29 harness fixes.background_wake: background work of a chat (a bash job started with run_in_background, a
+# background subagent) keeps running after the turn; when it finishes the harness wants a new turn. One watcher per
+# chat waits on the harness (GET /sessions/{id}/wake, long poll) and starts that turn as a run of its own, so the chat
+# shows it like any other answer. It ends when nothing runs in the background, the chat is deleted, moves to another
+# harness session (regenerate / edit) or the harness forgets the chat.
+WAKE_WATCH: dict[str, asyncio.Task] = {}
+
+# 2026-11-29: the bridge's own events for the UI windows (GET /api/events, SSE), the same list + Condition + seq pattern
+# as Run.emit / sse_from. Today only "thread.run_started" for a wake-up turn: a run no window started, so no window has
+# its stream open (Claude Code desktop harness, 2026-11-29 audit: the turn a finished background task starts appears in
+# the open conversation). The last 200 events are kept for a window that reconnects with Last-Event-ID.
+UI_BUS: list[dict] = []
+UI_BUS_SEQ = 0
+UI_BUS_COND = asyncio.Condition()
+
+
+async def ui_publish(_event: str, **data) -> dict:
+    global UI_BUS_SEQ
+    UI_BUS_SEQ += 1
+    ev = {"event": _event, "seq": UI_BUS_SEQ, "ts": now(), **data}
+    UI_BUS.append(ev)
+    del UI_BUS[:-200]
+    async with UI_BUS_COND:
+        UI_BUS_COND.notify_all()
+    return ev
+
+
+async def ui_sse(after: int):
+    if after > UI_BUS_SEQ:
+        after = 0                                   # the bridge restarted since that window's last event: send all kept
+    # where this stream starts, so a window that reconnects asks for what it missed (Last-Event-ID)
+    yield f"id: {after}\nevent: bus.hello\ndata: {json.dumps({'event': 'bus.hello', 'seq': after})}\n\n"
+    while True:
+        for ev in [e for e in UI_BUS if e["seq"] > after]:
+            after = ev["seq"]
+            yield f"id: {ev['seq']}\nevent: {ev['event']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        try:
+            async with UI_BUS_COND:
+                await asyncio.wait_for(UI_BUS_COND.wait_for(lambda: UI_BUS_SEQ > after), 15)
+        except asyncio.TimeoutError:
+            yield ": ping\n\n"
+
+
+def watch_background(t: dict, session: str) -> None:
+    w = WAKE_WATCH.get(t["id"])
+    if w and not w.done():
+        return
+    WAKE_WATCH[t["id"]] = asyncio.create_task(_watch_background(t["id"], session))
+
+
+async def _watch_background(tid: str, session: str) -> None:
+    misses = 0
+    while True:
+        t = get_thread(tid)
+        if not t or t.get("deleted") or f"{t['id']}-g{t['gen']}" != session:
+            return
+        try:
+            async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=10, read=90, write=30, pool=10)) as c:
+                r = await c.get(f"{HARNESS}/sessions/{session}/wake", params={"wait_s": 60}, headers={"X-User": LOGIN, **HHEAD})
+            if r.status_code != 200:
+                return                              # the harness does not have this chat open (restarted, evicted)
+            d = r.json()
+            misses = 0
+        except Exception:
+            misses += 1
+            if misses >= 3:
+                return
+            await asyncio.sleep(5)
+            continue
+        if d.get("enabled") is False:
+            return
+        if d.get("due"):
+            t = get_thread(tid)
+            if not t or t.get("deleted"):
+                return
+            if t.get("running_run"):
+                await asyncio.sleep(2)              # a run is closing or starting: it gets the note, or we look again
+                continue
+            start_wake_run(t)
+            return                                  # that run's end starts the next watch
+        if not d.get("background") and not d.get("busy"):
+            return
+
+
+def start_wake_run(t: dict) -> "Run":
+    """A run for a wake-up turn: no user message; the harness sends the note about what finished."""
+    last = next(reversed(t["runs"].values()), None) if t.get("runs") else None
+    mode = (last or {}).get("mode") if (last or {}).get("mode") in EFFORT else "think"
+    run = Run(t, mode, "", "", [], "", web=bool((last or {}).get("web")))
+    run.wake = True
+    RUNS[run.id] = run
+    t["running_run"] = run.id
+    t["updated_at"] = now()
+    save(t)
+    run.task = asyncio.create_task(run.run())
+    return run
 
 
 def start_followup(t: dict, item: dict, rest: list[dict]) -> "Run | None":
@@ -1360,6 +1528,11 @@ async def learn_memory_tool() -> None:
     _memory_tool = False
 
 
+async def _memory_start() -> None:
+    await learn_memory_tool()
+    await schedule_memory_consolidation()
+
+
 async def schedule_memory_consolidation() -> None:
     """2026-11-07 (audit F08): the harness's nightly memory consolidation ran only through a systemd timer on the VM; on
     the desktop MEMORY.md stayed at "# Memory" while 165 session notes piled up. The harness queue already runs
@@ -1373,7 +1546,10 @@ async def schedule_memory_consolidation() -> None:
             jobs = (await c.get(f"{HARNESS}/tasks", headers={"X-User": LOGIN, **HHEAD})).json().get("jobs", [])
             mine = [j for j in jobs if j.get("kind") == "consolidate_memory" and j.get("status") in ("pending", "running")
                     and j.get("every_s")]
-            if not mem_enabled():
+            # 2026-11-29 audit: with the memory tool on, the harness's consolidate_memory job only answers "skipped"
+            # (api.rs consolidate handler) and no session notes are written, so the daily series was a no-op; the model
+            # keeps /memories itself and the memory-tidy skill is the tidy pass the user asks for
+            if not mem_enabled() or _memory_tool is True:
                 for j in mine:           # any occurrence's id stops the whole daily series
                     await c.post(f"{HARNESS}/tasks/{j['id']}/cancel", headers={"X-User": LOGIN, **HHEAD})
                 return
@@ -1390,8 +1566,7 @@ async def schedule_memory_consolidation() -> None:
 async def lifespan(_app):
     (DATA / "threads").mkdir(parents=True, exist_ok=True)
     load_all()
-    asyncio.create_task(schedule_memory_consolidation())
-    asyncio.create_task(learn_memory_tool())
+    asyncio.create_task(_memory_start())       # learn the memory mode first, then schedule (or cancel) the daily job
     asyncio.create_task(sched_loop())          # 2026-11-28 parity: scheduled tasks (ha-13854387)
     with contextlib.suppress(Exception):
         await share_server_sync()               # shared chat links (ha-9547008), only when there are any
@@ -1701,6 +1876,8 @@ async def thread_detail(tid: str):
         msgs.append(row)
     live = None
     run = RUNS.get(t["running_run"]) if t["running_run"] else None
+    if run and run.wake and not run.wake_open:
+        run = None              # a wake-up turn the harness may still skip (it then ends with no event): not shown yet
     if run:
         live = {"id": run.id, "status": run.status, "mode": run.mode, "user_msg_id": run.user_msg_id, "events": run.events}
     return {"thread": thread_row(t), "messages": msgs, "live_run": live}
@@ -1735,6 +1912,10 @@ async def delete_thread(tid: str):
         return err(404, "NOT_FOUND", "This chat does not exist.")
     t["deleted"] = True
     save(t)
+    # harness fixes.background_wake: the chat's background jobs and subagents stop with it and never wake it
+    with contextlib.suppress(Exception):
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=10) as c:
+            await c.post(f"{HARNESS}/sessions/{t['id']}-g{t['gen']}/stop_background", headers={"X-User": LOGIN, **HHEAD})
     # 2026-11-28 audit: a deleted chat's shared links stop working (ha-9547008:81 "If you delete the artifact: Everyone
     # you invited loses access."); before, its snapshot stayed served
     sh = shares()
@@ -1920,6 +2101,17 @@ async def resume(rid: str, req: Request):
     except ValueError:
         after = 0
     return sse_response(run, after)
+
+
+@app.get("/api/events")
+async def ui_events(req: Request):
+    """The bridge's events for this window (UI_BUS): with no Last-Event-ID only the ones from now on."""
+    try:
+        after = int(req.headers.get("last-event-id") or -1)
+    except ValueError:
+        after = -1
+    return StreamingResponse(ui_sse(UI_BUS_SEQ if after < 0 else after), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/runs/{rid}/cancel")

@@ -494,6 +494,10 @@ impl App {
             (&Method::POST, ["sessions", sid, "cancel"]) => self.session_cancel(h, sid).await,
             (&Method::POST, ["sessions", sid, "send_now"]) => self.session_send_now(h, sid),
             (&Method::POST, ["sessions", sid, "permission_mode"]) => self.session_perm_mode(h, sid, &bytes),
+            // fixes.background_wake: is finished background work waiting, start its wake-up turn, stop it all
+            (&Method::GET, ["sessions", sid, "wake"]) => self.session_wake_poll(h, sid, &query).await,
+            (&Method::POST, ["sessions", sid, "wake"]) => self.session_wake(h, sid).await,
+            (&Method::POST, ["sessions", sid, "stop_background"]) => self.session_stop_background(h, sid).await,
             // one running subagent of this session (Claude Code: stop a single agent from the agent view)
             (&Method::POST, ["sessions", sid, "subagents", sub, "stop"]) => {
                 if !self.owner_ok(h, sid, &Map::new()) { forbidden() } else { json_resp(200, json!({"ok": crate::subagents::stop(sid, sub)})) }
@@ -937,6 +941,10 @@ impl App {
         // 2026-11-28 reply style, near the question (prompts_p0b::REPLY_STYLE_NOTE has the sources)
         if self.settings.fixes.reply_style_note {
             task += &format!("\n\n{}", crate::prompts_p0b::REPLY_STYLE_NOTE);
+            // 2026-11-29: a Tanglish message gets its own script line last, nearest the question
+            if let Some(l) = crate::prompts_p0b::tanglish_line(&text) {
+                task += &format!("\n\n{l}");
+            }
         }
         for n in &switch_notes {
             task += &format!("\n\n{n}");
@@ -1201,12 +1209,20 @@ impl App {
     /// The run of one message: run_session in its own task; a supervisor records how it ended, closes a stopped
     /// run (on_cancelled), sends run_end, ends the session's waiting approvals and arms the idle eviction.
     fn start_run(self: &Arc<Self>, sid: &str, chat: &Arc<Chat>, task: String, invoked: Vec<String>, skill_args: String) -> Arc<RunHandleShared> {
+        self.start_run_as(sid, chat, task, invoked, skill_args, false)
+    }
+
+    /// start_run; `wake` = the task is a harness note about finished background work (fixes.background_wake), not
+    /// the user's message.
+    fn start_run_as(self: &Arc<Self>, sid: &str, chat: &Arc<Chat>, task: String, invoked: Vec<String>, skill_args: String,
+                    wake: bool) -> Arc<RunHandleShared> {
         self.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
         let outcome = Arc::new(Mutex::new(None));
         let done = Arc::new(tokio::sync::Notify::new());
         let orch = chat.orch.clone();
         let inner = tokio::spawn(async move {
             let mut o = orch.lock().await;
+            o.wake_turn = wake;
             o.invoked_skills = invoked;
             o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).skill_args = skill_args;
             o.run_session(&task).await
@@ -1261,14 +1277,157 @@ impl App {
                 Outcome::Error(e) => crate::applog::error(&format!("run {sid} ended with an error: {e}")),
                 Outcome::Cancelled => crate::applog::info(&format!("run {sid} ended: cancelled")),
             }
+            let finished = matches!(res, Outcome::Done(_));
             *outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
             bus().emit(&sid, "run_end", end);
             me.gate.cancel_session(&sid);
             done.notify_waiters();
             done.notify_one();
             me.arm_evict(&sid);
+            if finished && me.settings.fixes.background_wake {
+                me.arm_bg_watch(&sid);
+            }
         });
         h
+    }
+
+    // ---------------------------------------------------------------- fixes.background_wake
+    // Claude Code desktop harness, 2026-11-29 audit: a background command (or subagent) keeps running after the model's
+    // turn ends; when it finishes, the harness starts a new turn for the model with a note saying what finished, and the
+    // user types nothing. Here the chat's client (the bridge) waits on GET /sessions/{id}/wake and then starts that turn
+    // with POST /sessions/{id}/wake, so it shows the turn like any other; the note is built by the orchestrator.
+
+    /// Running background jobs and unfinished background subagents of a chat; None when the jobs are locked (a running
+    /// command holds them), so the caller looks again later.
+    fn bg_live(chat: &Chat, sid: &str) -> Option<usize> {
+        let mut j = chat.tctx.jobs.try_lock().ok()?;
+        j.enforce_cap(); // the output cap and the lifetime limit (WAKE_MAX_LIFE_S)
+        Some(j.orphans() + crate::subagents::bg_running(sid))
+    }
+
+    /// After a finished turn whose background work goes on: every 2 s the output cap and the lifetime limit are checked
+    /// (so a job past its 2 hours stops even when no client is waiting), until nothing runs, a new turn starts or the
+    /// chat leaves memory.
+    fn arm_bg_watch(self: &Arc<Self>, sid: &str) {
+        let Some(chat) = self.chat(sid) else { return };
+        let (me, sid) = (self.clone(), sid.to_string());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if !me.chat(&sid).is_some_and(|c| Arc::ptr_eq(&c, &chat)) || me.busy(&sid) {
+                    return; // the chat is gone, or a turn runs (its end arms a new watch)
+                }
+                if Self::bg_live(&chat, &sid) == Some(0) {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// `GET /sessions/{id}/wake?wait_s=N` (N at most 120, default 30): waits until finished background work is waiting
+    /// for a wake-up turn and no turn runs, until nothing runs in the background any more, or until N seconds passed.
+    /// {"due": bool, "background": running items, "busy": bool}; 404 when the chat is not in memory.
+    async fn session_wake_poll(&self, h: &HeaderMap, sid: &str, q: &HashMap<String, String>) -> Response<Body> {
+        if !valid_session_id(sid) {
+            return bad_session_id();
+        }
+        if !self.owner_ok(h, sid, &Map::new()) {
+            return forbidden();
+        }
+        if !self.settings.fixes.background_wake {
+            return json_resp(200, json!({"due": false, "background": 0, "busy": false, "enabled": false}));
+        }
+        let wait = q.get("wait_s").and_then(|v| v.parse::<f64>().ok()).unwrap_or(30.0).clamp(0.0, 120.0);
+        let end = now_s() + wait;
+        loop {
+            let Some(chat) = self.chat(sid) else {
+                return json_resp(404, json!({"due": false, "background": 0, "busy": false}));
+            };
+            let busy = self.busy(sid);
+            let mut due = false;
+            if !busy {
+                if let Ok(o) = chat.orch.try_lock() {
+                    due = o.wake_due().await;
+                }
+            }
+            let live = Self::bg_live(&chat, sid);
+            if due || live == Some(0) || now_s() >= end {
+                return json_resp(200, json!({"due": due, "background": live.unwrap_or(1), "busy": busy}));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    }
+
+    /// `POST /sessions/{id}/wake`: start the wake-up turn. Its task is the harness note(s) on what finished (the same
+    /// text as the note between steps), marked as reported so each job or subagent wakes the chat once. The answer is
+    /// an event stream that ends with the turn (its steps and text are on GET /events/{id}, as for any turn). 409
+    /// "busy" while a turn runs (that turn gets the note between its steps), 409 "nothing_to_wake" when nothing is due.
+    async fn session_wake(self: &Arc<Self>, h: &HeaderMap, sid: &str) -> Response<Body> {
+        if !valid_session_id(sid) {
+            return bad_session_id();
+        }
+        if !self.owner_ok(h, sid, &Map::new()) {
+            return forbidden();
+        }
+        let Some(chat) = self.chat(sid).filter(|_| self.settings.fixes.background_wake) else {
+            return err_obj(404, "this chat is not open in the harness", "not_found");
+        };
+        let busy = || err_obj(409, "a turn is running in this chat; it gets the note between its steps", "busy");
+        if self.busy(sid) {
+            return busy();
+        }
+        let notes = match chat.orch.try_lock() {
+            Ok(mut o) => o.wake_notes().await,
+            Err(_) => return busy(),
+        };
+        if notes.is_empty() {
+            return err_obj(409, "nothing finished in the background", "nothing_to_wake");
+        }
+        crate::applog::info(&format!("run {sid}: wake-up turn for {} finished background item(s)", notes.len()));
+        bus().emit(sid, "wake", data!("items" => notes.len()));
+        let run = self.start_run_as(sid, &chat, notes.join("
+
+"), vec![], String::new(), true);
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+        let sid = sid.to_string();
+        tokio::spawn(async move {
+            if run.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
+                run.done.notified().await;
+            }
+            let out = run.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let by = match out {
+                Some(Outcome::Done(r)) => r.stopped_by,
+                Some(Outcome::Error(_)) => "error".into(),
+                _ => "cancelled".into(),
+            };
+            let _ = tx.send(format!("data: {}
+
+", json!({"arcnave": {"session_id": sid, "wake": true, "stopped_by": by}}))).await;
+            let _ = tx.send("data: [DONE]
+
+".into()).await;
+        });
+        sse(rx)
+    }
+
+    /// `POST /sessions/{id}/stop_background`: the chat was deleted (or the user wants its background work gone): a
+    /// running turn is stopped as by Stop, then every background job and subagent stops and none of them wakes the chat.
+    async fn session_stop_background(&self, h: &HeaderMap, sid: &str) -> Response<Body> {
+        if !valid_session_id(sid) {
+            return bad_session_id();
+        }
+        if !self.owner_ok(h, sid, &Map::new()) {
+            return forbidden();
+        }
+        let Some(chat) = self.chat(sid) else { return json_resp(200, json!({"ok": false})) };
+        let abort = chat.run.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+            .filter(|r| r.outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none()).map(|r| r.abort.clone());
+        if let Some(a) = abort {
+            self.gate.cancel_session(sid);
+            a.abort();
+        }
+        chat.orch.lock().await.stop_background().await;
+        json_resp(200, json!({"ok": true}))
     }
 
     /// After a run: once the session has had no run and no event subscriber for idle_evict_s, drop it from memory.
@@ -1282,7 +1441,9 @@ impl App {
                 if me.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&sid) != Some(&stamp) || me.busy(&sid) {
                     return; // a later run started or ended: its own timer decides
                 }
-                if bus().subscribers(&sid) == 0 {
+                // fixes.background_wake: a chat whose background work still runs stays in memory (at most the 2 h limit)
+                let bg = me.settings.fixes.background_wake && me.chat(&sid).is_some_and(|c| Self::bg_live(&c, &sid) != Some(0));
+                if bus().subscribers(&sid) == 0 && !bg {
                     break;
                 }
             }
@@ -1294,6 +1455,7 @@ impl App {
                 c.hooks.fire_and_forget("SessionEnd", Some("other"), data!("reason" => "other"));
                 me.gate.cancel_session(&sid);
                 let mut o = c.orch.lock().await;
+                o.stop_background().await;
                 o.save_state();
                 o.close();
             }
@@ -1913,7 +2075,9 @@ impl App {
             // Source: hooks.md:3757-3775 - SessionEnd, reason "other"; output ignored
             c.hooks.fire_and_forget("SessionEnd", Some("other"), data!("reason" => "other"));
             self.gate.cancel_session(sid);
-            c.orch.lock().await.close();
+            let mut o = c.orch.lock().await;
+            o.stop_background().await; // fixes.background_wake: a deleted chat's background work stops with it
+            o.close();
         }
         self.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
         self.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);

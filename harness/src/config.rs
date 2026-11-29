@@ -606,6 +606,21 @@ pub struct FixesConfig {
     /// `memory` tool (tools/memory.rs): a MEMORY.md index plus one file per memory, saved during the chat. Off = the
     /// earlier design (a note after each run, a nightly merge into one 2,000-character MEMORY.md).
     pub memory_tool: bool,
+    /// 2026-11-29 (Claude Code desktop harness, 2026-11-29 audit): three turn behaviours of that harness. (1) The main
+    /// chat's bash keeps the directory a successful command ended in with cd, while it is inside the folder (else, or
+    /// after a failure, the next call starts in the folder again); subagents start in the folder. (2) A background job
+    /// that exits during the turn gets a note between steps (id, exit code, run time, output file, its last lines).
+    /// (3) After a stretch of tool steps with nothing for the user, a note asks for a few words on what it is doing.
+    /// Off = the earlier behaviour (and the earlier bash description).
+    pub cwd_job_progress_notes: bool,
+    /// 2026-11-29 (Claude Code desktop harness, 2026-11-29 audit): background work outlives the turn. (1) In the main
+    /// chat a bash job started with run_in_background keeps running when the turn ends (at most
+    /// tools::shell::WAKE_MAX_LIFE_S, then it is stopped); when it exits and no turn is running, the chat's client
+    /// starts a new turn whose message is a harness note naming the job (POST /sessions/{id}/wake), once per job, never
+    /// after the user stopped the chat; a job that exits during a turn keeps the note between steps. (2) run_subagent
+    /// takes run_in_background: the call returns the subagent's id at once and its report comes back as a note (between
+    /// steps, or through the same wake-up). Off = jobs stop at turn end and run_subagent always waits.
+    pub background_wake: bool,
 }
 
 impl Default for FixesConfig {
@@ -623,6 +638,7 @@ impl Default for FixesConfig {
             time_capped_calls: false, full_trace: false, scan_check: false, budget_context_fixes: false,
             defer_tools: false, explicit_cache: false, todo_reminder: false, progress_reminder: false, file_changed_reminder: false, claude_tools_only: false,
             prompt_web_sources: false, fetch_scan_result: false, grep_totals: false, denial_stop: false, job_end_notice: false, keep_partial_stream: false, reply_style_note: false, system_rewrite: false, memory_tool: false,
+            cwd_job_progress_notes: false, background_wake: false,
         }
     }
 }
@@ -1215,7 +1231,7 @@ mod tests {
         mine["fixes"].as_object_mut().unwrap().remove("file_changed_reminder");
         mine["fixes"].as_object_mut().unwrap().remove("claude_tools_only");
         // Rust-only keys of 2026-11-26 (bench5: web sources, fetch warning on the result)
-        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool"] {
+        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool", "cwd_job_progress_notes", "background_wake"] {
             mine["fixes"].as_object_mut().unwrap().remove(k);
         }
         // Rust-only key: a private /tmp per chat in the WSL sandbox

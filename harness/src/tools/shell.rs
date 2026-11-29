@@ -27,16 +27,53 @@ pub struct Job {
     pub started: f64,
     pub offset: u64,
     pub killed: bool,
+    /// when the harness first saw the job ended (its run time for the exit note)
+    pub ended_at: Option<f64>,
+    /// the model already saw the job's end (a poll that returned its exit, or its own kill): no exit note
+    pub exit_seen: bool,
 }
 
 impl Job {
+    fn new(id: &str, cmd: &str, proc: JobChild, out_path: PathBuf, started: f64) -> Self {
+        Self { id: id.into(), cmd: cmd.into(), proc, out_path, started, offset: 0, killed: false, ended_at: None,
+               exit_seen: false }
+    }
+
     fn poll(&mut self) -> Option<i32> {
         match self.proc.child.try_wait() {
-            Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
+            Ok(Some(st)) => {
+                if self.ended_at.is_none() {
+                    self.ended_at = Some(now());
+                }
+                Some(st.code().unwrap_or(-1))
+            }
             _ => None,
         }
     }
 }
+
+/// A background job that has ended, for the exit note (fixes.cwd_job_progress_notes).
+#[derive(Debug, Clone)]
+pub struct EndedJob {
+    pub id: String,
+    pub cmd: String,
+    pub exit_code: i32,
+    pub killed: bool,
+    pub run_s: f64,
+    /// the output file as the model names it (/spill/...), and the host path
+    pub out_file: String,
+    pub out_path: PathBuf,
+    /// a separate stderr file (a foreground command moved to the background), when it has text
+    pub err_path: Option<PathBuf>,
+    pub err_file: Option<String>,
+    pub exit_seen: bool,
+}
+
+/// fixes.background_wake (Claude Code desktop harness, 2026-11-29 audit: a background command keeps running after the
+/// turn ends): the longest a main-chat background job (or background subagent) may run, 2 hours; past it, it is stopped
+/// and its end is reported like any other exit. Our own limit (the source states none); it bounds what a forgotten
+/// server costs.
+pub const WAKE_MAX_LIFE_S: f64 = 2.0 * 3600.0;
 
 /// CC1-13-12 / CC1-15-41 / LOG-01-105: a command whose output file passes 5 GB is stopped with a note.
 pub const OUTPUT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
@@ -62,6 +99,13 @@ pub struct BackgroundJobs {
     pub out_cap: u64,
     poll_max_s: f64,
     keep: bool,
+    /// fixes.cwd_job_progress_notes, main chat: (the folder it was recorded in, the directory relative to it) where
+    /// the last successful foreground command ended; None = the folder itself
+    pub cwd: Option<(String, String)>,
+    /// fixes.background_wake, main chat: jobs outlive the turn (the orchestrator does not stop them at its end)
+    pub wake: bool,
+    /// the longest a job may run before it is stopped (WAKE_MAX_LIFE_S with `wake`); 0 = no limit
+    pub max_life_s: f64,
 }
 
 impl BackgroundJobs {
@@ -69,7 +113,7 @@ impl BackgroundJobs {
         Self { jobs: BTreeMap::new(), dir: Path::new(&s.paths.data_dir).join("spill").join(session_id).join("jobs"), n: 0,
                out_cap: OUTPUT_MAX_BYTES,
                poll_max_s: s.fixes.background_poll_max_s as f64,
-               keep: s.fixes.keep_services && s.sandbox.backend == "unsafe" }
+               keep: s.fixes.keep_services && s.sandbox.backend == "unsafe", cwd: None, wake: false, max_life_s: 0.0 }
     }
 
     fn known(&self) -> String {
@@ -88,8 +132,7 @@ impl BackgroundJobs {
         match sandbox.popen(cmd, &out, None) {
             Ok(proc) => {
                 let pid = proc.child.id();
-                self.jobs.insert(jid.clone(), Job { id: jid.clone(), cmd: cmd.into(), proc, out_path: out, started: now(),
-                                                    offset: 0, killed: false });
+                self.jobs.insert(jid.clone(), Job::new(&jid, cmd, proc, out, now()));
                 // parity p17 (2026-11-28): the model started a server here and spent three calls finding that another
                 // command could not reach it. Claude Code's sandboxing docs ("A command fails to reach a server on
                 // localhost"): on Linux and WSL2 a sandboxed command's localhost is private to that command, and it
@@ -100,6 +143,7 @@ impl BackgroundJobs {
                 } else { "" };
                 format!("started background job {jid} (pid {pid}). Poll it with bash(poll='{jid}', wait_s=...) and stop it \
                          with bash(kill='{jid}'). {}{private_lo}", if self.keep { "It keeps running after this task ends." }
+                                                    else if self.wake { WAKE_START_LINE }
                                                     else { "It is stopped automatically when this task ends." })
             }
             Err(e) => {
@@ -145,7 +189,10 @@ impl BackgroundJobs {
         let pre = if head.is_empty() { String::new() } else { format!("{head}\n") };
         match rc {
             None => (format!("{pre}[job {jid} running, {el:.0}s elapsed]"), true),
-            Some(rc) => (format!("{pre}[job {jid} exit {rc}{} after {el:.0}s]", if j.killed { " (killed)" } else { "" }), false),
+            Some(rc) => {
+                j.exit_seen = true;
+                (format!("{pre}[job {jid} exit {rc}{} after {el:.0}s]", if j.killed { " (killed)" } else { "" }), false)
+            }
         }
     }
 
@@ -153,6 +200,19 @@ impl BackgroundJobs {
     pub fn ended(&mut self) -> Vec<(String, String, i32, String)> {
         self.jobs.values_mut().filter_map(|j| j.poll().map(|rc| (j.id.clone(), j.cmd.clone(), rc, j.out_path.display().to_string())))
             .collect()
+    }
+
+    /// fixes.cwd_job_progress_notes: the ended jobs with what their exit note needs (run time, output files).
+    pub fn ended_info(&mut self, s: &Settings) -> Vec<EndedJob> {
+        self.jobs.values_mut().filter_map(|j| {
+            let rc = j.poll()?;
+            let err = j.out_path.with_extension("err");
+            Some(EndedJob { id: j.id.clone(), cmd: j.cmd.clone(), exit_code: rc, killed: j.killed,
+                            run_s: (j.ended_at.unwrap_or_else(now) - j.started).max(0.0),
+                            out_file: spill_name(s, &j.out_path), out_path: j.out_path.clone(),
+                            err_file: (file_len(&err) > 0).then(|| spill_name(s, &err)),
+                            err_path: (file_len(&err) > 0).then_some(err), exit_seen: j.exit_seen })
+        }).collect()
     }
 
     /// A job's output since the last look and its exit code once it has ended (Monitor); None for an unknown id.
@@ -172,7 +232,7 @@ impl BackgroundJobs {
     /// job is looked at (poll, drain, a foreground wait, each bash call). Returns the ids stopped.
     pub fn enforce_cap(&mut self) -> Vec<String> {
         let cap = self.out_cap;
-        let mut stopped = vec![];
+        let mut stopped = self.enforce_lifetime();
         for j in self.jobs.values_mut() {
             let err = j.out_path.with_extension("err");
             if j.killed || file_len(&j.out_path) + file_len(&err) <= cap || j.poll().is_some() {
@@ -188,9 +248,44 @@ impl BackgroundJobs {
         stopped
     }
 
+    /// fixes.background_wake: a running job older than max_life_s is stopped, with a line in its output file saying
+    /// why; its exit note follows as for any other end. Checked with the output cap and by the chat's idle watcher.
+    pub fn enforce_lifetime(&mut self) -> Vec<String> {
+        let life = self.max_life_s;
+        let mut stopped = vec![];
+        if life <= 0.0 {
+            return stopped;
+        }
+        let t = now();
+        for j in self.jobs.values_mut() {
+            if j.killed || t - j.started < life || j.poll().is_some() {
+                continue;
+            }
+            j.killed = true;
+            j.proc.kill();
+            append(&j.out_path, &format!("
+[stopped: background jobs run for at most {:.0} hours]
+", life / 3600.0));
+            append(&j.out_path, KILLED_LINE);
+            stopped.push(j.id.clone());
+        }
+        stopped
+    }
+
+    /// fixes.background_wake: the user stopped the chat (or it was deleted): every running job is stopped and no job
+    /// end, earlier or now, is reported later. Returns how many were running.
+    pub fn kill_all_silent(&mut self) -> usize {
+        let n = self.kill_all();
+        for j in self.jobs.values_mut() {
+            j.exit_seen = true;
+        }
+        n
+    }
+
     pub fn kill(&mut self, jid: &str) -> String {
         let known = self.known();
         let Some(j) = self.jobs.get_mut(jid) else { return format!("[error] unknown job id {jid}. Known: {known}") };
+        j.exit_seen = true; // the result tells the model how the job ended
         if let Some(rc) = j.poll() {
             return format!("[job {jid} already ended with exit {rc}]");
         }
@@ -219,9 +314,27 @@ impl BackgroundJobs {
     }
 }
 
-const BASE_DESC: &str = "Run a shell command in the sandbox (workdir /work, Python 3) and get stdout, stderr and the exit code. Use it to run python scripts that read, compute and write files, and to run skill scripts; one script that does many steps is better than many small commands. Each call starts a new shell in /work: cd and export do not carry over to the next call, so chain steps with && in one call or use absolute paths. The default timeout is 120 s (max 600 s); a command still running at its timeout is moved to the background (not stopped) and the result gives its job id and output file. For a command that runs long (a server, a long build or training run) set run_in_background=true; then bash(poll='<job id>') shows its new output and bash(kill='<job id>') stops it. Jobs are stopped when this task ends. Long output is cut to its start and end, and the full text is saved to a /spill file you can read. There is no internet unless the message says Web is on. To look at files use read, grep or glob, and to change part of a file use edit, rather than cat, find or sed.";
+const BASE_DESC: &str = "Run a shell command in the sandbox (workdir /work, Python 3) and get stdout, stderr and the exit code. Use it to run python scripts that read, compute and write files, and to run skill scripts; one script that does many steps is better than many small commands. Each call starts a new shell in /work, or in the directory where the last successful command ended after a cd, while that is inside /work; a command that fails or ends outside /work sends the next call back to /work, and in a subagent every call starts in /work. Variables you export and shell functions do not carry over, so chain steps that need them with && in one call. The default timeout is 120 s (max 600 s); a command still running at its timeout is moved to the background (not stopped) and the result gives its job id and output file. For a command that runs long (a server, a long build or training run) set run_in_background=true; when it exits you get a note between your steps with its exit code, run time and last lines (also for a command moved to the background at its timeout), so do not poll it in a loop or sleep waiting for it. bash(poll='<job id>') shows its new output before then and bash(kill='<job id>') stops it. Jobs are stopped when this task ends. Long output is cut to its start and end, and the full text is saved to a /spill file you can read. There is no internet unless the message says Web is on. To look at files use read, grep or glob, and to change part of a file use edit, rather than cat, find or sed. The user does not see this output, so put what matters from it in your reply. To wait for something (a server to start, a file to appear), use one command with an until-loop that ends when the condition is true, not repeated sleep calls.";
 const NET_SENTENCE: &str = "There is no internet unless the message says Web is on. ";
 const JOBS_END: &str = "Jobs are stopped when this task ends. ";
+/// fixes.background_wake. Claude Code desktop harness, 2026-11-29 audit: a background command keeps running after the
+/// model's turn ends, and its exit starts a new turn with a note saying which job finished.
+const JOBS_END_WAKE: &str = "In the main chat a job keeps running after your turn ends (at most 2 hours, then it is stopped); if it exits after your turn has ended, a new turn starts for you with its note, so you can end your turn instead of waiting for it. A subagent's jobs stop when the subagent ends. ";
+const WAKE_START_LINE: &str = "It keeps running after this turn ends (at most 2 hours); when it exits you get a note, in a new turn if this one has ended.";
+
+/// fixes.cwd_job_progress_notes off: the earlier sentences on the working directory and on background jobs.
+const CWD_SENTENCE_OLD: &str = "Each call starts a new shell in /work: cd and export do not carry over to the next call, so chain steps with && in one call or use absolute paths. ";
+/// Claude Code desktop harness, 2026-11-29 audit: in the main conversation a successful cd carries over to the next
+/// call while it stays inside the folder; a failure or a directory outside it starts the next call in the folder again;
+/// subagents and the shell's variables and functions do not carry over.
+const CWD_SENTENCE: &str = "Each call starts a new shell in /work, or in the directory where the last successful command ended after a cd, while that is inside /work; a command that fails or ends outside /work sends the next call back to /work, and in a subagent every call starts in /work. Variables you export and shell functions do not carry over, so chain steps that need them with && in one call. ";
+const CWD_SENTENCE_NATIVE: &str = "Each call starts a new shell in the user's folder (bash has no /work; use paths relative to the folder, or the scratch folder's Git Bash path), or in the directory where the last successful command ended after a cd, while that is inside the folder; a command that fails or ends outside the folder sends the next call back to the folder, and in a subagent every call starts in the folder. Variables you export and shell functions do not carry over, so chain steps that need them with && in one call. ";
+const NATIVE_CWD_OLD: &str = "Each call starts a new shell in /work:";
+const NATIVE_CWD_OLD_TO: &str = "Each call starts a new shell in the user's folder (bash has no /work; use paths relative to the folder, or the scratch folder's Git Bash path):";
+const BG_SENTENCE_OLD: &str = "For a command that runs long (a server, a long build or training run) set run_in_background=true; then bash(poll='<job id>') shows its new output and bash(kill='<job id>') stops it. ";
+/// Claude Code desktop harness, 2026-11-29 audit: a background command notifies the model when it exits, so it does not
+/// poll or sleep for it.
+const BG_SENTENCE: &str = "For a command that runs long (a server, a long build or training run) set run_in_background=true; when it exits you get a note between your steps with its exit code, run time and last lines (also for a command moved to the background at its timeout), so do not poll it in a loop or sleep waiting for it. bash(poll='<job id>') shows its new output before then and bash(kill='<job id>') stops it. ";
 
 fn base_params() -> Value {
     json!({"type": "object", "properties": {
@@ -240,7 +353,11 @@ fn keeps_jobs(s: &Settings) -> bool {
 
 fn schema(s: &Settings, _: Option<&crate::skills::SkillRegistry>) -> Option<(Option<String>, Option<Value>)> {
     let (fx, sb) = (&s.fixes, &s.sandbox);
-    let mut desc = None;
+    let on = fx.cwd_job_progress_notes;
+    // BASE_DESC states the flag-on behaviour; with the flag off the earlier sentences come back
+    let base = if on { BASE_DESC.to_string() }
+               else { BASE_DESC.replace(CWD_SENTENCE, CWD_SENTENCE_OLD).replace(BG_SENTENCE, BG_SENTENCE_OLD) };
+    let mut desc = (!on).then(|| base.clone());
     let mut params = None;
     if fx.background_exec {
         let mut p = base_params();
@@ -248,7 +365,7 @@ fn schema(s: &Settings, _: Option<&crate::skills::SkillRegistry>) -> Option<(Opt
         params = Some(p);
     }
     if sb.backend == "unsafe" && (fx.container_env_line || fx.keep_services) {
-        let mut d = BASE_DESC.to_string();
+        let mut d = base.clone();
         if fx.container_env_line {
             d = d.replace(NET_SENTENCE, if sb.network { "This container has internet: pip install, apt-get install and downloads work. " }
                                         else { "This container has no internet. " });
@@ -259,18 +376,21 @@ fn schema(s: &Settings, _: Option<&crate::skills::SkillRegistry>) -> Option<(Opt
         desc = Some(d);
     }
     if sb.backend == "native" {
-        desc = Some(BASE_DESC.replace("Run a shell command in the sandbox (workdir /work, Python 3)",
-                                      "Run a command with Git Bash in the user's folder on their Windows computer (python is their Windows Python)")
-            .replace("Each call starts a new shell in /work:",
-                     "Each call starts a new shell in the user's folder (bash has no /work; use paths relative to the folder, or the scratch folder's Git Bash path):"));
+        desc = Some(base.replace("Run a shell command in the sandbox (workdir /work, Python 3)",
+                                 "Run a command with Git Bash in the user's folder on their Windows computer (python is their Windows Python)")
+            .replace(NATIVE_CWD_OLD, NATIVE_CWD_OLD_TO).replace(CWD_SENTENCE, CWD_SENTENCE_NATIVE));
         let mut p = params.clone().unwrap_or_else(base_params);
         p["properties"]["cmd"] = json!({"type": "string", "description": "the command, run with Git Bash in the user's folder (no /work)"});
         params = Some(p);
     }
     if fx.budget_context_fixes {
         // the sentence follows what the harness does with the fixes on (A22 + the failure excerpt below)
-        let d = desc.unwrap_or_else(|| BASE_DESC.to_string());
+        let d = desc.unwrap_or_else(|| base.clone());
         desc = Some(d.replace(LONG_OUT_SENTENCE, LONG_OUT_SENTENCE_BCF));
+    }
+    if fx.background_wake && !keeps_jobs(s) {
+        let d = desc.unwrap_or_else(|| base.clone());
+        desc = Some(d.replace(JOBS_END, JOBS_END_WAKE));
     }
     if desc.is_none() && params.is_none() { None } else { Some((desc, params)) }
 }
@@ -367,8 +487,93 @@ pub fn read_capped(p: &Path, limit: usize) -> String {
             String::from_utf8_lossy(tail))
 }
 
+// ------------------------------------------------------------------ working directory (fixes.cwd_job_progress_notes)
+// Claude Code desktop harness, 2026-11-29 audit: in the main conversation, when a command changes directory with cd and
+// succeeds, the next bash call starts there, as long as it is inside the folder; a command that fails or ends outside
+// starts the next call back in the folder root. Variables and functions do not carry over; subagents start in the root.
+// The end directory is read from a marker line the wrapped command writes to stderr at exit (an EXIT trap), which is
+// taken out before the model sees the output. The directory is kept relative to the folder, so the same value works
+// whichever shell the command runs in (Git Bash, the WSL sandbox, bwrap's /work).
+
+/// The marker that starts the line the EXIT trap writes: RS "arc-cwd" US <start dir> US <end dir>.
+const CWD_MARK: &str = "\u{1e}arc-cwd\u{1f}";
+
+/// The command as run: `rel` = the directory to start in (relative to the folder); `record` adds the EXIT trap that
+/// reports where it ended.
+pub fn cwd_wrap(cmd: &str, rel: Option<&str>, record: bool) -> String {
+    let mut w = String::new();
+    if record {
+        w.push_str("__arc_root=$PWD\n");
+    }
+    if let Some(r) = rel.filter(|r| !r.is_empty()) {
+        let q = crate::sandbox::sh_quote(r);
+        let gone = crate::sandbox::sh_quote(&format!("[cwd reset: {r} is not there any more; this command runs in the folder root]"));
+        w.push_str(&format!("cd -- {q} 2>/dev/null || printf '%s\\n' {gone} >&2\n"));
+    }
+    if record {
+        w.push_str("trap 'printf \"\\n\\036arc-cwd\\037%s\\037%s\\n\" \"$__arc_root\" \"$PWD\" >&2' EXIT\n");
+    }
+    w.push_str(cmd);
+    w
+}
+
+/// stderr without the marker line, and the (start, end) directories it reported.
+pub fn take_cwd_marker(stderr: &str) -> (String, Option<(String, String)>) {
+    let Some(i) = stderr.rfind(CWD_MARK) else { return (stderr.to_string(), None) };
+    let rest = &stderr[i + CWD_MARK.len()..];
+    let end = rest.find('\n').unwrap_or(rest.len());
+    let line = rest[..end].trim_end_matches('\r');
+    let after = &rest[(end + 1).min(rest.len())..];
+    let before = stderr[..i].strip_suffix('\n').unwrap_or(&stderr[..i]);
+    let dirs = line.split_once('\u{1f}').map(|(a, b)| (a.to_string(), b.to_string()));
+    (format!("{before}{after}"), dirs)
+}
+
+/// Every marker line taken out (an output file's tail for the exit note).
+pub fn strip_cwd_markers(text: &str) -> String {
+    let mut t = text.to_string();
+    while t.contains(CWD_MARK) {
+        t = take_cwd_marker(&t).0;
+    }
+    t
+}
+
+/// `pwd` relative to `root` ("" = the root itself), None when it is outside.
+pub fn rel_inside(root: &str, pwd: &str) -> Option<String> {
+    let r = root.trim_end_matches('/');
+    let p = pwd.trim_end_matches('/');
+    if p == r {
+        return Some(String::new());
+    }
+    let rest = p.strip_prefix(r)?.strip_prefix('/')?;
+    if rest.split('/').any(|c| c == "..") {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// The last `n` lines of a job's output file (its last 16 KB are read), marker lines taken out.
+pub fn tail_lines(p: &Path, n: usize) -> String {
+    let Ok(mut f) = std::fs::File::open(p) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(16 * 1024);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut data = vec![];
+    let _ = f.read_to_end(&mut data);
+    let text = strip_cwd_markers(&String::from_utf8_lossy(&data));
+    let text = crate::pystr::rstrip(&text);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut from = lines.len().saturating_sub(n);
+    if start > 0 && from == 0 && !lines.is_empty() {
+        from = 1; // the first line read may be cut
+    }
+    lines[from..].join("\n")
+}
+
 /// Run cmd; still running at timeout_s: it stays a background job. (result or None, job id)
-async fn run_or_move(ctx: &ToolContext, cmd: &str, timeout_s: u64) -> Result<(Option<ExecResult>, String), String> {
+async fn run_or_move(ctx: &ToolContext, cmd: &str, shown: &str, timeout_s: u64) -> Result<(Option<ExecResult>, String), String> {
     let sb = ctx.sandbox.read().await;
     sb.ensure_network().await;
     let mut jobs = ctx.jobs.lock().await;
@@ -385,8 +590,7 @@ async fn run_or_move(ctx: &ToolContext, cmd: &str, timeout_s: u64) -> Result<(Op
         }
     };
     // in the job table from the start, so a Stop during the foreground wait kills it too
-    jobs.jobs.insert(jid.clone(), Job { id: jid.clone(), cmd: cmd.into(), proc, out_path: out.clone(), started: t0, offset: 0,
-                                        killed: false });
+    jobs.jobs.insert(jid.clone(), Job::new(&jid, shown, proc, out.clone(), t0));
     drop(jobs);
     let lim = if sb.max_output > 0 { sb.max_output } else { 1_000_000 };
     drop(sb);
@@ -445,6 +649,8 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         }
     }
     ctx.jobs.lock().await.enforce_cap(); // CC1-13-12: background jobs over the output cap are stopped
+    // fixes.cwd_job_progress_notes: the working directory carries over in the main chat only (depth 0)
+    let carry = s.fixes.cwd_job_progress_notes && ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).depth == 0;
     if bg || !poll.is_empty() || !kill.is_empty() {
         if !kill.is_empty() {
             return Ok(ctx.jobs.lock().await.kill(&kill));
@@ -462,8 +668,14 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         let sb = ctx.sandbox.read().await;
         sb.ensure_network().await;
         let mut jobs = ctx.jobs.lock().await;
-        let mut out = jobs.start(&sb, &cmd);
+        // fixes.cwd_job_progress_notes: a background job starts where the next foreground command would
+        let start_rel = if carry { jobs.cwd.as_ref().filter(|(w, _)| *w == sb.workdir).map(|(_, r)| r.clone()) } else { None };
+        let run_cmd = if start_rel.is_some() { cwd_wrap(&cmd, start_rel.as_deref(), false) } else { cmd.clone() };
+        let mut out = jobs.start(&sb, &run_cmd);
         let jid = format!("job{}", jobs.n);
+        if let Some(j) = jobs.jobs.get_mut(&jid) {
+            j.cmd = cmd.clone(); // notices and the Stop hook name the model's command, not the wrapper
+        }
         if let Some(j) = jobs.jobs.get(&jid) {
             if !out.starts_with("[error]") {
                 out += &format!(" Output file: {} (stdout and stderr).", spill_name(&s, &j.out_path));
@@ -478,9 +690,18 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     if let Some(dl) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline {
         timeout_s = timeout_s.min((dl - now()) as i64).max(1);
     }
-    let supports = ctx.sandbox.read().await.supports_background();
-    let r = if supports && !cmd.trim_start().starts_with("sleep") {
-        let (r, jid) = run_or_move(ctx, &cmd, timeout_s as u64).await?;
+    let (supports, wd_now) = {
+        let sb = ctx.sandbox.read().await;
+        (sb.supports_background(), sb.workdir.clone())
+    };
+    let start_rel = if carry {
+        ctx.jobs.lock().await.cwd.as_ref().filter(|(w, _)| *w == wd_now).map(|(_, r)| r.clone())
+    } else {
+        None
+    };
+    let run_cmd = if carry { cwd_wrap(&cmd, start_rel.as_deref(), true) } else { cmd.clone() };
+    let mut r = if supports && !cmd.trim_start().starts_with("sleep") {
+        let (r, jid) = run_or_move(ctx, &run_cmd, &cmd, timeout_s as u64).await?;
         track(ctx, &cmd);
         match r {
             Some(r) => r,
@@ -492,7 +713,10 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
                                        wait_s=...) for new output or bash(kill='{jid}') to stop it; {}",
                                       spill_name(&s, &j.out_path), spill_name(&s, &j.out_path.with_extension("err")),
                                       if keeps_jobs(&s) { "it keeps running after this task ends." } else { "it is stopped when this task ends." });
-                if cd_re().is_match(&cmd) {
+                if carry && cd_re().is_match(&cmd) {
+                    msg += " Directory changes made by the backgrounded command do not apply to later commands: they start \
+                            where this one started.";
+                } else if cd_re().is_match(&cmd) {
                     msg += " Shell cwd remains /work; directory changes made by the backgrounded command do not apply to \
                             later commands.";
                 }
@@ -501,12 +725,34 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         }
     } else {
         let sb = ctx.sandbox.read().await;
-        let r = sb.run(&cmd, Some(timeout_s as u64), &[]).await.map_err(|e| format!("SandboxUnavailable: {e}"))?;
+        let r = sb.run(&run_cmd, Some(timeout_s as u64), &[]).await.map_err(|e| format!("SandboxUnavailable: {e}"))?;
         drop(sb);
         track(ctx, &cmd);
         r
     };
-    if r.exit_code == 0 && !crate::pystr::strip(&r.stdout).is_empty() && !r.timed_out {
+    let mut cwd_note = String::new();
+    if carry {
+        let (clean, dirs) = take_cwd_marker(&r.stderr);
+        r.stderr = clean;
+        let ok = r.exit_code == 0 && !r.timed_out;
+        let end = dirs.as_ref().and_then(|(root, pwd)| rel_inside(root, pwd));
+        let next = if ok { end.clone().filter(|e| !e.is_empty()) } else { None };
+        // say so when the next call will not start where this one ended (unknown: where it started)
+        let elsewhere = match (&dirs, end.as_deref()) {
+            (_, Some(e)) => !e.is_empty(),
+            (Some(_), None) => true,
+            (None, None) => start_rel.is_some(),
+        };
+        if next.is_none() && elsewhere {
+            cwd_note = if !ok { "[cwd reset: this command failed, so the next one starts in the folder root]".into() }
+                       else if dirs.is_some() { "[cwd reset: this command ended outside the folder, so the next one starts in the folder root]".into() }
+                       else { "[cwd reset: the next command starts in the folder root]".into() };
+        }
+        ctx.jobs.lock().await.cwd = next.map(|n| (wd_now.clone(), n));
+    }
+    // a relative file path in a command that ran in another directory than the folder is not marked as read
+    let view_ok = start_rel.is_none() || super::fs::bash_view_target(&cmd).is_some_and(|(t, _)| t.starts_with('/'));
+    if view_ok && r.exit_code == 0 && !crate::pystr::strip(&r.stdout).is_empty() && !r.timed_out {
         super::fs::mark_bash_view(ctx, &cmd, r.truncated, Some(r.stdout.chars().count())).await;
     }
     let mut parts = vec![];
@@ -517,6 +763,9 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         parts.push(format!("[stderr]\n{}", crate::pystr::rstrip(&r.stderr)));
     }
     parts.push(format!("[exit {}{} in {:.1}s]", r.exit_code, if r.timed_out { " TIMEOUT" } else { "" }, r.duration_s));
+    if !cwd_note.is_empty() {
+        parts.push(cwd_note);
+    }
     let text = parts.join("\n");
     // exit 1 of grep, diff, test and the like is a valid result (same list as the doc's), every other non-zero exit a failure
     let failed = r.exit_code != 0 && !(r.exit_code == 1 && crate::hooks::benign_exit1(&cmd));

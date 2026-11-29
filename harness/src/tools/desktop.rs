@@ -77,6 +77,24 @@ public static class ArcDesk {
     }
   }
   public static ushort Vk(char c) { return (ushort)(VkKeyScan(c) & 0xFF); }
+  // app tiers: the process that owns the foreground window, or the top-level window under a screen point
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+  static string ProcOf(IntPtr h) {
+    if (h == IntPtr.Zero) return "";
+    uint pid; GetWindowThreadProcessId(h, out pid);
+    try { return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch { return ""; }
+  }
+  public static string FgProc() { return ProcOf(GetForegroundWindow()); }
+  public static string ProcAt(int x, int y) {
+    var p = new POINT(); p.X = x; p.Y = y; var h = WindowFromPoint(p); var r = GetAncestor(h, 2);
+    return ProcOf(r == IntPtr.Zero ? h : r);
+  }
+  public static string ProcAtCursor() { POINT p; GetCursorPos(out p); return ProcAt(p.X, p.Y); }
+  public static bool LeftDown() { return (GetAsyncKeyState(1) & 0x8000) != 0; }
 }
 "#;
 
@@ -257,6 +275,138 @@ pub fn action_script(action: &str, a: &Map<String, Value>) -> Result<String, Str
     })
 }
 
+// ------------------------------------------------------------------ per-app tiers
+//
+// Claude Code desktop computer-use access tiers, 2026-11-29 audit (docs/reference/anthropic-rules/audit-20261129/
+// skills-browser-computer-viz.md CU13-15): every app gets a tier. Web browsers are "read" (seen in screenshots, no
+// clicks or typing: web pages go through the browser tool); terminals and code editors are "click" (plain left clicks
+// and scrolling only: no typing, keys, right/middle clicks, modifier clicks or drags: commands go through bash); every
+// other app is "full". The check runs before each action, in the same PowerShell call, against the app that gets the
+// input at that moment: keyboard actions against the foreground window's process; pointer actions against the
+// top-level window under the target point (on Windows a click goes to the window under the pointer, which may not be
+// the foreground one; this also keeps the taskbar and other windows clickable to bring an app forward, which the
+// source allows at any tier). Screenshots, zoom, cursor position and waiting are always allowed.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    Read,
+    Click,
+    Full,
+}
+
+/// Process names (lower case, no ".exe", no trailing "64") of web browsers: tier read.
+const READ_APPS: &[&str] = &["chrome", "chromium", "msedge", "iexplore", "firefox", "waterfox", "librewolf", "floorp", "zen",
+    "brave", "opera", "opera_gx", "vivaldi", "arc", "comet", "thorium"];
+
+/// Process names of terminals, shells and code editors: tier click.
+const CLICK_APPS: &[&str] = &[
+    // terminals and shells
+    "windowsterminal", "wt", "openconsole", "conhost", "cmd", "powershell", "powershell_ise", "pwsh", "mintty", "git-bash",
+    "bash", "sh", "wsl", "wslhost", "ubuntu", "ubuntu2204", "ubuntu2404", "debian", "kali", "alacritty", "wezterm",
+    "wezterm-gui", "hyper", "tabby", "kitty", "putty", "mobaxterm", "conemu", "cmder",
+    // code editors and IDEs
+    "code", "code - insiders", "codium", "vscodium", "cursor", "windsurf", "zed", "devenv", "sublime_text", "fleet",
+    "idea", "pycharm", "webstorm", "clion", "rider", "goland", "phpstorm", "rubymine", "datagrip", "rustrover",
+    "dataspell", "aqua", "studio", "jetbrains_client"];
+
+/// "C:\...\Chrome.EXE" / "idea64" / "Code" -> "chrome" / "idea" / "code".
+fn norm_app(exe: &str) -> String {
+    let base = exe.trim().rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base).to_string();
+    match base.strip_suffix("64") {
+        Some(b) if !b.is_empty() => b.to_string(),
+        _ => base,
+    }
+}
+
+/// The tier of an app from its process or exe name (pure; unknown and empty names are full).
+pub fn tier_of(exe: &str) -> Tier {
+    let n = norm_app(exe);
+    if READ_APPS.contains(&n.as_str()) {
+        Tier::Read
+    } else if CLICK_APPS.contains(&n.as_str()) {
+        Tier::Click
+    } else {
+        Tier::Full
+    }
+}
+
+/// Key combinations that only switch to another app (bringing an app forward is allowed at any tier).
+fn is_app_switch(combo: &str) -> bool {
+    let mut p: Vec<String> = combo.split('+').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
+    p.sort();
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    matches!(p.as_slice(), ["alt", "tab"] | ["alt", "shift", "tab"] | ["super" | "win" | "windows" | "meta"])
+}
+
+/// Which window an action's input goes to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    /// the foreground window (keyboard input)
+    Foreground,
+    /// the window under these screenshot-pixel points, or under the cursor when empty (pointer input)
+    Points(Vec<(f64, f64)>),
+    /// the window under these points (or the cursor), checked only while the left button is held (a drag in progress)
+    WhileDragging(Vec<(f64, f64)>),
+}
+
+/// The tiers that refuse this action, and where its input goes; None = allowed at every tier.
+pub fn tier_rule(action: &str, a: &Map<String, Value>) -> Option<(Vec<Tier>, Target)> {
+    let mods = a.get("text").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty());
+    let here = |k: &str| Target::Points(coord(a, k).into_iter().collect());
+    let both = vec![Tier::Read, Tier::Click];
+    match action {
+        "screenshot" | "zoom" | "cursor_position" | "wait" | "left_mouse_up" => None,
+        "key" if is_app_switch(a.get("text").and_then(Value::as_str).unwrap_or("")) => None,
+        "type" | "key" => Some((both, Target::Foreground)),
+        "left_click" | "double_click" | "triple_click" | "scroll" =>
+            Some((if mods { both } else { vec![Tier::Read] }, here("coordinate"))),
+        "right_click" | "middle_click" | "left_mouse_down" => Some((both, here("coordinate"))),
+        "left_click_drag" => Some((both, Target::Points(["start_coordinate", "coordinate"].iter().filter_map(|k| coord(a, k)).collect()))),
+        "mouse_move" => Some((both, Target::WhileDragging(coord(a, "coordinate").into_iter().collect()))),
+        _ => None,
+    }
+}
+
+/// The refusal for an action in an app of this tier.
+pub fn tier_refusal(app: &str, tier: Tier, action: &str) -> String {
+    let what = action.replace('_', " ");
+    match tier {
+        Tier::Read => format!("[refused] {app} is a web browser, which has tier \"read\" for screen control: it can be seen in \
+            screenshots, but {what} is not allowed there. Use the browser tool for web pages (or web_fetch for a page's \
+            text); to work in another app, bring it forward first."),
+        Tier::Click => format!("[refused] {app} is a terminal or code editor, which has tier \"click\" for screen control: \
+            only screenshots, plain left clicks and scrolling are allowed there, so {what} is not. Run commands and edit \
+            files with bash and the file tools instead; never work around this limit by other means."),
+        Tier::Full => String::new(),
+    }
+}
+
+/// The PowerShell guard that runs before the action body: prints `TIER:<process>` and does nothing when the app that
+/// gets the input has a refused tier, else runs the body. Empty refused list = the body unchanged.
+pub fn guarded(body: &str, refused: &[Tier], target: &Target) -> String {
+    let deny: Vec<String> = READ_APPS.iter().filter(|_| refused.contains(&Tier::Read))
+        .chain(CLICK_APPS.iter().filter(|_| refused.contains(&Tier::Click)))
+        .map(|n| ps_str(n)).collect();
+    if deny.is_empty() {
+        return body.to_string();
+    }
+    let probe = |x: f64, y: f64| format!("[ArcDesk]::ProcAt([int][Math]::Round({x}/$s), [int][Math]::Round({y}/$s))");
+    let procs: Vec<String> = match target {
+        Target::Foreground => vec!["[ArcDesk]::FgProc()".into()],
+        Target::Points(p) if p.is_empty() => vec!["[ArcDesk]::ProcAtCursor()".into()],
+        Target::Points(p) => p.iter().map(|(x, y)| probe(*x, *y)).collect(),
+        Target::WhileDragging(p) => {
+            let at: Vec<String> = if p.is_empty() { vec!["[ArcDesk]::ProcAtCursor()".into()] } else { p.iter().map(|(x, y)| probe(*x, *y)).collect() };
+            at.into_iter().map(|q| format!("$(if ([ArcDesk]::LeftDown()) {{ {q} }} else {{ '' }})")).collect()
+        }
+    };
+    // the same normalisation as norm_app: lower case, no trailing "64"
+    format!("$deny=@({}); $hit=''; foreach($ap in @({})) {{ $k=\"$ap\".ToLower(); if ($k.Length -gt 2 -and $k.EndsWith('64')) \
+             {{ $k=$k.Substring(0, $k.Length-2) }}; if ($k -and ($deny -contains $k) -and -not $hit) {{ $hit=\"$ap\" }} }}; \
+             if ($hit) {{ 'TIER:' + $hit }} else {{ {body} }}", deny.join(","), procs.join(", "))
+}
+
 /// The whole PowerShell script for one action.
 pub fn full_script(body: &str) -> String {
     format!("$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; \
@@ -321,6 +471,11 @@ fn run_computer<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
             Ok(b) => b,
             Err(e) => return Ok(format!("[error] {e}")),
         };
+        // per-app tiers: checked in the same call, right before the action, against the app that gets the input
+        let body = match tier_rule(&action, &a) {
+            Some((refused, target)) => guarded(&body, &refused, &target),
+            None => body,
+        };
         let out = match run_ps(&full_script(&body)).await {
             Ok(o) => o,
             Err(e) => return Ok(format!("[error] {title} failed: {e}")),
@@ -335,6 +490,9 @@ fn run_computer<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
         if let Some(p) = last.strip_prefix("POS:") {
             return Ok(format!("Cursor at ({p}) in screenshot pixels."));
         }
+        if let Some(app) = last.strip_prefix("TIER:") {
+            return Ok(tier_refusal(app.trim(), tier_of(app), &action));
+        }
         if last == "PASSWORD" {
             return Ok("[refused] The focused field is a password field. Never type passwords: ask the user to type it themselves, \
                        then continue.".into());
@@ -345,8 +503,10 @@ fn run_computer<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
 
 // ------------------------------------------------------------------ R14 browser
 
-const BROWSER_ACTIONS: [&str; 16] = ["navigate", "back", "forward", "reload", "screenshot", "click", "type", "key", "scroll",
-    "read_page", "find", "get_text", "tabs_list", "tab_new", "tab_select", "tab_close"];
+// 2026-11-29 audit: the broker already answers workflows_list / workflow_get (apps/desktop/browser.cjs workflowAct; the
+// workflows the user recorded, Claude in Chrome "Record a workflow", ha-12012173:85-91) but this list refused them
+const BROWSER_ACTIONS: [&str; 18] = ["navigate", "back", "forward", "reload", "screenshot", "click", "type", "key", "scroll",
+    "read_page", "find", "get_text", "tabs_list", "tab_new", "tab_select", "tab_close", "workflows_list", "workflow_get"];
 
 /// The broker file: ARCNAVE_BROWSER_BROKER (the desktop app sets it, apps/desktop/local.cjs), else
 /// <data_dir>/browser-broker.json (where the app's broker writes it, apps/desktop/main.cjs startBrowser).
@@ -381,12 +541,13 @@ fn run_browser<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a
         }
         // plan mode changes nothing (permission-modes.md:293): reading and looking only
         if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode
-            && !["screenshot", "read_page", "find", "get_text", "tabs_list", "navigate", "back", "forward", "reload", "scroll"].contains(&action.as_str()) {
+            && !["screenshot", "read_page", "find", "get_text", "tabs_list", "navigate", "back", "forward", "reload", "scroll", "workflows_list", "workflow_get"].contains(&action.as_str()) {
             return Ok(super::claude::PLAN_MODE_REFUSED.into());
         }
         let Some((port, token)) = broker_of(&ctx.settings) else { return Ok(NOT_OPEN.into()) };
         let mut body = a.clone();
         body.insert("target".into(), json!(target));
+        if action == "workflow_get" { if let Some(w) = a.get("workflow").cloned() { body.insert("id".into(), w); } }
         // 2026-11-28: Claude's browser asks per site only in "Manually approve"; "Automatically approve" keeps working
         // without stopping (ha-12902446:5-21). Arcnave's Auto (bypass, no classifier) tells the broker to skip its site
         // prompt; protected steps (passwords, payments, downloads) stay with the model rules and the user.
@@ -430,7 +591,9 @@ pub fn tools() -> Vec<Tool> {
             work in desktop apps that no other tool can do. Start with action screenshot; coordinates are pixels of the \
             last full screenshot. Use zoom on a region to read small text. After an action, take a screenshot to check \
             what happened. Never type passwords or payment details: ask the user to do that. The first action asks the \
-            user for permission.".into(),
+            user for permission. Each app has a limit, checked before every action: web browsers can only be seen \
+            (use the browser tool for web pages); terminals and code editors allow only plain left clicks and scrolling \
+            (use bash for commands); other apps allow everything.".into(),
             parameters: json!({"type": "object", "properties": {
                 "action": {"type": "string", "enum": &ACTIONS[..16]},
                 "coordinate": {"type": "array", "items": {"type": "number"}, "description": "[x, y] in screenshot pixels"},
@@ -446,7 +609,7 @@ pub fn tools() -> Vec<Tool> {
         Tool { name: "browser", description: "Use the Arcnave app's browser (the built-in browser pane, or the user's Chrome \
             through the Arcnave extension) to open pages, read them and click, type or scroll like a person. Start with \
             navigate or read_page; read_page returns the page text and its interactive elements with ref ids for click \
-            {ref}. screenshot returns an image. The user approves each new site. Never type passwords or payment details. \
+            {ref}. screenshot returns an image. workflows_list lists the workflows the user recorded; workflow_get \n            {workflow} gives one's steps to follow. The user approves each new site. Never type passwords or payment details. \
             Works only with Web on.".into(),
             parameters: json!({"type": "object", "properties": {
                 "action": {"type": "string", "enum": BROWSER_ACTIONS},
@@ -458,7 +621,8 @@ pub fn tools() -> Vec<Tool> {
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                 "amount": {"type": "integer"},
                 "query": {"type": "string", "description": "find: what to look for on the page"},
-                "id": {"type": "integer", "description": "tab_select, tab_close: the tab id"}},
+                "id": {"type": "integer", "description": "tab_select, tab_close: the tab id"},
+                "workflow": {"type": "string", "description": "workflow_get: the workflow id from workflows_list"}},
                 "required": ["action"]}),
             run: run_browser, read_only: false, schema_fn: None, available: None },
     ]
@@ -493,6 +657,76 @@ mod tests {
         assert_eq!(action_title("key", &m(json!({"text": "ctrl+s"}))), "Press ctrl+s");
         let s = action_script("scroll", &m(json!({"scroll_direction": "down", "scroll_amount": 2, "text": "shift"}))).unwrap();
         assert!(s.contains("Wheel(-2, $false)") && s.contains("$m=@(16)"), "{s}");
+    }
+
+    #[test]
+    fn app_tiers() {
+        for b in ["chrome.exe", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "msedge", "Firefox", "brave",
+                  "opera", "Arc", "comet", "vivaldi"] {
+            assert_eq!(tier_of(b), Tier::Read, "{b}");
+        }
+        for c in ["WindowsTerminal", "powershell.exe", "pwsh", "cmd", "mintty", "wsl", "ubuntu2404", "Code", "Code - Insiders",
+                  "Cursor", "idea64.exe", "pycharm64", "rider64", "devenv", "OpenConsole", "conhost"] {
+            assert_eq!(tier_of(c), Tier::Click, "{c}");
+        }
+        for f in ["notepad", "explorer.exe", "WINWORD", "Arcnave", "", "64", "calc"] {
+            assert_eq!(tier_of(f), Tier::Full, "{f:?}");
+        }
+        // always allowed: looking, waiting, releasing the button, switching apps
+        for act in ["screenshot", "zoom", "cursor_position", "wait", "left_mouse_up"] {
+            assert_eq!(tier_rule(act, &Map::new()), None, "{act}");
+        }
+        assert_eq!(tier_rule("key", &m(json!({"text": "alt+Tab"}))), None);
+        assert_eq!(tier_rule("key", &m(json!({"text": "Super"}))), None);
+        let both = vec![Tier::Read, Tier::Click];
+        assert_eq!(tier_rule("key", &m(json!({"text": "ctrl+v"}))), Some((both.clone(), Target::Foreground)));
+        assert_eq!(tier_rule("type", &m(json!({"text": "ls"}))), Some((both.clone(), Target::Foreground)));
+        // plain left clicks and scrolling: refused only in browsers, checked at the target point
+        assert_eq!(tier_rule("left_click", &m(json!({"coordinate": [5, 6]}))), Some((vec![Tier::Read], Target::Points(vec![(5.0, 6.0)]))));
+        assert_eq!(tier_rule("scroll", &Map::new()), Some((vec![Tier::Read], Target::Points(vec![]))));
+        assert_eq!(tier_rule("double_click", &m(json!({"coordinate": [1, 1], "text": "shift"}))).unwrap().0, both, "modifier click");
+        assert_eq!(tier_rule("right_click", &Map::new()).unwrap().0, both);
+        assert_eq!(tier_rule("middle_click", &Map::new()).unwrap().0, both);
+        assert_eq!(tier_rule("left_click_drag", &m(json!({"start_coordinate": [1, 2], "coordinate": [3, 4]}))),
+                   Some((both.clone(), Target::Points(vec![(1.0, 2.0), (3.0, 4.0)]))));
+        assert_eq!(tier_rule("mouse_move", &m(json!({"coordinate": [9, 9]}))), Some((both.clone(), Target::WhileDragging(vec![(9.0, 9.0)]))));
+        // the guard: names of the refused tiers only, the probe for the target, the body untouched
+        let g = guarded("[ArcDesk]::Text('x'); 'OK'", &both, &Target::Foreground);
+        assert!(g.contains("[ArcDesk]::FgProc()") && g.contains("'chrome'") && g.contains("'pwsh'") && g.contains("'TIER:' + $hit")
+                && g.ends_with("else { [ArcDesk]::Text('x'); 'OK' }"), "{g}");
+        let g = guarded("'OK'", &[Tier::Read], &Target::Points(vec![(640.0, 360.0)]));
+        assert!(g.contains("ProcAt([int][Math]::Round(640/$s), [int][Math]::Round(360/$s))") && g.contains("'msedge'") && !g.contains("'code'"), "{g}");
+        assert!(guarded("'OK'", &[Tier::Read], &Target::Points(vec![])).contains("ProcAtCursor()"));
+        assert!(guarded("'OK'", &both, &Target::WhileDragging(vec![])).contains("LeftDown()"));
+        assert_eq!(guarded("'OK'", &[], &Target::Foreground), "'OK'");
+        let r = tier_refusal("chrome", Tier::Read, "left_click");
+        assert!(r.contains("\"read\"") && r.contains("browser tool") && r.contains("left click"), "{r}");
+        let r = tier_refusal("WindowsTerminal", Tier::Click, "type");
+        assert!(r.contains("\"click\"") && r.contains("bash") && r.contains("WindowsTerminal"), "{r}");
+    }
+
+    /// Runs PowerShell on this desktop: reads the foreground app and the app under the cursor, sends no input.
+    /// `--ignored` to run.
+    #[tokio::test]
+    #[ignore]
+    async fn tier_probe_read_only() {
+        let out = run_ps(&full_script("'FG:' + [ArcDesk]::FgProc() + '|' + [ArcDesk]::ProcAtCursor() + '|' + [ArcDesk]::LeftDown()")).await.unwrap();
+        let last = out.lines().last().unwrap().to_string();
+        eprintln!("{last}");
+        assert!(last.starts_with("FG:") && last.matches('|').count() == 2, "{last}");
+        // a guarded no-op: either runs (full app in front) or names the refused app
+        let fg = last.trim_start_matches("FG:").split('|').next().unwrap().to_string();
+        let g = run_ps(&full_script(&guarded("'RAN'", &[Tier::Read, Tier::Click], &Target::Foreground))).await.unwrap();
+        let g = g.lines().last().unwrap().to_string();
+        if tier_of(&fg) == Tier::Full { assert_eq!(g, "RAN", "{fg}") } else { assert_eq!(g, format!("TIER:{fg}")) }
+        // the refusing branch, live: the foreground app put on the deny list
+        if !fg.is_empty() {
+            let s = guarded("'RAN'", &[Tier::Read], &Target::Foreground).replace("'chrome'", &format!("'{}'", norm_app(&fg)));
+            let g = run_ps(&full_script(&s)).await.unwrap();
+            assert_eq!(g.lines().last().unwrap(), format!("TIER:{fg}"));
+            let s = guarded("'RAN'", &[Tier::Read], &Target::Points(vec![])).replace("'chrome'", "'no-such-app'");
+            assert_eq!(run_ps(&full_script(&s)).await.unwrap().lines().last().unwrap(), "RAN");
+        }
     }
 
     /// Runs PowerShell on this desktop: cursor position and a screenshot only (no click, no key). `--ignored` to run.

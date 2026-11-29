@@ -1,6 +1,6 @@
 // Arcnave harness UI: sign-in, app shell, routing (#/ and #/c/<id>), chat controller (send, stream, stop, edit,
 // regenerate, retry, feedback), citations hover card, health banner, keyboard shortcuts, drag and drop.
-import { api, streamRun, setCsrf, onSignedOut, TERMINAL } from './api.js';
+import { api, streamRun, watchBridge, setCsrf, onSignedOut, TERMINAL } from './api.js';
 import { newRun, reduce, runFromEvents } from './reducer.js';
 import { UserTurn, RunView } from './runview.js';
 import { Composer } from './composer.js';
@@ -156,6 +156,7 @@ async function signOut() {
 
 function signOutLocal() {
   if (S.live) { computerUseOff(S.live); S.live.abort.abort(); S.live = null; }
+  if (bridgeWatch) { bridgeWatch.abort(); bridgeWatch = null; }
   S.turns.forEach((t) => t.view.destroy && t.view.destroy());
   S.turns = []; S.tid = null;
   history.replaceState(null, '', '#/');
@@ -1207,6 +1208,8 @@ function aiCtx(live, showThinking) {
     threadId: () => S.tid,
     // an app's ui/message: sent as the user's message (MCP Apps spec: the host adds it to the conversation)
     onAppMessage: (text) => { if (S.live) { toast('Arcnave is still answering; the app message was not sent.'); return; } send({ text, mode: ui.composer.mode, attachments: [] }); },
+    // a next-step box button (runview.js renderNextStep): its label is the user's next message, sent the usual way
+    onNextStep: (text) => { if (S.live) { toast('Wait for this answer to finish, or stop it first.'); return false; } return send({ text, mode: ui.composer.mode, attachments: [] }) !== false; },
     // a full chat: a new chat in the same folder / project, with a short note of this one in the box (ha-11647753:33)
     onNewChat: (r) => {
       const q = S.turns.filter((t) => t.kind === 'user').map((t) => t.view.msg.text).slice(-3).join(' / ').slice(0, 400);
@@ -1649,6 +1652,41 @@ function setupRunWatch() {
       if (!t.needs_input) seen.delete(t.id);
     }
   }, 10000);
+}
+
+/* 2026-11-29: turns the bridge starts on its own (GET /api/events, api.js watchBridge). When background work of a chat
+   finishes, the bridge runs a wake-up turn with no user message (harness_bridge.py play_wake; Claude Code desktop
+   harness, 2026-11-29 audit: that turn appears in the open conversation). The chat on screen follows it live like any
+   answer (attach, the resume path openThread uses for live_run); a chat not on screen gets the sidebar's answering
+   dot, and setupRunWatch's poll then clears it and moves the chat up when the turn ends. */
+let bridgeWatch = null;
+function setupBridgeEvents() {
+  if (bridgeWatch) bridgeWatch.abort();
+  const ctl = new AbortController();
+  bridgeWatch = ctl;
+  watchBridge({ signal: ctl.signal, onEvent: (ev) => { if (ev.event === 'thread.run_started') wakeStarted(ev, 0); } });
+}
+
+function wakeStarted(ev, tries) {
+  if (!ui || !S.user || !ev.thread_id || !ev.run_id) return;
+  const tid = ev.thread_id;
+  if (tid !== S.tid) {
+    if (ui.sidebar.threads.some((t) => t.id === tid)) ui.sidebar.upsert({ id: tid, running: true, updated_at: Date.now() / 1000 });
+    else refreshThreads();
+    return;
+  }
+  if (S.turns.some((t) => t.kind === 'ai' && t.view.run.id === ev.run_id)) return;   // already shown (opened just then)
+  if (S.live) {
+    if (S.live.run.id === ev.run_id) return;
+    // the answer before it is still closing on this screen (its last events): try again shortly
+    if (tries < 20) setTimeout(() => wakeStarted(ev, tries + 1), 500);
+    return;
+  }
+  const last = lastAi();
+  const run = newRun({ mode: last ? last.run.mode : undefined, wake: true });
+  const v = addAi(run, { live: true, showThinking: store.get('showThinking', false) });
+  S.stick = true; scrollToEnd(true);
+  attach(v, run, { runId: ev.run_id, lastSeq: 0 });
 }
 
 async function stop() {
@@ -2448,6 +2486,7 @@ function setupHealth() {
   addEventListener('offline', check);
   addEventListener('focus', () => { if (state !== 'ok') check(); });
   setupRunWatch();
+  setupBridgeEvents();
 }
 
 boot();

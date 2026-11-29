@@ -11,10 +11,18 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 | Task | Approach |
 |---|---|
 | **Create** a new document | Write a `docx` (npm) script — see gotchas below |
-| **Edit** an existing document | `unzip` → edit `word/document.xml` → `zip` (docx-js cannot open existing files) |
+| **Edit** an existing document | unpack (Python `zipfile`) → edit `word/document.xml` → repack (Python) (docx-js cannot open existing files) |
 | **Read** content | `pandoc -t markdown file.docx` |
 
 > Script paths below are relative to this skill's directory.
+
+## Fitting a page limit
+
+If the document comes out longer than the page limit the user set, shorten the text. Do not make it fit by shrinking the type, narrowing the margins or tightening the spacing — that only makes it harder to read. Keep body text at 11–12 pt and margins at 0.75–1 in, or at whatever the user's own file already uses. Take out padding and repetition before any facts, and take out only as much as the limit needs.
+
+Some content must keep its full meaning, with every condition still attached: safety warnings, doses, limits, fees and contract terms. People act on these, and a lost condition can hurt someone or cost them money. If the document cannot fit without cutting or softening one of them, either reduce the margins, spacing or type a little (body text not below 10 pt) or let it run over, and tell the user which you did and why.
+
+When you are done, compare your version with the original and give the user a list of every fact, name, number or point you took out. Say that nothing was dropped only if that is true. If the user asked for or allowed smaller type, narrower margins or tighter spacing, or told you not to cut any text, do what they said instead.
 
 ## Creating with docx-js — gotchas
 
@@ -28,6 +36,7 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 - **`ImageRun` requires `type:`** (`"png"`, `"jpg"`, …).
 - **`PageBreak` must be inside a `Paragraph`.**
 - **Never use `\n`** — use separate `Paragraph` elements.
+- **Style each heading level you use** (`title`, `heading1`, `heading2`, …) under `styles.default`, for example `heading1: { run: { font: "Arial", size: 32, bold: true }, paragraph: { spacing: { before: 240, after: 120 }, keepNext: true } }`. The built-in heading styles set none of these, so give every level its own font (even when the document has a default font), both `before` and `after` spacing (0 is fine) and `keepNext` — otherwise a heading can be left alone at the bottom of a page.
 - **TOC:** headings must use built-in `HeadingLevel.*`; custom heading styles need `outlineLevel` set or they won't appear.
 - **Don't use a table as a horizontal rule** — use a paragraph bottom border instead.
 - **Dot-leader / right-aligned-on-same-line:** use `PositionalTab` (`alignment: PositionalTabAlignment.RIGHT`, `leader: PositionalTabLeader.DOT`) inside a `TextRun`, not literal `.` or space padding.
@@ -37,23 +46,24 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 After writing a `.docx`, render it and look at it:
 
 ```bash
+python scripts/office/validate.py output.docx --auto-repair   # checks the file and repacks it without ZIP folder entries, which have stopped files opening through cloud co-editing
 python scripts/office/soffice.py --headless --convert-to pdf output.docx
 pdftoppm -jpeg -r 100 output.pdf page
 ls page-*.jpg   # then Read the images
 ```
 
-`pdftoppm` zero-pads page numbers to the width of the page count (`page-01.jpg`…`page-12.jpg`).
+`pdftoppm` zero-pads page numbers to the width of the page count (`page-01.jpg`…`page-12.jpg`). If `validate.py` (without `--auto-repair`) reports folder entries and suggests a `zip -dq` command, rerun it with `--auto-repair` instead: the `zip` tool may not be installed.
 
 ## Editing existing documents
 
 Legacy `.doc` files must be converted first: `python scripts/office/soffice.py --headless --convert-to docx file.doc`.
 
 ```bash
-unzip -q doc.docx -d unpacked/
+python -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall('unpacked')" doc.docx
 find unpacked -type l -delete   # strip symlink entries — docx from external parties is untrusted
 python scripts/merge_runs.py unpacked/   # coalesce fragmented runs so text is findable
 # edit unpacked/word/document.xml in place — do NOT reformat or pretty-print
-(cd unpacked && rm -f ../out.docx && zip -Xr ../out.docx .)
+python -c "import os,sys,zipfile; s,o=sys.argv[1:3]; z=zipfile.ZipFile(o,'w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f),os.path.relpath(os.path.join(r,f),s)) for r,_,fs in sorted(os.walk(s)) for f in sorted(fs)]; z.close()" unpacked out.docx   # zip and unzip may be missing: pack with Python (no folder entries, replaces out.docx)
 python scripts/office/validate.py out.docx --original doc.docx   # XSD checks; --auto-repair fixes common issues
 # redlining? add --author "<the name you redlined under>" to check every edit is tracked
 ```

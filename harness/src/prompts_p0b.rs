@@ -231,3 +231,42 @@ pub fn apply(system: &str) -> String {
     }
     s
 }
+
+/// 2026-11-29: Tanglish messages (Tamil typed in English letters) were answered in Tamil script by DeepSeek V4.1 Flash
+/// in 2 of 3 traced chats although REPLY_STYLE_NOTE and <final_answer> both say Tanglish gets Tanglish (owner's rule,
+/// memory reply-in-tanglish). Rules stated for this message, last and nearest the question, were followed where the same
+/// rule in the long system prompt was not (bench5 2026-11-26, "prompt rules near the question"). Detection is a plain
+/// word check (no Tamil letters, at least two different common Tanglish words), so an English message gets no line.
+pub const TANGLISH_LINE: &str = "[Language: this message is Tanglish (Tamil typed in English letters). Write the whole reply in Tanglish, in English letters only: no Tamil script, and not plain English.]";
+const TANGLISH_WORDS: &[&str] = &["panni", "pannu", "panra", "pannunga", "pannalaam", "pannanum", "enna", "ennoda", "epdi",
+    "eppadi", "irukku", "iruku", "irukka", "illa", "illai", "sollu", "solla", "sollunga", "adhu", "athu", "idhu", "ithu",
+    "apram", "aprm", "vendam", "vendaam", "venum", "romba", "naan", "nee", "unga", "ungaloda", "enga", "seri", "paaru",
+    "paru", "theriyum", "theriyala", "mudiyum", "mudiyala", "aagum", "aagudhu", "konjam", "ethuku", "ethukku", "edhukku",
+    "mattum", "kooda", "appo", "ippo", "inga", "anga", "pathi", "oru", "rendu", "ezhudhu", "ezhuthu", "adhukkulla"];
+/// The Tanglish line for a message written in Tanglish, else None.
+pub fn tanglish_line(text: &str) -> Option<&'static str> {
+    if text.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c)) {
+        return None;
+    }
+    let mut hits = std::collections::HashSet::new();
+    for w in text.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()) {
+        let w = w.to_ascii_lowercase();
+        if TANGLISH_WORDS.contains(&w.as_str()) {
+            hits.insert(w);
+        }
+    }
+    (hits.len() >= 2).then_some(TANGLISH_LINE)
+}
+
+#[cfg(test)]
+mod tanglish_tests {
+    use super::*;
+    #[test]
+    fn tanglish_is_found_and_english_or_tamil_is_not() {
+        assert!(tanglish_line("src nu oru folder create panni adhukkulla cd pannu").is_some());
+        assert!(tanglish_line("en marks idhukku oru bar chart page pannu").is_some());
+        assert!(tanglish_line("Write a short poem about the sea").is_none());
+        assert!(tanglish_line("Is the panni word here alone").is_none());
+        assert!(tanglish_line("\u{0B87}\u{0BA4}\u{0BC1} enna panni").is_none());
+    }
+}

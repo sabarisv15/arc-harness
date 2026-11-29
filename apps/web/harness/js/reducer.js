@@ -23,6 +23,7 @@ export function newRun(init = {}) {
     error: null, blocked: null,
     answerMsgId: null, userMsgId: init.userMsgId || null,
     lastSeq: 0,
+    wake: !!init.wake,         // 2026-11-29: a turn the bridge started when background work finished (no user message)
   };
 }
 
@@ -36,6 +37,7 @@ export function reduce(run, ev) {
   switch (ev.event) {
     case 'run.started':
       run.id = ev.run_id; run.mode = ev.mode || run.mode; run.model = ev.model || run.model || ''; run.startedAt = ts; run.userMsgId = ev.user_msg_id || run.userMsgId;
+      if (ev.wake) run.wake = true;
       break;
     case 'thread.title': run.title = ev.title; break;
     case 'run.status': run.phase = ev.phase; break;
@@ -76,11 +78,15 @@ export function reduce(run, ev) {
       break;
     case 'step.started':
       if (run.answer) run.answerBreak = true;     // text after this step is a new block (answer.delta)
+      // 2026-11-29 the turn-end next-step box (harness wrap_up; Claude Code desktop next-step box, 2026-11-29 audit): not
+      // a step of the work, so it gets no timeline row; its finished result carries the box (step.finished below)
+      if (ev.tool === 'wrap_up') { (run.wrapSteps ||= {})[ev.step_id] = true; break; }
       run.steps[ev.step_id] = { id: ev.step_id, tool: ev.tool, title: ev.title || ev.tool, args: ev.args_preview || '',
         status: 'running', start: ts, duration: null, output: '', files: [] };
       addItem(run, 'step', ev.step_id);
       break;
     case 'step.finished': {
+      if (run.wrapSteps && run.wrapSteps[ev.step_id]) { const b = nextStepFrom(ev.output_preview); if (b) run.nextStep = b; break; }
       const s = run.steps[ev.step_id] || (run.steps[ev.step_id] = { id: ev.step_id, tool: '', title: 'Step', args: '', start: ts });
       // W007-28: a call refused by a permission rule, a hook or the user did not run; it is not a failure
       s.status = ev.blocked ? 'blocked' : ev.ok === false ? 'failed' : 'done';
@@ -178,6 +184,8 @@ export function reduce(run, ev) {
       run.notices.push({ kind: 'past_chats', name: 'past_chats', text: '', chats: ev.chats || [] });
       addItem(run, 'notice', String(run.notices.length - 1));
       break;
+    // the same box as its own event, should the bridge pass the harness's next_step on (it reads the step result today)
+    case 'next_step': { const b = cleanNextStep(ev); if (b) run.nextStep = b; break; }
     case 'mcp_app': run.apps = [...(run.apps || []).filter((a) => a.call_id !== ev.call_id), ev].slice(-6); break;
     case 'images': run.images = [...(run.images || []), ...(ev.images || [])].slice(0, 16); break;
     case 'memory.updated':
@@ -223,6 +231,23 @@ export function reduce(run, ev) {
 function closeRunning(run, ts) {
   for (const s of Object.values(run.steps)) if (s.status === 'running') { s.status = 'stopped'; s.duration = ts - s.start; }
   for (const a of Object.values(run.approvals)) if (a.status === 'pending') a.status = 'expired';
+}
+
+/** The next-step box from wrap_up's result: its last line is `[next_step] {"recap","ask","actions"}` (harness
+ *  tools/claude.rs). Lengths are held to the harness's limits again, since a saved run may come from anywhere. */
+export function nextStepFrom(text) {
+  const m = /(?:^|\n)\[next_step\] (\{[^\n]*\})/.exec(String(text || ''));   // one line: the JSON holds no raw newline
+  if (!m) return null;
+  try { return cleanNextStep(JSON.parse(m[1])); } catch { return null; }
+}
+
+function cleanNextStep(o) {
+  if (!o || typeof o !== 'object') return null;
+  const s = (v, n) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const recap = s(o.recap, 320), ask = s(o.ask, 110);
+  if (!recap) return null;
+  const actions = ask ? (Array.isArray(o.actions) ? o.actions : []).map((a) => s(a && typeof a === 'object' ? a.label : a, 24)).filter(Boolean).slice(0, 2) : [];
+  return { recap, ask, actions };
 }
 
 export function parsePlan(text) {

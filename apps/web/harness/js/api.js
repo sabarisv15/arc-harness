@@ -101,6 +101,43 @@ async function readEvents(res, signal, onBlock, idleMs = 45000) {
  * without losing events (rule W034-4).
  * Resolves with the terminal event. Rejects with AbortError (detached by the caller) or ApiError.
  */
+/**
+ * 2026-11-29: the bridge's own events (GET /api/events): a turn that no window started, such as the wake-up turn the
+ * bridge runs when background work of a chat finishes (event thread.run_started {thread_id, run_id, wake}). Kept open
+ * for the whole session and reconnected as streamRun does (HTML spec, Server-sent events: Last-Event-ID, backoff up
+ * to 15 s). Ends on abort, on 401 (signed out) or on 404 (an older bridge without it).
+ */
+export async function watchBridge({ signal, onEvent }) {
+  let last = -1, attempt = 0;
+  for (;;) {
+    let res = null;
+    try {
+      res = await fetch(`${BASE}/api/events`, { signal, credentials: 'same-origin',
+        headers: { 'Accept': 'text/event-stream', ...(last >= 0 ? { 'Last-Event-ID': String(last) } : {}) } });
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+    }
+    if (res) {
+      if (res.status === 401) { onAuthLost(); return; }
+      if (res.status === 404) return;
+      if (res.ok && (res.headers.get('content-type') || '').includes('text/event-stream')) {
+        attempt = 0;
+        try {
+          await readEvents(res, signal, (ev) => {
+            const seq = ev.seq ?? ev._seq;
+            if (seq != null) last = seq;
+            if (ev.event !== 'bus.hello') { try { onEvent(ev); } catch (e) { /* one bad event never ends the watch */ } }
+          });
+        } catch (e) {
+          if (e.name === 'AbortError') return;
+        }
+      }
+    }
+    attempt += 1;
+    try { await sleep(Math.min(15000, 1000 * 2 ** Math.min(attempt - 1, 4)), signal); } catch (e) { return; }
+  }
+}
+
 export async function streamRun({ path, body, runId = null, lastSeq = 0, signal, onEvent, onReconnect, onConnected }) {
   const st = { rid: runId, last: lastSeq, terminal: null };
   let first = !!path, attempt = 0;

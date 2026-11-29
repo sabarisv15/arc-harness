@@ -1088,3 +1088,201 @@ async fn auto_mode_reviews_blocks_and_pauses() {
     assert!(wd.join("v5.txt").exists());
     assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 10, "no review call for c5");
 }
+
+/// fixes.cwd_job_progress_notes (Claude Code desktop harness, 2026-11-29 audit): 8 silent steps or 90 s, once per stretch.
+#[test]
+fn cjp_progress_due_thresholds() {
+    use std::time::Duration;
+    assert!(!progress_due(0, Duration::from_secs(500), false), "no tool stretch yet");
+    assert!(!progress_due(7, Duration::from_secs(89), false));
+    assert!(progress_due(8, Duration::from_secs(1), false));
+    assert!(progress_due(1, Duration::from_secs(90), false));
+    assert!(!progress_due(20, Duration::from_secs(900), true), "once per silent stretch");
+}
+
+fn cjp_settings(tag: &str, url: String) -> (Arc<Settings>, std::path::PathBuf) {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-cjp-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    s.fixes.cwd_job_progress_notes = true;
+    s.fixes.job_end_notice = true; // superseded by the new note: must not add the earlier one too
+    s.fixes.progress_reminder = true; // same
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+        e.max_steps = 60;
+    }
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    (Arc::new(s), wd)
+}
+
+/// A background job that exits during the turn gets one note between steps: id, exit code, run time, output file and
+/// its last lines; a job whose exit the model already saw through poll gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cjp_background_job_exit_note() {
+    let (url, _) = stub(vec![
+        json!({"tool_calls": [["c1", "bash", {"cmd": "echo first; echo second-line", "run_in_background": true}]]}),
+        json!({"tool_calls": [["c2", "bash", {"cmd": "sleep 1"}]]}),
+        json!({"tool_calls": [["c3", "bash", {"cmd": "echo two", "run_in_background": true}]]}),
+        json!({"tool_calls": [["c4", "bash", {"poll": "job2", "wait_s": 5}]]}),
+        json!({"tool_calls": [["c5", "bash", {"cmd": "echo x"}]]}),
+        json!({"content": "done"}),
+    ]).await;
+    let (s, wd) = cjp_settings("job", url);
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("start it").await.unwrap();
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert_eq!(all.matches("[Harness note] Background job job1 exited with code 0 after ").count(), 1, "{all}");
+    assert!(all.contains("Output file: /spill/") && all.contains("job1.out") && all.contains("second-line"), "{all}");
+    assert!(all.contains("no human input has occurred"));
+    assert!(!all.contains("[Background job job1 ended"), "the earlier notice is not sent as well");
+    assert!(!all.contains("Background job job2 exited"), "job2's exit was seen through poll: {all}");
+}
+
+/// After 8 tool steps with no visible text the model gets one progress note; visible text starts a new stretch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cjp_progress_note_after_silent_steps() {
+    let mut replies: Vec<Value> = (1..=9).map(|i| json!({"tool_calls": [[format!("a{i}"), "bash", {"cmd": format!("echo a{i}")}]]})).collect();
+    replies.push(json!({"content": "Checked the files; now counting.", "tool_calls": [["b0", "bash", {"cmd": "echo b0"}]]}));
+    replies.extend((1..=3).map(|i| json!({"tool_calls": [[format!("b{i}"), "bash", {"cmd": format!("echo b{i}")}]]})));
+    replies.push(json!({"content": "done"}));
+    let (url, _) = stub(replies).await;
+    let (s, wd) = cjp_settings("prog", url);
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("count things").await.unwrap();
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert_eq!(all.matches("The user has not heard from you for a while: say in a few words what you are doing, then continue.").count(), 1, "{all}");
+    assert!(!all.contains("Several tool steps have passed"), "the earlier reminder is not sent as well");
+    // the note came after the 8th silent step, before the 9th model call
+    let i_note = all.find("The user has not heard from you").unwrap();
+    assert!(all.find("echo a8").unwrap() < i_note && i_note < all.find("echo a9").unwrap(), "{all}");
+}
+
+// ------------------------------------------------------------------ fixes.background_wake (2026-11-29)
+// Claude Code desktop harness, 2026-11-29 audit: background work outlives the turn and its end wakes the model.
+
+async fn wait_due(orch: &Orchestrator, secs: u64) -> bool {
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(secs) {
+        if orch.wake_due().await {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    false
+}
+
+/// A main-chat background job keeps running when the turn ends; once it exits, one wake-up note is due (the in-turn
+/// note's text), it is given once, and the wake-up turn's note is not counted as the user's words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bw_job_outlives_the_turn_and_wakes_once() {
+    let (url, _) = stub(vec![
+        json!({"tool_calls": [["c1", "bash", {"cmd": "sleep 2; echo finished-late", "run_in_background": true}]]}),
+        json!({"content": "It is running; I will report when it ends."}),
+        json!({"content": "The job finished and printed finished-late."}),
+    ]).await;
+    let (s, wd) = cjp_settings("bwjob", url);
+    let mut s = (*s).clone();
+    s.fixes.background_wake = true;
+    let s = Arc::new(s);
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("start the job").await.unwrap();
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert!(all.contains("It keeps running after this turn ends (at most 2 hours)"), "{all}");
+    assert_eq!(orch.tctx.jobs.lock().await.orphans(), 1, "the job was not stopped at the end of the turn");
+    assert!(orch.background_live().await >= 1);
+    assert!(!orch.wake_due().await, "nothing is due while the job runs");
+    assert!(wait_due(&orch, 20).await, "the job's exit makes a wake-up due");
+    let notes = orch.wake_notes().await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].starts_with("[Harness note] Background job job1 exited with code 0 after "), "{}", notes[0]);
+    assert!(notes[0].contains("finished-late") && notes[0].contains("no human input has occurred"), "{}", notes[0]);
+    assert!(orch.wake_notes().await.is_empty() && !orch.wake_due().await, "one wake-up per job");
+    orch.wake_turn = true;
+    let r = orch.run_session(&notes.join("\n\n")).await.unwrap();
+    assert!(r.final_text.contains("finished-late"), "{}", r.final_text);
+    let texts = orch.tctx.state.lock().unwrap().user_texts.clone().unwrap_or_default();
+    assert_eq!(texts.len(), 1, "the wake-up note is not a user message: {texts:?}");
+    assert!(!orch.wake_turn, "the flag is for one run");
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert_eq!(all.matches("Background job job1 exited").count(), 1, "no second note in the wake-up turn: {all}");
+}
+
+/// The user's Stop (stop_background, as on_cancelled calls it) ends the job and no wake-up follows; with the flag
+/// off the job stops at the end of the turn, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bw_stop_means_no_wake_and_flag_off_stops_jobs() {
+    for wake in [true, false] {
+        let (url, _) = stub(vec![
+            json!({"tool_calls": [["c1", "bash", {"cmd": "sleep 30", "run_in_background": true}]]}),
+            json!({"content": "started"}),
+        ]).await;
+        let (s, wd) = cjp_settings(if wake { "bwstop" } else { "bwoff" }, url);
+        let mut s = (*s).clone();
+        s.fixes.background_wake = wake;
+        let s = Arc::new(s);
+        let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+        o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+        let mut orch = Orchestrator::new(o).await.unwrap();
+        orch.run_session("start it").await.unwrap();
+        if !wake {
+            assert_eq!(orch.tctx.jobs.lock().await.orphans(), 0, "flag off: stopped at the end of the turn");
+            let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+            assert!(all.contains("It is stopped automatically when this task ends."), "{all}");
+            continue;
+        }
+        assert_eq!(orch.tctx.jobs.lock().await.orphans(), 1);
+        orch.stop_background().await;
+        assert_eq!(orch.tctx.jobs.lock().await.orphans(), 0, "stopped with the chat");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!orch.wake_due().await && orch.wake_notes().await.is_empty(), "a stopped chat is not woken");
+    }
+}
+
+/// run_subagent with run_in_background returns at once with the id; the report comes back as one note, framed as
+/// subagent output, with the output file; a stopped chat's background subagents report nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bw_background_subagent_reports_through_a_note() {
+    // the parent's next reply and the subagent's reply may be served in either order: both are plain text
+    let (url, _) = stub(vec![
+        json!({"tool_calls": [["c1", "run_subagent", {"kind": "general", "task": "say hello", "output_file": "/work/r.md",
+                                                     "description": "Hello part", "run_in_background": true}]]}),
+        json!({"content": "alpha-text"}),
+        json!({"content": "beta-text"}),
+    ]).await;
+    let (s, wd) = cjp_settings("bwsub", url);
+    let mut s = (*s).clone();
+    s.fixes.background_wake = true;
+    let s = Arc::new(s);
+    let mut o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::BypassPermissions), None, s.gates.clone(), bus().clone())));
+    o.tools = Some(Arc::new(crate::subagents::registry_with_subagents()));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    orch.run_session("delegate it").await.unwrap();
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert!(all.contains("started in the background: id ") && all.contains("do not state, guess or"), "{all}");
+    assert!(wait_due(&orch, 30).await, "the subagent finished");
+    let notes = orch.wake_notes().await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let n = &notes[0];
+    assert!(n.starts_with("[Harness note] Background subagent ") && n.contains("(general, \"Hello part\") has finished"), "{n}");
+    assert!(n.contains("Output file: /work/r.md") && n.contains("not a message from the user"), "{n}");
+    assert!(n.contains("alpha-text") || n.contains("beta-text"), "{n}");
+    assert!(orch.wake_notes().await.is_empty(), "once");
+    assert_eq!(crate::subagents::bg_stop_all(&orch.session_id), 0);
+}

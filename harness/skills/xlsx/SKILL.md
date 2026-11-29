@@ -20,7 +20,7 @@ license: Complete terms in LICENSE.txt
 ## Requirements for every output
 
 - **Professional font** (Arial, Times New Roman) throughout, unless the user says otherwise.
-- **Zero formula errors.** Never ship while `recalc.py` reports `errors_found`. If you think an error predates you, prove it: load the *original* with `data_only=True` and look at that cell. An error you introduced looks exactly like one you inherited.
+- **Zero formula errors.** Do not hand over a file while `recalc.py` reports `errors_found`; the only allowed exception is described under `not_computed` below. If you think an error predates you, prove it: load the *original* with `data_only=True` and look at that cell. An error you introduced looks exactly like one you inherited.
 - **Use formulas, never hardcoded results.** Write `sheet['B10'] = '=SUM(B2:B9)'`, not the Python-computed total. The sheet must recalculate when its inputs change.
 - **Follow the user's spec literally.** Exact tab names, exact column headers, and the formula they spelled out. A redesign that computes something else fails, however elegant.
 - **Document every assumption and hardcoded number** where the reader will see it — a cell comment, or an adjacent cell at a table's end. Cite a real source when one exists (`Source: Company 10-K, FY2024, Page 45, Revenue Note, [SEC EDGAR URL]`); when the number came from the user, say so plainly.
@@ -37,7 +37,14 @@ formula cell reads back as `None` to anything reading cached values — `pandas`
 python scripts/recalc.py output.xlsx [timeout_seconds]   # default 30
 ```
 
-LibreOffice computes every formula, the file is **rewritten in place**, and you get JSON:
+**Run it inside the WSL sandbox (Ubuntu, where LibreOffice is installed).** From Git Bash with
+Windows Python it cannot start LibreOffice (Windows Python has no AF_UNIX sockets, which the
+`scripts/office/soffice.py` helper needs), so nothing gets recalculated. Outside the sandbox, tell
+the user the workbook was not recalculated and do not report computed values.
+
+LibreOffice recalculates **a temporary copy** of the workbook; only the values it computed are then
+written into the formula cells of your file. LibreOffice never saves over your file, so the rest of
+the workbook stays as it was. You get JSON:
 `status` (`success` | `errors_found`), `total_formulas`, `total_errors`, and an
 `error_summary` naming up to 100 cells per error type (`locations_truncated` says how many it
 withheld — trust `total_errors`, not the length of the list). Fix what it names and run it
@@ -49,24 +56,29 @@ workbook.
 range or a reference to the wrong row yields a clean, error-free file with wrong numbers.
 Write 2–3 formulas first and check they pull the values you expect, before building out a grid.
 
-**A workbook that links to another file loses those links** if you re-save it with openpyxl and
-then recalculate. Such a formula reads `='[1]Returns Analysis'!$B$2` — the `[1]` is an index
-into the workbook's external-reference list, naming a *separate file on disk*, not a sheet.
-That file is rarely present here, so the cell's cached value is the only thing holding its
-data. openpyxl strips that value on save; LibreOffice then has to resolve the reference for
-real, fails, writes `#NAME?`, and deletes every link. `recalc.py` refuses to run in that state
-— copy those cells' values out of the original before you save over them (`--force` overrides,
-and accepts the loss).
+**Check `not_computed` even when `status` is `success`.** It names formulas LibreOffice could
+not evaluate, for one of two reasons: a function this LibreOffice lacks (`_xlfn.XLOOKUP`,
+`_xlfn.LET` …), or a reference into another workbook (`='[1]Returns Analysis'!$B$2`, where `[1]`
+points to a separate file on disk, not a sheet). Such a cell keeps whatever cached value it
+already had, and after an openpyxl save that is nothing until someone opens the file in Excel.
+If you need those numbers now, read them from the original with `data_only=True`, and leave the
+formulas in place.
+- A correct formula that depends on a listed cell, directly or through other cells, also shows
+  `#NAME?`. Do not rewrite it; tell the user why it shows the error.
+- A cell that tests a listed one (for example `IFERROR(B1,0)`) gets LibreOffice's fallback result,
+  and a kept cached value may be out of date. Say both to the user.
+- If you edit sheet XML by hand, delete the cached `<v>` of every formula you changed. Otherwise a
+  broken formula keeps its old value and appears only in `not_computed`, not as an error.
 
 ## Choosing formulas that survive verification
 
-LibreOffice implements fewer functions than Excel, and one it cannot evaluate becomes a
-literal `#NAME?` baked into the file you deliver.
+LibreOffice implements fewer functions than Excel. A formula it cannot evaluate gets no value
+(it is listed under `not_computed`) until the file is opened in Excel.
 
 - **Prefer Excel-2007-era functions** — `SUMIFS`, `INDEX`, `MATCH`, `IFERROR`, `SUMPRODUCT` — which need no prefix.
 - **Six post-2007 functions work, but only with an `_xlfn.` prefix**, because openpyxl writes your formula into the XML verbatim and Excel stores post-2007 names prefixed (its UI hides the prefix): `_xlfn.TEXTJOIN`, `_xlfn.CONCAT`, `_xlfn.IFS`, `_xlfn.SWITCH`, `_xlfn.MAXIFS`, `_xlfn.MINIFS`. Written bare, each yields `#NAME?`.
-- **Never use `XLOOKUP`, `XMATCH`, `SORT`, `FILTER`, `UNIQUE`, or `SEQUENCE`.** The runtime's LibreOffice cannot evaluate them under *any* prefix. Newer builds do evaluate them, but they are spilling array functions and an openpyxl-written file has no spill metadata, so only the top-left cell of the range gets a value — and `recalc.py` reports `total_errors: 0` on the truncated result. Use `INDEX`/`MATCH` for lookups, and sort, filter, and de-duplicate in Python before writing the cells.
-- A formula LibreOffice could not parse is written back **lowercased** — a quick tell beside a `#NAME?`.
+- **Never use `XLOOKUP`, `XMATCH`, `SORT`, `FILTER`, `UNIQUE`, or `SEQUENCE`.** The sandbox's LibreOffice cannot evaluate them, and even a build that can fills only the top-left cell of the result, because an openpyxl-written file carries no spill metadata. Use `INDEX`/`MATCH` for lookups, and sort, filter, and de-duplicate in Python before writing the cells.
+- `recalc.py` reports a missing `)` as `unbalanced brackets`. It does not catch too few arguments (`=ROUND(A1)`): LibreOffice still returns a value, and Excel may later ask to repair the file.
 
 ## openpyxl gotchas
 
@@ -76,6 +88,12 @@ literal `#NAME?` baked into the file you deliver.
 - **Merged cells: write the top-left anchor only.** Every other cell in the range is a `MergedCell` whose `.value` is read-only.
 - **`.xlsm` loses its macros unless you pass `keep_vba=True`** to `load_workbook`.
 - **A sheet name containing a space must be quoted** in a cross-sheet reference: `='Assumptions Inputs'!$B$5`. Unquoted, it evaluates to `#VALUE!`.
+- **Saving a user's workbook with openpyxl drops its text boxes, shapes and slicers.** Before you save, search the files under `xl/drawings/` for `<xdr:sp ` (with the trailing space) and check whether an `xl/slicers/` folder exists. If either is there, warn the user before saving, or make the change in the sheet XML directly.
+- **openpyxl does not repair a malformed workbook.** An unclosed quote in a number format (`'0.00 "USD'`), a defined name that starts with `=`, or blank or repeated table headers are saved exactly as they are, and Excel may then ask to repair the file.
+- **Mixed formatting inside one cell (part bold, part italic) is lost** unless you load with `load_workbook(rich_text=True)`. The cell's `.value` is then a `CellRichText` object, not a `str`.
+- **Give every new formula cell its own `number_format`** to suit its result (date, percentage, currency). openpyxl does not guess one, so a date shows as `45337` and 30% as `0.3`.
+- **Chart settings for every new chart:** `chart.roundedCorners = False`; `.overlay = False` on the legend and on every title you set (`chart.legend`, `chart.title`, `chart.x_axis.title` …); and for a chart with axes (anything but pie or doughnut) `chart.x_axis.delete = False` and `chart.y_axis.delete = False`. Without them Excel may draw the title or legend over the plot, round the frame, or show no axes.
+- **A chart with a `DateAxis` also needs `chart.y_axis.crossAx = 500`**; without it Excel may ask to repair the file.
 
 ## Financial models
 
@@ -96,4 +114,4 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 
 ## Dependencies
 
-`openpyxl`, `pandas`, `markitdown` (pip, preinstalled — install only if an import fails or the command is missing) · LibreOffice (`soffice`, auto-configured for sandboxed environments via `scripts/office/soffice.py`)
+`openpyxl`, `pandas`, `markitdown` (pip, preinstalled — install only if an import fails or the command is missing) · LibreOffice (`soffice`, set up by `scripts/office/soffice.py`; works in the WSL sandbox only, see Recalculate). Before LibreOffice renders a file to PDF or images, the helper cuts the file's links to local or network files in a temporary copy, so outside files are not pulled in.

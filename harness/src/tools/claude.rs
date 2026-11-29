@@ -16,14 +16,19 @@
 //!   approval and exits plan mode". In plan mode write, edit and NotebookEdit are refused.
 //! - ReportFindings: "Reports code-review findings as a structured list, with a file, summary, and failure scenario
 //!   per finding".
+//! - wrap_up: the turn-end "next step" box (Claude Code desktop next-step box, 2026-11-29 audit): called once at the
+//!   end of a working turn, before the closing message; recap (2-3 sentences, ~300 characters), an optional ask (one
+//!   question, 100 characters) and, only with it, 1-2 answer buttons (24 characters). Too long is shortened, never
+//!   refused; the call also completes the task still in progress. The box reaches the app as the `next_step` event and
+//!   as the last line of the result (`[next_step] {json}`), which the app reads from the finished step.
 //! NotebookEdit lives in fs.rs (it shares edit's checks); ListAgents and SendMessage in subagents.rs.
 
 use super::{arg_i64, arg_str, Tool, ToolContext, ToolFuture};
 use serde_json::{json, Map, Value};
 
 /// What the chat is offered with fixes.claude_tools_only, in this order (todo_write gives way to the Task tools).
-pub const CLAUDE_AGENT_TOOLS: [&str; 27] = ["tool_search", "bash", "read", "write", "edit", "grep", "glob", "load_skill",
-    "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "ask_user", "run_subagent", "web_fetch", "web_search",
+pub const CLAUDE_AGENT_TOOLS: [&str; 28] = ["tool_search", "bash", "read", "write", "edit", "grep", "glob", "load_skill",
+    "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "wrap_up", "ask_user", "run_subagent", "web_fetch", "web_search",
     "TaskStop", "Monitor", "NotebookEdit", "PowerShell", "EnterPlanMode", "ExitPlanMode", "ListAgents", "SendMessage",
     "ReportFindings", "EnterWorktree", "ExitWorktree"];
 
@@ -176,6 +181,130 @@ fn run_task_get<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
         if !g("description").is_empty() {
             out += &format!("\ndescription: {}", g("description"));
         }
+        Ok(out)
+    })
+}
+
+// ------------------------------------------------------------------ wrap_up (Claude Code desktop next-step box, 2026-11-29 audit)
+pub const WRAP_RECAP_MAX: usize = 300;
+pub const WRAP_ASK_MAX: usize = 100;
+pub const WRAP_LABEL_MAX: usize = 24;
+
+/// One line of at most `max` characters: spaces collapsed; a longer text is cut at a word boundary when that keeps most
+/// of it, with "…" when `ellipsis` (a button label gets none: a click sends it as the user's words). true = shortened.
+fn clip(s: &str, max: usize, ellipsis: bool) -> (String, bool) {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= max {
+        return (s, false);
+    }
+    let room = if ellipsis { max.saturating_sub(1) } else { max };
+    let head: String = s.chars().take(room).collect();
+    let at_word_end = s.chars().nth(room).map_or(true, char::is_whitespace);
+    let cut = match head.rfind(' ') {
+        Some(i) if !at_word_end && head[..i].chars().count() * 10 >= room * 6 => head[..i].to_string(),
+        _ => head,
+    };
+    let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || ",;:-–—".contains(c)).to_string();
+    (if ellipsis { format!("{cut}…") } else { cut }, true)
+}
+
+/// The button labels: strings or {label}, a JSON-encoded list too (models send both); empty and repeated ones dropped.
+fn wrap_labels(v: Option<&Value>) -> (Vec<String>, usize, bool) {
+    let parsed;
+    let list = match v {
+        Some(Value::Array(a)) => a.as_slice(),
+        Some(Value::String(s)) if s.trim_start().starts_with('[') => {
+            parsed = serde_json::from_str::<Vec<Value>>(s).unwrap_or_default();
+            parsed.as_slice()
+        }
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            parsed = vec![Value::String(s.clone())];
+            parsed.as_slice()
+        }
+        _ => &[],
+    };
+    let (mut out, mut cut): (Vec<String>, bool) = (vec![], false);
+    let mut given = 0;
+    for x in list {
+        let raw = match x {
+            Value::String(s) => s.as_str(),
+            Value::Object(o) => o.get("label").and_then(Value::as_str).unwrap_or(""),
+            _ => "",
+        };
+        let (l, c) = clip(raw, WRAP_LABEL_MAX, false);
+        if l.is_empty() {
+            continue;
+        }
+        given += 1;
+        if out.len() < 2 && !out.iter().any(|o: &String| o.to_lowercase() == l.to_lowercase()) {
+            cut |= c;
+            out.push(l);
+        }
+    }
+    (out, given, cut)
+}
+
+fn run_wrap_up<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
+    Box::pin(async move {
+        let (recap, recap_cut) = clip(&text_arg(&a, &["recap", "summary"]), WRAP_RECAP_MAX, true);
+        if recap.is_empty() {
+            // never fails the turn: the model can call again or just write its closing message
+            return Ok("Nothing was shown: recap is empty. Call wrap_up again with a recap of two or three short sentences, \
+                       or go on with your closing message.".into());
+        }
+        let (ask, ask_cut) = clip(&text_arg(&a, &["ask", "question"]), WRAP_ASK_MAX, true);
+        let (mut labels, given, label_cut) = wrap_labels(a.get("actions").or_else(|| a.get("buttons")));
+        let mut notes: Vec<String> = vec![];
+        if recap_cut {
+            notes.push(format!("the recap was shortened to {WRAP_RECAP_MAX} characters"));
+        }
+        if ask_cut {
+            notes.push(format!("the question was shortened to {WRAP_ASK_MAX} characters"));
+        }
+        if ask.is_empty() && !labels.is_empty() {
+            labels.clear();
+            notes.push("buttons answer a question, so with no ask they were left out".into());
+        } else {
+            if given > labels.len() {
+                notes.push("only the first two different buttons were kept".into());
+            }
+            if label_cut {
+                notes.push(format!("a button label was shortened to {WRAP_LABEL_MAX} characters"));
+            }
+        }
+        // the task still in progress is done now (the turn's work is over)
+        let closed = {
+            let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut n = 0;
+            for t in st.tasks.iter_mut().filter(|t| t["status"] == "in_progress") {
+                t["status"] = json!("completed");
+                n += 1;
+            }
+            n
+        };
+        if closed > 0 {
+            sync(ctx);
+        }
+        if let Some(b) = &ctx.events {
+            b.emit(&ctx.session_id, "next_step", crate::data!("recap" => recap.clone(), "ask" => ask.clone(), "actions" => labels.clone()));
+        }
+        let shown = json!({"recap": &recap, "ask": &ask, "actions": &labels});
+        let mut out = if ask.is_empty() {
+            "The recap is kept as this turn's status; with no question, no box is drawn.".to_string()
+        } else {
+            let n = labels.len();
+            format!("The next-step box is shown under your answer: the recap and the question{}.",
+                    if n == 0 { String::new() } else { format!(", with {n} button{}", if n == 1 { "" } else { "s" }) })
+        };
+        if closed > 0 {
+            out += &format!(" The task in progress was marked completed{}.", if closed > 1 { format!(" ({closed} tasks)") } else { String::new() });
+        }
+        if !notes.is_empty() {
+            out += &format!(" Note: {}.", notes.join("; "));
+        }
+        out += if ask.is_empty() { " Now write your closing message: your full answer to the user." }
+               else { " Now write your closing message: your full answer to the user (the box does not replace it), without repeating the box's question." };
+        out += &format!("\n[next_step] {}", serde_json::to_string(&shown).unwrap_or_default());
         Ok(out)
     })
 }
@@ -503,7 +632,7 @@ pub fn tools() -> Vec<Tool> {
     let t = |name: &'static str, description: &str, parameters: Value, run: super::RunFn, read_only: bool| Tool {
         name, description: description.into(), parameters, run, read_only, schema_fn: None, available: Some(on) };
     vec![
-        t("TaskCreate", "Add one task to this chat's task list, which the user follows in the app. Use it for work with three or more steps: create one task per step before you start, then keep the list current with TaskUpdate. Skip it for a simple question, a greeting or plain conversation. The result gives the task's id.",
+        t("TaskCreate", "Add one task to this chat's task list, which the user follows in the app. Use it for work with three or more steps: create one task per step before you start, then keep the list current with TaskUpdate. Skip it for a simple question, a greeting or plain conversation. The result gives the task's id. Create the tasks together with the first tool call of the work, and do not repeat the list as text in your answer: the user already sees it.",
           json!({"type": "object", "properties": {
               "subject": {"type": "string", "description": "short imperative phrase, e.g. 'Extract the table rows to rows.csv'"},
               "description": {"type": "string", "description": "optional detail: what done looks like"},
@@ -517,15 +646,22 @@ pub fn tools() -> Vec<Tool> {
         t("TaskList", "List every task of this chat with its id and status.", json!({"type": "object", "properties": {}}), run_task_list, true),
         t("TaskGet", "Show one task in full: subject, status, activeForm and description.",
           json!({"type": "object", "properties": {"taskId": {"type": "string", "description": "the task's id"}}}), run_task_get, true),
+        t("wrap_up", "Show the user a small next-step box at the end of a working turn. Call it once, when the work is done and right before your closing message, in a turn where you kept a task list, changed files, ran commands or did several steps. Do not call it for a short answer, a greeting or plain conversation. recap: two or three short sentences on what is now true or changed, then what is not done or not checked yet. ask, only when the next move is the user's decision (a choice of approach, a go-ahead, an approval): that one decision as a single short question, with no reasons and without listing the options. actions, only with ask: one or two buttons that answer it, your recommendation first; a click sends the button's label as the user's next message, so write the label as the user's own short reply. Without ask the box shows nothing and the recap is kept as the turn's status. Write the box in the language of your reply. Your closing message still follows this call and is your full answer: the box never replaces it, and the message does not repeat the box's question. Calling it also marks the task in progress completed.",
+          json!({"type": "object", "properties": {
+              "recap": {"type": "string", "description": "two or three short sentences, at most 300 characters: what is now true or changed, then what is not done or not verified"},
+              "ask": {"type": "string", "description": "optional: the one decision the user must make next, as one question of at most 100 characters, with no reasons and no list of options"},
+              "actions": {"type": "array", "maxItems": 2, "description": "optional, only with ask: 1-2 buttons that answer the question, the recommended one first",
+                          "items": {"type": "object", "properties": {"label": {"type": "string", "description": "1-3 words, at most 24 characters, e.g. 'Yes, go ahead'"}}, "required": ["label"]}}},
+              "required": ["recap"]}), run_wrap_up, true),
         t("TaskStop", "Stop a running background job or monitor by its id (the id bash or Monitor gave when it started, e.g. 'job1').",
           json!({"type": "object", "properties": {"task_id": {"type": "string", "description": "the job id, e.g. 'job1'"}}, "required": ["task_id"]}), run_task_stop, false),
-        t("Monitor", "Watch something in the background and react when it changes, without stopping your other work: tail a log and act on errors, poll a build or a job until its status changes, watch a folder, follow the output of a long script. You give a command; it runs in the sandbox like a bash command, and each new part of its output reaches you as a note between your steps. Every watch has a time limit (5 minutes by default, at most 30) and also stops when your answer ends; start it again if you still need it. For a command you only need the final result of, use bash.",
+        t("Monitor", "Watch something in the background and react when it changes, without stopping your other work: tail a log and act on errors, poll a build or a job until its status changes, watch a folder, follow the output of a long script. You give a command; it runs in the sandbox like a bash command, and each new part of its output reaches you as a note between your steps. Every watch has a time limit (5 minutes by default, at most 30) and also stops when your answer ends; start it again if you still need it. For a command you only need the final result of, use bash. Pick by how many notes you need: for one (a build finishing, a server ready) use bash with run_in_background and a command that exits when the condition is true, not an endless tail. Make every pipe stage flush each line (grep --line-buffered, awk with fflush()), or matches wait unseen in a buffer. Match failure lines too (Error, Traceback, FAILED, Killed), not only success: a watch that looks only for success stays silent through a crash. Filter to the lines you would act on; a watch that floods notes is stopped.",
           json!({"type": "object", "properties": {
               "command": {"type": "string", "description": "the command whose output to watch, e.g. 'tail -f build.log' or a small polling loop"},
               "description": {"type": "string", "description": "what you are watching for, in a few words"},
               "timeout_ms": {"type": "integer", "description": "how long to watch, in milliseconds (default 300000, max 1800000)"}},
               "required": ["command"]}), run_monitor, false),
-        t("PowerShell", "Run a Windows PowerShell command on the user's computer and get stdout, stderr and the exit code. It runs outside the sandbox with the user's own rights, so the application asks the user before every call: use it only for something bash cannot do (a Windows setting, a Windows-only program) and say in your note why. Each call is a new PowerShell process in the user's folder. PowerShell 5.1 syntax: no && or ||, use ';' and if ($?) { ... }.",
+        t("PowerShell", "Run a Windows PowerShell command on the user's computer and get stdout, stderr and the exit code. It runs outside the sandbox with the user's own rights, so the application asks the user before every call: use it only for something bash cannot do (a Windows setting, a Windows-only program) and say in your note why. Each call is a new PowerShell process in the user's folder. PowerShell 5.1 syntax: no && or || (use ';' and if ($?) { ... }), and no ternary, ?? or ?. operators (use if/else). Do not redirect a native program's stderr with 2>&1: 5.1 turns each line into an error and reports failure. Set-Content and Add-Content write the ANSI code page: pass -Encoding utf8 for files other tools read. ConvertFrom-Json returns objects, not hashtables. Unix commands do not exist here: head/tail -> Select-Object -First/-Last or Get-Content -TotalCount/-Tail, which -> Get-Command, wc -l -> Measure-Object -Line, mkdir -p -> New-Item -ItemType Directory -Force, rm -rf -> Remove-Item -Recurse -Force, 2>/dev/null -> 2>$null, VAR=x cmd -> $env:VAR='x'; cmd, and bash if/for are parse errors. Never use interactive cmdlets (Read-Host, Get-Credential, pause); add -Confirm:$false to a destructive cmdlet you mean to run. -ErrorAction SilentlyContinue still fails the call: to ignore a failure use try { ... -ErrorAction Stop } catch {}. Pass multi-line text in a single-quoted here-string whose closing '@ starts at column 0. Name helper functions Verb-Noun: a built-in alias (rm, del, sc, rd) runs instead of a function with the same name.",
           json!({"type": "object", "properties": {
               "command": {"type": "string", "description": "the PowerShell command"},
               "timeout": {"type": "integer", "description": "milliseconds to wait (default 120000, max 600000)"}},
@@ -553,4 +689,124 @@ pub fn tools() -> Vec<Tool> {
               "discard_changes": {"type": "boolean", "description": "with remove: also throw away uncommitted changes", "default": false}},
               "required": ["action"]}), run_exit_worktree, false),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+    use std::sync::Arc;
+
+    fn env(tag: &str, cto: bool) -> ToolContext {
+        let wd = std::env::temp_dir().join(format!("arc-wrapup-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wd);
+        std::fs::create_dir_all(&wd).unwrap();
+        let mut s = Settings::default();
+        s.paths.data_dir = wd.join("data").to_string_lossy().into_owned();
+        s.fixes.claude_tools_only = cto;
+        let s = Arc::new(s);
+        std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+        let mut sb = crate::sandbox::Sandbox::new(s.clone(), &wd.to_string_lossy(), Some("unsafe"), None);
+        sb.ok = true;
+        sb.tested = true;
+        let mut ctx = ToolContext::new(s, sb, "wrap1");
+        ctx.events = Some(crate::events::EventBus::new(100));
+        ctx
+    }
+
+    fn events(ctx: &ToolContext, kind: &str) -> Vec<Value> {
+        ctx.events.as_ref().unwrap().history(&ctx.session_id).into_iter().filter(|e| e["type"] == kind).collect()
+    }
+
+    /// The box line at the end of the result, which the app reads from the finished step.
+    fn box_of(r: &str) -> Value {
+        serde_json::from_str(r.rsplit_once("\n[next_step] ").expect(r).1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wrap_up_shortens_politely_and_emits_the_box() {
+        let ctx = env("len", true);
+        let reg = crate::tools::default_registry();
+        let recap = "Pudhu chart file ready aagiduchu, data ellam check pannitten. ".repeat(8);
+        let ask = format!("Should I {} send it?", "really ".repeat(30));
+        let r = reg.call("wrap_up", &ctx, json!({"recap": recap, "ask": ask,
+            "actions": [{"label": "Yes, send it now please right away"}, "Not now", "yes, SEND IT NOW please right away", "Later"]})).await;
+        assert!(!r.starts_with("[error]"), "{r}");
+        assert!(r.contains("shortened to 300 characters") && r.contains("shortened to 100 characters") && r.contains("first two different buttons"), "{r}");
+        assert!(r.contains("without repeating the box's question"), "{r}");
+        let b = box_of(&r);
+        let rc = b["recap"].as_str().unwrap();
+        assert!(rc.chars().count() <= WRAP_RECAP_MAX && rc.ends_with('…') && !rc.contains("  "), "{rc}");
+        assert!(b["ask"].as_str().unwrap().chars().count() <= WRAP_ASK_MAX && b["ask"].as_str().unwrap().ends_with('…'));
+        assert_eq!(b["actions"], json!(["Yes, send it now please", "Not now"]));
+        let ev = events(&ctx, "next_step");
+        assert_eq!(ev.len(), 1);
+        assert_eq!((&ev[0]["recap"], &ev[0]["ask"], &ev[0]["actions"]), (&b["recap"], &b["ask"], &b["actions"]));
+        // within the limits nothing changes and no note is added
+        let r = reg.call("wrap_up", &ctx, json!({"recap": "Chart ready. Not sent yet.", "ask": "Send it to the class group?", "actions": [{"label": "Send it"}]})).await;
+        assert!(!r.contains("Note:") && r.contains("with 1 button."), "{r}");
+        assert_eq!(box_of(&r), json!({"recap": "Chart ready. Not sent yet.", "ask": "Send it to the class group?", "actions": ["Send it"]}));
+    }
+
+    #[tokio::test]
+    async fn wrap_up_without_ask_drops_buttons_and_an_empty_recap_shows_nothing() {
+        let ctx = env("noask", true);
+        let reg = crate::tools::default_registry();
+        let r = reg.call("wrap_up", &ctx, json!({"recap": "Files renamed. Nothing else changed.", "actions": ["OK"]})).await;
+        assert!(r.contains("no box is drawn") && r.contains("with no ask they were left out") && !r.contains("repeating"), "{r}");
+        assert_eq!(box_of(&r), json!({"recap": "Files renamed. Nothing else changed.", "ask": "", "actions": []}));
+        // an empty recap does not fail the turn and draws nothing
+        let r = reg.call("wrap_up", &ctx, json!({"recap": "  ", "ask": "Go on?"})).await;
+        assert!(r.starts_with("Nothing was shown: recap is empty.") && !r.contains("[next_step]"), "{r}");
+        assert_eq!(events(&ctx, "next_step").len(), 1);
+        // a JSON-encoded list of labels, as some models send it
+        let r = reg.call("wrap_up", &ctx, json!({"recap": "Done.", "ask": "Commit it?", "actions": "[\"Commit\", \"Not yet\"]"})).await;
+        assert_eq!(box_of(&r)["actions"], json!(["Commit", "Not yet"]));
+    }
+
+    #[tokio::test]
+    async fn wrap_up_completes_the_task_in_progress() {
+        let ctx = env("tasks", true);
+        let reg = crate::tools::default_registry();
+        reg.call("TaskCreate", &ctx, json!({"subject": "Read the notes"})).await;
+        reg.call("TaskCreate", &ctx, json!({"subject": "Draw the chart"})).await;
+        reg.call("TaskUpdate", &ctx, json!({"taskId": "1", "status": "completed"})).await;
+        reg.call("TaskUpdate", &ctx, json!({"taskId": "2", "status": "in_progress"})).await;
+        let before = events(&ctx, "todo").len();
+        let r = reg.call("wrap_up", &ctx, json!({"recap": "Chart drawn from the notes."})).await;
+        assert!(r.contains("The task in progress was marked completed."), "{r}");
+        let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tasks.clone();
+        assert!(st.iter().all(|t| t["status"] == "completed"), "{st:?}");
+        let todo = events(&ctx, "todo");
+        assert_eq!(todo.len(), before + 1);
+        assert_eq!(todo.last().unwrap()["todos"], json!([{"content": "Read the notes", "status": "completed"}, {"content": "Draw the chart", "status": "completed"}]));
+        // nothing in progress: no task changes and no new todo event
+        let r = reg.call("wrap_up", &ctx, json!({"recap": "Still done."})).await;
+        assert!(!r.contains("marked completed") && events(&ctx, "todo").len() == before + 1, "{r}");
+    }
+
+    #[tokio::test]
+    async fn wrap_up_is_offered_only_with_the_flag_and_never_deferred() {
+        assert!(CLAUDE_AGENT_TOOLS.contains(&"wrap_up") && !CLAUDE_DEFERRED.iter().any(|(n, _)| *n == "wrap_up"));
+        let reg = crate::tools::default_registry();
+        let off = env("off", false);
+        assert!(reg.call("wrap_up", &off, json!({"recap": "x"})).await.starts_with("[error]"));
+        assert!(events(&off, "next_step").is_empty());
+        let on = env("on", true);
+        let has = |c: &ToolContext| reg.schemas(&c.settings, None, None).iter().any(|t| t["function"]["name"] == "wrap_up");
+        assert!(has(&on) && !has(&off));
+        // the description names no vendor
+        let d = reg.schemas(&on.settings, None, None).into_iter().find(|t| t["function"]["name"] == "wrap_up").unwrap();
+        let d = d["function"]["description"].as_str().unwrap().to_lowercase();
+        assert!(!d.contains("claude") && !d.contains("anthropic"), "{d}");
+    }
+
+    #[test]
+    fn clip_cuts_at_a_word_and_keeps_short_text() {
+        assert_eq!(clip("  Yes,   go ahead ", 24, false), ("Yes, go ahead".to_string(), false));
+        assert_eq!(clip("Run the full test suite again", 24, false), ("Run the full test suite".to_string(), true));
+        assert_eq!(clip("abcdefghijklmnopqrstuvwxyz0123", 24, false).0.chars().count(), 24);
+        let (t, cut) = clip("இது ஒரு நீண்ட தமிழ் வாக்கியம் இங்கே உள்ளது", 20, true);
+        assert!(cut && t.chars().count() <= 20 && t.ends_with('…'), "{t}");
+    }
 }

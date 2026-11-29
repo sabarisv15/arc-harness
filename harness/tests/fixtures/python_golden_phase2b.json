@@ -1163,6 +1163,19 @@
    ]
   },
   {
+   "name": "chart-design",
+   "description": "Load before making any chart, graph or plot, or the charts, stat tiles, meters and sparklines of a dashboard, in any medium - an HTML page, a matplotlib or plotly script, a rendered PNG, or a chart inside an xlsx or pptx file. Covers choosing the form, colour (Arcnave's own checked palette and a checker script), marks, labels, hover, light and dark, and accessibility.",
+   "depends": [],
+   "paths": [],
+   "scripts": [
+    "check_palette.py"
+   ],
+   "references": [],
+   "resources": [
+    "scripts/check_palette.py"
+   ]
+  },
+  {
    "name": "computer-use",
    "description": "Read this before the first `computer` tool call, and whenever the user asks you to do something in a desktop app on this computer, look at their screen, or \"use the computer\". Covers when screen control is the right tool, the permission flow, how to act and check, and what never to do on screen.",
    "depends": [],
@@ -1235,8 +1248,17 @@
    ]
   },
   {
+   "name": "memory-tidy",
+   "description": "Use this when the user asks you to tidy, clean up, sort out, review or reorganise what you remember about them (\"tidy my memory\", \"clean up what you remember\", \"your memory about me is a mess\"). A careful pass over every file under /memories with the memory tool: back up, read everything, merge duplicates, fix or remove wrong and stale facts, put real dates in, keep the index short, then report what changed. Not for saving or forgetting one fact (do that directly with the memory tool).",
+   "depends": [],
+   "paths": [],
+   "scripts": [],
+   "references": [],
+   "resources": []
+  },
+  {
    "name": "page-design",
-   "description": "Load before writing any new HTML page or restyling one - a web page, game, interactive tool, canvas animation, three.js 3D scene, chart page or landing page. Sets the design direction and the rules a page must follow to run in Arcnave's page panel.",
+   "description": "Load before writing any new HTML page or restyling one - a web page, game, interactive tool, dashboard, canvas animation, three.js 3D scene, chart page or landing page. Sets the design direction and the rules a page must follow to run in Arcnave's page panel.",
    "depends": [
     "frontend-design"
    ],
@@ -1289,14 +1311,16 @@
    "scripts": [
     "__init__.py",
     "add_slide.py",
+    "apply_theme.js",
     "clean.py",
     "office",
+    "slide_text.py",
     "thumbnail.py"
    ],
    "references": [],
    "resources": [
     "LICENSE.txt",
-    "scripts/ (54 files)"
+    "scripts/ (56 files)"
    ]
   },
   {
@@ -1456,7 +1480,7 @@
    "type": "function",
    "function": {
     "name": "read",
-    "description": "Read a text file in the workspace (or list a folder) and get numbered lines like '    12| text'. Use it for code, notes, CSV/JSON and the page text of uploaded documents (/work/docs/<id>/pages/NNN.md). Without offset and limit it shows the whole file up to the read limit (about 8000 tokens); a longer file shows only its start with a PARTIAL view notice, and that view does not count as reading the file for edit or write. A whole file over 256 KB, or an offset/limit range over the read limit, is refused: read a smaller range or grep for the lines you need. A Jupyter notebook (.ipynb) is shown as its cells with their outputs. It shows text only: for PDF or image pages use view_pages, for xlsx/docx/pptx use python in bash or the matching skill. If the name is slightly misspelled and exactly one close name exists, that file is opened with a note.",
+    "description": "Read a text file in the workspace (or list a folder) and get numbered lines like '    12| text'. Use it for code, notes, CSV/JSON and the page text of uploaded documents (/work/docs/<id>/pages/NNN.md). Without offset and limit it shows the whole file up to the read limit (about 8000 tokens); a longer file shows only its start with a PARTIAL view notice, and that view does not count as reading the file for edit or write. A whole file over 256 KB, or an offset/limit range over the read limit, is refused: read a smaller range or grep for the lines you need. A Jupyter notebook (.ipynb) is shown as its cells with their outputs. It shows text only: for PDF or image pages use view_pages, for xlsx/docx/pptx use python in bash or the matching skill. If the name is slightly misspelled and exactly one close name exists, that file is opened with a note. When you already know which part of a file you need, read only that part (offset and limit, or grep for it first). Do not read a file again just to confirm an edit or write you made: those tools report an error if they fail.",
     "parameters": {
      "type": "object",
      "properties": {
@@ -1507,7 +1531,7 @@
    "type": "function",
    "function": {
     "name": "edit",
-    "description": "Replace an exact piece of text in an existing workspace file. `old` must match the file exactly (spaces, tabs and line breaks count) and must appear once; add a few surrounding lines to make it unique, or set replace_all=true to change every occurrence (for example a renamed variable). Read the file in this chat before editing it (a read cut short with a PARTIAL view notice does not count; reading the lines with offset and limit does, and so does showing it with cat, head, tail, sed -n or grep on that one file in bash, with no pipe), and copy `old` from that read without the line-number prefix. If the file changed since your read, the edit is made only when `old` matches exactly once. Use write instead to create a file or replace all of it.",
+    "description": "Replace an exact piece of text in an existing workspace file. `old` must match the file exactly (spaces, tabs and line breaks count) and must appear once; add a few surrounding lines to make it unique, or set replace_all=true to change every occurrence (for example a renamed variable). Read the file in this chat before editing it (a read cut short with a PARTIAL view notice does not count; reading the lines with offset and limit does, and so does showing it with cat, head, tail, sed -n or grep on that one file in bash, with no pipe), and copy `old` from that read without the line-number prefix. If the file changed since your read, the edit is made only when `old` matches exactly once. Use write instead to create a file or replace all of it. Do not re-read the file afterwards to confirm the change: a failed edit returns an error.",
     "parameters": {
      "type": "object",
      "properties": {
@@ -1698,7 +1722,7 @@
    "type": "function",
    "function": {
     "name": "ask_user",
-    "description": "Ask the user up to 4 short questions and wait for the answers. Use it only when the choice changes the result and cannot be worked out from the message or the files (for example which of two accounts to use); for small details, pick the sensible default and say which one you chose. Give 2-4 options per question when there are a few clear choices (set multi_select=true when several can apply); the user can always type their own answer instead, so do not add an 'Other' option. For one question use question and options; for several related questions use questions. If the user does not answer, continue with the most reasonable assumption.",
+    "description": "Ask the user up to 4 short questions and wait for the answers. Use it only when the choice changes the result and cannot be worked out from the message or the files (for example which of two accounts to use); for small details, pick the sensible default and say which one you chose. Give 2-4 options per question when there are a few clear choices (set multi_select=true when several can apply); the user can always type their own answer instead, so do not add an 'Other' option. For one question use question and options; for several related questions use questions. If the user does not answer, continue with the most reasonable assumption. Put the option you recommend first and add (Recommended) to it. The user may see only the question box, so make each question stand on its own: name the files or items it is about. In plan mode, do not ask whether the plan is ready; ExitPlanMode does that.",
     "parameters": {
      "type": "object",
      "properties": {

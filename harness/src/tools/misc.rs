@@ -190,7 +190,7 @@ fn run_ask<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     })
 }
 
-const ASK_DESC: &str = "Ask the user up to 4 short questions and wait for the answers. Use it only when the choice changes the result and cannot be worked out from the message or the files (for example which of two accounts to use); for small details, pick the sensible default and say which one you chose. Give 2-4 options per question when there are a few clear choices (set multi_select=true when several can apply); the user can always type their own answer instead, so do not add an 'Other' option. For one question use question and options; for several related questions use questions. If the user does not answer, continue with the most reasonable assumption.";
+const ASK_DESC: &str = "Ask the user up to 4 short questions and wait for the answers. Use it only when the choice changes the result and cannot be worked out from the message or the files (for example which of two accounts to use); for small details, pick the sensible default and say which one you chose. Give 2-4 options per question when there are a few clear choices (set multi_select=true when several can apply); the user can always type their own answer instead, so do not add an 'Other' option. For one question use question and options; for several related questions use questions. If the user does not answer, continue with the most reasonable assumption. Put the option you recommend first and add (Recommended) to it. The user may see only the question box, so make each question stand on its own: name the files or items it is about. In plan mode, do not ask whether the plan is ready; ExitPlanMode does that.";
 
 fn run_confirm<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
@@ -208,7 +208,7 @@ const CONFIRM_DESC: &str = "Ask the user to approve one action that cannot be un
 
 // ------------------------------------------------------------------ load_skill
 
-const SKILL_DESC: &str = "Load the full instructions of one listed skill: its steps, gotchas and checks, plus its scripts copied to /work/.skills/<name>/. Call it once, as your first tool call, before you read the file or run code, when the task reads, analyses, creates or edits a kind of file a skill covers (for example the tables in a PDF, a spreadsheet's numbers, or a Word, PowerPoint or PDF file to make). Do not load a skill you do not need; each one adds to your context.";
+const SKILL_DESC: &str = "Load the full instructions of one listed skill: its steps, gotchas and checks, plus its scripts copied to /work/.skills/<name>/. Call it once, as your first tool call, before you read the file or run code, when the task reads, analyses, creates or edits a kind of file a skill covers (for example the tables in a PDF, a spreadsheet's numbers, or a Word, PowerPoint or PDF file to make). Do not load a skill you do not need; each one adds to your context. Also load one when the task is a kind of work a listed skill covers (a web page or game: page-design; research across many sources: deep-research). Use only names from the list.";
 
 fn skill_schema(_: &crate::config::Settings, r: Option<&SkillRegistry>) -> Option<(Option<String>, Option<Value>)> {
     let names = r.map(|r| r.names()).unwrap_or_default();

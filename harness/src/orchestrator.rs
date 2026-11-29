@@ -77,6 +77,22 @@ const TODO_EMPTY: &str = "[Harness note] Your task list is empty. If this work h
 /// turn-scoped reminder to write a progress update"; BUILD-36-32 "after about five silent tool steps ask for a short
 /// progress line"). Kept in the history where it is sent (GH1-20-364).
 const SILENT_STEPS: i64 = 5;
+/// fixes.cwd_job_progress_notes. Claude Code desktop harness, 2026-11-29 audit: when the model has worked through tool
+/// calls for a while without writing anything the user sees, the harness tells it (a note, not the user's words) to say
+/// in a few words what it is doing, then continue. The thresholds (8 tool steps in a row, or 90 seconds since the last
+/// visible text, whichever comes first) are Arcnave's choice: the source states no numbers. Once per silent stretch.
+const PROGRESS_STEPS_CJP: i64 = 8;
+const PROGRESS_SECS_CJP: u64 = 90;
+const PROGRESS_NOTE_CJP: &str = "[Harness note] The user has not heard from you for a while: say in a few words what you are doing, then continue.";
+/// The last lines of an ended background job shown in its exit note (fixes.cwd_job_progress_notes), and their cap.
+const JOB_TAIL_LINES: usize = 20;
+const JOB_TAIL_CHARS: usize = 3000;
+
+/// True when the progress note is due: in a stretch of tool steps with no visible text, 8 steps or 90 s, once.
+pub(crate) fn progress_due(silent_steps: i64, since_visible: std::time::Duration, noted: bool) -> bool {
+    !noted && silent_steps >= 1
+        && (silent_steps >= PROGRESS_STEPS_CJP || since_visible >= std::time::Duration::from_secs(PROGRESS_SECS_CJP))
+}
 const PROGRESS_NOTE: &str = "[Harness note] Several tool steps have passed with nothing written to the user. In your next reply, before the tool call, write one or two sentences on what you have found or done so far. Do not mention this note to the user.";
 
 const STOPPED_TURN: &str = "[stopped before completing]";
@@ -378,6 +394,10 @@ pub struct Orchestrator {
     changed_noted: BTreeMap<String, Option<String>>,
     /// progress reminders sent for this message (BUILD-36-32: at most 3)
     progress_reminded: u32,
+    /// fixes.cwd_job_progress_notes: when the user last saw text from the model, and whether this silent stretch had
+    /// its progress note
+    last_visible: std::time::Instant,
+    progress_noted: bool,
     /// jobs whose end was already reported (job_end_notice / Monitor), and Monitor watches that printed something
     jobs_noted: BTreeSet<String>,
     monitor_output: BTreeSet<String>,
@@ -447,6 +467,9 @@ pub struct Orchestrator {
     pub mode_cap: Option<Mode>,
     /// P3: the chosen folder's CLAUDE.md / AGENTS.md / rules (project_memory.rs); None with `project_memory: false`
     pub project_mem: Option<crate::project_memory::ProjectMemory>,
+    /// fixes.background_wake: the next run() is a wake-up whose task is a harness note about finished background work,
+    /// not a message the user typed (not added to the user's texts, no user-message hooks). Cleared by run().
+    pub wake_turn: bool,
     /// the client's per-message switches (thinking off, hidden tools, MCP servers off)
     pub switches: ChatSwitches,
     /// R12: why the sandbox failed its self-test (the chat then runs without code tools); None = it works
@@ -588,7 +611,18 @@ impl Orchestrator {
                 st.plan_mode = true;
             }
         }
+        // fixes.background_wake (Claude Code desktop harness, 2026-11-29 audit): in the main chat background jobs outlive
+        // the turn, for at most WAKE_MAX_LIFE_S
+        if s.fixes.background_wake && o.budget.is_none() {
+            let j = tc.jobs.get_mut();
+            j.wake = true;
+            j.max_life_s = crate::tools::shell::WAKE_MAX_LIFE_S;
+        }
         let tctx = Arc::new(tc);
+        if s.fixes.background_wake && o.budget.is_none() {
+            // a background subagent runs on the chat's own tool context after the tool call has returned
+            crate::subagents::register_parent(&tctx);
+        }
         let control = Arc::new(RunControl { session_id: session_id.clone(), traj: Mutex::new(Some(traj.clone())), ..Default::default() });
         let log = EpisodeLog::new(&session_id, None, &s.paths.data_dir, s.fixes.progress_draft);
         // CC2-08-91, W030-5: disable_all_hooks turns every hook off without removing it
@@ -614,13 +648,13 @@ impl Orchestrator {
         let backend = sandbox.read().await.backend.clone();
         let me = Self {
             settings: s.clone(), session_id: session_id.clone(), effort_name: effort_name.clone(), effort, llm, workdir: workdir.clone(),
-            todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
+            todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, last_visible: std::time::Instant::now(), progress_noted: false, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
             control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0, auto_row: 0, auto_total: 0, auto_paused: false,
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
             state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, last_max_tokens: 0, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
-            switches: ChatSwitches::default(), sandbox_down,
+            switches: ChatSwitches::default(), sandbox_down, wake_turn: false,
         };
         me.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline = me.wall_deadline();
         bus().emit(&session_id, "session_start", data!("effort" => effort_name, "workdir" => workdir, "sandbox" => backend));
@@ -897,8 +931,16 @@ impl Orchestrator {
     // ------------------------------------------------------------------ queued messages, effort
     fn take_steering(&mut self) -> usize {
         let msgs = self.control.take_all();
+        // 2026-11-29 audit: the Claude Code desktop harness labels a message the user sent while the model was working
+        // and says to address it as the work continues (a correction adjusts the work; another subject is answered)
+        let label = self.settings.fixes.cwd_job_progress_notes;
         for text in &msgs {
-            self.ctx.add_user(text);
+            if label {
+                self.ctx.add_user(&format!("[The user sent this while you were working. Take it into account as you continue: if it corrects or narrows the task, adjust the work; if it is about something else, finish the step you are on, then answer it.]
+{text}"));
+            } else {
+                self.ctx.add_user(text);
+            }
             self.task_text += &format!("\n{text}");
             self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_texts.get_or_insert_with(Vec::new).push(text.clone());
             self.traj.record("steer", json!({"text": head(text, 2000)}));
@@ -934,9 +976,11 @@ impl Orchestrator {
             self.emit("notice", data!("text" => format!("Removed {removed} invisible character(s) (zero-width, bidirectional or tag characters) from your message before sending it.")));
         }
         self.run_t0 = now_s();
-        self.traj.record("task", json!({"text": task}));
-        self.emit("task", data!("text" => task));
-        let iv = self.hooks.on_user_message(task, self.had_answer);
+        let wake = std::mem::take(&mut self.wake_turn);
+        self.traj.record("task", json!({"text": task, "wake": wake}));
+        self.emit("task", data!("text" => task, "wake" => wake));
+        // a wake-up's task is the harness's note, not the user's words: no user-message hooks read it
+        let iv = if wake { None } else { self.hooks.on_user_message(task, self.had_answer) };
         let fx = self.settings.fixes.clone();
         self.task_text = task.into();
         {
@@ -944,7 +988,7 @@ impl Orchestrator {
             st.user_task = task.into();
             // MA-23-35, W049-1: a subagent's task is the parent model's text, not the user's, so its hosts are not
             // "named by the user"; the child gets the parent's user_texts instead (subagents.rs)
-            if st.depth == 0 {
+            if st.depth == 0 && !wake {
                 st.user_texts.get_or_insert_with(Vec::new).push(task.into());
             }
             // P3 skills.md:639: a skill's allowed-tools grant clears when the next message is sent
@@ -983,7 +1027,7 @@ impl Orchestrator {
         if let Some(old) = ultra_from {
             self.set_effort(Some(&old));
         }
-        self.kill_jobs().await;
+        self.end_turn_jobs().await;
         for h in self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.drain(..) {
             h.abort();
         }
@@ -1023,6 +1067,8 @@ impl Orchestrator {
         }
         self.end_interrupted("cancelled", "Run stopped by the user before it finished.", "");
         self.kill_jobs().await;
+        // fixes.background_wake: the user stopped the chat, so no background job or subagent wakes it later
+        self.stop_background().await;
         for h in self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.drain(..) {
             h.abort();
         }
@@ -1039,6 +1085,7 @@ impl Orchestrator {
         let err = head(err, 500);
         self.end_interrupted("error", &format!("Run stopped by an error: {err}"), &err);
         self.kill_jobs().await;
+        self.stop_background().await;
         for h in self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).picture_tasks.drain(..) {
             h.abort();
         }
@@ -2237,6 +2284,110 @@ impl Orchestrator {
         self.traj.record("bg_cleanup", json!({"killed": n, "orphans": o}));
     }
 
+    /// fixes.background_wake: background work outlives the turn in the main chat (Claude Code desktop harness,
+    /// 2026-11-29 audit). Only the output cap and the lifetime limit are checked here; otherwise as before (kill_jobs).
+    async fn end_turn_jobs(&mut self) {
+        if !self.bg_wake() {
+            return self.kill_jobs().await;
+        }
+        let mut jobs = self.tctx.jobs.lock().await;
+        jobs.enforce_cap();
+        let n = jobs.orphans();
+        drop(jobs);
+        if n > 0 {
+            self.traj.record("bg_kept_for_wake", json!({"running": n}));
+        }
+    }
+
+    fn bg_wake(&self) -> bool {
+        self.settings.fixes.background_wake && !self.is_sub
+    }
+
+    /// fixes.background_wake: the user stopped the chat, or it is deleted or dropped from memory: every background job
+    /// and background subagent stops, and none of their ends is reported later (no wake-up).
+    pub async fn stop_background(&mut self) {
+        if !self.bg_wake() {
+            return;
+        }
+        let mut jobs = self.tctx.jobs.lock().await;
+        let n = jobs.kill_all_silent();
+        let ids: Vec<String> = jobs.jobs.keys().cloned().collect();
+        drop(jobs);
+        self.jobs_noted.extend(ids);
+        let subs = crate::subagents::bg_stop_all(&self.session_id);
+        if n + subs > 0 {
+            self.traj.record("bg_stopped", json!({"jobs": n, "subagents": subs}));
+        }
+    }
+
+    /// Background jobs still running and background subagents not yet finished (the chat's idle watcher).
+    pub async fn background_live(&self) -> usize {
+        self.tctx.jobs.lock().await.orphans() + crate::subagents::bg_running(&self.session_id)
+    }
+
+    /// The exit notes of background jobs that ended and were not reported yet (Claude Code desktop harness, 2026-11-29
+    /// audit: a background command notifies the model when it exits, so it does not poll or sleep for it). Same text
+    /// between steps and in a wake-up: id, exit code, run time, output file and its last lines. A job whose end the
+    /// model already saw (its poll, its kill) or that a Monitor watches gets none. Each job is reported once.
+    async fn job_end_notes(&mut self) -> Vec<String> {
+        let mut out = vec![];
+        let watched: BTreeSet<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors.iter().map(|m| m.0.clone()).collect();
+        let ended = self.tctx.jobs.lock().await.ended_info(&self.settings);
+        let gates_on = self.settings.gates.injection_scan_enabled;
+        for e in ended {
+            if watched.contains(&e.id) || !self.jobs_noted.insert(e.id.clone()) || e.exit_seen {
+                continue;
+            }
+            let c = command_output(&head(&e.cmd, 200), gates_on);
+            let mut tail = crate::tools::shell::tail_lines(&e.out_path, JOB_TAIL_LINES);
+            let mut files = e.out_file.clone();
+            if let (Some(ep), Some(ef)) = (&e.err_path, &e.err_file) {
+                let t = crate::tools::shell::tail_lines(ep, JOB_TAIL_LINES);
+                if !strip(&t).is_empty() {
+                    tail = if strip(&tail).is_empty() { format!("[stderr]\n{t}") } else { format!("{tail}\n[stderr]\n{t}") };
+                    files = format!("{files} (stderr: {ef})");
+                }
+            }
+            let tc: Vec<char> = tail.chars().collect();
+            if tc.len() > JOB_TAIL_CHARS {
+                tail = format!("...{}", tc[tc.len() - JOB_TAIL_CHARS..].iter().collect::<String>());
+            }
+            let tail = command_output(&crate::gates::redact_tokens(&tail).0, gates_on);
+            let shown = if strip(&tail).is_empty() { "It printed nothing.".to_string() }
+                        else { format!("Its last lines (command output):\n{tail}") };
+            out.push(format!("[Harness note] Background job {} exited with code {}{} after {:.0}s: {c}. Automatic \
+                              notice, not a message from the user; no human input has occurred. Output file: \
+                              {files}. {shown}", e.id, e.exit_code, if e.killed { " (stopped)" } else { "" }, e.run_s));
+        }
+        out
+    }
+
+    /// fixes.background_wake: whether finished background work waits for a wake-up (nothing is marked as reported).
+    pub async fn wake_due(&self) -> bool {
+        if !self.bg_wake() {
+            return false;
+        }
+        if crate::subagents::bg_has_finished(&self.session_id) {
+            return true;
+        }
+        let watched: BTreeSet<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors.iter().map(|m| m.0.clone()).collect();
+        self.tctx.jobs.lock().await.ended_info(&self.settings).iter()
+            .any(|e| !e.exit_seen && !watched.contains(&e.id) && !self.jobs_noted.contains(&e.id))
+    }
+
+    /// fixes.background_wake. Claude Code desktop harness, 2026-11-29 audit: when background work finishes after the
+    /// model's turn has ended, the harness starts a new turn for the model with a note saying what finished; the user
+    /// types nothing. The note(s) for that turn, each item marked as reported (one wake-up per job or subagent); empty
+    /// when nothing is due. The caller sets `wake_turn` and runs the text as the turn's task.
+    pub async fn wake_notes(&mut self) -> Vec<String> {
+        if !self.bg_wake() {
+            return vec![];
+        }
+        let mut out = self.job_end_notes().await;
+        out.extend(crate::subagents::bg_take_finished(&self.session_id));
+        out
+    }
+
     fn gate_note(&mut self, final_by: &str, force_final: bool, write_only: bool) -> Option<String> {
         if self.gate.is_none() || self.hooks.s.pushback_active {
             return None;
@@ -2307,6 +2458,13 @@ impl Orchestrator {
         let (mut empty_nudges, mut announce_retries, mut open_todo_rounds) = (0i64, 0i64, 0i64);
         let mut final_no_tools = false;
         let bcf = fx.budget_context_fixes;
+        let cjp = fx.cwd_job_progress_notes;
+        if cjp {
+            // the user's message is where the silent stretch starts
+            self.silent_steps = 0;
+            self.last_visible = std::time::Instant::now();
+            self.progress_noted = false;
+        }
         loop {
             self.guard_fired = false;
             if self.is_sub || self.spent.load(Ordering::SeqCst) > self.hooks.s.tokens {
@@ -2393,9 +2551,16 @@ impl Orchestrator {
                 drop(jobs);
                 self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors = keep;
             }
-            // LOG-01-120, SDK-30-292/293: a background job that ended (and no Monitor watches) gets one notice, so the
-            // model does not poll or sleep; it says no human input has occurred
-            if self.settings.fixes.job_end_notice {
+            // Claude Code desktop harness, 2026-11-29 audit: a background command notifies the model when it exits, so
+            // it does not poll or sleep for it. Same path as Monitor's lines (a note between steps): id, exit code, run
+            // time, output file and its last lines. A job whose end the model already saw (its poll, its kill) gets none.
+            if cjp {
+                for t in self.job_end_notes().await {
+                    pending.push(stored(t));
+                }
+            } else if self.settings.fixes.job_end_notice {
+                // LOG-01-120, SDK-30-292/293: a background job that ended (and no Monitor watches) gets one notice, so
+                // the model does not poll or sleep; it says no human input has occurred
                 let watched: BTreeSet<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).monitors.iter().map(|m| m.0.clone()).collect();
                 let ended = self.tctx.jobs.lock().await.ended();
                 for (jid, cmd, rc, out) in ended {
@@ -2405,6 +2570,12 @@ impl Orchestrator {
                     let c = command_output(&head(&cmd, 200), self.settings.gates.injection_scan_enabled);
                     pending.push(stored(format!("[Background job {jid} ended with exit {rc}: {c}. Automatic notice, not a message \
                                                  from the user; no human input has occurred. Its output: bash(poll='{jid}') or {out}.]")));
+                }
+            }
+            // fixes.background_wake: a background subagent that finished while this turn runs reports between steps
+            if fx.background_wake && !self.is_sub {
+                for t in crate::subagents::bg_take_finished(&self.session_id) {
+                    pending.push(stored(t));
                 }
             }
             // Source: hooks.md:4299 - an async hook's additionalContext and systemMessage reach Claude on the next turn
@@ -2423,8 +2594,13 @@ impl Orchestrator {
                     pending.push(stored(format!("{FILE_CHANGED_NOTE}{}", list.join(", "))));
                 }
             }
-            // BUILD-36-32: the progress reminder stops after 3 in one message
-            if self.settings.fixes.progress_reminder && !self.is_sub && self.silent_steps >= SILENT_STEPS && self.progress_reminded < 3 {
+            if cjp {
+                if !self.is_sub && progress_due(self.silent_steps, self.last_visible.elapsed(), self.progress_noted) {
+                    self.progress_noted = true;
+                    pending.push(stored(PROGRESS_NOTE_CJP));
+                }
+            } else if self.settings.fixes.progress_reminder && !self.is_sub && self.silent_steps >= SILENT_STEPS && self.progress_reminded < 3 {
+                // BUILD-36-32: the progress reminder stops after 3 in one message
                 self.silent_steps = 0;
                 self.progress_reminded += 1;
                 pending.push(stored(PROGRESS_NOTE));
@@ -2671,6 +2847,10 @@ impl Orchestrator {
             }
             // ---- tool calls
             self.silent_steps = if strip(&res.content).is_empty() { self.silent_steps + 1 } else { 0 };
+            if cjp && !strip(&res.content).is_empty() {
+                self.last_visible = std::time::Instant::now();
+                self.progress_noted = false;
+            }
             let cap_n = self.settings.budget.max_tool_calls_per_step.max(1) as usize;
             let all_calls = res.tool_calls.clone();
             let msg_calls: Vec<Value> = all_calls.iter().map(|tc| json!({"id": tc.id, "type": "function",
@@ -2818,7 +2998,10 @@ impl Orchestrator {
                     if tc.name == "bash" && mode != Mode::Plan && self.settings.sandbox.auto_allow_deletes {
                         if let (Some(w), Some(cmd)) = (why.as_ref(), tc.arguments.get("cmd").and_then(Value::as_str)) {
                             let sb = self.tctx.sandbox.read().await;
-                            if sb.runs_isolated(cmd) && sb.in_workspaces()
+                            // 2026-11-29: relative paths are judged against the folder root, so a command that runs in a
+                            // carried directory (fixes.cwd_job_progress_notes) is asked, never auto-allowed
+                            let carried = self.tctx.jobs.lock().await.cwd.as_ref().is_some_and(|(_, r)| !r.is_empty() && r != ".");
+                            if !carried && sb.runs_isolated(cmd) && sb.in_workspaces()
                                 && crate::approvals::sandboxed_delete_ok(w, cmd, &self.settings.gates) {
                                 self.traj.record("approval_skipped", json!({"why": why, "reason": "delete inside the sandbox, in the chat's workspace"}));
                                 why = None;
@@ -3025,7 +3208,7 @@ impl Orchestrator {
         }
         // ---------------- wrap up
         let final_text = self.add_picture(final_text).await;
-        self.kill_jobs().await;
+        self.end_turn_jobs().await;
         let wall = now_s() - self.run_t0;
         let mut files: BTreeSet<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.clone();
         files.extend(self.changed_files());

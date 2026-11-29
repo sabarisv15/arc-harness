@@ -277,6 +277,8 @@ fn every_tool_schema_matches_python() {
     let mut s = Settings::default();
     s.browser.python = "python".into();
     s.fixes.picture_job = true;
+    // 2026-11-29: the fixture pins bash's flag-on text (cd carries over, exit notes); off brings back the earlier sentences
+    s.fixes.cwd_job_progress_notes = true;
     let reg = crate::subagents::registry_with_subagents();
     for (name, want) in g["schemas"].as_object().unwrap() {
         let t = reg.get(name).unwrap_or_else(|| panic!("no Rust tool {name}"));
@@ -608,4 +610,193 @@ async fn w005_29_tool_search_already_loaded() {
     let reg = default_registry();
     let r = reg.call("tool_search", &e.ctx, json!({"query": "select:nothing_like_this"})).await;
     assert!(r.starts_with("[no deferred tool matches"), "{r}");
+}
+
+// ------------------------------------------------------------------ fixes.cwd_job_progress_notes (2026-11-29)
+// Claude Code desktop harness, 2026-11-29 audit: cd carries over in the main chat, inside the folder only.
+
+#[test]
+fn cwd_marker_is_taken_out_and_read() {
+    let mark = "\u{1e}arc-cwd\u{1f}/work\u{1f}/work/sub\n";
+    let (clean, dirs) = shell::take_cwd_marker(&format!("warn\n\n{mark}"));
+    assert_eq!(clean, "warn\n");
+    assert_eq!(dirs, Some(("/work".into(), "/work/sub".into())));
+    let (clean, dirs) = shell::take_cwd_marker(&format!("\n{mark}"));
+    assert_eq!((clean.as_str(), dirs.is_some()), ("", true));
+    assert_eq!(shell::take_cwd_marker("plain").1, None);
+    assert_eq!(shell::strip_cwd_markers(&format!("a\n\n{mark}b\n\n{mark}")), "a\nb\n");
+    assert_eq!(shell::rel_inside("/work", "/work"), Some(String::new()));
+    assert_eq!(shell::rel_inside("/work", "/work/a/b"), Some("a/b".into()));
+    assert_eq!(shell::rel_inside("/work", "/workshop"), None);
+    assert_eq!(shell::rel_inside("/work", "/"), None);
+    assert_eq!(shell::rel_inside("/d/arcnave", "/d/arcnave/x/"), Some("x".into()));
+    // the wrapper does not change which shell a native command goes to (WSL or Git Bash)
+    for c in ["python x.py", "powershell -c dir", "cmd.exe /c dir", "ls | grep a && echo 'q\"x'", "cat <<'E'\nhi\nE"] {
+        let w = shell::cwd_wrap(c, Some("sub dir"), true);
+        assert_eq!(crate::sandbox::runs_isolated_words(&w), crate::sandbox::runs_isolated_words(c), "{c}");
+    }
+}
+
+#[test]
+fn job_tail_lines_are_the_last_ones() {
+    let d = std::env::temp_dir().join(format!("arc-tail-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("j.out");
+    let body: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&p, format!("{body}\n\u{1e}arc-cwd\u{1f}/w\u{1f}/w\n")).unwrap();
+    let t = shell::tail_lines(&p, 20);
+    assert!(t.starts_with("line 11\n") && t.ends_with("line 30"), "{t}");
+    assert!(!t.contains('\u{1e}'));
+}
+
+#[test]
+fn bash_description_follows_the_flag() {
+    let tool = shell::tools().remove(0);
+    let mut s = Settings::default();
+    let off = tool.schema(&s, None)["function"]["description"].as_str().unwrap().to_string();
+    assert!(off.contains("cd and export do not carry over") && !off.contains("you get a note between your steps"), "{off}");
+    s.fixes.cwd_job_progress_notes = true;
+    let on = tool.schema(&s, None)["function"]["description"].as_str().unwrap().to_string();
+    assert!(on.contains("the next call starts") || on.contains("last successful command ended after a cd"), "{on}");
+    assert!(on.contains("do not poll it in a loop") && on.contains("bash(poll='<job id>') shows its new output before then"), "{on}");
+    s.sandbox.backend = "native".into();
+    let nat = tool.schema(&s, None)["function"]["description"].as_str().unwrap().to_string();
+    assert!(nat.contains("Each call starts a new shell in the user's folder (bash has no /work;")
+            && nat.contains("while that is inside the folder") && !nat.contains("inside /work"), "{nat}");
+    s.fixes.cwd_job_progress_notes = false;
+    let nat_off = tool.schema(&s, None)["function"]["description"].as_str().unwrap().to_string();
+    assert!(nat_off.contains("Each call starts a new shell in the user's folder (bash has no /work; use paths relative to the folder, or the scratch folder's Git Bash path): cd and export"), "{nat_off}");
+}
+
+#[tokio::test]
+async fn bash_cwd_carries_over_in_the_main_chat() {
+    let e = make_env_with("cwdcarry", false, |s| s.fixes.cwd_job_progress_notes = true);
+    let reg = default_registry();
+    let call = |c: &'static str| reg.call("bash", &e.ctx, json!({"cmd": c}));
+    let root = call("pwd").await;
+    let root = root.lines().next().unwrap().to_string();
+    let r = call("mkdir -p sub/deep && cd sub").await;
+    assert!(r.starts_with("[exit 0") && !r.contains('\u{1e}') && !r.contains("[stderr]"), "{r:?}");
+    assert!(call("pwd").await.starts_with(&format!("{root}/sub\n")));
+    call("cd deep && export FOO=1").await;
+    let r = call("pwd; echo \"foo=$FOO\"").await;
+    assert!(r.starts_with(&format!("{root}/sub/deep\nfoo=\n")), "variables do not carry over: {r}");
+    // a background job starts there too
+    let bg = reg.call("bash", &e.ctx, json!({"cmd": "pwd", "run_in_background": true})).await;
+    assert!(bg.starts_with("started background job job1"), "{bg}");
+    let p = reg.call("bash", &e.ctx, json!({"poll": "job1", "wait_s": 5})).await;
+    assert!(p.contains(&format!("{root}/sub/deep")), "{p}");
+    // ends outside the folder: back to the root, and the result says so
+    let r = call("cd ../../..").await;
+    assert!(r.contains("[cwd reset: this command ended outside the folder"), "{r}");
+    assert!(call("pwd").await.starts_with(&format!("{root}\n")));
+    // a failure sends the next call back to the root
+    let r = call("cd sub && false").await;
+    assert!(r.contains("[cwd reset: this command failed"), "{r}");
+    assert!(call("pwd").await.starts_with(&format!("{root}\n")));
+    // a successful cd that later disappears: the next command runs in the root with a note
+    call("cd sub/deep").await;
+    std::fs::remove_dir_all(Path::new(&e.wd).join("sub")).unwrap();
+    let r = call("pwd").await;
+    assert!(r.starts_with(&format!("{root}\n")) && r.contains("is not there any more"), "{r}");
+    // a subagent (depth 1) keeps starting in the root
+    std::fs::create_dir_all(Path::new(&e.wd).join("sub")).unwrap();
+    e.ctx.state.lock().unwrap().depth = 1;
+    call("cd sub").await;
+    assert!(call("pwd").await.starts_with(&format!("{root}\n")));
+}
+
+#[tokio::test]
+async fn bash_cwd_does_not_carry_with_the_flag_off() {
+    let e = make_env("cwdoff", false);
+    let reg = default_registry();
+    let root = reg.call("bash", &e.ctx, json!({"cmd": "mkdir -p sub; pwd"})).await;
+    reg.call("bash", &e.ctx, json!({"cmd": "cd sub"})).await;
+    let r = reg.call("bash", &e.ctx, json!({"cmd": "pwd"})).await;
+    assert_eq!(r.lines().next(), root.lines().next());
+    assert!(e.ctx.jobs.lock().await.cwd.is_none());
+}
+
+/// The desktop's backend: Git Bash in the user's folder.
+#[cfg(windows)]
+#[tokio::test]
+async fn bash_cwd_carries_over_in_git_bash() {
+    if crate::sandbox::git_bash().is_empty() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("arc-cwdnat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mut s = Settings::default();
+    s.paths.data_dir = base.join("data").to_string_lossy().into_owned();
+    s.fixes.cwd_job_progress_notes = true;
+    let s = Arc::new(s);
+    let mut sb = Sandbox::new(s.clone(), &base.join("wd").to_string_lossy(), Some("native"), None);
+    sb.ok = true;
+    sb.tested = true;
+    let ctx = ToolContext::new(s, sb, "n1");
+    let reg = default_registry();
+    let root = reg.call("bash", &ctx, json!({"cmd": "pwd"})).await.lines().next().unwrap().to_string();
+    let r = reg.call("bash", &ctx, json!({"cmd": "mkdir -p 'my sub' && cd 'my sub'"})).await;
+    assert!(r.starts_with("[exit 0") && !r.contains('\u{1e}'), "{r:?}");
+    let r = reg.call("bash", &ctx, json!({"cmd": "pwd"})).await;
+    assert!(r.starts_with(&format!("{root}/my sub\n")), "{r}");
+    let r = reg.call("bash", &ctx, json!({"cmd": "cd /"})).await;
+    assert!(r.contains("ended outside the folder"), "{r}");
+    assert!(reg.call("bash", &ctx, json!({"cmd": "pwd"})).await.starts_with(&format!("{root}\n")));
+}
+
+// ------------------------------------------------------------------ fixes.background_wake (2026-11-29)
+
+/// The flag-on wording: bash says main-chat jobs outlive the turn and wake it, run_subagent offers run_in_background
+/// with the "never state the result before the note" rule. Flag off keeps the fixture's schemas (test above).
+#[test]
+fn background_wake_schemas() {
+    let mut s = Settings::default();
+    s.fixes.cwd_job_progress_notes = true;
+    s.fixes.background_wake = true;
+    let reg = crate::subagents::registry_with_subagents();
+    let bash = reg.get("bash").unwrap().schema(&s, None);
+    let d = bash.pointer("/function/description").and_then(Value::as_str).unwrap();
+    assert!(d.contains("a job keeps running after your turn ends (at most 2 hours") && !d.contains("Jobs are stopped when this task ends."), "{d}");
+    let sub = reg.get("run_subagent").unwrap().schema(&s, None);
+    let d = sub.pointer("/function/description").and_then(Value::as_str).unwrap();
+    assert!(d.ends_with(crate::subagents::BG_DESC), "{d}");
+    assert!(!d.to_lowercase().contains("claude"), "no vendor names");
+    let p = sub.pointer("/function/parameters/properties/run_in_background").unwrap();
+    assert_eq!(p["type"], "boolean");
+    assert_eq!(p["default"], false);
+    s.fixes.background_wake = false;
+    let sub = reg.get("run_subagent").unwrap().schema(&s, None);
+    assert!(sub.pointer("/function/parameters/properties/run_in_background").is_none());
+}
+
+/// A job past its lifetime is stopped with a line saying why; kill_all_silent marks every job's end as seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_wake_lifetime_and_silent_stop() {
+    let e = make_env_with("bwlife", false, |s| s.fixes.background_wake = true);
+    let (reg, ctx) = (default_registry(), &e.ctx);
+    let r = reg.call("bash", ctx, json!({"cmd": "sleep 30", "run_in_background": true})).await;
+    assert!(r.starts_with("started background job job1"), "{r}");
+    {
+        let mut j = ctx.jobs.lock().await;
+        j.max_life_s = 0.5;
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let stopped = ctx.jobs.lock().await.enforce_cap();
+    assert_eq!(stopped, vec!["job1".to_string()]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ended = ctx.jobs.lock().await.ended_info(&ctx.settings);
+    assert!(ended[0].killed && !ended[0].exit_seen);
+    let out = std::fs::read_to_string(&ended[0].out_path).unwrap();
+    assert!(out.contains("[stopped: background jobs run for at most"), "{out}");
+    let r = reg.call("bash", ctx, json!({"cmd": "sleep 30", "run_in_background": true})).await;
+    assert!(r.starts_with("started background job job2"), "{r}");
+    let mut j = ctx.jobs.lock().await;
+    j.max_life_s = 0.0;
+    assert_eq!(j.kill_all_silent(), 1);
+    drop(j);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut j = ctx.jobs.lock().await;
+    assert_eq!(j.orphans(), 0);
+    assert!(j.ended_info(&ctx.settings).iter().all(|e| e.exit_seen), "a silent stop reports nothing later");
 }
