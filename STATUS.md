@@ -6,7 +6,7 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
 ## Where things stand
 - **Git:** branch `security-audit-20261125`, last commit 73b25e4 (2026-11-29 ~15:10: everything below, the 11-29
   morning and afternoon work), pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json,
-  worktrees) and the test kit in `D:\Testing arcnaveseply-tests`.
+  worktrees) and the test kit in `D:\Testing arcnaves\reply-tests`.
 - **Installed app:** 2026-11-29 ~15:00 (owner: "Yes, install"): everything below, the table gap / picture claim /
   research cards fixes included. 37 UI modules parsed as ESM, `npm run dist` (old installer kept as
   `...before-tablegap-20261129.exe`; earlier `...before-pictures-20261129.exe`), normal window close (harness and bridge
