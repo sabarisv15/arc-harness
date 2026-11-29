@@ -12,6 +12,7 @@ import { el, iconBtn, toast, initTooltips, menu, closeMenu, greeting, store, spi
 import { icon, logo, wordmark } from './icons.js';
 import { desktop, initDesktop, pickFolder, forgetFolder, folderName, vmSwitch } from './desktop.js';
 import { gatherBurst } from './fx.js';
+import { takePageErrors } from './artifacts2.js';
 import { mountBrowserPane, toggleBrowserPane, isBrowserPaneOpen } from './browserpane.js';
 import { setTheme } from '../../brand/js/theme.js';
 
@@ -1343,6 +1344,9 @@ function send({ text, mode, attachments, web = ui.composer.web, folder = null, l
     thinking: o.thinking, permission_mode: o.permission_mode, research: !!o.research, computer_use: !!o.computer_use,
     browser: o.browser || '', mcp_off: o.mcp_off || [], design: o.design || '', output: o.output || '',
     ...(first ? { memory: o.memory !== false, incognito: !!S.incognito } : {}), ...extra };
+  // 2026-11-29: errors this chat's pages threw in the panel go with the message (artifacts2.js takePageErrors)
+  const pe = first ? [] : takePageErrors(S.tid);
+  if (pe.length) body.page_errors = pe;
   attach(view, run, { path: `/api/threads/${S.tid || 'new'}/runs`, body, userTurn: uv, first });
   return true;
 }

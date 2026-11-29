@@ -8,9 +8,6 @@ description: >
 
 # Using the computer
 
-Written for Arcnave from Claude's published help on computer use (ha-14128542) and on working safely (ha-13364135).
-Wording is ours.
-
 ## When to use it
 
 Use the most precise tool first: a connector, then `web_fetch` or the `browser` tool for websites, then files and

@@ -125,7 +125,7 @@ pub fn install_zip(s: &Settings, bytes: &[u8], taken: &[String]) -> Result<Strin
         return Err(bad(format!("skill name {name:?} is not allowed (letters, digits, '-', '_', '.', at most 64)")));
     }
     if fm.get("description").is_none_or(|d| d.trim().is_empty()) {
-        return Err(bad("SKILL.md needs a description in its frontmatter (Claude uses it to decide when to load the skill)".into()));
+        return Err(bad("SKILL.md needs a description in its frontmatter (Arcnave uses it to decide when to load the skill)".into()));
     }
     if taken.iter().any(|t| t == &name) {
         return Err(InstallError(409, format!("a built-in skill is already called {name}; rename the skill in its SKILL.md")));

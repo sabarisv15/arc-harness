@@ -114,11 +114,27 @@ export function withErrorHook(srcdoc) {
 }
 
 /** Watch one frame for page errors; shows the bar under it once. */
-export function watchFrameErrors(frame, path, { signal } = {}) {
+// 2026-11-29: errors a page of this chat threw in the panel go to the model with the user's next message (main.js send),
+// as Claude's artifact "verify" reads the runtime errors viewers' browsers caught and treats them as data
+// (Claude Code v2.1.257 Artifact tool; code.claude.com/docs/en/artifacts). chat id -> Map(path -> error text)
+const pageErrors = new Map();
+/** The page errors caught in this chat since the last message, and forget them (at most 3, 300 characters each). */
+export function takePageErrors(tid) {
+  const m = tid && pageErrors.get(tid);
+  if (!m) return [];
+  pageErrors.delete(tid);
+  return [...m].slice(0, 3).map(([path, error]) => ({ path, error }));
+}
+
+export function watchFrameErrors(frame, path, { signal, tid = '' } = {}) {
   const on = (e) => {
     if (!frame.isConnected) { removeEventListener('message', on); return; }
     if (e.source !== frame.contentWindow || !e.data || typeof e.data.arcnavePageError !== 'string' || frame.dataset.err) return;
     frame.dataset.err = '1';
+    if (tid) {
+      if (!pageErrors.has(tid)) pageErrors.set(tid, new Map());
+      pageErrors.get(tid).set(path, e.data.arcnavePageError.replace(/[\u0000-\u001f]+/g, ' ').slice(0, 300));
+    }
     const bar = el('div', 'pn-fixbar');
     bar.append(icon('circleAlert', { size: 15 }), el('span', '', 'This page has an error: ' + e.data.arcnavePageError.replace(/[\u0000-\u001f]+/g, ' ')));
     const fix = el('button', 'an-btn an-btn--primary an-btn--sm', 'Try fixing'); fix.type = 'button';
@@ -263,14 +279,14 @@ export function visualTools(slot, src, kind) {
 /* ================================================================== part 2 (2026-11-28 late night, owner: "paniru") */
 
 /* ------------------------------------------------------------------ artifacts that use the model and keep data
-   Claude Help "Artifacts" (ha-17153992.txt:218-236): an artifact can call Claude (window.claude.complete) and keep
+   Claude Help "Artifacts" (ha-17153992.txt:218-236): an artifact can call the model (window.arcnave.complete; Claude's is window.claude) and keep
    text data between sessions (window.storage get / set / delete / list, personal or shared, 20 MB, text only); a new
    artifact asks permission the first time it uses Claude. The page has no network (CSP); it asks the app through
    postMessage, the app checks the frame and calls the bridge, which screens the prompt first. */
 export const API_SHIM = '<script data-arcnave="1">(function(){var n=0,w={};' +
   'addEventListener("message",function(e){var d=e.data;if(e.source!==parent||!d||!d.arcnaveApiReply)return;var p=w[d.id];if(!p)return;delete w[d.id];if(d.error)p[1](new Error(d.error));else p[0](d.result)});' +
   'function c(op,a){return new Promise(function(res,rej){var id=++n;w[id]=[res,rej];parent.postMessage({arcnaveApi:op,id:id,args:a},"*")})}' +
-  'window.claude={complete:function(p){return c("complete",{prompt:typeof p==="string"?p:JSON.stringify(p)}).then(function(r){return r.text})}};' +
+  'window.arcnave={complete:function(p){return c("complete",{prompt:typeof p==="string"?p:JSON.stringify(p)}).then(function(r){return r.text})}};' +
   'window.storage={get:function(k,s){return c("get",{key:k,shared:!!s}).then(function(r){return r.value==null?null:{key:k,value:r.value,shared:!!s}})},' +
   'set:function(k,v,s){return c("set",{key:k,value:v,shared:!!s}).then(function(){return{key:k,value:v,shared:!!s}})},' +
   'delete:function(k,s){return c("delete",{key:k,shared:!!s}).then(function(){return{key:k,deleted:true,shared:!!s}})},' +

@@ -5,13 +5,60 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
 
 ## Where things stand
 - **Git:** branch `security-audit-20261125`; the 2026-11-29 evening fixes are committed on top of 73b25e4 (the 11-29
-  morning and afternoon work) and pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json,
-  worktrees) and the test kit in `D:\Testing arcnaves\reply-tests`.
-- **Installed app:** 2026-11-29 ~16:20 (owner: "Install it", then "Stop it, install" over a running chat): the
-  evening fixes below. 41 UI modules parsed as ESM, `npm run dist` (old installer kept as
-  `...before-mic-20261129.exe`), app and its servers stopped (a chat was running, so the window had gone to the tray),
-  `/S /allusers`, opened through explorer: harness /health 200, :47861/:47866/:18100 up, Inter on screen, the mic
-  records ("Listening… 1s"). Harness exe unchanged (sha1 7166448).
+  morning and afternoon work) and pushed to github.com/sabarisv15/arc-harness. The two ~17:00 and ~18:00 sections
+  below are NOT committed. Not in git: `.claude\` (launch.json, worktrees) and the test kit in
+  `D:\Testing arcnaves\reply-tests`.
+- **Installed app:** 2026-11-29 ~18:16 (owner: "Install pannu", ran the installer and approved UAC himself; runs started
+  from this session are cancelled at UAC, exit 1223): both sections below. 44 UI modules parsed as ESM, `npm run dist`
+  (old installers kept as `...before-pagedesign-20261129.exe` and `...before-noclaude-20261129.exe`), harness exe
+  sha1 771f270 (old kept as `arc-harness.old-20261129-noclaude.exe`). Checked: /health 200 with page-design,
+  :47861/:47866/:18100 up, picker shows "Sonnet 5.5", an old chat's answer shows in Source Serif 4. The ~17:00 page
+  flow was also seen in the real app (chat t_dff0b43783: load_skill, one write, page ran with no error).
+
+## 2026-11-29 ~18:00: no "Claude" in what the model or user sees, page look, short replies (installed ~18:16)
+Owner: "fonts maathu, chat UI maathu, romba plain", "model en thevai ilathatha soluthu", "claude ngra word arcnave la
+vara kudathu", "ethaum invent panatha, proven method mattum".
+- **No vendor names in model/user text:** the 10 skills that named Claude/claude.ai/Anthropic (6 Apache Anthropic
+  skills reworded; skill-creator lost its claude.ai/Cowork sections; algorithmic-art template `--anthropic-*` ->
+  `--brand-*`), the skill footer "Tool names in this skill are Claude's" (misc.rs), the skill upload error
+  (skillmgr.rs), model labels "Claude X" -> "X" (config.desktop.yaml), Word comment author default -> "Arcnave", page
+  API `window.claude` -> `window.arcnave`. Sources of the Arcnave-written skills moved to `harness/skills/SOURCES.md`
+  (the model does not read it). Left on purpose: code comments (source citations), `CLAUDE.md`/`.claude/` file-name
+  support (reads the user's files), and two skill-creator scripts that call the `claude -p` CLI (never run here). The
+  model line still says the model's maker ("a model made by Anthropic", owner's 11-28 "Picker label sollu"); owner
+  kept it on 11-29 ("Irukkattum").
+- **Page look:** page-design now loads frontend-design with it (`metadata.arcnave-depends`) and asks for Google Fonts
+  typefaces with a fallback (Claude docs: fonts from Google Fonts only). Test ps2: Bricolage Grotesque title, styled
+  controls; its bug (read-only `position`) was fixed in one edit from the page-error note.
+- **Reply:** REPLY_STYLE_NOTE (per message) gets "a page you wrote: at most one sentence, then controls that are not
+  obvious; do not describe it or explain how pages run" (Claude's page contract; the same rule only in the skill was
+  not followed). The skill and the tools-only line no longer ask to say "not seen it run", only never to claim it works.
+- **Answers in a serif:** Settings > Answer font defaults to Classic (Source Serif 4, bundled) under a new key
+  `answerFont3` (owner picked it, as Claude's app sets replies in a serif). The chat's file card is unchanged: no
+  documented source for Claude's artifact card was found.
+- Tests 354/354; test server runs ps1/ps2 with the app's tool set: no "Claude"/"Anthropic" in anything the model got.
+
+## 2026-11-29 ~17:00: pages like Claude's artifacts, summarize bug (installed ~17:15, NOT committed)
+Owner asked why Claude built a three.js storm scene with "Loaded claude-artifacts / Listed artifact types" steps and
+Arcnave in one write. Research: official Claude docs (code.claude.com/docs/en/artifacts "Improve the visual design",
+"Page constraints"; support article 17153992) plus Claude Code's extracted prompts (Piebald repo, v2.1.331, read for
+behaviour only, nothing copied). Templates, hosting and sharing were left out (they need a host).
+- **page-design skill** (`harness/skills/page-design`, own words): look first, then the panel's rules (one file;
+  Web off = only the local three.js; storage throws in the `allow-scripts` frame; no alert/confirm; title; theme
+  tokens; 400 px; resize) and "check once, no loops". The `write` description says to load it before an HTML page.
+- **No page tests in bash** (bug from chat t_184efc2ca9: 4 steps of CORS errors): `pytext.rs` cto_text told the model
+  to run Playwright in bash, where the CDN is blocked; it now says the page runs in the panel, not to test it in bash,
+  and to say it has not seen it run.
+- **Panel page errors reach the model**: an error a chat's own page throws in the panel goes with the next message
+  (`artifacts2.js` takePageErrors -> main.js `page_errors` -> bridge `page_errors_note`, marked as page output).
+- **Bug: "Summarize from here" dropped the user's messages**: the summarizer was told they were "kept separately"
+  while they were only inside the text (`context.rs` USERS_INSIDE_*; test `p4_summarize_from_and_upto` fails without
+  the fix).
+- Tests: 354/354. Sonnet 5.5 runs: storm prompt = load_skill page-design + one write (62 s), page ran with no error
+  under the panel's sandbox + CSP; Tanglish cube prompt the same; a real injected bug fixed from the page-error note; a
+  fake one checked against the code and not trusted; Summarize-from after 3 turns kept both requests in the summary.
+- Gap list from the extracted prompts (50+ items: git rules, plan-exit note, learning mode, dataviz, memory dates,
+  Monitor rules, native read limits...) was reported in chat only.
 
 ## 2026-11-29 evening: live line, scrolling, narration, research cards, dictation, Inter (installed ~16:20, committed)
 - **Live line while text pauses** (owner: "loading animations kaanom"): the status line hid for as long as answer text

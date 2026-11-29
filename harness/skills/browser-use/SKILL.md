@@ -8,9 +8,6 @@ description: >
 
 # Using the browser
 
-Written for Arcnave from Claude's published help on its built-in browser and Claude in Chrome (ha-16607400,
-ha-12012173, ha-13364135) and the order of tools in computer use (ha-14128542). Wording is ours.
-
 ## You have a real browser
 
 When the `browser` tool is in your tools, the Arcnave app gives you a real browser: the browser pane inside the app,

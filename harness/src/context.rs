@@ -14,6 +14,23 @@ use std::sync::Arc;
 
 pub const PROTECTED_TOOLS: [&str; 1] = ["load_skill"];
 pub const AUTO_SUMMARY_TOKENS: i64 = 4096;
+
+/// "Summarize from here" (summarize_span with keep_users false): the user's typed messages of the range are inside the
+/// text sent to the summarizer and nowhere else, so it is told to keep each one (Claude Code's compaction summary
+/// keeps every user message; the default text says they are "kept verbatim elsewhere", which dropped them).
+const USERS_INSIDE_HEADER: &str = "the user's messages are inside this text and are not kept anywhere else";
+const USERS_KEPT_SENTENCE: &str = "The user's messages are\nkept verbatim elsewhere, so do not repeat them; refer to them as \"request 1\", \"request 2\" in order.";
+const USERS_INSIDE_SENTENCE: &str = "The user's messages are inside the text you are given and are kept nowhere else: \
+keep every one of them, in order, numbered \"request 1\", \"request 2\"; keep each request, constraint and correction \
+in the user's own words.";
+
+fn users_inside_system(sys: &str) -> String {
+    if sys.contains(USERS_KEPT_SENTENCE) {
+        sys.replace(USERS_KEPT_SENTENCE, USERS_INSIDE_SENTENCE)
+    } else {
+        format!("{sys}\n\n{USERS_INSIDE_SENTENCE}")
+    }
+}
 pub const THRASH_ROW: i64 = 3;
 pub const THRASH_MIN_FRAC: f64 = 0.10;
 pub const ATTACHED_KEEP_MESSAGES: usize = 12;
@@ -744,7 +761,10 @@ impl Context {
         let mut summary = String::new();
         let n = parts.len();
         for (k, part) in parts.iter().enumerate() {
-            let text = format!("{}Conversation part {} of {n} (the user's messages are kept separately, verbatim):\n{part}",
+            // 2026-11-29 bug fix: "Summarize from here" (keep_users false) puts the user's messages inside `part`, so the
+            // summarizer must not be told they are kept elsewhere; it dropped them (found reading compact.rs:104)
+            let whose = if keep_users { "the user's messages are kept separately, verbatim" } else { USERS_INSIDE_HEADER };
+            let text = format!("{}Conversation part {} of {n} ({whose}):\n{part}",
                                if summary.is_empty() { String::new() } else { format!("Summary so far:\n{summary}\n\n") }, k + 1);
             // A13 (compaction on demand, "when no summary comes back": a summary exists only if the call ended
             // normally with text; on a max_tokens cut resend with a larger cap): one retry with twice the cap
@@ -754,6 +774,9 @@ impl Context {
                 let o = RequestOpts { enable_thinking: Some(false), max_tokens: Some(cap),
                                       reasoning_effort: Some("low".into()), ..Default::default() };
                 let mut sys = crate::pytext::py_fx("prompts.SUMMARIZER_AUTO_SYSTEM", fx).to_string();
+                if !keep_users {
+                    sys = users_inside_system(&sys);
+                }
                 if !self.summary_extra.is_empty() {
                     // Source: hooks.md:3519 - PreCompact stdout: instructions for the compaction summary
                     sys = format!("{sys}\n\nAdditional instructions for this summary:\n{}", self.summary_extra);

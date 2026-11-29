@@ -590,7 +590,10 @@ pub fn replace_file_with(p: &Path, data: &[u8], fail_mid: bool) -> std::io::Resu
     Ok(())
 }
 
-const WRITE_DESC: &str = "Create a new file, or replace a whole file, in the workspace with the given UTF-8 text. Use it for reports, scripts and data you generate. To change part of an existing file use edit, so the rest stays intact. Replacing an existing file is refused unless you have read the whole file (or written it) in this chat (showing all of it with cat in bash counts), so you do not overwrite work you have not seen. Text containing the replacement character U+FFFD is refused. Office files (docx, xlsx, pptx, pdf) are binary: write a script that builds them and run it with bash, as the matching skill (docx, xlsx, pptx, pdf) describes.";
+const WRITE_DESC: &str = "Create a new file, or replace a whole file, in the workspace with the given UTF-8 text. Use it for reports, scripts and data you generate. To change part of an existing file use edit, so the rest stays intact. Replacing an existing file is refused unless you have read the whole file (or written it) in this chat (showing all of it with cat in bash counts), so you do not overwrite work you have not seen. Text containing the replacement character U+FFFD is refused. Office files (docx, xlsx, pptx, pdf) are binary: write a script that builds them and run it with bash, as the matching skill (docx, xlsx, pptx, pdf) describes. Before writing a new HTML page (a web page, game, interactive tool, canvas or three.js scene) or restyling one, load the page-design skill: it holds the rules a page needs to run in the app's panel.";
+// 2026-11-29: the page-design line follows Claude's Artifact tool, which has Claude load its design skill before writing
+// any page (code.claude.com/docs/en/artifacts "Improve the visual design"); chats t_184efc2ca9 and t_27adfc1ebb wrote a
+// three.js page with no skill loaded
 
 fn run_write<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(write(ctx, a))

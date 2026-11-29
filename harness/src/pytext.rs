@@ -27,7 +27,11 @@ pub fn cto_text(s: &str) -> String {
         vec![
             // the system prompt's places
             (r(r"in\s+the\s+app\s+and\s+in\s+check_page\s+even\s+with\s+Web\s+off\.\s+No\s+browser\s+is\s+installed\s+inside\s+the\s+sandbox;\s+when\s+check_page\s+is\s+in\s+your\s+tools,\s+it\s+opens\s+a\s+/work\s+page\s+in\s+a\s+real\s+headless\s+Chromium\s+outside\s+the\s+sandbox,\s+so\s+test\s+web\s+pages\s+with\s+check_page,\s+not\s+by\s+looking\s+for\s+a\s+browser\s+in\s+bash\."),
-             "in the app even with Web off. Playwright with headless Chromium is installed in the sandbox: to test a web page you made, load the webapp-testing skill and run a Playwright script in bash."),
+             // 2026-11-29: was "load the webapp-testing skill and run a Playwright script in bash"; chat t_184efc2ca9 did
+             // that for a three.js page and spent 4 steps on CORS errors (the sandbox cannot reach the CDN the panel
+             // loads). Claude's artifact page contract: look at most once where a preview tool is offered, fix once,
+             // no loops; never claim a page works without seeing it (code.claude.com/docs/en/artifacts, CC v2.1.328).
+             "in the app's page panel even with Web off. A web page you write runs in that panel, not in the sandbox, so do not test it in bash: the sandbox cannot load the CDNs the panel loads, and a check there shows false errors. Load the page-design skill before writing a page; if the page throws in the panel, the error comes with the user's next message. Do not say the page works unless you saw it run, and do not describe the page: the user sees it in the panel."),
             // parity p13 (2026-11-28): the model asked with ask_user, then the permission prompt asked again. Claude Code
             // asks once, through the tool permission prompt, and an approval already in the user's request is consent.
             (r(r"needs\s+confirm_action\s+first;"), "needs the user's yes first. A user message that asks for that exact \
@@ -245,7 +249,10 @@ mod tests {
         for n in ARCNAVE_ONLY_TOOLS {
             assert!(!sys.contains(n), "the system prompt still names {n}");
         }
-        assert!(sys.contains("load the webapp-testing skill and run a Playwright script in bash"));
+        assert!(sys.contains("so do not test it in bash") && sys.contains("Load the page-design skill before writing a page"));
+        // the rewritten main-chat prompt (fixes.system_rewrite) gets the same line
+        let rw = cto_text(crate::prompts_rw::SYSTEM);
+        assert!(rw.contains("so do not test it in bash") && !rw.contains("check_page"), "prompts_rw still sends pages to bash");
         assert!(sys.contains("is their yes: make the call") && sys.contains("do not ask again with ask_user"));
         assert!(sys.contains("as an image with read(path, pages=[N]) instead of guessing"));
         // an upload notice: one way to look at a page, not the same call twice

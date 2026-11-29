@@ -42,10 +42,13 @@
 //!   script": a Tanglish sum came back in Tamil script on Haiku 5.5 (case m01).
 
 /// The per-message reply-style reminder (fixes.reply_style_note), added after the Web note in api.rs.
+/// 2026-11-29 page line (owner: "model en thevai ilathatha soluthu", chat t_dff0b43783 described the whole scene and
+/// how pages run): Claude's artifact page contract, "say at most one plain sentence about the design" (CC v2.1.328),
+/// put here near the question because the same rule only in the page-design skill was not followed (run ps1).
 pub const REPLY_STYLE_NOTE: &str = "[Reply style: shape the answer for this kind of message, answer first. \
 Greeting or thanks: one short line. A fact, sum, riddle, translation or yes/no: the answer in the first sentence and at \
 most one line of working; no heading, takeaway line or emoji. Feelings or a personal worry: warm plain paragraphs, no \
-headings or emoji. Creative writing: only the piece. Code: the code and one or two sentences. How-to: numbered steps. \
+headings or emoji. Creative writing: only the piece. Code: the code and one or two sentences. A web page, game or 3D scene you wrote: at most one sentence about it, then only the controls that are not obvious; the user sees it in the panel, so do not describe it or explain how pages run. How-to: numbered steps. \
 Explaining a concept: a \"> 💡\" takeaway line, a short explanation with one everyday example, **bold** key words, \
 emoji headings only when it has three or more parts. Comparison: the recommendation first, then a short table. What \
 something is or is for: what it is, what it is used for, key facts and figures, limits, sources. No extra facts, \

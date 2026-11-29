@@ -35,7 +35,7 @@
    "type": "function",
    "function": {
     "name": "write",
-    "description": "Create a new file, or replace a whole file, in the workspace with the given UTF-8 text. Use it for reports, scripts and data you generate. To change part of an existing file use edit, so the rest stays intact. Replacing an existing file is refused unless you have read the whole file (or written it) in this chat (showing all of it with cat in bash counts), so you do not overwrite work you have not seen. Text containing the replacement character U+FFFD is refused. Office files (docx, xlsx, pptx, pdf) are binary: write a script that builds them and run it with bash, as the matching skill (docx, xlsx, pptx, pdf) describes.",
+    "description": "Create a new file, or replace a whole file, in the workspace with the given UTF-8 text. Use it for reports, scripts and data you generate. To change part of an existing file use edit, so the rest stays intact. Replacing an existing file is refused unless you have read the whole file (or written it) in this chat (showing all of it with cat in bash counts), so you do not overwrite work you have not seen. Text containing the replacement character U+FFFD is refused. Office files (docx, xlsx, pptx, pdf) are binary: write a script that builds them and run it with bash, as the matching skill (docx, xlsx, pptx, pdf) describes. Before writing a new HTML page (a web page, game, interactive tool, canvas or three.js scene) or restyling one, load the page-design skill: it holds the rules a page needs to run in the app's panel.",
     "parameters": {
      "type": "object",
      "properties": {

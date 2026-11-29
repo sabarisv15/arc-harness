@@ -31,7 +31,9 @@ async fn focus_stub() -> String {
                 let saw = t.contains("Additional instructions for this summary:\\nfocus on FOCUS-XYZ");
                 let hook = t.contains("HOOK-EXTRA");
                 let users = t.contains("second question");
-                let body = json!({"choices": [{"message": {"content": format!("SUMMARY focus={saw} hook={hook} users={users}")},
+                // told the user's messages are kept elsewhere (wrong when they are only inside the text)
+                let elsewhere = t.contains("kept verbatim elsewhere") || t.contains("kept separately, verbatim");
+                let body = json!({"choices": [{"message": {"content": format!("SUMMARY focus={saw} hook={hook} users={users} elsewhere={elsewhere}")},
                                                "finish_reason": "stop"}], "usage": {}}).to_string();
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 let _ = s.write_all(resp.as_bytes()).await;
@@ -70,7 +72,7 @@ async fn p4_manual_compact_focus_reaches_summarizer() {
     assert_eq!(c.summary_extra, "focus on FOCUS-XYZ");
     let len = c.messages.len();
     c.summarize_span(&llm, 0, len, true).await.unwrap();
-    assert!(c.last_summary.contains("focus=true"), "{}", c.last_summary);
+    assert!(c.last_summary.contains("focus=true") && c.last_summary.contains("elsewhere=true"), "{}", c.last_summary);
     // the user's messages stay verbatim, in front of the summary
     let users: Vec<&str> = c.messages.iter().filter(|m| is_typed_user(m)).map(text_of).collect();
     assert_eq!(users, vec!["first question", "second question", "third question"]);
@@ -89,6 +91,8 @@ async fn p4_summarize_from_and_upto() {
     assert_eq!(c.messages.len(), 3);
     assert_eq!(c.messages[..2], chat()[..2]);
     assert!(is_summary(&c.messages[2]) && text_of(&c.messages[2]).contains("users=true"), "{}", text_of(&c.messages[2]));
+    // 2026-11-29 bug: the summarizer was told the user's messages were kept elsewhere, so it left them out
+    assert!(text_of(&c.messages[2]).contains("elsewhere=false"), "{}", text_of(&c.messages[2]));
     // up to turn 3: the later messages stay as they were
     let (mut c, llm) = setup().await;
     c.summarize_span(&llm, 0, 4, true).await.unwrap();

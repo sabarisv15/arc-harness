@@ -289,7 +289,7 @@ export class Panel {
         }
         fr.title = f.path; fr.srcdoc = doc;
         view.appendChild(fr);
-        watchFrameErrors(fr, f.path, { signal });
+        watchFrameErrors(fr, f.path, { signal, tid: own ? this.threadId : '' });
         if (own) attachArtifactApi(fr, { threadId: this.threadId, path: f.path, signal, confirm: (title, text) => confirmDialog({ title, text, confirm: 'Allow', danger: false }) });
       };
       bPrev.addEventListener('click', showPage);
@@ -321,7 +321,7 @@ export class Panel {
         const fr = el('iframe', 'pn-htmlpage');
         fr.setAttribute('sandbox', 'allow-scripts'); fr.setAttribute('referrerpolicy', 'no-referrer'); fr.title = f.path;
         view.appendChild(fr);
-        watchFrameErrors(fr, f.path, { signal });
+        watchFrameErrors(fr, f.path, { signal, tid: (!f.upload && this.threadId) || '' });
         if (!f.upload && this.threadId) attachArtifactApi(fr, { threadId: this.threadId, path: f.path, signal, confirm: (title, text) => confirmDialog({ title, text, confirm: 'Allow', danger: false }) });
         try { const d = await jsxSrcdoc(src, this.webOn()); fr.srcdoc = (!f.upload && this.threadId) ? d.replace('<div id="root">', API_SHIM_TAG + '<div id="root">') : d; }
         catch (e) {

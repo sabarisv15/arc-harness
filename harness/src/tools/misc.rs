@@ -363,7 +363,7 @@ async fn one(ctx: &ToolContext, name: &str, needed_by: &str, args: Option<&str>)
                     format!("\nResources (run scripts with bash; read the other files when needed): {}", res.join(", ")) })
     };
     if sk.path.join("LICENSE.txt").exists() && !command {
-        tail += "\nTool names in this skill are Claude's; here use: the view tool or Read tool -> read (images and PDF pages too) \
+        tail += "\nTool names in this skill come from another app; here use: the view tool or Read tool -> read (images and PDF pages too) \
                  or view_pages; Bash -> bash; subagents -> run_subagent; present_files -> name the deliverables in the final \
                  answer's \"Files:\" line.";
     }

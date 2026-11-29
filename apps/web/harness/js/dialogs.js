@@ -206,7 +206,7 @@ export function openSettings({ onChange, section = 'general' } = {}) {
     row('sun', 'Theme', 'Choose how Arcnave looks on this device.', select([['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], getTheme(), (v) => setTheme(v)));
     // 2026-11-29 owner ("font maathalam"): more answer fonts to try live; the change shows at once in the open chat
     row('bookOpen', 'Answer font', 'Modern: Inter. Reading: Lexend, made from reading research. Legible: Atkinson Hyperlegible, letters easy to tell apart. Classic: a book-style serif.',
-      select([['modern', 'Modern'], ['reading', 'Reading'], ['legible', 'Legible'], ['classic', 'Classic']], store.get('answerFont2', 'modern'), (v) => { store.set('answerFont2', v); applyMotion(); }));
+      select([['modern', 'Modern'], ['reading', 'Reading'], ['legible', 'Legible'], ['classic', 'Classic']], store.get('answerFont3', 'classic'), (v) => { store.set('answerFont3', v); applyMotion(); }));
     row('scanText', 'Text size', 'Size of answers and messages. Small fits the most on screen.',
       select([['sm', 'Small'], ['md', 'Default'], ['lg', 'Large']], store.get('textSize', 'md'), (v) => { store.set('textSize', v); applyMotion(); }));
     row('panelRight', 'Wide chat column', 'Use more of a large screen for answers and tables.',
@@ -520,8 +520,11 @@ export function applyMotion() {
   // commands in mono, as Claude's app sets them apart. Modern (sans) stays one click away in Settings.
   // 2026-11-18 evening, owner picked Inter sans for replies ("app replies oda font matha sonen maarala"): Modern is the
   // default now, under a new key so an earlier saved "classic" does not keep the serif
-  document.documentElement.classList.toggle('serif-answers', store.get('answerFont2', 'modern') === 'classic');
-  const af = store.get('answerFont2', 'modern');
+  // 2026-11-29 owner ("fonts maathu ... romba plain", picked Source Serif 4 for answers, as Claude's app sets its replies
+  // in a serif while menus stay sans): Classic is the default again, under a new key so a saved "modern" does not keep
+  // the sans
+  document.documentElement.classList.toggle('serif-answers', store.get('answerFont3', 'classic') === 'classic');
+  const af = store.get('answerFont3', 'classic');
   if (af === 'reading' || af === 'legible') document.documentElement.dataset.afont = af; else delete document.documentElement.dataset.afont;
   const size = store.get('textSize', 'md');
   document.documentElement.classList.toggle('text-sm', size === 'sm');
