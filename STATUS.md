@@ -5,7 +5,7 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
 
 ## Where things stand
 - **Git:** branch `security-audit-20261125`; the 2026-11-29 evening fixes are committed on top of 73b25e4 (the 11-29
-  morning and afternoon work); the ~17:00 and ~18:00 sections below are commit 066a0e7 and the ~18:40 one ccdc4d1, on top (owner: "commit pannu
+  morning and afternoon work); the ~17:00 and ~18:00 sections below are commit 066a0e7 and the ~18:40 one ccdc4d1, and the ~19:00 DeepSeek change after it, on top (owner: "commit pannu
   push pannu"). All pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json, worktrees) and
   the test kit in `D:\Testing arcnaves\reply-tests`.
 - **Installed app:** 2026-11-29 ~18:16 (owner: "Install pannu", ran the installer and approved UAC himself; runs started
@@ -23,10 +23,13 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
   (`Lora-OFL.txt`), `@font-face` in `brand/fonts.css`, `html[data-afont="lora"]` in `harness/look.css`, Settings >
   Answer font > "Lora" (default; `answerFont3`; Classic/Modern/Reading/Legible kept). Tamil falls back to Noto Serif
   Tamil. The other 7 downloads stay in the session scratchpad only.
-- **DeepSeek V4.1 Flash on Qwen Cloud** (owner: "deepseek 4.1 flash connect panu qwen cloud moolama"): already a row
-  (`deepseek-v4.1-flash-1017`, Token Plan ap-southeast-1, `~/.arcnave/qwencloud_api_key`); key works (direct call),
-  the harness answered a Tanglish question (6.9 s) and made a page with 2 tool calls on it; the app picker lists it.
-  Nothing changed for it.
+- **DeepSeek V4.1 Flash, not 1017** (~19:00, owner: "deepseek 4.1 flash connect panu, not 1017"): new picker row
+  `deepseek-v4.1-flash` (plain model, same Token Plan SG key, window 1,000,000) in `harness/config.desktop.yaml`, now
+  `default_model` (was `tess-4.5-26b-a3b-vm`); the 1017 row stays, relabelled "DeepSeek V4.1 Flash 1017". Checked:
+  direct call 0.95 s, 32x32 red image -> "Red", a tool call; a test harness on :47933 with this config listed it as
+  default and answered a Tanglish chat in 6.5 s (VM tunnel :18000 was down, so no other model could). Config only, no
+  rebuild; app restarted ~19:10 (owner: "Restart pannu", launched through Explorer), picker shows "DeepSeek V4.1
+  Flash · Medium". Committed and pushed (owner: "commit pannu push pannu").
 
 ## 2026-11-29 ~18:00: no "Claude" in what the model or user sees, page look, short replies (installed ~18:16)
 Owner: "fonts maathu, chat UI maathu, romba plain", "model en thevai ilathatha soluthu", "claude ngra word arcnave la

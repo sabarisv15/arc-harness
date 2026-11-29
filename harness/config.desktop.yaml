@@ -248,7 +248,7 @@ budget:
 # Claude rows go through the T7 adapter on 127.0.0.1:18100 (tools/model-adapter/adapter.py; the app starts it with the
 # desktop key, apps/desktop/local.cjs). The Qwen Cloud rows use the Token Plan Singapore key (same settings as the
 # 2026-11-16..22 entries above); the key was refused ("Invalid API-key") on 2026-11-25 and needs renewing.
-default_model: tess-4.5-26b-a3b-vm
+default_model: deepseek-v4.1-flash   # 2026-11-29 owner "not 1017" (was tess-4.5-26b-a3b-vm)
 models:
   # 2026-11-28 owner: "tess 4.5 26b a3b download pani switch panu qwen ku bathila" + "Yes, grow disk": arcnave-gpu
   # boot disk 200 -> 260 GB; migtissera/Tess-4.5-26B-A3B (Inkling 2 Mini fine-tune, NVFP4/MXFP8, Apache 2.0) on
@@ -294,8 +294,16 @@ models:
   # (resize before sending; bigger images only add time to first token). Measured: qwen3.8-flash re-reads every image
   # in the history on every request (10 images, cached prompt: 2000 px 16.1 s, 1568 px 10.5 s to the first chunk).
   # The Claude rows keep the 2,000 px default (under Claude 5.x's documented 2,576 px; Anthropic caches images).
-  - id: deepseek-v4.1-flash-1017
+  # 2026-11-29 owner: "deepseek 4.1 flash connect panu, not 1017" -> plain deepseek-v4.1-flash on the same Token Plan
+  # SG key (listed in /models with -1017; direct call 0.95 s, a 32x32 red image -> "Red", a tool call came back).
+  # Window 1000000 = the value recorded when this model ran the app on 2026-11-12/18. Made the default (was tess VM).
+  - id: deepseek-v4.1-flash
     label: DeepSeek V4.1 Flash
+    maker: DeepSeek
+    note: Quick and low cost, 1M context
+    llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: deepseek-v4.1-flash, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1000000, image_long_side_px: 1568}
+  - id: deepseek-v4.1-flash-1017
+    label: DeepSeek V4.1 Flash 1017
     maker: DeepSeek
     note: Latest Flash (1017), quick and low cost, 1M context
     llm: {base_url: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1", api_key_file: "~/.arcnave/qwencloud_api_key", model: deepseek-v4.1-flash-1017, template: dashscope, temperature: 1.0, top_p: 1.0, top_k: 0, max_model_len: 1048576, image_long_side_px: 1568}
