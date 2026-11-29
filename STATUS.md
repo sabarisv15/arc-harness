@@ -5,7 +5,7 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
 
 ## Where things stand
 - **Git:** branch `security-audit-20261125`; the 2026-11-29 evening fixes are committed on top of 73b25e4 (the 11-29
-  morning and afternoon work); the ~17:00 and ~18:00 sections below are commit 066a0e7 on top (owner: "commit pannu
+  morning and afternoon work); the ~17:00 and ~18:00 sections below are commit 066a0e7 and the ~18:40 one ccdc4d1, on top (owner: "commit pannu
   push pannu"). All pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json, worktrees) and
   the test kit in `D:\Testing arcnaves\reply-tests`.
 - **Installed app:** 2026-11-29 ~18:16 (owner: "Install pannu", ran the installer and approved UAC himself; runs started
@@ -51,7 +51,7 @@ vara kudathu", "ethaum invent panatha, proven method mattum".
   documented source for Claude's artifact card was found.
 - Tests 354/354; test server runs ps1/ps2 with the app's tool set: no "Claude"/"Anthropic" in anything the model got.
 
-## 2026-11-29 ~17:00: pages like Claude's artifacts, summarize bug (installed ~17:15, NOT committed)
+## 2026-11-29 ~17:00: pages like Claude's artifacts, summarize bug (installed ~17:15, committed 066a0e7)
 Owner asked why Claude built a three.js storm scene with "Loaded claude-artifacts / Listed artifact types" steps and
 Arcnave in one write. Research: official Claude docs (code.claude.com/docs/en/artifacts "Improve the visual design",
 "Page constraints"; support article 17153992) plus Claude Code's extracted prompts (Piebald repo, v2.1.331, read for
