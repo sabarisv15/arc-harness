@@ -635,35 +635,6 @@ export function projectDialog({ project = null, pickFolder = null, folderName = 
   });
 }
 
-/* ------------------------------------------------------------------ artifacts (Claude's Artifacts page: the files your
-   chats made, newest first; open the chat or download the file) */
-export async function openArtifacts({ onOpenChat, fileKind, fileTile, fmtBytes }) {
-  const { d, body } = shell('Artifacts', { wide: true, sub: 'Files your chats made for you.' });
-  d.classList.add('dlg-artifacts');
-  d.showModal();
-  body.appendChild(el('p', 'dlg-text', 'Loading…'));
-  let rows = [];
-  try { rows = (await api('/api/artifacts')).artifacts || []; } catch (e) { body.textContent = ''; body.appendChild(el('p', 'dlg-text', 'Could not load: ' + e.message)); return; }
-  body.textContent = '';
-  if (!rows.length) { body.appendChild(el('p', 'dlg-text', 'No files yet. Ask Arcnave to make a report, a chart or a document.')); return; }
-  const grid = el('div', 'art-grid');
-  for (const a of rows) {
-    const name = a.path.split('/').pop();
-    const card = el('div', 'art-card');
-    const open = el('button', 'art-open'); open.type = 'button';
-    const meta = el('span', 'art-meta');
-    meta.append(el('span', 'art-name', name), el('span', 'art-sub', `${fileKind(a.path, a.mime).label}${a.size != null ? ' · ' + fmtBytes(a.size) : ''}`),
-      el('span', 'art-chat', a.thread_title || 'Chat'));
-    open.append(fileTile(name, a.mime, 40), meta);
-    open.addEventListener('click', () => { d.close(); onOpenChat(a.thread_id); });
-    const dl = el('a', 'ib art-dl'); dl.href = a.url + (a.url.includes('?') ? '&' : '?') + 'download=1'; dl.setAttribute('download', name);
-    dl.setAttribute('aria-label', `Download ${name}`); dl.appendChild(icon('downloadLine', { size: 16 }));
-    card.append(open, dl);
-    grid.appendChild(card);
-  }
-  body.appendChild(grid);
-}
-
 /* ================================================================== 2026-11-28 parity pass dialogs */
 
 /** One line or a few lines of text from the user (thumbs-down "Tell us more", project text). Resolves to the text or null. */

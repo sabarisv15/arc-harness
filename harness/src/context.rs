@@ -238,7 +238,8 @@ impl Context {
     pub fn new(settings: Arc<Settings>, system_prompt: &str, skills_index: &str, memory: &str, env_tail: &str,
                instructions: &str) -> Self {
         let cto = settings.fixes.claude_tools_only;
-        let (system_prompt, env_tail) = if cto { (crate::pytext::cto_text(system_prompt), crate::pytext::cto_text(env_tail)) }
+        let keep = crate::pytext::page_check_on(&settings);
+        let (system_prompt, env_tail) = if cto { (crate::pytext::cto_text_for(system_prompt, keep), crate::pytext::cto_text_for(env_tail, keep)) }
                                         else { (system_prompt.to_string(), env_tail.to_string()) };
         Self { system: system_prompt, skills_index: skills_index.into(), env_tail,
                instructions: instructions.into(),
@@ -332,7 +333,7 @@ impl Context {
         if f.keep_loop_thinking && !f.keep_prior_thinking {
             self.drop_turn_thinking();
         }
-        let text = if self.settings.fixes.claude_tools_only { crate::pytext::cto_text(text) } else { text.to_string() };
+        let text = if self.settings.fixes.claude_tools_only { crate::pytext::cto_text_for(text, crate::pytext::page_check_on(&self.settings)) } else { text.to_string() };
         self.messages.push(json!({"role": "user", "content": text}));
     }
 
@@ -370,14 +371,14 @@ impl Context {
         // harness-written results only (a note inside them may name a removed tool); what read, bash, grep or a web
         // page returned is the user's own text and stays as it is
         let result = if self.settings.fixes.claude_tools_only && !matches!(name, "read" | "bash" | "grep" | "web_fetch" | "write" | "edit")
-            { crate::pytext::cto_text(result) } else { result.to_string() };
+            { crate::pytext::cto_text_for(result, crate::pytext::page_check_on(&self.settings)) } else { result.to_string() };
         self.messages.push(json!({"role": "tool", "tool_call_id": call_id, "name": name, "content": result}));
     }
 
     /// Keep a harness note in the history where it was sent; a note equal to the message just before is not doubled.
     pub fn add_note(&mut self, note: &str) {
         let reworded;
-        let note = if self.settings.fixes.claude_tools_only { reworded = crate::pytext::cto_text(note); reworded.as_str() } else { note };
+        let note = if self.settings.fixes.claude_tools_only { reworded = crate::pytext::cto_text_for(note, crate::pytext::page_check_on(&self.settings)); reworded.as_str() } else { note };
         if let Some(last) = self.messages.last() {
             if role(last) == "system" && last.get("content").and_then(Value::as_str) == Some(note) {
                 return;

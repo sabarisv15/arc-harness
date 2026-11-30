@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-from typing import List, Optional, Set
+from typing import List, Set
 
 _METADATA_V6 = ipaddress.ip_address("fd20:ce::254")          # GCP metadata server over IPv6
 _THIS_NET = ipaddress.ip_network("0.0.0.0/8")
@@ -106,16 +106,6 @@ def resolve_ips(host: str, port: int = 443) -> List[str]:
         return [i[4][0] for i in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)]
     except OSError:
         return []
-
-
-def only_local(host: str, port: int = 443) -> Optional[str]:
-    """The address kind when host is, or resolves only to, local addresses (the proxy refuses it); None when it may go
-    ahead (a name that does not resolve fails by itself)."""
-    ips = resolve_ips(host, port)
-    kinds = [local_kind(i) for i in ips]
-    if ips and all(kinds):
-        return kinds[0]
-    return None
 
 
 def any_private(host: str, port: int = 443) -> bool:

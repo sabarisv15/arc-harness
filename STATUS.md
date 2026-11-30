@@ -17,6 +17,136 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
   Re-installed ~18:50 for Lora (UI only, harness exe unchanged; old installer `...before-lora-20261129.exe`): an old
   chat's answer shows in Lora on screen.
 
+## 2026-11-30 ~00:40: realistic scenes + check_page back (built in target\release only; NOT copied to tools, NOT installed, NOT committed)
+Owner: "romba artificial ah iruku outputs konjam realistic ah irukanum", then "rendum pani, realism um seru output
+pakalam".
+- **check_page back** (`fixes.page_check`, on in config.desktop.yaml; `pytext::page_check_on` = claude_tools_only +
+  page_check + browser.python): the tool joins the chat's list (api.rs agent_tools), harness texts keep its name
+  (`cto_text_for`), the system prompt's sentence becomes "look at the page with check_page at most once, one pass of
+  fixes, stop", and the tool's own description says the same. Tests 379 passed (new assertions in pytext.rs).
+- **Skill:** part B "Scenes that look real" from the owner's realism.md, corrected by a review against the three r170
+  copy the app serves and by five small renders (skytest folder): sky + environment light line, exposure 0.4-0.6 with
+  the Sky object, night light raised (the old 0.05-0.2 moonlight renders black), textures, shadows, camera under
+  "subject in view", overcast and indoor paths; part C spells out the import map. Skill is now 30 KB.
+- **Review workflow** (3 reviewers, each finding checked by a second agent): 20 findings, 17 confirmed, fixed.
+- **Test** (new build on :47952, DeepSeek V4.1 Flash, high, one run per prompt): the pages are clearly better. Truck:
+  midday blue sky, textured houses and walls, palms, bystanders, cones, birds, the truck in clear view with the
+  firefighter holding the cat on the ladder. Dunk: player at the rim, textured court, chain-link fence, trees, city
+  blocks. Eagle: a large readable bald eagle with the fish in its talons over textured water, rocks and forested
+  hills. All three in daylight (the low-sun habit is gone in this run). Screenshots:
+  `data\scene-shots-20261130\`, pages `D:\Testing arcnaves\reply-tests\scene-vary-20261129\real-*.html`.
+- **NOT acceptable yet: the one-look rule is ignored.** check_page calls: truck 7, dunk 10, eagle 14; time 17 min, 30
+  min, and the eagle chat was still looking after 33 min when the test harness was stopped (before: 5-8 min with no
+  look). Output tokens 105K-134K per chat. The rule is only text (system prompt, tool description, skill); nothing in
+  code limits the looks. Owner to decide the limit before this is installed.
+- Seen at 00:40: nothing listens on :47900 (the app's harness); not stopped from this session (only the test harness
+  pids were stopped). Another session's dead-code removal (next section) is in the same tree and in this build.
+
+## 2026-11-29 night: dead code and stale files removed (source only; NOT committed, NOT built, NOT installed)
+Owner: "dead code stale lines elam paathu remove panu". No behaviour change intended; the installed exe is unchanged.
+- **Rust:** unreachable queue folder watches (`add_watch`, `poll_watches`, `glob_files`, the `watches` table; the live
+  queue.sqlite had 0 rows), and uncalled `netguard::only_local` / `any_private`, `Workspace::diff_stat`,
+  `parsers::paddle_result_to_parse`, `skills::skill_names_json`, `LlmClient::with_model`; `civil` is `cfg(unix)`,
+  `RunHandle.done` and an unused import are gone; the parser error no longer points to the Python harness.
+- **Bridge / desktop:** the unused direct title-model call (`title_model`, `BRIDGE_LLM_URL/MODEL/KEY_FILE`) and the
+  two env entries in `apps/desktop/local.cjs` (takes effect at the next `npm run dist`).
+- **Web UI:** the old Artifacts dialog, the home "Recent artifacts" strip (off since 2026-11-18) with their CSS, and
+  7 more unused functions (`dayGroup`, `hydrate`, `isLive`, `uploadAttachment`, `mediumName`, `phi`,
+  `prefersStillMotion`); `fmtSecs` in `harness/ui` and its copy in `tools/arc-harness/ui`.
+- **Files:** `harness-backup-20261122-tools\`, `harness\skills-removed-20261122\` and `bench\tb\arcnave_agent_p2.py`
+  deleted (staged; in git history); 4 tracked `*.bak-*` files untracked (local copies kept).
+- **Checked:** `./build.sh test` 379 passed, 0 failed, 2 ignored; bench tests 20 passed; edited JS parsed as ESM;
+  bridge and helper scripts compile. Not checked in the running app.
+- **Left alone (owner's call):** `tools/search.rs` `stop_backend` has no caller, so `web.search_stop_cmd` never runs
+  (wire it to shutdown, or remove both?); Android `Api.rename/delete/approve/resume` and `Prefs.userName` look unused
+  (no Android build here to check).
+
+## 2026-11-29 ~22:40: past-chat search held in code on a new chat's first message (installed ~22:40, NOT committed)
+Owner: "fix panu" (the open item below). `tools/pastchats.rs` `new_chat_hides_search`: on a new chat's first message
+(no earlier user turn in the session, past-chat search on, not a fresh session after an edit) conversation_search and
+recent_chats are left out unless the message asks about an earlier chat (`asks_about_earlier_chat`: English, Tanglish
+and Tamil words such as "earlier chat", "last time", "continue", "munnaadi", "palaya", "vitta edathula"; unsure = yes).
+apply_switches offers them again from the next message. The `NEW_CHAT_NOTE` from ~22:15 is removed (it did not work).
+379 tests pass (tests_parity updated: first message hidden, second message offered). Test harness, old chats copied in:
+both "still lagging … enhance the scene" chats were sent without the two tools and did not search (one asked for the
+file, one said the folder is empty and asked for it); "munnaadi voxel fire truck chat-la … continue pannu" searched and
+listed the old fixes. Installed: app closed, exe copied (hash checked), app reopened, :47900 /health 200, :47861 200.
+
+## 2026-11-29 ~23:00: three.js pages all came out in one look (skill text only, live on the next load_skill, NOT committed)
+Owner: "three.js files paaru same pattern la iruku elame, prompt poruthu thana model mudivu edukanum", then "Aama, fix
+pannu". Five pages of four app chats since the page-design skill (t_588986c114, t_399a6e9cc4, t_59fc9cbe29,
+t_554d2c7344; DeepSeek V4.1 Flash, effort high): night or dusk 4 of 5 (1 dawn), near-black ground + cream text + one
+warm accent 5 of 5, a corner title card or name plate 5 of 5 ("Ladder 7", "Engine 7", "Rim 3.05 m"), Archivo / Barlow
+Condensed 4 of 5. None of it was in the prompts. The saved reasoning (state.json) shows the look settled in its first
+lines from the skill: "dark theme commit okay" (the one-look rule's only example was "a neon arcade screen") and "The
+ask is a scene; keep the HUD minimal, maybe none", then a plate anyway ("a showcase scene" sat under the editorial
+treatment).
+- **Changed** (`harness/skills/page-design/SKILL.md`, sources in `skills/SOURCES.md`): (1) section 1 "Do not repeat
+  yourself from page to page" (Anthropic prompting best practices, Frontend design sample prompt: vary light and dark
+  themes, fonts, aesthetics); (2) the one-look rule has a light example too and says it is no reason to choose dark;
+  (3) a 3D scene or canvas animation is its own treatment: open choices (time of day, weather, palette, camera) from
+  the subject, overlay only what operates the scene, no title card unless asked. (2) and (3) are bugs read from the
+  logs; no vendor document states (3), owner approved it.
+- **Test** (test harness :47952 on the installed exe, scratch data, same three prompts twice each, same model and
+  effort): title card 0 of 6 (was 5 of 5); fire truck = golden-hour day (Fraunces, light controls) and dusk (Space
+  Grotesk); eagle = hazy daylight lake (Spectral) and bright sea (Instrument Sans, light controls); the reasoning cites
+  the new lines ("The scene is the page", "The skill says don't default to dark"). **Not changed:** both dunk pages
+  are again a dark gym with cream text and Barlow Condensed. Five pages seen running in the browser pane; dunk-1 had a
+  duplicate-variable error in its first write, fixed by the model in the chat, but its file was overwritten by dunk-2
+  (the test's six chats shared one folder), so its final page was not seen. Pages kept in
+  `D:\Testing arcnaves\reply-tests\scene-vary-20261129`. Two runs per prompt is a small sample; not tried in the real
+  app window or on another model.
+
+## 2026-11-29 ~23:20: page-design: the place first, then the whole skill as steps (skill text only, NOT committed)
+- **Place first** (owner: "antha scene enga nadakum environment epadi irukum nu oru reasoning oda irukanum ... eagle
+  fish pudikuthu enga pudikum? suthi ena irukum?"): the skill asks where the subject really happens, what is around it
+  (ground / near / middle / far / sky), what else moves, the moment, written as a PLACE / AROUND / ALIVE / MOMENT
+  comment at the top of the script and then built. Method from the owner's removed cinematic-visuals skill ("Subject
+  -> Place -> Light -> Moment", brief as a comment in the file). Test, same three prompts twice each (:47952, DeepSeek
+  V4.1 Flash, high, one folder per chat): the comment is in 6 of 6 pages and the surroundings are built (eagle: tidal
+  river mouth with a pine islet, shore treeline, gulls; dunk: a neighbourhood court with chain-link fence, palms,
+  flats with lit windows, floodlight; truck: bungalow, picket fence, lamp, hydrant, a dog). Seen in the browser pane
+  while 3 of the 6 chats were still fixing their page. Still weak: 2 pages too dark to read (dunk 2, eagle 2), the
+  camera crops the truck in one and a tree trunk stands in front of it in the other, and all 6 picked a low sun
+  (sunset, twilight, first light, late afternoon). Pages: `D:\Testing arcnaves\reply-tests\scene-vary-20261129\place-*`.
+- **Skill reorganised** (owner: "unkita oru user prompt kudutha ne enena ellam panuva? antha mari antha skill ye
+  redesign panu"): part A = eight steps in working order (read the ask, know the subject, what the viewer gets,
+  treatment and look, plan in the file, check the plan, write once and read it back as the browser would, reply);
+  B = craft rules, C = panel rules, both unchanged. Every earlier sentence is still there or reworded (checked by
+  script). 17 KB -> 23 KB.
+- **Reorganised skill run once per prompt** (~23:25, owner "Aama, odu"; same harness, model, effort): the plan comment
+  is in 3 of 3 pages, now with CAMERA and timed beats ("1.90-3.16 jump: apex at 2.53, body rises 1.28 m ... rim
+  3.05 m"; "11 s loop ... 4.2 s the strike"). Seen in the browser pane: dunk = a neighbourhood court at golden hour
+  with neighbours on the wall, fence, trees, houses with water tanks, the camera following the player to the rim
+  (best page of the night); truck = a Tamil Nadu street at dusk (compound wall, tiled houses, neem tree, kolam); eagle
+  = a cold lake with a pine bank and ridges. Still weak: the neem trunk stands in front of the truck again (3rd time),
+  the eagle is small until it comes close, all 3 again chose a low sun (9 of 9 since the place step), and the chats
+  ran 5-13 bash calls (flight-path and syntax checks in node) although the skill allows one check.
+- **Seen in the test, not caused by the skill as far as the log shows:** the eagle chat ended at step 15 with the
+  provider's HTTP 400 `data_inspection_failed` ("Input text data may contain inappropriate content", Alibaba Token
+  Plan) -> the harness answered 500 and the chat got no reply; the page was already written and runs. Not looked into.
+- Test harness on :47952 stopped. Pages: `...\scene-vary-20261129\steps-*.html`.
+
+## 2026-11-29 ~22:15: past chats in a new chat, reply font weight (installer built ~22:17, NOT committed)
+- **New chat carrying an old chat on** (owner: "puthu chat la palaya chat memory vantha ok but palaya chat oda
+  continuation varuthu"). App chat t_a6aeb09faa: first message "still lagging in few details, try fixing and enhance
+  the scene"; DeepSeek ran conversation_search + recent_chats by itself, found the fire-truck chat t_399a6e9cc4 and
+  tried to rebuild it. Proven rule (Help Center ha-11817273:5, 11-15): past-chat search runs when the user asks for an
+  earlier chat; memory (:30) is what carries over. Done: both tool texts say "only when the user asks"
+  (tools/pastchats.rs), and the first message of a new chat gets `NEW_CHAT_NOTE` (prompts_p0b.rs; not after an edit,
+  whose fresh session starts with "Earlier in this chat"). 379 tests pass. **Not fixed**: on a test harness with the
+  old chats copied in, the note reached the model in all 3 chats and DeepSeek still searched in both "still lagging"
+  chats (the explicit "munnaadi ... continue pannu" chat searched, as it should). Open, owner to decide: hide the two
+  tools on a new chat's first message unless it asks about an earlier chat (a word check, own method, like the
+  Tanglish line).
+- Memory itself checked like Claude's current memory (topics saved during the chat, ha-11817273:29-30; the 24-hour
+  summary is the legacy one): a deadline said in passing was saved unasked and a new chat with search off knew it.
+- **Reply font** (owner: "reply fonts um thick ah irukanum ... romba ila light ah claude reply font alavuku"): Lora
+  answer text 400 -> 515, bold 650 -> 700 (look.css), measured: canvas ink of one sample line, claude.ai answers
+  (anthropic-serif 400/600, from a live chat's computed style) 0.206/0.270, Lora 400 0.167, 500 0.200, 650 0.246.
+- Installed: harness exe copied to tools\arc-harness (app closed first, hash checked); `npm run dist` ~22:17 (look.css
+  515 inside); installer opened for the owner to finish.
+
 ## 2026-11-29 ~21:00: line-by-line audit of what a Claude Code desktop session loads vs Arcnave (rounds 1-4; installed ~21:25, committed and pushed)
 Owner: "tools,skills,orchestrator etc elam arambi", "na nee load panratha line by line paaka sonen". Source = the tools,
 skills and instructions this Claude Code session loads (not the Piebald copy, which was copied to

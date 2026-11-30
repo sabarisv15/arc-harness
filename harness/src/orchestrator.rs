@@ -682,21 +682,23 @@ impl Orchestrator {
         let mut all = self.base_schemas();
         if self.settings.fixes.claude_tools_only {
             // descriptions that name a removed tool (read: "use view_pages") are reworded like every other harness text
-            fn walk(v: &mut Value) {
+            // (fixes.page_check: check_page is offered again, so its name stays)
+            fn walk(v: &mut Value, keep: bool) {
                 match v {
                     Value::Object(m) => {
                         for (k, x) in m.iter_mut() {
                             match x {
-                                Value::String(t) if k == "description" => *t = crate::pytext::cto_text(t),
-                                _ => walk(x),
+                                Value::String(t) if k == "description" => *t = crate::pytext::cto_text_for(t, keep),
+                                _ => walk(x, keep),
                             }
                         }
                     }
-                    Value::Array(a) => a.iter_mut().for_each(walk),
+                    Value::Array(a) => a.iter_mut().for_each(|x| walk(x, keep)),
                     _ => {}
                 }
             }
-            all.iter_mut().for_each(walk);
+            let keep = crate::pytext::page_check_on(&self.settings);
+            all.iter_mut().for_each(|x| walk(x, keep));
         }
         // deferred tools (Claude Code's tool search): only where tool_search is offered; a deferred tool joins the list
         // once tool_search named it or the model called it (read from the chat, so it holds after a restart)

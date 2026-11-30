@@ -1,4 +1,4 @@
-"""Harbor agent for the RUST harness (2026-11-26; Harbor 0.27). Successor of arcnave_agent_p2.py (Python harness,
+"""Harbor agent for the RUST harness (2026-11-26; Harbor 0.27). Successor of the Python-harness adapter (arcnave_agent_p2.py, in git history; Python harness
 removed 2026-11-22): the harness runs INSIDE the task container as one static binary (`arc-harness tb`, sandbox backend
 "unsafe": the container is the isolation), the model is a hosted API (Qwen Cloud Token Plan) reached from the container.
 

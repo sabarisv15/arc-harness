@@ -8,7 +8,7 @@
 use crate::events::bus;
 use crate::sqlite::{Db, Val};
 use crate::trajectory::now_s;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
@@ -65,9 +65,7 @@ impl Queue {
         db.query("PRAGMA journal_mode=WAL", &[])?;
         db.exec_batch("CREATE TABLE IF NOT EXISTS jobs(
             id TEXT PRIMARY KEY, kind TEXT, payload TEXT, status TEXT, run_at REAL, every_s REAL,
-            created REAL, started REAL, finished REAL, attempts INTEGER DEFAULT 0, result TEXT, error TEXT, owner TEXT);
-            CREATE TABLE IF NOT EXISTS watches(
-            id TEXT PRIMARY KEY, folder TEXT, pattern TEXT, kind TEXT, payload TEXT, seen TEXT);")?;
+            created REAL, started REAL, finished REAL, attempts INTEGER DEFAULT 0, result TEXT, error TEXT, owner TEXT);")?;
         let cols: Vec<String> = db.query("PRAGMA table_info(jobs)", &[])?.iter().filter_map(|r| r[1].as_str().map(String::from)).collect();
         for (col, typ) in [("series", "TEXT"), ("due", "REAL")] {
             if !cols.iter().any(|c| c == col) {
@@ -104,13 +102,6 @@ impl Queue {
             &[jid.clone().into(), kind.into(), crate::llm::py_dumps(payload).into(), "pending".into(), run_at.into(), every_s.into(),
               now_s().into(), owner.into(), every_s.map(|_| jid.clone()).into(), run_at.into()])?;
         Ok(jid)
-    }
-
-    pub fn add_watch(&self, folder: &str, pattern: &str, kind: &str, payload: &Value) -> Result<String, String> {
-        let wid = new_id(8);
-        self.db().execute("INSERT INTO watches(id, folder, pattern, kind, payload, seen) VALUES (?,?,?,?,?,?)",
-            &[wid.clone().into(), folder.into(), pattern.into(), kind.into(), crate::llm::py_dumps_ascii(payload).into(), "[]".into()])?;
-        Ok(wid)
     }
 
     /// Cancel a job that has not started and, for a recurring job, its whole series (jid may be any occurrence).
@@ -187,9 +178,8 @@ impl Queue {
         self.running.store(false, Ordering::SeqCst);
     }
 
-    /// One poll: watch folders, then claim and start the due jobs (at most `concurrency` per poll).
+    /// One poll: claim and start the due jobs (at most `concurrency` per poll).
     pub fn poll_once(self: &Arc<Self>, concurrency: usize, sem: &Arc<tokio::sync::Semaphore>) -> Vec<tokio::task::JoinHandle<()>> {
-        self.poll_watches();
         let now = now_s();
         let ids: Vec<String> = self.db().query("SELECT id FROM jobs WHERE status='pending' AND run_at<=? ORDER BY run_at LIMIT ?",
                                                &[now.into(), concurrency.into()]).unwrap_or_default()
@@ -281,55 +271,6 @@ impl Queue {
             }
         }
     }
-
-    fn poll_watches(&self) {
-        let rows = self.db().query("SELECT id, folder, pattern, kind, payload, seen FROM watches", &[]).unwrap_or_default();
-        for r in rows {
-            let (wid, folder, pattern, kind) = (r[0].as_str().unwrap_or(""), r[1].as_str().unwrap_or(""), r[2].as_str().unwrap_or("*"), r[3].as_str().unwrap_or(""));
-            let mut seen: Vec<String> = r[5].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
-            let p = Path::new(folder);
-            if !p.exists() {
-                continue;
-            }
-            let mut new: Vec<String> = glob_files(p, pattern).into_iter().filter(|f| !seen.contains(f)).collect();
-            new.sort();
-            for f in new.iter().take(20) {
-                let mut pl: Value = r[4].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(json!({}));
-                if let Value::Object(o) = &mut pl {
-                    o.insert("file".into(), json!(f));
-                }
-                let _ = self.add(kind, &pl, &Value::Null, &Value::Null, &format!("watch:{wid}"));
-                seen.push(f.clone());
-            }
-            if !new.is_empty() {
-                seen.sort();
-                let keep = seen[seen.len().saturating_sub(5000)..].to_vec();
-                let _ = self.db().execute("UPDATE watches SET seen=? WHERE id=?", &[crate::llm::py_dumps_ascii(&json!(keep)).into(), wid.into()]);
-            }
-        }
-    }
-}
-
-/// Files under `root` matching a glob pattern (`*` / `?` within a name, `**` across folders), as full paths.
-fn glob_files(root: &Path, pattern: &str) -> Vec<String> {
-    let rx = crate::skills::glob_re(pattern);
-    let mut out = vec![];
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if pattern.contains("**") || pattern.contains('/') {
-                    stack.push(p);
-                }
-            } else if let Ok(rel) = p.strip_prefix(root) {
-                if rx.is_match(&rel.to_string_lossy().replace('\\', "/")) {
-                    out.push(p.display().to_string());
-                }
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

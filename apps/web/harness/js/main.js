@@ -758,7 +758,7 @@ function buildLanding() {
   const mark = logo(36, 'rich');
   mark.classList.add('hero-logo');
   hero.append(mark, el('h1', 'hero-title', heroText()));
-  l.append(hero, el('div', 'hero-composer'), el('div', 'hero-recent'));
+  l.append(hero, el('div', 'hero-composer'));
 }
 
 function showLanding() {
@@ -772,8 +772,6 @@ function showLanding() {
   ui.jump.hidden = true;
   // no "Recent artifacts" cards on the home page (owner 2026-11-18: "main layout la keela iruka cards ah remove
   // paniru"); Claude's home is the greeting and the box. Artifacts stay one click away in the sidebar.
-  const strip = ui.landing.querySelector('.hero-recent');
-  if (strip) strip.textContent = '';
 }
 
 function showThread() {

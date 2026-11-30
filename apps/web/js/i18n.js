@@ -224,7 +224,6 @@ export function t(key, params) {
 }
 
 export function subjectName(subject) { return current === 'ta' ? (SUBJECT_TA[subject] || subject) : subject; }
-export function mediumName(m) { return m === 'ta' ? STRINGS[current].mediumTa : STRINGS[current].mediumEn; }
 
 /** The "general answer, please verify" label in the answer's language (lang 'en' | 'ta', kind 'optional' | 'required'). */
 export function verifyLabelText(lang, kind) { return (VERIFY_LABELS[lang] || VERIFY_LABELS.en)[kind] || ''; }

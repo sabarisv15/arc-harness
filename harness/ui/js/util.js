@@ -51,11 +51,6 @@ export function fmtBytes(n) {
   return (n / 1024 / 1024).toFixed(1) + ' MB';
 }
 
-export function fmtSecs(s) {
-  s = Math.max(0, Math.round(s));
-  return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60 ? (s % 60) + ' s' : '');
-}
-
 export function ago(ts) {
   const s = Math.max(0, Date.now() / 1000 - ts);
   if (s < 90) return 'just now';

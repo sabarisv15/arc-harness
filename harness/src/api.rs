@@ -62,6 +62,10 @@ pub fn agent_tools(s: &crate::config::Settings) -> Vec<String> {
         if s.fixes.picture_job && s.fixes.prompt_visual_explain {
             v.push("make_picture".into());
         }
+        // 2026-11-29 owner ("rendum pani"): check_page back for the pages a chat writes (pytext::page_check_on)
+        if crate::pytext::page_check_on(s) {
+            v.push("check_page".into());
+        }
         return v;
     }
     AGENT_TOOLS.iter().map(|t| t.to_string()).collect()
@@ -148,8 +152,8 @@ fn today() -> (i32, u32, u32) {
     civil((now_s() as i64 + off).div_euclid(86400))
 }
 
-#[allow(dead_code)]
 /// Days since 1970-01-01 -> (year, month, day) (Howard Hinnant's civil_from_days).
+#[cfg(unix)]
 fn civil(z: i64) -> (i32, u32, u32) {
     let z = z + 719468;
     let era = z.div_euclid(146097);
@@ -268,8 +272,6 @@ enum Outcome {
 struct RunHandle {
     abort: tokio::task::AbortHandle,
     outcome: Arc<Mutex<Option<Outcome>>>,
-    #[allow(dead_code)]
-    done: Arc<tokio::sync::Notify>,
 }
 
 pub struct App {
@@ -949,6 +951,20 @@ impl App {
         for n in &switch_notes {
             task += &format!("\n\n{n}");
         }
+        // 2026-11-29: a new chat's first message gets no past-chat search unless it asks about an earlier chat
+        // (tools::pastchats::new_chat_hides_search has the source); apply_switches offers them again next message
+        if let Ok(mut o) = chat.orch.try_lock() {
+            let first = !o.ctx.messages.iter().any(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+            let past = o.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).past_chats.is_some();
+            if crate::tools::pastchats::new_chat_hides_search(first, past, &text) {
+                let tctx = o.tctx.clone();
+                let mut st = tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for n in ["conversation_search", "recent_chats"] {
+                    o.switches.hidden.insert(n.to_string());
+                    st.hidden_tools.insert(n.to_string());
+                }
+            }
+        }
         // attachments by hash (A6: only the caller's own uploads or a shared scope's), summaries before the question
         let mut docs = vec![];
         for hh in body.get("attachments").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
@@ -1229,7 +1245,7 @@ impl App {
         });
         let abort = inner.abort_handle();
         let h = Arc::new(RunHandleShared { abort: abort.clone(), outcome: outcome.clone(), done: done.clone() });
-        *chat.run.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunHandle { abort, outcome: outcome.clone(), done: done.clone() });
+        *chat.run.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RunHandle { abort, outcome: outcome.clone() });
         let (me, sid, orch) = (self.clone(), sid.to_string(), chat.orch.clone());
         tokio::spawn(async move {
             let res = match inner.await {

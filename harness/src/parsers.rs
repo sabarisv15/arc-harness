@@ -1,7 +1,7 @@
 //! Port of harness/parsers.py: pluggable page parsers for ingest. ingest.parser_backend "off" keeps the pdftotext +
 //! vision route. qwen_self (the harness model with ParseBench's layout prompt) is ported; nemotron and paddleocr_vl are
-//! clients of Python packages (nemotron_parse, paddleocr) and report that they need the Python harness, so every page
-//! falls back to the default route, as in Python when a page cannot be parsed.
+//! clients of Python packages (nemotron_parse, paddleocr) that this harness cannot call: they report an error, so every
+//! page falls back to the default route, as in Python when a page cannot be parsed.
 
 use crate::config::IngestConfig;
 use crate::llm::{LlmClient, RequestOpts, StreamEvent};
@@ -67,28 +67,6 @@ pub fn layout_json_to_parse(text: &str, name: &str) -> Result<PageParse, String>
     Ok(PageParse { markdown: parts.join("\n\n"), blocks, backend: name.into(), raw: text.into() })
 }
 
-/// PaddleOCRVL result (.json, .markdown) -> PageParse; pixel boxes normalised by the page size.
-pub fn paddle_result_to_parse(res_json: &Value, res_md: &Value, name: &str) -> PageParse {
-    let r = res_json.get("res").unwrap_or(res_json);
-    let f = |k: &str| r.get(k).and_then(Value::as_f64).filter(|x| *x != 0.0);
-    let (w, h) = (f("width"), f("height"));
-    let list = r.get("parsing_res_list").and_then(Value::as_array).cloned().unwrap_or_default();
-    let blocks = list.iter().map(|b| {
-        let mut bb: Vec<f64> = b.get("block_bbox").and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
-        bb.extend([0.0; 4]);
-        let bbox = match (w, h) { (Some(w), Some(h)) => vec![bb[0] / w, bb[1] / h, bb[2] / w, bb[3] / h], _ => bb[..4].to_vec() };
-        json!({"cls": b.get("block_label").cloned().unwrap_or(json!("")), "bbox": bbox,
-               "text": b.get("block_content").filter(|v| !crate::llm::is_falsy(Some(v))).cloned().unwrap_or(json!(""))})
-    }).collect();
-    let md = match res_md {
-        Value::Object(o) => o.get("markdown_texts").and_then(Value::as_str).unwrap_or("").to_string(),
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    PageParse { markdown: md, blocks, backend: name.into(), raw: crate::llm::py_dumps(&Value::Array(list)) }
-}
-
 pub fn backend_name(cfg: &IngestConfig) -> Option<String> {
     let v = cfg.parser_backend.trim().to_lowercase();
     (!["", "off", "none", "false", "0"].contains(&v.as_str())).then_some(v)
@@ -121,8 +99,8 @@ impl Backend {
 
     pub async fn parse(&self, image: &[u8], page: usize) -> Result<PageParse, String> {
         let (cfg, llm) = match self {
-            Backend::PythonOnly(n) => return Err(format!("ModuleNotFoundError: the {n} parser is a Python client package; run ingest in the \
-                                                           Python harness or set ingest.parser_backend to off or qwen_self")),
+            Backend::PythonOnly(n) => return Err(format!("ModuleNotFoundError: the {n} parser is a Python client package; set \
+                                                           ingest.parser_backend to off or qwen_self")),
             Backend::QwenSelf { cfg, llm } => (cfg, llm),
         };
         let mut content = crate::tools::docs::image_content_parts(&[image.to_vec()], "image/png");

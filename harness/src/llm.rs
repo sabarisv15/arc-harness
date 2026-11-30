@@ -801,11 +801,6 @@ impl LlmClient {
         }
     }
 
-    pub fn with_model(mut self, model: &str) -> Self {
-        self.model = model.to_string();
-        self
-    }
-
     pub fn build_request(&self, messages: &[Value], o: &RequestOpts) -> Value {
         build_request(&self.settings, &self.model, messages, o)
     }

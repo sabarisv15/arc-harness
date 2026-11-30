@@ -12,7 +12,7 @@ _dirs = [d for d in job.iterdir() if d.is_dir()]
 trials = sorted(d for d in _dirs + [x for j in _dirs for x in j.iterdir() if x.is_dir()] if (d / "agent").exists())
 n = collections.Counter(); ex = {}
 stops = collections.Counter(); rewards = {}; excs = collections.Counter(); calls = collections.Counter()
-hooks = collections.Counter(); mods = collections.Counter(); cmds = collections.Counter(); work = collections.Counter()
+hooks = collections.Counter(); work = collections.Counter()
 tok = {"prompt": 0, "cached": 0, "out": 0}
 # ENG2-20-04: output corruption (wrong-language characters, U+FFFD, control characters) in a final answer
 CJK = re.compile(r"[぀-ヿ㐀-䶿一-鿿가-힯豈-﫿]")

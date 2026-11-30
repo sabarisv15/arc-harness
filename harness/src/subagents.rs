@@ -8,8 +8,6 @@
 use crate::events::bus;
 use crate::gates::clean_untrusted;
 use crate::orchestrator::{OrchOpts, Orchestrator, RunResult};
-#[allow(unused_imports)]
-use crate::pytext::py;
 use crate::tools::{default_registry, Tool, ToolContext, ToolFuture, ToolRegistry};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;

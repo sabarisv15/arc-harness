@@ -359,19 +359,56 @@ fn run_recent<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a>
     })
 }
 
+/// Words and phrases of a message that asks about an earlier chat or to carry one on (English, Tanglish, Tamil).
+const EARLIER_CHAT_WORDS: &[&str] = &["earlier chat", "previous chat", "last chat", "old chat", "other chat", "past chat",
+    "another chat", "earlier conversation", "previous conversation", "last conversation", "past conversation", "last time",
+    "left off", "where we were", "we discussed", "we talked", "we were working", "we did", "we made", "you said", "you told",
+    "you made", "you wrote", "you built", "remember", "recall", "yesterday", "last week", "before", "earlier", "previously",
+    "continue", "resume", "pick up", "munnaadi", "munnadi", "munnala", "munnaala", "pazhaya", "palaya", "pazaya", "nethu",
+    "nethiku", "netru", "vitta edathula", "vitta idathula", "pesunom", "pesunadh", "pesunath", "pesinom", "sonnen",
+    "sonninga", "sonneenga", "pannom", "senjom", "\u{0BAE}\u{0BC1}\u{0BA9}\u{0BCD}\u{0BA9}\u{0BBE}\u{0B9F}\u{0BBF}",
+    "\u{0BAE}\u{0BC1}\u{0BA9}\u{0BCD}\u{0BAA}\u{0BC1}", "\u{0BAA}\u{0BB4}\u{0BC8}\u{0BAF}",
+    "\u{0BA8}\u{0BC7}\u{0BB1}\u{0BCD}\u{0BB1}\u{0BC1}", "\u{0BA4}\u{0BCA}\u{0B9F}\u{0BB0}\u{0BCD}"];
+
+/// True when the message mentions an earlier chat or carrying one on (a plain word check; when unsure it says yes,
+/// which leaves the tools offered as before).
+pub fn asks_about_earlier_chat(text: &str) -> bool {
+    let t = text.to_lowercase();
+    EARLIER_CHAT_WORDS.iter().any(|w| t.contains(w))
+}
+
+/// 2026-11-29: both tools are left out of the first message of a new chat unless that message asks about an earlier
+/// chat. Owner "fix panu" after the rule below was given to the model twice (the tool texts, then a note with the
+/// first message: on a test harness the note reached DeepSeek V4.1 Flash in all 3 chats and it still searched in both
+/// that did not ask). Same rule (ha-11817273:5, 11-15: the search runs when the user asks), held in code instead of in
+/// the prompt. Not for a later message, past-chat search off, or a fresh session the app starts after an edit with the
+/// earlier turns as context ("Earlier in this chat (context only):", bridge context_of).
+pub fn new_chat_hides_search(first_in_session: bool, past_chats_on: bool, text: &str) -> bool {
+    first_in_session && past_chats_on && !text.contains("Earlier in this chat (context only):\n")
+        && !asks_about_earlier_chat(text)
+}
+
+/// 2026-11-29 owner "puthu chat la palaya chat memory vantha ok but palaya chat oda continuation varuthu": in a new
+/// chat whose message was only "still lagging in few details, try fixing and enhance the scene", the model searched on
+/// its own ("or when earlier context would clearly help"), found an older three.js chat, and tried to carry that work
+/// on (t_a6aeb09faa). The Help Center (ha-11817273:5, 11-15) has the search run when the user asks for it ("Simply ask
+/// Claude to find what you discussed before", "Let's continue where we left off with [project]"); what should carry
+/// over on its own is memory (ha-11817273:30). So both tools now run only on such a request.
 pub fn tools() -> Vec<Tool> {
     vec![
         Tool { name: "conversation_search", description: "Search the user's earlier chats with you (not this one) for a topic, \
-            and get matching excerpts with each chat's title and date. Use it when the user refers to something discussed \
-            before (\"what did we decide about...\", \"continue our ... chat\") or when earlier context would clearly help. \
-            Use a few distinctive words as the query, not a sentence.".into(),
+            and get matching excerpts with each chat's title and date. Use it only when the user asks about an earlier chat \
+            or to pick one up (\"what did we discuss about...\", \"find our chat about...\", \"continue where we left off \
+            with...\"). Each new chat is a fresh start: a message that does not mention an earlier chat (\"fix the scene\", \
+            \"still not working\") is about this chat, so do not search for older work to carry on; if it is unclear what \
+            the message refers to, ask. Use a few distinctive words as the query, not a sentence.".into(),
             parameters: json!({"type": "object", "properties": {
                 "query": {"type": "string", "description": "the words to look for, e.g. \"photosynthesis notes\""},
                 "max_results": {"type": "integer", "description": "1-10, default 5"}}, "required": ["query"]}),
             run: run_search, read_only: true, schema_fn: None, available: None },
         Tool { name: "recent_chats", description: "List the user's most recent earlier chats (not this one), newest first, \
-            with each chat's title, date and the end of its last answer. Use it for \"what were we working on\", \
-            \"continue where we left off\", or chats from a time range.".into(),
+            with each chat's title, date and the end of its last answer. Use it only when the user asks for this: \
+            \"what were we working on\", \"continue where we left off\", or chats from a time range.".into(),
             parameters: json!({"type": "object", "properties": {
                 "n": {"type": "integer", "description": "how many chats, 1-20, default 5"},
                 "before": {"type": "string", "description": "only chats last active before this date/time, e.g. 2026-11-20"},
@@ -384,6 +421,22 @@ pub fn tools() -> Vec<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_chat_gets_the_search_only_when_it_asks_for_an_earlier_chat() {
+        let s = "still lagging in few details, try fixing and enhance the scene";
+        assert!(new_chat_hides_search(true, true, s));
+        assert!(new_chat_hides_search(true, true, "voxel fire truck rescuing a cat, three.js"));
+        assert!(!new_chat_hides_search(false, true, s), "later messages keep the tools");
+        assert!(!new_chat_hides_search(true, false, s), "search off: nothing to hide");
+        let regen = format!("Earlier in this chat (context only):\nUser: hi\n\nNew message:\n{s}");
+        assert!(!new_chat_hides_search(true, true, &regen), "a fresh session after an edit is the same chat");
+        for ask in ["munnaadi voxel fire truck chat-la vitta edathula irundhu continue pannu",
+                    "What did we discuss about photosynthesis last time?", "palaya chat-la pesunadha sollu",
+                    "Let's continue where we left off", "\u{0BAA}\u{0BB4}\u{0BC8}\u{0BAF} chat"] {
+            assert!(!new_chat_hides_search(true, true, ask), "{ask}");
+        }
+    }
 
     fn settings(tag: &str) -> (Settings, PathBuf) {
         let d = std::env::temp_dir().join(format!("arc-pastchats-{tag}-{}", std::process::id()));

@@ -6,7 +6,7 @@ Each case builds its own folder, sends one or more messages, and checks the resu
 A check is tagged "harness" (the harness must make it possible: tool offered, file arrived, approval asked) or "model"
 (the model's own judgement), so a fail can be put on the right side.
 """
-import json, os, random, shutil, subprocess, sys, zipfile
+import json, os, random, subprocess, sys, zipfile
 
 UPLOADS = r"D:\arcnave\data\harness\uploads"
 EC2025 = os.path.join(UPLOADS, "fe940ace98711b8c", "04fa5b_EC2025.pdf")

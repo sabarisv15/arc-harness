@@ -543,8 +543,7 @@
           el('path', { d: 'M' + x + ' ' + (CY - RY) + ' A 11 ' + RY + ' 0 0 0 ' + x + ' ' + (CY + RY) }, front);
         }
       }
-      // flux through the coil as the N face approaches its centre (a smooth bump), and its slope
-      function phi(xn) { var u = (xn - CX) / 70; return 1 / (1 + u * u); }
+      // slope of the flux through the coil as the N face approaches its centre (the flux is a smooth bump, 1 / (1 + u*u))
       function dphi(xn) { var u = (xn - CX) / 70; return -2 * u / (70 * Math.pow(1 + u * u, 2)); }
       // where the magnet is (centre x) and how fast it moves (px per second) at this step
       function motion(s) {

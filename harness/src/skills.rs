@@ -749,10 +749,6 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn skill_names_json(r: Option<&SkillRegistry>) -> Value {
-    Value::Array(r.map(|r| r.names()).unwrap_or_default().into_iter().map(Value::String).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,7 @@
 //! index.rs and queue.rs against tools/gen_fixtures_store.py, including the database files Python wrote.
 use super::*;
 use crate::index::{chunk_text, fts_query, Index};
+use serde_json::json;
 
 fn golden() -> Value {
     serde_json::from_str(include_str!("../../tests/fixtures/python_golden_store.json")).unwrap()

@@ -85,20 +85,6 @@ async function loadArtifacts(fresh) {
   return artCache;
 }
 
-/** Home page: "Recent artifacts", three cards and "View all". Nothing is shown while there are none. */
-export async function recentStrip(box, ctx) {
-  let rows = [];
-  try { rows = await loadArtifacts(true); } catch (e) { rows = []; }
-  box.textContent = '';
-  if (!rows.length) return;
-  const head = el('div', 'strip-head');
-  const all = el('a', 'strip-all', 'View all'); all.href = '#/artifacts';
-  head.append(el('h2', 'strip-title', 'Recent artifacts'), all);
-  const grid = el('div', 'strip-grid');
-  for (const a of rows.slice(0, 3)) grid.appendChild(artCard(a, ctx));
-  box.append(head, grid);
-}
-
 function tabsRow(tabs, current, onPick) {
   const row = el('div', 'pg-tabs'); row.setAttribute('role', 'tablist');
   for (const [key, label] of tabs) {

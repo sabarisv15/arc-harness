@@ -381,7 +381,7 @@ dialog.dlg[open] { animation: cm-spring 380ms cubic-bezier(.34, 1.56, .64, 1) bo
 .plan-card { animation: cm-spring 420ms cubic-bezier(.34, 1.56, .64, 1) both; }
 @keyframes cm-spring { from { opacity: 0; transform: translateY(10px) scale(.96); } to { opacity: 1; transform: none; } }
 /* cards lift a touch under the pointer */
-.file-card, .plan-card, .art-card { transition: transform 220ms var(--cm-ease), box-shadow 220ms var(--cm-ease), border-color 160ms; }
+.file-card, .plan-card { transition: transform 220ms var(--cm-ease), box-shadow 220ms var(--cm-ease), border-color 160ms; }
 .file-card:hover { transform: translateY(-1px); }
 /* the send button breathes in when there is something to send */
 .c-send:not(:disabled) { animation: cm-pop 260ms cubic-bezier(.34, 1.56, .64, 1); }

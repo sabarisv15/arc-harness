@@ -80,9 +80,4 @@ export function icon(name, opts = {}) {
   return brandIcon(name, { strokeWidth: 1.5, ...opts });   // thin line icons, as in the Perplexity app
 }
 
-/** <i data-icon> placeholders inside markup strings -> SVG. */
-export function hydrate(root) {
-  root.querySelectorAll('i[data-icon]').forEach((n) => n.replaceWith(icon(n.dataset.icon, { size: Number(n.dataset.size) || 18 })));
-}
-
 export { aiMark, logo, wordmark };

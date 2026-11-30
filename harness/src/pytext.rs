@@ -18,6 +18,37 @@ pub const ARCNAVE_ONLY_TOOLS: [&str; 7] = ["view_pages", "transcribe_pages", "ch
 /// With fixes.claude_tools_only: harness texts (system prompt, upload notices, harness notes, tool descriptions) with the
 /// removed tools' names reworded to what is still there. `read(path, pages=[N])` shows a PDF page or an image.
 pub fn cto_text(s: &str) -> String {
+    cto_text_for(s, false)
+}
+
+/// fixes.page_check (2026-11-29, owner: "rendum pani"): check_page is offered again beside Claude Code's set, for a
+/// page the chat wrote, so harness texts keep its name. Six test scenes written without a look had faults one look
+/// shows (a tree trunk in front of the subject three times, a subject too small, pages too dark to read), and chat
+/// t_588986c114 spent 96 tool calls on its own Playwright in bash. Source: the artifact page contract (look at most
+/// once where a preview tool is offered, fix once, no loops; code.claude.com/docs/en/artifacts, CC v2.1.328) and the
+/// frontend-design skill ("taking screenshots to review if your environment supports it").
+pub fn page_check_on(s: &crate::config::Settings) -> bool {
+    s.fixes.claude_tools_only && s.fixes.page_check && !s.browser.python.is_empty()
+}
+
+/// What replaces the system prompt's check_page sentence when the tool is offered: the same page rules the reworded
+/// sentence carries when it is not, with the one look. It does not say "no browser is installed in the sandbox" (the
+/// webapp-testing skill installs one) and stays conditional, since a chat's switches can still hide the tool.
+const PAGE_CHECK_RULE: &str = "in the app and in check_page even with Web off. A web page you write runs in the app's \
+    page panel, not in the sandbox, and check_page opens it in a real headless Chromium outside the sandbox. Load the \
+    page-design skill before writing a page. After you write a page, when check_page is in your tools, look at the \
+    page with check_page at most once, make one pass of fixes for what it shows, and stop. Do not test that page in \
+    bash: the sandbox cannot load the CDNs the panel loads, and a check there shows false errors. Do not say the page \
+    works unless you saw it run, and do not describe the page: the user sees it in the panel.";
+
+/// check_page's own description asks for a look after every change; with the one-look rule it says the same as the
+/// rule (review 2026-11-29: the two texts in one request would send the model back after its fix pass).
+const CHECK_DESC_OLD: &str = "Use it after you write or change a web page, and before you say the page works;";
+const CHECK_DESC_ONCE: &str = "Use it once after you write a web page, then make one pass of fixes for what it shows \
+    and do not look again unless the user reports something visibly broken;";
+
+/// cto_text, keeping check_page's name where the tool is offered (page_check_on).
+pub fn cto_text_for(s: &str, keep_check_page: bool) -> String {
     if !ARCNAVE_ONLY_TOOLS.iter().any(|t| s.contains(t)) && !s.contains("todo_write") {
         return s.to_string();
     }
@@ -71,10 +102,20 @@ pub fn cto_text(s: &str) -> String {
         ]
     });
     let mut out = s.to_string();
-    for (re, to) in rules {
-        if re.is_match(&out) {
-            out = re.replace_all(&out, *to).into_owned();
+    for (i, (re, to)) in rules.iter().enumerate() {
+        // the rules whose pattern names check_page reword it away; with the tool offered they do not run, and the
+        // first one (the system prompt's sentence) keeps the sentence and adds the page rules after it
+        let names_check = re.as_str().contains("check_page");
+        if keep_check_page && names_check && i != 0 {
+            continue;
         }
+        if re.is_match(&out) {
+            let to = if keep_check_page && names_check { PAGE_CHECK_RULE } else { *to };
+            out = re.replace_all(&out, to).into_owned();
+        }
+    }
+    if keep_check_page && out.contains(CHECK_DESC_OLD) {
+        out = out.replace(CHECK_DESC_OLD, CHECK_DESC_ONCE);
     }
     out
 }
@@ -260,6 +301,37 @@ mod tests {
         assert_eq!(n, "Look at them as images with read(path=/work/docs/ab/x.pdf, pages=[N]); you see");
         // text with none of the names comes back unchanged
         assert_eq!(cto_text("plain text"), "plain text");
+        // fixes.page_check: check_page is offered again and keeps its name; the other removed tools stay reworded
+        let kept = cto_text_for(crate::prompts_rw::SYSTEM, true);
+        assert!(kept.contains("and a 3D page works\n  in the app and in check_page even with Web off. A web page you write runs"), "{kept}");
+        assert!(kept.contains("when check_page is in your tools, look at the page with check_page at most once"));
+        assert!(!kept.contains("No browser is installed inside the sandbox") && !kept.contains("so do not test it in bash"));
+        assert!(!kept.contains("view_pages") && !kept.contains("a Playwright script"), "only check_page is kept");
+        assert_eq!(cto_text_for("[check_page] /work/a.html; use view_pages for those", true),
+                   "[check_page] /work/a.html; use read(path, pages=[N]) for those");
+        // the Web notes keep their check_page clause with the tool offered, and lose it without
+        for (k, clause) in [("api.WEB_ON_NOTE", ", and check_page pages can load any site"),
+                            ("api.WEB_ON_NOTE_WSL", "let check_page load them: its browser can open any site"),
+                            ("api.WEB_OFF_NOTE", "check_page pages can load only files from /work")] {
+            assert!(py(k).contains(clause), "{k} lost its check_page clause");
+            assert_eq!(cto_text_for(py(k), true), py(k), "{k} must stay as it is with check_page offered");
+            assert!(!cto_text_for(py(k), false).contains("check_page"), "{k} still names check_page without it");
+        }
+        // check_page's description: one look, like the rule (it names view_pages, so it reaches the rules)
+        let d = cto_text_for(&format!("{CHECK_DESC_OLD} a page that throws. It does not read PDFs; use view_pages for those."), true);
+        assert!(d.starts_with("Use it once after you write a web page") && !d.contains("or change a web page") && !d.contains("view_pages"), "{d}");
+        let reg = crate::subagents::registry_with_subagents();
+        assert!(reg.get("check_page").unwrap().description.contains(CHECK_DESC_OLD), "check_page's description changed: update CHECK_DESC_OLD");
+        let mut pc = crate::config::Settings::default();
+        pc.fixes.claude_tools_only = true;
+        pc.fixes.page_check = true;
+        pc.browser.python = String::new();
+        assert!(!page_check_on(&pc) && !crate::api::agent_tools(&pc).iter().any(|t| t == "check_page"), "no browser, no check_page");
+        pc.browser.python = "python".into();
+        assert!(page_check_on(&pc) && crate::api::agent_tools(&pc).iter().any(|t| t == "check_page"));
+        assert!(crate::subagents::registry_with_subagents().get("check_page").is_some());
+        pc.fixes.claude_tools_only = false;
+        assert!(!page_check_on(&pc), "page_check only matters with claude_tools_only");
         let s = crate::config::Settings::default();
         assert_eq!(crate::api::agent_tools(&s).len(), crate::api::AGENT_TOOLS.len());
         let mut on = crate::config::Settings::default();

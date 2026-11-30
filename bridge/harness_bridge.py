@@ -12,7 +12,6 @@ model, thinking off), memory editing (the harness's MEMORY.md), file listing/pre
 
   BRIDGE_HARNESS_URL  harness API          [http://127.0.0.1:8900]
   BRIDGE_HARNESS_TOKEN  the harness's ARCNAVE_API_TOKEN, sent on every harness call  [""]
-  BRIDGE_LLM_URL      vLLM (chat titles)  [http://127.0.0.1:8000/v1]   BRIDGE_LLM_MODEL [served model]
 
 Every message goes to the harness, which offers all its tools on every model call; the model decides whether it
 needs them (as Claude Code and ChatGPT do). The chat shows a file for download only when the answer names it.
@@ -56,32 +55,6 @@ SSL_CTX = httpx.create_ssl_context()
 HARNESS = os.environ.get("BRIDGE_HARNESS_URL", "http://127.0.0.1:8900").rstrip("/")
 _TOKEN = os.environ.get("BRIDGE_HARNESS_TOKEN", "")
 HHEAD = {"Authorization": f"Bearer {_TOKEN}"} if _TOKEN else {}      # on every harness call
-LLM_URL = os.environ.get("BRIDGE_LLM_URL", "http://127.0.0.1:8000/v1").rstrip("/")
-# unset = the model vLLM serves now (/v1/models), so a model switch does not break chat titles (2026-10-29: the server
-# moved to qwen3.6-27b while this default still named qwen3.8-27b)
-LLM_MODEL = os.environ.get("BRIDGE_LLM_MODEL", "")
-# 2026-11-12: a model server behind an API-key proxy (the VM's Caddy HTTPS link): the key comes from this file (the
-# harness reads the same file through llm.api_key_file); unset or missing = no header (vLLM through the tunnel)
-_kf = Path(os.environ.get("BRIDGE_LLM_KEY_FILE", "") or os.devnull).expanduser()
-LHEAD = ({"Authorization": f"Bearer {_kf.read_text(encoding='utf-8').strip()}"}
-         if os.environ.get("BRIDGE_LLM_KEY_FILE") and _kf.is_file() else {})
-_served_model = ""
-
-
-async def title_model(c: httpx.AsyncClient) -> str:
-    global _served_model
-    if LLM_MODEL:
-        return LLM_MODEL
-    # 2026-11-12: the harness's own model first (its /health names it). A hosted API lists many models and the first one
-    # is not ours: on Model Studio /models[0] was kimi-k3.1-pro, so titles went to another (billed) model. vLLM lists
-    # only the served model, so /models stays the fallback.
-    if not _served_model:
-        with contextlib.suppress(Exception):
-            _served_model = (await c.get(f"{HARNESS}/health", timeout=10)).json().get("model") or ""
-    if not _served_model:
-        with contextlib.suppress(Exception):
-            _served_model = (await c.get(f"{LLM_URL}/models", headers=LHEAD)).json()["data"][0]["id"]
-    return _served_model or "qwen3.6-27b"
 HDATA = Path(os.environ.get("ARCNAVE_DATA_DIR", "~/arcnave-ui/data")).expanduser()
 DATA = Path(os.environ.get("BRIDGE_DATA", "~/arcnave-ui/bridge-data")).expanduser()
 WEB = Path(os.environ.get("BRIDGE_WEB", str(HERE.parent / "web"))).expanduser()

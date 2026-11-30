@@ -224,8 +224,12 @@ html[data-afont="legible"] :is(.answer .md, .activity .tl-say-md) { font-family:
 html[data-afont="legible"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 400; }
 /* 2026-11-29 owner picked Lora (new download) for answers; Tamil falls back to Noto Serif Tamil */
 html[data-afont="lora"] :is(.answer .md, .activity .tl-say-md) { font-family: "Lora Variable", "Noto Serif Tamil Variable", Georgia, serif; }
-html[data-afont="lora"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 400; }
-html[data-afont="lora"]:is(.serif-answers, :not(.serif-answers)) .answer .md strong { font-weight: 650; }
+/* 2026-11-29 owner "reply fonts um thick ah irukanum ... romba ila light ah claude reply font alavuku". Measured, not
+   guessed: ink per text area of the same sample line at 40px on a canvas. claude.ai answer text (anthropic-serif 400,
+   bold 600, read from a live chat's computed style) = 0.206 and 0.270; Lora 400 = 0.167, 500 = 0.200, 550 = 0.216,
+   650 = 0.246. So Lora 515 matches the body and 700 (its heaviest) comes closest to the bold. */
+html[data-afont="lora"]:is(.serif-answers, :not(.serif-answers)) .answer .md { font-weight: 515; }
+html[data-afont="lora"]:is(.serif-answers, :not(.serif-answers)) .answer .md strong { font-weight: 700; }
 
 /* ---- the lead (2026-11-29, owner's Maxwell answer: the model opened with a plain paragraph, not the "> 💡" card).
    When an answer has more than one block, its first paragraph is the main point (the prompt asks for it first): it is

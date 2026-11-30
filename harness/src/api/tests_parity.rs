@@ -34,7 +34,9 @@ async fn parity_switches_thinking_files_permission_research() {
         for t in ["computer", "browser", "image_search"] {
             assert!(o.switches.hides(t), "{t}");
         }
-        assert!(!o.switches.hides("conversation_search"), "past chats on by default");
+        // 2026-11-29: a new chat's first message that does not ask about an earlier chat gets no past-chat search
+        // (pastchats::new_chat_hides_search); "past chats on by default" is checked in the next test
+        assert!(o.switches.hides("conversation_search"), "first message of a new chat");
     }
     // the model request carried the template's thinking-off switch (llm.rs build_request, template qwen)
     let sent = super::tests::STUB_BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|b| b.contains("photosynthesis notes please")
@@ -110,6 +112,11 @@ async fn parity_past_chats_incognito_and_project_memory() {
         .await.unwrap();
     let ids: Vec<String> = hits.iter().map(|h| h.1.chat_id.clone()).collect();
     assert_eq!(ids, vec!["t_old".to_string()], "the incognito chat and the current chat are not found");
+    // 2026-11-29: the first message did not ask about an earlier chat, so it had no search; the next message has it
+    assert!(s.app.chat("t_new-g1").unwrap().orch.lock().await.switches.hides("conversation_search"));
+    let (st, _) = chat(&s, "t_new-g1", json!({})).await;
+    assert_eq!(st, 200);
+    assert!(!s.app.chat("t_new-g1").unwrap().orch.lock().await.switches.hides("conversation_search"), "past chats on by default");
     // past_chats false removes the tools for that message
     let (st, _) = chat(&s, "t_new-g1", json!({"past_chats": false})).await;
     assert_eq!(st, 200);

@@ -265,8 +265,6 @@ export function runFromEvents(events, init) {
   return r;
 }
 
-export const isLive = (run) => run.status === 'running';
-
 /** The step that is running now, if any (last started). */
 export function currentStep(run) {
   const running = run.items.filter((i) => i.type === 'step').map((i) => run.steps[i.key]).filter((s) => s && s.status === 'running');

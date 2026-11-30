@@ -282,18 +282,3 @@ export class AttachmentTray {
     if (this.noteEl) { this.noteEl.textContent = msg; this.noteEl.hidden = !msg; }
   }
 }
-
-// Kept for older callers: one blocking upload without UI (resolves when the server says ready or failed).
-export function uploadAttachment(file, kind, cfg) {
-  if (!cfg.uploadsEnabled) return Promise.resolve({ ok: false, reason: 'NOT_READY' });
-  return new Promise((resolve) => {
-    const tray = new AttachmentTray({ cfg, container: document.createElement('div'), noteEl: null });
-    let it = null;
-    tray.onChange = () => {
-      if (!it) return;
-      if (it.state === 'ready') { const id = it.id; tray.detach(); resolve({ ok: true, uploadId: id }); }
-      else if (it.state === 'failed') resolve({ ok: false, reason: it.error });
-    };
-    it = tray.add(file, kind);
-  });
-}

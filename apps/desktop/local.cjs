@@ -113,12 +113,10 @@ class Local {
     // the context bridge).
     this.password = crypto.randomBytes(18).toString('base64url');
     const log = (n) => fs.openSync(path.join(data, n), 'a');
-    // 2026-11-12: config.json "local": {"modelUrl": "https://<ip>.sslip.io/v1", "modelKeyFile": "~/.arcnave/model_api_key"}
+    // 2026-11-12: config.json "local": {"modelUrl": "https://<ip>.sslip.io/v1"}
     // = the VM's HTTPS link (Caddy + key) instead of the IAP tunnel (measured: new connection 1.7 s vs 2.8 s). Unset =
-    // the tunnel as before. The harness reads the key through llm.api_key_file; the bridge (chat titles) through
-    // BRIDGE_LLM_KEY_FILE.
+    // the tunnel as before. The harness reads the key through llm.api_key_file (the bridge makes no model call).
     const modelUrl = this.c.modelUrl || `http://127.0.0.1:${this.c.modelPort}/v1`;
-    const keyFile = this.c.modelKeyFile ? this.c.modelKeyFile.replace(/^~(?=[\\/])/, require('node:os').homedir()) : '';
     // 2026-11-25 owner: "sonnet 5.5, haiku 5.5, opus 5.5 ... elathaum connect panu": the Claude rows of the composer's
     // model picker (harness config `models`) go through the T7 adapter on 127.0.0.1:18100 (tools\model-adapter\adapter.py,
     // Anthropic Messages API). It was started by hand before; the app starts it now with the desktop key (config.json
@@ -166,7 +164,7 @@ class Local {
       const bo = { cwd: path.join(r, 'bridge'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
         env: this.env({ BRIDGE_HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`, BRIDGE_HARNESS_TOKEN: token,
           BRIDGE_USER: 'owner', BRIDGE_PASSWORD: this.password,
-          BRIDGE_LLM_URL: modelUrl, BRIDGE_LLM_KEY_FILE: keyFile, ARCNAVE_DATA_DIR: path.join(data, 'harness'),
+          ARCNAVE_DATA_DIR: path.join(data, 'harness'),
           BRIDGE_DATA: path.join(data, 'bridge'), BRIDGE_WEB: path.join(data, 'web'), BRIDGE_SAFETY_PATH: path.join(r, 'safety') }) };
       this.supervise('bridge', () => spawn(py, ['harness_bridge.py', String(this.c.bridgePort)], bo), 'bridge.log');   // audit H4
     }

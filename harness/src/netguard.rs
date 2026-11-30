@@ -130,16 +130,6 @@ pub fn resolve_ips(host: &str, port: u16) -> Vec<IpAddr> {
     (host, port).to_socket_addrs().map(|i| i.map(|s| s.ip()).collect()).unwrap_or_default()
 }
 
-pub fn only_local(host: &str, port: u16) -> Option<String> {
-    let ips = resolve_ips(host, port);
-    let kinds: Vec<String> = ips.iter().map(|i| local_kind(&i.to_string())).collect();
-    if !ips.is_empty() && kinds.iter().all(|k| !k.is_empty()) { Some(kinds[0].clone()) } else { None }
-}
-
-pub fn any_private(host: &str, port: u16) -> bool {
-    resolve_ips(host, port).iter().any(|i| private_or_local(&i.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

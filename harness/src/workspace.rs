@@ -164,10 +164,6 @@ impl Workspace {
         git(&self.path, &["log", &format!("-{n}"), "--oneline"])
     }
 
-    pub fn diff_stat(&self) -> String {
-        git(&self.path, &["diff", "--stat", "HEAD~1", "HEAD"])
-    }
-
     /// Make the files exactly as they were at `rf` (files made since are removed; ignored folders stay). The current
     /// state is committed first, so a restore can itself be undone. A ref that looks like an option is refused.
     pub fn restore(&self, rf: &str) -> String {

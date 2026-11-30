@@ -93,7 +93,6 @@ check("3b memory-off chat made no memory call and saved nothing", not mem_calls(
 
 # 4. an update changes the existing memory instead of adding a duplicate
 s4 = f"mem4-{RUN}"
-n_before = len(topic)
 r4 = chat(s4, "Oru update: naan ippo 11th std ku poiten, Computer Science group. Adha maathiko.")
 print(f"[4] reply: {r4[:200]!r}")
 show(s4)

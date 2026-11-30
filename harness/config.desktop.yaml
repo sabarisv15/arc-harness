@@ -410,6 +410,7 @@ fixes:
   memory_tool: true  # 2026-11-28 owner "claude la iruka mari implement paniru": the model keeps memory itself (memory tool, MEMORY.md index + one file per memory, saved during the chat); false = the old note-after-run + nightly merge
   cwd_job_progress_notes: true  # 2026-11-29 (Claude Code desktop harness audit): bash cd carries over in the main chat inside the folder; a note when a background job exits; a progress note after 8 silent tool steps or 90 s; false = earlier behaviour
   background_wake: true  # 2026-11-29 (Claude Code desktop harness audit): main-chat bash background jobs outlive the turn (max 2 h) and their exit starts a new turn with a harness note; run_subagent run_in_background returns at once and its report comes back as a note; false = jobs stop at turn end
+  page_check: true   # 2026-11-29 owner ("rendum pani"): check_page is offered again beside Claude Code's tools so the model looks once at a page it wrote (six test scenes written blind: a tree trunk in front of the subject 3 times, pages too dark; chat t_588986c114 ran its own Playwright in bash for 96 calls). Needs browser.python above. false = no look, as since 2026-11-22
   # L and B off (owner 2026-11-02): both come from Anthropic's long-running-agent post (TB-style tasks). In chat the
   # probe sat in history as the model's own tool call and the draft note came with "hi", so Qwen3.8-Flash-Next went on
   # probing python/packages for a greeting. Claude Code states the environment as text (NATIVE_WORKSPACE_LINE here).

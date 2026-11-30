@@ -621,6 +621,10 @@ pub struct FixesConfig {
     /// takes run_in_background: the call returns the subagent's id at once and its report comes back as a note (between
     /// steps, or through the same wake-up). Off = jobs stop at turn end and run_subagent always waits.
     pub background_wake: bool,
+    /// 2026-11-29 owner ("rendum pani"): with claude_tools_only, check_page is offered again (the one Arcnave-only tool
+    /// brought back besides make_picture) so the model looks once at a page it wrote; needs browser.python. See
+    /// pytext::page_check_on. Off = pages are written without a look, as since 2026-11-22.
+    pub page_check: bool,
 }
 
 impl Default for FixesConfig {
@@ -638,7 +642,7 @@ impl Default for FixesConfig {
             time_capped_calls: false, full_trace: false, scan_check: false, budget_context_fixes: false,
             defer_tools: false, explicit_cache: false, todo_reminder: false, progress_reminder: false, file_changed_reminder: false, claude_tools_only: false,
             prompt_web_sources: false, fetch_scan_result: false, grep_totals: false, denial_stop: false, job_end_notice: false, keep_partial_stream: false, reply_style_note: false, system_rewrite: false, memory_tool: false,
-            cwd_job_progress_notes: false, background_wake: false,
+            cwd_job_progress_notes: false, background_wake: false, page_check: false,
         }
     }
 }
@@ -1231,7 +1235,7 @@ mod tests {
         mine["fixes"].as_object_mut().unwrap().remove("file_changed_reminder");
         mine["fixes"].as_object_mut().unwrap().remove("claude_tools_only");
         // Rust-only keys of 2026-11-26 (bench5: web sources, fetch warning on the result)
-        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool", "cwd_job_progress_notes", "background_wake"] {
+        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool", "cwd_job_progress_notes", "background_wake", "page_check"] {
             mine["fixes"].as_object_mut().unwrap().remove(k);
         }
         // Rust-only key: a private /tmp per chat in the WSL sandbox
