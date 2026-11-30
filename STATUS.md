@@ -5,7 +5,7 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
 
 ## Where things stand
 - **Git:** branch `security-audit-20261125`; the 2026-11-29 evening fixes are committed on top of 73b25e4 (the 11-29
-  morning and afternoon work); the ~17:00 and ~18:00 sections below are commit 066a0e7 and the ~18:40 one ccdc4d1, and the ~19:00 DeepSeek change after it, on top (owner: "commit pannu
+  morning and afternoon work); the ~17:00 and ~18:00 sections below are commit 066a0e7 and the ~18:40 one ccdc4d1, and the ~19:00 DeepSeek change after it, on top; everything from 2026-11-29 ~22:15 to the 2026-11-30 dead-code cleanup is 232c23b (owner 2026-11-30: "commit pani push panu github ku") (owner: "commit pannu
   push pannu"). All pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json, worktrees) and
   the test kit in `D:\Testing arcnaves\reply-tests`.
 - **Installed app:** 2026-11-29 ~18:16 (owner: "Install pannu", ran the installer and approved UAC himself; runs started
@@ -17,7 +17,7 @@ One page, rewritten (not appended) when things change. Everything before 2026-11
   Re-installed ~18:50 for Lora (UI only, harness exe unchanged; old installer `...before-lora-20261129.exe`): an old
   chat's answer shows in Lora on screen.
 
-## 2026-11-30 ~00:40: realistic scenes + check_page back (built in target\release only; NOT copied to tools, NOT installed, NOT committed)
+## 2026-11-30 ~00:40: realistic scenes + check_page back (built in target\release only; NOT copied to tools, NOT installed, committed 232c23b)
 Owner: "romba artificial ah iruku outputs konjam realistic ah irukanum", then "rendum pani, realism um seru output
 pakalam".
 - **check_page back** (`fixes.page_check`, on in config.desktop.yaml; `pytext::page_check_on` = claude_tools_only +
@@ -42,7 +42,7 @@ pakalam".
 - Seen at 00:40: nothing listens on :47900 (the app's harness); not stopped from this session (only the test harness
   pids were stopped). Another session's dead-code removal (next section) is in the same tree and in this build.
 
-## 2026-11-29 night: dead code and stale files removed (source only; NOT committed, NOT built, NOT installed)
+## 2026-11-29 night: dead code and stale files removed (source only; committed 232c23b, NOT built, NOT installed)
 Owner: "dead code stale lines elam paathu remove panu". No behaviour change intended; the installed exe is unchanged.
 - **Rust:** unreachable queue folder watches (`add_watch`, `poll_watches`, `glob_files`, the `watches` table; the live
   queue.sqlite had 0 rows), and uncalled `netguard::only_local` / `any_private`, `Workspace::diff_stat`,
@@ -61,7 +61,7 @@ Owner: "dead code stale lines elam paathu remove panu". No behaviour change inte
   (wire it to shutdown, or remove both?); Android `Api.rename/delete/approve/resume` and `Prefs.userName` look unused
   (no Android build here to check).
 
-## 2026-11-29 ~22:40: past-chat search held in code on a new chat's first message (installed ~22:40, NOT committed)
+## 2026-11-29 ~22:40: past-chat search held in code on a new chat's first message (installed ~22:40, committed 232c23b)
 Owner: "fix panu" (the open item below). `tools/pastchats.rs` `new_chat_hides_search`: on a new chat's first message
 (no earlier user turn in the session, past-chat search on, not a fresh session after an edit) conversation_search and
 recent_chats are left out unless the message asks about an earlier chat (`asks_about_earlier_chat`: English, Tanglish
@@ -72,7 +72,7 @@ both "still lagging … enhance the scene" chats were sent without the two tools
 file, one said the folder is empty and asked for it); "munnaadi voxel fire truck chat-la … continue pannu" searched and
 listed the old fixes. Installed: app closed, exe copied (hash checked), app reopened, :47900 /health 200, :47861 200.
 
-## 2026-11-29 ~23:00: three.js pages all came out in one look (skill text only, live on the next load_skill, NOT committed)
+## 2026-11-29 ~23:00: three.js pages all came out in one look (skill text only, live on the next load_skill, committed 232c23b)
 Owner: "three.js files paaru same pattern la iruku elame, prompt poruthu thana model mudivu edukanum", then "Aama, fix
 pannu". Five pages of four app chats since the page-design skill (t_588986c114, t_399a6e9cc4, t_59fc9cbe29,
 t_554d2c7344; DeepSeek V4.1 Flash, effort high): night or dusk 4 of 5 (1 dawn), near-black ground + cream text + one
@@ -97,7 +97,7 @@ treatment).
   `D:\Testing arcnaves\reply-tests\scene-vary-20261129`. Two runs per prompt is a small sample; not tried in the real
   app window or on another model.
 
-## 2026-11-29 ~23:20: page-design: the place first, then the whole skill as steps (skill text only, NOT committed)
+## 2026-11-29 ~23:20: page-design: the place first, then the whole skill as steps (skill text only, committed 232c23b)
 - **Place first** (owner: "antha scene enga nadakum environment epadi irukum nu oru reasoning oda irukanum ... eagle
   fish pudikuthu enga pudikum? suthi ena irukum?"): the skill asks where the subject really happens, what is around it
   (ground / near / middle / far / sky), what else moves, the moment, written as a PLACE / AROUND / ALIVE / MOMENT
@@ -127,7 +127,7 @@ treatment).
   Plan) -> the harness answered 500 and the chat got no reply; the page was already written and runs. Not looked into.
 - Test harness on :47952 stopped. Pages: `...\scene-vary-20261129\steps-*.html`.
 
-## 2026-11-29 ~22:15: past chats in a new chat, reply font weight (installer built ~22:17, NOT committed)
+## 2026-11-29 ~22:15: past chats in a new chat, reply font weight (installer built ~22:17, committed 232c23b)
 - **New chat carrying an old chat on** (owner: "puthu chat la palaya chat memory vantha ok but palaya chat oda
   continuation varuthu"). App chat t_a6aeb09faa: first message "still lagging in few details, try fixing and enhance
   the scene"; DeepSeek ran conversation_search + recent_chats by itself, found the fire-truck chat t_399a6e9cc4 and
