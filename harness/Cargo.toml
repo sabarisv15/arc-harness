@@ -44,6 +44,11 @@ bytes = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# On Linux, native-tls links OpenSSL; vendoring it keeps Linux builds and CI self-contained without libssl-dev,
+# while Windows (schannel) and macOS (Security.framework) continue using the OS TLS stack with zero C toolchain.
+[target.'cfg(target_os = "linux")'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 # already in the build through tokio; used directly for Job Objects (kill a command's whole process tree)
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }

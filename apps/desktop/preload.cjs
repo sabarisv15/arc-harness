@@ -48,6 +48,7 @@ contextBridge.exposeInMainWorld('arcnaveDesktop', {
     back: () => ipcRenderer.invoke('browser:back'),
     forward: () => ipcRenderer.invoke('browser:forward'),
     reload: () => ipcRenderer.invoke('browser:reload'),
+    stop: () => ipcRenderer.invoke('browser:stop'),
     state: () => ipcRenderer.invoke('browser:state'),
     tabs: () => ipcRenderer.invoke('browser:state').then((s) => (s ? s.tabs : [])),
     newTab: (url) => ipcRenderer.invoke('browser:new-tab', url ? String(url) : ''),   // -> tab id

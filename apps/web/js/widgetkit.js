@@ -168,7 +168,7 @@ function film(opt){
  var total=sc.reduce(function(a,s){return a+s.dur},0),T=0,run=false,last=null,rate=1,shown=-1,started=false;
  var box=document.createElement('div');box.className='ak-film';
  box.innerHTML='<div class="ak-sub" aria-live="polite"><span class="ak-n"></span><span class="ak-say"></span></div>'+
-  '<div class="ak-bar"><button class="ak-play primary" aria-label="Play"></button><div class="ak-track" role="slider" aria-label="Timeline" tabindex="0"></div>'+
+  '<div class="ak-bar"><button class="ak-play primary" aria-label="Play"></button><div class="ak-track" role="slider" aria-label="Timeline" aria-valuemin="0" aria-valuemax="'+Math.round(total)+'" aria-valuenow="0" tabindex="0"></div>'+
   '<span class="ak-time"></span><button class="ak-speed" aria-label="Speed">1x</button></div>';
  var anchor=$(opt.after)||document.querySelector('svg');
  if(anchor&&anchor.parentNode)anchor.parentNode.insertBefore(box,anchor.nextSibling);else document.body.appendChild(box);
@@ -186,7 +186,7 @@ function film(opt){
   var line=typeof sc[w.k].say==='function'?sc[w.k].say():(sc[w.k].say||'');
   if(w.k!==shown){shown=w.k;n.textContent=(w.k+1)+'/'+sc.length;say.classList.remove('in');void say.offsetWidth;say.classList.add('in')}
   if(say.textContent!==line)say.textContent=line;
-  tm.textContent=mm(T)+' / '+mm(total);
+  tm.textContent=mm(T)+' / '+mm(total);tr.setAttribute('aria-valuenow',String(Math.round(T)));
   var nx=!run&&hold&&T<total;pb.innerHTML=run?ICON.pause:(T>=total?ICON.again:nx?ICON.next:ICON.play);
   pb.setAttribute('aria-label',run?'Pause':T>=total?'Play again':nx?'Next step':'Play');pb.title=nx?'Next step':'';pb.classList.toggle('ak-next',nx)}
  function end(k){var a=0;for(var i=0;i<=k;i++)a+=sc[i].dur;return a}
@@ -202,7 +202,7 @@ function film(opt){
  var drag=false;tr.addEventListener('pointerdown',function(e){drag=true;tr.setPointerCapture(e.pointerId);at(e)});
  tr.addEventListener('pointermove',function(e){if(drag)at(e)});tr.addEventListener('pointerup',function(){drag=false});
  tr.addEventListener('keydown',function(e){if(e.key==='ArrowRight')seek(T+2);if(e.key==='ArrowLeft')seek(T-2)});
- document.addEventListener('keydown',function(e){if(e.key===' '&&e.target.tagName!=='INPUT'){e.preventDefault();run?pause():play()}});
+ document.addEventListener('keydown',function(e){if(e.key===' '&&!/^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(e.target.tagName)){e.preventDefault();run?pause():play()}});
  if(!sc.some(function(s){return s.say}))box.querySelector('.ak-sub').style.display='none';
  if(RM){T=sc[0].dur;}draw();
  if(!RM&&opt.autoplay!==false){try{var io=new IntersectionObserver(function(es){es.forEach(function(x){if(x.isIntersecting&&!started)play()})},{threshold:.6});io.observe(box)}catch(e){play()}}

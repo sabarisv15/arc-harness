@@ -201,7 +201,7 @@ class Turn {
     const rows = () => [...wrap.querySelectorAll('tr')].map((tr) => [...tr.children].map((c) => c.textContent.replace(/\s+/g, ' ').trim()));
     wrap.append(h('div', { class: 'table-tools' },
       h('button', { class: 'ib sm', type: 'button', 'data-tip': 'Copy table', 'aria-label': 'Copy table', onclick: (e) => copyText(rows().map((r) => r.join('\t')).join('\n'), e.currentTarget) }, icon('copy', 15)),
-      h('button', { class: 'ib sm', type: 'button', 'data-tip': 'Download CSV', 'aria-label': 'Download table as CSV', onclick: () => download('table.csv', '﻿' + rows().map((r) => r.map((c) => '"' + c.replace(/"/g, '""') + '"').join(',')).join('\r\n'), 'text/csv;charset=utf-8') }, icon('down', 15)),
+      h('button', { class: 'ib sm', type: 'button', 'data-tip': 'Download CSV', 'aria-label': 'Download table as CSV', onclick: () => download('table.csv', '﻿' + rows().map((r) => r.map((c) => { const s = /^[=+\-@\t\r]/.test(c) ? "'" + c : c; return '"' + s.replace(/"/g, '""') + '"'; }).join(',')).join('\r\n'), 'text/csv;charset=utf-8') }, icon('down', 15)),
       h('button', { class: 'ib sm', type: 'button', 'data-tip': 'Open large', 'aria-label': 'Open table large', onclick: () => this.page.app.showNode('Table', (() => { const d = h('div', { class: 'md' }); const t = wrap.querySelector('table').cloneNode(true); d.append(h('div', { class: 'table-wrap' }, t)); return d; })()) }, icon('expand', 15))));
   }
 
@@ -698,8 +698,10 @@ export class Page {
     if (isImage(f.path)) { const imgs = this.allFiles.filter((x) => isImage(x.path)); const list = (imgs.length ? imgs : [f]).map((x) => ({ src: api.fileUrl(this.ws, x.path), name: baseName(x.path), dl: api.fileUrl(this.ws, x.path, true) })); this.app.lightbox(list, Math.max(0, imgs.findIndex((x) => x.path === f.path))); return; }
     const body = h('div', { class: 'viewer-body pad' }, h('p', { text: 'Opening…' }));
     const more = h('button', { class: 'ib boxed', type: 'button', 'aria-label': 'More', 'data-tip': 'More' }, icon('dots', 17));
+    const ext = (f.path.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
+    const openTabUrl = /^(html?|svg)$/i.test(ext) ? dl : url;
     more.addEventListener('click', () => menu(more, [
-      { icon: 'out', label: 'Open in new tab', onclick: () => window.open(url, '_blank', 'noopener') },
+      { icon: 'out', label: /^(html?|svg)$/i.test(ext) ? 'Download file' : 'Open in new tab', onclick: () => window.open(openTabUrl, '_blank', 'noopener,noreferrer') },
       { icon: 'copy', label: 'Copy file name', onclick: () => copyText(f.path) }], { align: 'end' }));
     const full = h('button', { class: 'ib boxed', type: 'button', 'aria-label': 'Full width', 'data-tip': 'Full width', onclick: () => this.viewerSlot.classList.toggle('full') }, icon('expand', 17));
     this.viewerSlot.className = 'viewer';
@@ -707,14 +709,13 @@ export class Page {
       h('a', { class: 'ib boxed', href: dl, download: name, 'aria-label': 'Download', 'data-tip': 'Download' }, icon('down', 17)), full,
       h('button', { class: 'ib boxed', type: 'button', 'aria-label': 'Close', 'data-tip': 'Close', onclick: () => this.closeViewer() }, icon('x', 17))), body);
     this.viewerSlot.hidden = false; this.rail.hidden = true; this.thread.classList.remove('has-rail');
-    const ext = (f.path.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
     if (/^html?$/.test(ext)) {
-      // The harness sends workspace files with "Content-Security-Policy: sandbox": the page has no origin and runs no script.
-      const frame = h('iframe', { src: url, title: name, referrerpolicy: 'no-referrer' });
+      // Sandboxed iframe (no scripts, no same-origin) plus server CSP sandbox for defense in depth.
+      const frame = h('iframe', { src: url, title: name, sandbox: '', referrerpolicy: 'no-referrer' });
       frame.addEventListener('load', () => { let reach = false; try { reach = !!frame.contentDocument; } catch (e) { reach = false; } if (reach) frame.replaceWith(h('p', { class: 'ans-note quiet', text: 'This page could not be shown safely. Download it to open it.' })); });
       body.className = 'viewer-body'; body.replaceChildren(frame); return;
     }
-    if (ext === 'pdf') { body.className = 'viewer-body'; body.replaceChildren(h('iframe', { src: url, title: name })); return; }
+    if (ext === 'pdf') { body.className = 'viewer-body'; body.replaceChildren(h('iframe', { src: url, title: name, referrerpolicy: 'no-referrer' })); return; }
     if (/^(md|txt|csv|tsv|json|py|js|ts|rs|css|yaml|yml|toml|sh|tex|log|xml)$/.test(ext) && f.size < 2 * 1024 * 1024) {
       try { const text = await (await fetch(url)).text(); body.replaceChildren(ext === 'md' ? h('div', { class: 'md ans' }, render(text)) : h('pre', { class: 'plain', text })); }
       catch (e) { body.replaceChildren(h('p', { text: 'Could not open this file.' })); }

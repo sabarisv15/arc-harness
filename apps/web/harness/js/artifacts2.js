@@ -26,22 +26,27 @@ export function loadScript(rel) {
 
 const vendorText = new Map();
 async function vendorSource(rel) {
-  if (!vendorText.has(rel)) vendorText.set(rel, fetch(VENDOR + rel).then((r) => { if (!r.ok) throw new Error(rel); return r.text(); }));
+  if (!vendorText.has(rel)) {
+    vendorText.set(rel, fetch(VENDOR + rel).then((r) => { if (!r.ok) throw new Error(rel); return r.text(); })
+      .catch((e) => { vendorText.delete(rel); throw e; }));
+  }
   return vendorText.get(rel);
 }
 
 /* ------------------------------------------------------------------ Mermaid */
-let mermaidReady = null, mermaidN = 0;
+let mermaidReady = null, mermaidTheme = null, mermaidN = 0;
 /** Draw Mermaid source into `box` as SVG. Mermaid's "strict" security level escapes labels and turns off click
  *  handlers in diagrams (mermaid docs, securityLevel), so model text cannot add script. */
 export async function renderMermaid(box, src) {
   if (!mermaidReady) {
-    mermaidReady = loadScript('mermaid/mermaid.min.js').then(() => {
-      const dark = document.documentElement.dataset.theme === 'dark';
-      window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default', fontFamily: 'inherit' });
-    });
+    mermaidReady = loadScript('mermaid/mermaid.min.js').catch((e) => { mermaidReady = null; throw e; });
   }
   await mermaidReady;
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'default';
+  if (mermaidTheme !== theme) {
+    window.mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme, fontFamily: 'inherit' });
+    mermaidTheme = theme;
+  }
   const id = 'mmd-' + (++mermaidN);
   try {
     const { svg } = await window.mermaid.render(id, src);
@@ -317,7 +322,11 @@ export function attachArtifactApi(frame, { threadId, path, confirm, signal }) {
         return;
       }
       if (!['get', 'set', 'delete', 'list'].includes(d.arcnaveApi)) { reply(null, 'Unknown call'); return; }
-      reply(await api(`/api/threads/${encodeURIComponent(threadId)}/artifact-api`, { method: 'POST', body: { path, op: d.arcnaveApi, ...a } }));
+      const body = { path, op: d.arcnaveApi, shared: !!a.shared };
+      if (a.key !== undefined) body.key = String(a.key);
+      if (a.value !== undefined) body.value = String(a.value);
+      if (a.prefix !== undefined) body.prefix = String(a.prefix);
+      reply(await api(`/api/threads/${encodeURIComponent(threadId)}/artifact-api`, { method: 'POST', body }));
     } catch (er) { reply(null, er.message || 'Failed'); }
   };
   addEventListener('message', on, { signal });                  // 2026-11-28 audit: removed on the next render (MDN)
@@ -460,14 +469,15 @@ export function deckControls(frame, { onSave, scripted = false, signal }) {
 }
 
 /** pptx / docx / xlsx and OpenDocument files shown as they look: the bridge renders a PDF with LibreOffice. */
-export function officeRendered(view, url) {
+export function officeRendered(view, url, { signal } = {}) {
   const box = el('div', 'office-render');
   const note = el('p', 'set-help', 'Rendering the file…');
   box.appendChild(note);
   view.appendChild(box);
-  return fetch(url, { credentials: 'same-origin' }).then(async (r) => {
+  return fetch(url, { credentials: 'same-origin', signal }).then(async (r) => {
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || r.status);
     const blob = await r.blob();
+    if (signal?.aborted || !box.isConnected) return null;
     const fr = el('iframe', 'pn-pdf'); fr.title = 'Rendered file';
     // 2026-11-28 audit: each render made a new blob URL and kept the old PDF in memory; the one it replaces is revoked
     // (MDN URL.revokeObjectURL). The desktop app's frame guard allows a blob: of the app's own origin (main.cjs).
@@ -479,6 +489,9 @@ export function officeRendered(view, url) {
   });
 }
 let lastOfficeBlob = null;
+export function revokeOfficeBlob() {
+  if (lastOfficeBlob) { URL.revokeObjectURL(lastOfficeBlob); lastOfficeBlob = null; }
+}
 
 /** 2026-11-29 owner ("ppt is good, but artifact UI is like old school"): a .pptx opened as a raw PDF in the browser's
  *  PDF viewer. Claude Slides (Help Center, Work with artifacts > Use Claude Slides with a keyboard, ha-17153992:86,

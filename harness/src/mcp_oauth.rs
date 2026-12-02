@@ -19,6 +19,7 @@
 //!  - RFC 8414 §3.3 (the metadata's `issuer` must be the issuer asked for), RFC 9207 (the `iss` response parameter),
 //!    RFC 6749 §2.3.1 / §6 (client authentication, refresh), RFC 7009 (revocation), RFC 8252 §7.3 (a loopback
 //!    redirect URI with an IP literal), FIPS 180-4 (SHA-256, for PKCE S256).
+//!
 //! No code was copied. Not done: Client ID Metadata Documents (they need an https-hosted client document), client
 //! secrets for pre-registered clients (Claude Code keeps those in the keychain, not in the config), headersHelper.
 //! Tokens are never logged or put in error texts; the files are readable by this Windows user only (protected DACL).
@@ -201,7 +202,37 @@ pub fn as_urls(issuer: &str) -> Vec<String> {
 /// mcp.md:360 (credentials only to an https or loopback token endpoint) and MCP "Communication Security" (every
 /// authorization server endpoint on https); the loopback exception lets a server on this computer sign in.
 pub fn secure_endpoint(url: &str) -> bool {
+    if url.contains('\\') {
+        return false;
+    }
     url.starts_with("https://") || (url.starts_with("http://") && crate::mcp_http::is_local(url))
+}
+
+/// SEC-9: permit loopback OAuth endpoints ONLY when the MCP server itself is loopback.
+/// For remote MCP servers, require https:// and apply netguard::private_or_local() to block SSRF
+/// against localhost, RFC-1918, link-local, and cloud metadata endpoints.
+pub fn secure_endpoint_for_server(endpoint: &str, server_url: &str, label: &str) -> Result<(), String> {
+    if endpoint.contains('\\') {
+        return Err(format!("Refusing {label} with invalid URL syntax"));
+    }
+    let parsed = reqwest::Url::parse(endpoint).map_err(|e| format!("Invalid {label} URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("Refusing {label} with embedded userinfo"));
+    }
+    let server_local = crate::mcp_http::is_local(server_url);
+    if server_local {
+        if !secure_endpoint(endpoint) {
+            return Err(format!("Refusing to send credentials to non-https {label} {} (mcp.md:360)", origin_of(endpoint)));
+        }
+        return Ok(());
+    }
+    if parsed.scheme() != "https" {
+        return Err(format!("Refusing non-https {label} {} for remote MCP server", origin_of(endpoint)));
+    }
+    if let Some(why) = crate::netguard::url_private_or_local(endpoint) {
+        return Err(format!("Refusing {label} {} for remote MCP server: {why}", origin_of(endpoint)));
+    }
+    Ok(())
 }
 
 /// The protected resource a metadata document names may be the server URL itself or a path prefix of it on the same
@@ -311,6 +342,7 @@ pub fn load(s: &Settings, url: &str) -> Option<Map<String, Value>> {
 }
 
 fn save(s: &Settings, url: &str, m: &Map<String, Value>) -> Result<(), String> {
+    use std::io::Write;
     let d = store_dir(s);
     std::fs::create_dir_all(&d).map_err(|e| format!("could not create the sign-in folder: {e}"))?;
     tighten(&d, true);
@@ -318,11 +350,28 @@ fn save(s: &Settings, url: &str, m: &Map<String, Value>) -> Result<(), String> {
     m.insert("server_url".into(), json!(canonical(url)));
     m.insert("updated_at".into(), json!(now_s()));
     let p = store_file(s, url);
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default())
-        .map_err(|e| format!("could not save the sign-in: {e}"))?;
+    // P3-23: unique UUID temp file created with 0o600 permissions before writing secret token bytes
+    let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    let payload = serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| format!("could not save the sign-in: {e}"))?;
+    if let Err(e) = f.write_all(payload.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not save the sign-in: {e}"));
+    }
+    drop(f);
     tighten(&tmp, false);
-    std::fs::rename(&tmp, &p).map_err(|e| format!("could not save the sign-in: {e}"))
+    if let Err(e) = std::fs::rename(&tmp, &p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("could not save the sign-in: {e}"));
+    }
+    Ok(())
 }
 
 /// Keep a pre-registered client's secret with the endpoint's sign-in, not in the config file (mcp.md:1146-1190: Claude
@@ -440,7 +489,8 @@ async fn send(rb: reqwest::RequestBuilder, what: &str, url: &str) -> Result<(u16
     Ok((st, h, body))
 }
 
-async fn get_json(s: &Settings, url: &str, what: &str, extra: &[(String, String)]) -> Result<Option<Map<String, Value>>, String> {
+async fn get_json(s: &Settings, server_url: &str, url: &str, what: &str, extra: &[(String, String)]) -> Result<Option<Map<String, Value>>, String> {
+    secure_endpoint_for_server(url, server_url, what)?;
     crate::mcp::reach_check(s, url, what)?;
     let mut rb = crate::mcp_http::client().get(url).header("Accept", "application/json");
     for (k, v) in extra {
@@ -506,9 +556,9 @@ async fn probe(cfg: &ServerConfig) -> HashMap<String, String> {
 
 /// The authorization server metadata of `issuer`, from the first well-known URL that answers; its `issuer` must be the
 /// one asked for (RFC 8414 §3.3).
-async fn fetch_as(s: &Settings, issuer: &str) -> Result<Map<String, Value>, String> {
+async fn fetch_as(s: &Settings, server_url: &str, issuer: &str) -> Result<Map<String, Value>, String> {
     for u in as_urls(issuer) {
-        if let Some(m) = get_json(s, &u, "authorization server metadata", &[]).await? {
+        if let Some(m) = get_json(s, server_url, &u, "authorization server metadata", &[]).await? {
             let got = s_of(&m, "issuer");
             if canonical(got).trim_end_matches('/') != canonical(issuer).trim_end_matches('/') {
                 return Err(format!("the authorization server metadata at {} names the issuer {:?}, not {:?}, so it was not used \
@@ -528,7 +578,7 @@ async fn discover(s: &Settings, cfg: &ServerConfig, challenge: &HashMap<String, 
     let mut prm: Option<Map<String, Value>> = None;
     for u in cands {
         let extra = origin_headers(&cfg.url, &u, &cfg.headers);
-        if let Some(m) = get_json(s, &u, "protected resource metadata", &extra).await? {
+        if let Some(m) = get_json(s, &cfg.url, &u, "protected resource metadata", &extra).await? {
             if !str_list(m.get("authorization_servers")).is_empty() {
                 prm = Some(m);
                 break;
@@ -552,26 +602,24 @@ async fn discover(s: &Settings, cfg: &ServerConfig, challenge: &HashMap<String, 
         if !mu.starts_with("https://") {
             return Err("oauth.authServerMetadataUrl must use https:// (mcp.md:1229)".into());
         }
-        let m = get_json(s, mu, "authorization server metadata", &[]).await?
+        let m = get_json(s, &cfg.url, mu, "authorization server metadata", &[]).await?
             .ok_or_else(|| format!("no authorization server metadata at {}", origin_of(mu)))?;
         (s_of(&m, "issuer").to_string(), m)
     } else if let Some(p) = &prm {
         // RFC 9728 §7.6: the client picks one of the listed authorization servers; the first is used
         let iss = str_list(p.get("authorization_servers")).remove(0);
-        (iss.clone(), fetch_as(s, &iss).await?)
+        (iss.clone(), fetch_as(s, &cfg.url, &iss).await?)
     } else {
         // mcp.md:1212: no protected resource metadata -> RFC 8414 metadata on the server's own origin
         let iss = origin_of(&cfg.url);
-        (iss.clone(), fetch_as(s, &iss).await.map_err(|e| format!("the server publishes no protected resource metadata and {e}"))?)
+        (iss.clone(), fetch_as(s, &cfg.url, &iss).await.map_err(|e| format!("the server publishes no protected resource metadata and {e}"))?)
     };
     for k in ["authorization_endpoint", "token_endpoint"] {
         let u = s_of(&meta, k);
         if u.is_empty() {
             return Err(format!("the authorization server metadata has no {k}"));
         }
-        if !secure_endpoint(u) {
-            return Err(format!("Refusing to send credentials to non-https {k} {} (mcp.md:360)", origin_of(u)));
-        }
+        secure_endpoint_for_server(u, &cfg.url, k)?;
     }
     // MCP 2025-11-25 "Authorization Code Protection": no code_challenge_methods_supported = no PKCE -> refuse
     if !str_list(meta.get("code_challenge_methods_supported")).iter().any(|m| m == "S256") {
@@ -613,9 +661,7 @@ fn flows() -> &'static Mutex<HashMap<String, Flow>> {
 
 /// RFC 7591 §3.1: register this app as a public client with the loopback redirect URI.
 async fn register(s: &Settings, cfg: &ServerConfig, reg: &str, redirect: &str) -> Result<Map<String, Value>, String> {
-    if !secure_endpoint(reg) {
-        return Err(format!("Refusing to send credentials to non-https registration endpoint {} (mcp.md:360)", origin_of(reg)));
-    }
+    secure_endpoint_for_server(reg, &cfg.url, "registration endpoint")?;
     crate::mcp::reach_check(s, reg, "client registration")?;
     let body = json!({"client_name": "Arcnave", "redirect_uris": [redirect], "grant_types": ["authorization_code", "refresh_token"],
                       "response_types": ["code"], "token_endpoint_auth_method": "none"});
@@ -714,6 +760,14 @@ pub async fn start(s: &Settings, cfg: &ServerConfig) -> Result<String, String> {
     let url = format!("{ep}{}{}", if ep.contains('?') { "&" } else { "?" }, crate::pyurl::urlencode(&pairs));
     let mut f = flows().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     f.retain(|_, x| x.created.elapsed() < FLOW_TTL);
+    // P3-23: bound pending OAuth flows map
+    while f.len() >= 64 {
+        if let Some(oldest) = f.iter().min_by_key(|(_, x)| x.created).map(|(k, _)| k.clone()) {
+            f.remove(&oldest);
+        } else {
+            break;
+        }
+    }
     f.insert(state, Flow { server: cfg.name.clone(), url: cfg.url.clone(), verifier, redirect, created: Instant::now(), found, client,
                            headers: cfg.headers.clone() });
     Ok(url)
@@ -722,9 +776,7 @@ pub async fn start(s: &Settings, cfg: &ServerConfig) -> Result<String, String> {
 /// The token request (RFC 6749 §4.1.3 / §6) with the client's authentication (§2.3.1) and `resource` (RFC 8707).
 async fn token_call(s: &Settings, server_url: &str, headers: &BTreeMap<String, String>, endpoint: &str, client: &Map<String, Value>,
                     mut form: Vec<(&str, String)>) -> Result<Map<String, Value>, String> {
-    if !secure_endpoint(endpoint) {
-        return Err(format!("Refusing to send credentials to non-https token endpoint {} (mcp.md:360)", origin_of(endpoint)));
-    }
+    secure_endpoint_for_server(endpoint, server_url, "token endpoint")?;
     crate::mcp::reach_check(s, endpoint, "token endpoint")?;
     let (id, secret, method) = (s_of(client, "client_id"), s_of(client, "client_secret"), s_of(client, "auth_method"));
     let basic = method == "client_secret_basic" && !secret.is_empty();
@@ -765,7 +817,7 @@ fn token_record(v: &Map<String, Value>, old_refresh: Option<&str>) -> Value {
     if let Some(r) = v.get("refresh_token").and_then(Value::as_str).filter(|x| !x.is_empty()).or(old_refresh) {
         t.insert("refresh_token".into(), json!(r));
     }
-    if let Some(e) = v.get("expires_in").and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))) {
+    if let Some(e) = v.get("expires_in").and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))).filter(|x| x.is_finite() && *x > 0.0) {
         t.insert("expires_at".into(), json!(now_s() + e));
     }
     if let Some(sc) = v.get("scope").and_then(Value::as_str) {
@@ -816,7 +868,12 @@ pub async fn finish(s: &Settings, q: &HashMap<String, String>) -> Result<(String
 
 fn refresh_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     static L: std::sync::OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
-    L.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key.to_string()).or_default().clone()
+    let mut map = L.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // P3-23: prune idle refresh locks when map grows large
+    if map.len() > 256 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry(key.to_string()).or_default().clone()
 }
 
 /// RFC 6749 §6: a new access token from the stored refresh token. `seen` = the access token that was rejected: when
@@ -1025,5 +1082,13 @@ mod tests {
         assert_eq!(status(&s, u)["signed_in"], false);
         assert!(forget(&s, u) && load(&s, u).is_none());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sec_9_remote_server_cannot_use_loopback_or_private_oauth_endpoints() {
+        assert!(secure_endpoint_for_server("https://169.254.169.254/token", "https://mcp.example.com/mcp", "token_endpoint").is_err());
+        assert!(secure_endpoint_for_server("http://127.0.0.1:8080/token", "https://mcp.example.com/mcp", "token_endpoint").is_err());
+        assert!(secure_endpoint_for_server("http://127.0.0.1:8080/token", "http://127.0.0.1:9000/mcp", "token_endpoint").is_ok());
+        assert!(secure_endpoint_for_server("https://auth.example.com/token", "https://mcp.example.com/mcp", "token_endpoint").is_ok());
     }
 }

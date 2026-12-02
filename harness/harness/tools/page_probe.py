@@ -14,7 +14,7 @@ import json
 import mimetypes
 import sys
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 from playwright.sync_api import sync_playwright
 
@@ -49,8 +49,26 @@ def vendored(u):
     return f if f.is_relative_to(THREE) and f.is_file() else None
 
 
+def _url_allowed_external(url_str: str):
+    if netguard.has_unsafe_url_authority(url_str):
+        return False, "unsafe url authority"
+    u = urlparse(url_str)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False, "disallowed scheme"
+    if not allowed(u.hostname):
+        return False, "host not allowed"
+    if netguard.any_private(u.hostname, u.port or (443 if u.scheme == "https" else 80)):
+        return False, "local or private address"
+    return True, ""
+
+
 def route(r):
-    u = urlparse(r.request.url)
+    req_url = r.request.url
+    if netguard.has_unsafe_url_authority(req_url):
+        blocked_urls.add(req_url)
+        out["blocked"].append(req_url[:200] + " (unsafe url authority)")
+        return r.abort()
+    u = urlparse(req_url)
     v = vendored(u)
     if v:
         return r.fulfill(path=str(v), content_type="text/javascript" if v.suffix in (".js", ".mjs") else
@@ -61,16 +79,34 @@ def route(r):
         if f.is_relative_to(root) and f.is_file():             # path-aware, not a string prefix (A3)
             return r.fulfill(path=str(f), content_type=mimetypes.guess_type(f.name)[0] or "application/octet-stream")
         return r.fulfill(status=404, body="not found")
-    if u.scheme in ("http", "https") and allowed(u.hostname or ""):
-        # allowed_domains "*" means public sites, not this machine: loopback (vLLM, the harness API), link-local
-        # (169.254.169.254 cloud metadata) and private addresses are refused, redirects included (TOOLS-23-17, TOOLS-24-10)
-        if u.hostname and netguard.any_private(u.hostname, u.port or (443 if u.scheme == "https" else 80)):
-            blocked_urls.add(r.request.url)
-            out["blocked"].append(r.request.url[:200] + " (local or private address)")
+    ok, reason = _url_allowed_external(req_url)
+    if ok:
+        # PY-02: validate every 3xx redirect hop instead of letting Chromium follow redirects unchecked
+        cur_url = req_url
+        try:
+            for _ in range(5):
+                resp = r.fetch(url=cur_url, max_redirects=0)
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location") or resp.headers.get("Location") or ""
+                    if not loc:
+                        return r.fulfill(response=resp)
+                    nxt = urljoin(cur_url, loc)
+                    ok2, reason2 = _url_allowed_external(nxt)
+                    if not ok2:
+                        blocked_urls.add(nxt)
+                        out["blocked"].append(f"{nxt[:200]} (redirect blocked: {reason2})")
+                        return r.abort()
+                    cur_url = nxt
+                    continue
+                return r.fulfill(response=resp)
+            blocked_urls.add(cur_url)
+            out["blocked"].append(cur_url[:200] + " (too many redirects)")
             return r.abort()
-        return r.continue_()
-    blocked_urls.add(r.request.url)
-    out["blocked"].append(r.request.url[:200])
+        except Exception:
+            return r.abort()
+    blocked_urls.add(req_url)
+    suffix = f" ({reason})" if reason and reason != "host not allowed" else ""
+    out["blocked"].append(req_url[:200] + suffix)
     return r.abort()
 
 
@@ -160,8 +196,16 @@ with sync_playwright() as p:
         b = p.chromium.launch(args=["--use-angle=d3d11", "--enable-gpu", "--ignore-gpu-blocklist"])
     except Exception:
         b = p.chromium.launch(args=["--enable-unsafe-swiftshader", "--use-angle=swiftshader"])
-    pg = b.new_page(viewport={"width": a.get("width", 1280), "height": a.get("height", 800)})
-    pg.route("**/*", route)
+    ctx = b.new_context(
+        viewport={"width": a.get("width", 1280), "height": a.get("height", 800)},
+        service_workers="block",
+    )
+    # PY-02: enforce routing at BrowserContext level, block WebSockets, and close any window.open() popups
+    ctx.route("**/*", route)
+    if hasattr(ctx, "route_web_socket"):
+        ctx.route_web_socket("**/*", lambda ws: ws.close())
+    pg = ctx.new_page()
+    ctx.on("page", lambda popup: popup.close() if popup is not pg else None)
     pg.on("console", on_console)
     pg.on("pageerror", lambda e: out["page_errors"].append(str(e)[:2000]))
     pg.on("requestfailed", lambda q: None if q.url in blocked_urls else out["failed"].append(f"{q.url[:200]} ({q.failure})"))

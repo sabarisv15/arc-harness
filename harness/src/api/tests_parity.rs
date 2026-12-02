@@ -13,7 +13,7 @@ async fn chat(s: &Srv, sid: &str, extra: Value) -> (u16, Value) {
 }
 
 fn task_of(v: &Value) -> String {
-    v["records"].as_array().unwrap().iter().filter(|r| r["kind"] == "task").last()
+    v["records"].as_array().unwrap().iter().rfind(|r| r["kind"] == "task")
         .and_then(|r| r["text"].as_str()).unwrap_or("").to_string()
 }
 

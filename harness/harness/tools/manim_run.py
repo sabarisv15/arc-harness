@@ -7,6 +7,9 @@ already in its namespace and a reduced set of builtins (no __import__, open, eva
 """
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import traceback
 
@@ -19,13 +22,101 @@ SAFE_BUILTINS = ["abs", "all", "any", "bool", "dict", "enumerate", "filter", "fl
                  "property", "Exception", "ValueError", "IndexError", "KeyError", "TypeError", "ZeroDivisionError",
                  "True", "False", "None", "__build_class__", "__name__"]
 
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+_SENSITIVE_ENV_RE = re.compile(
+    r"(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|SESSION|PRIVATE|CERT|"
+    r"^AWS_|^GCP_|^GOOGLE_|^AZURE_|^ANTHROPIC_|^OPENAI_|^SARVAM_|^ARCNAVE_|^BRIDGE_|^GITHUB_|^GH_)",
+    re.IGNORECASE,
+)
+
+
+def _scrubbed_env(out_dir: str) -> dict:
+    """Return a minimal environment stripped of all credentials and tokens (PY-01)."""
+    env = {}
+    for k, v in os.environ.items():
+        if _SENSITIVE_ENV_RE.search(k):
+            continue
+        if k in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR", "COMSPEC",
+                 "VIRTUAL_ENV", "FONTCONFIG_PATH", "FONTCONFIG_FILE", "XDG_DATA_DIRS"):
+            env[k] = v
+    env["HOME"] = out_dir
+    env["TMPDIR"] = out_dir
+    env["TEMP"] = out_dir
+    env["TMP"] = out_dir
+    env["ARCNAVE_MANIM_IN_SANDBOX"] = "1"
+    return env
+
+
+def _apply_resource_limits() -> None:
+    """Apply POSIX resource limits (CPU, open files, address space) as defense-in-depth (PY-01)."""
+    try:
+        import resource
+    except ImportError:
+        return
+    for limit_name, val in (
+        ("RLIMIT_CPU", 120),
+        ("RLIMIT_NOFILE", 256),
+        ("RLIMIT_AS", 4 * 1024 * 1024 * 1024),
+    ):
+        res = getattr(resource, limit_name, None)
+        if res is None:
+            continue
+        try:
+            soft, hard = resource.getrlimit(res)
+            target = val if hard < 0 else min(val, hard)
+            resource.setrlimit(res, (target, hard))
+        except (OSError, ValueError):
+            pass
+
+
+def _maybe_reexec_in_sandbox(raw_arg: str, out_dir: str) -> bool:
+    """On Linux with bwrap available, re-execute inside a network-isolated bwrap sandbox (PY-01)."""
+    if os.environ.get("ARCNAVE_MANIM_IN_SANDBOX") == "1":
+        return False
+    bwrap = shutil.which("bwrap") if sys.platform.startswith("linux") else None
+    if not bwrap:
+        return False
+    out_real = os.path.realpath(out_dir)
+    script_real = os.path.realpath(__file__)
+    cmd = [
+        bwrap,
+        "--unshare-net",
+        "--die-with-parent",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--bind", out_real, out_real,
+        "--chdir", out_real,
+        sys.executable, "-I", script_real, raw_arg,
+    ]
+    res = subprocess.run(cmd, env=_scrubbed_env(out_real), timeout=180)
+    sys.exit(res.returncode)
+
+
+def _validate_name(name: str) -> str:
+    s = str(name or "")
+    if not _SAFE_NAME_RE.match(s) or ".." in s:
+        raise ValueError("invalid output name (must match ^[A-Za-z0-9._-]+$)")
+    return s
+
 
 def main():
-    a = json.loads(sys.argv[1])
+    raw_arg = sys.argv[1]
+    a = json.loads(raw_arg)
+    _validate_name(a.get("name", ""))
     problems = check_scene(a["code"], a["scene"])
     if problems:
         print(json.dumps({"ok": False, "error": "scene not allowed:\n" + "\n".join(problems)}))
         return
+
+    out_dir = os.path.realpath(a["out_dir"])
+    _maybe_reexec_in_sandbox(raw_arg, out_dir)
+    # Scrub in-process env and enforce rlimits even when bwrap is unavailable
+    for k in list(os.environ.keys()):
+        if _SENSITIVE_ENV_RE.search(k) and k != "ARCNAVE_MANIM_IN_SANDBOX":
+            os.environ.pop(k, None)
+    _apply_resource_limits()
     import ast
     import builtins
     import math

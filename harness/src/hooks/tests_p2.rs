@@ -11,7 +11,7 @@ fn tdir(tag: &str) -> PathBuf {
     d
 }
 
-/// A cmd.exe hook command that prints `stdout` (and `stderr`) and exits with `code`.
+/// A cross-platform shell hook command that prints `stdout` (and `stderr`) and exits with `code`.
 fn script(dir: &Path, name: &str, stdout: &str, stderr: &str, code: i32) -> String {
     let mut parts = vec![];
     if !stderr.is_empty() {
@@ -20,10 +20,14 @@ fn script(dir: &Path, name: &str, stdout: &str, stderr: &str, code: i32) -> Stri
     if !stdout.is_empty() {
         let p = dir.join(format!("{name}.out"));
         std::fs::write(&p, stdout).unwrap();
-        parts.push(format!("type \"{}\"", p.display()));
+        if cfg!(windows) {
+            parts.push(format!("type \"{}\"", p.display()));
+        } else {
+            parts.push(format!("cat \"{}\"", p.display()));
+        }
     }
     parts.push(format!("exit {code}"));
-    parts.join(" & ")
+    parts.join(if cfg!(windows) { " & " } else { "; " })
 }
 
 fn cmd(c: &str) -> Value {
@@ -98,9 +102,15 @@ fn p2_helpers() {
     let allowed = vec!["ARC_P2_TOKEN".to_string()];
     assert_eq!(interpolate_header("Bearer $ARC_P2_TOKEN / ${ARC_P2_TOKEN} / $ARC_P2_OTHER.", &allowed), "Bearer s3cret / s3cret / .");
     // hooks.md:3406-3408
-    assert_eq!(worktree_path_of("banner\n\x1b[32mC:\\wt\\a\x1b[0m\n\n", "C:\\repo").as_deref(), Some("C:\\wt\\a"));
-    assert_eq!(worktree_path_of("sub\\x\\..\\y\n", "C:\\repo").as_deref(), Some("C:\\repo\\sub\\y"));
-    assert_eq!(worktree_path_of("  \n", "C:\\repo"), None);
+    if cfg!(windows) {
+        assert_eq!(worktree_path_of("banner\n\x1b[32mC:\\wt\\a\x1b[0m\n\n", "C:\\repo").as_deref(), Some("C:\\wt\\a"));
+        assert_eq!(worktree_path_of("sub\\x\\..\\y\n", "C:\\repo").as_deref(), Some("C:\\repo\\sub\\y"));
+        assert_eq!(worktree_path_of("  \n", "C:\\repo"), None);
+    } else {
+        assert_eq!(worktree_path_of("banner\n\x1b[32m/wt/a\x1b[0m\n\n", "/repo").as_deref(), Some("/wt/a"));
+        assert_eq!(worktree_path_of("sub/x/../y\n", "/repo").as_deref(), Some("/repo/sub/y"));
+        assert_eq!(worktree_path_of("  \n", "/repo"), None);
+    }
     assert_eq!(stop_failure_type("HTTP 429 Too Many Requests"), "rate_limit");
     assert_eq!(stop_failure_type("connection reset"), "unknown");
     // hooks.md:1171
@@ -274,7 +284,7 @@ async fn p2_if_filter_and_skipped_types() {
 async fn p2_handlers_run_in_parallel() {
     // hooks.md:403 - matching hooks run in parallel
     let d = tdir("par");
-    let slow = "ping -n 3 127.0.0.1 >nul & exit 0";
+    let slow = if cfg!(windows) { "ping -n 3 127.0.0.1 >nul & exit 0" } else { "sleep 1; exit 0" };
     let h = hooks_of(&d, &[("PreToolUse", None, vec![cmd(slow), cmd(&format!("{slow} ")), cmd(&format!("{slow}  "))])]);
     let t0 = Instant::now();
     let r = h.run("PreToolUse", Some("bash"), input()).await;
@@ -287,7 +297,7 @@ async fn p2_async_hook_delivers_on_a_later_turn() {
     // hooks.md:4263, 4297-4301
     let d = tdir("async");
     let out = script(&d, "as", "progress line\n{\"hookSpecificOutput\": {\"additionalContext\": \"tests passed\"}, \"systemMessage\": \"done\", \"decision\": \"block\"}", "", 0);
-    let mut a = cmd(&format!("ping -n 2 127.0.0.1 >nul & {out}"));
+    let mut a = cmd(&if cfg!(windows) { format!("ping -n 2 127.0.0.1 >nul & {out}") } else { format!("sleep 1; {out}") });
     a["async"] = json!(true);
     let h = hooks_of(&d, &[("PostToolUse", None, vec![a])]);
     let t0 = Instant::now();
@@ -426,8 +436,13 @@ async fn p2_prompt_hooks() {
 async fn p2_hooks_run_in_the_session_folder() {
     // hooks.md:405 (current directory), 547 (CLAUDE_PROJECT_DIR), 3406 (WorktreeCreate path = last stdout line)
     let d = tdir("cwd");
-    let h = hooks_of(&d, &[("SessionStart", None, vec![cmd("cd & echo %CLAUDE_PROJECT_DIR%")]),
-                           ("WorktreeCreate", None, vec![cmd("echo banner & echo wt\\made")])]);
+    let (c_cwd, c_wt) = if cfg!(windows) {
+        ("cd & echo %CLAUDE_PROJECT_DIR%", "echo banner & echo wt\\made")
+    } else {
+        ("pwd; echo \"$CLAUDE_PROJECT_DIR\"", "echo banner; echo wt/made")
+    };
+    let h = hooks_of(&d, &[("SessionStart", None, vec![cmd(c_cwd)]),
+                           ("WorktreeCreate", None, vec![cmd(c_wt)])]);
     let c = h.run("SessionStart", Some("startup"), Map::new()).await.context;
     let want = d.display().to_string();
     assert_eq!(c.len(), 1);

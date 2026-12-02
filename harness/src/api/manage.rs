@@ -246,7 +246,7 @@ impl App {
         }
     }
 
-    pub(super) fn skill_install(&self, h: &HeaderMap, bytes: &Bytes) -> Response<Body> {
+    pub(super) async fn skill_install(&self, h: &HeaderMap, bytes: &Bytes) -> Response<Body> {
         let ct = header(h, "content-type").unwrap_or("");
         let data: Vec<u8> = if ct.starts_with("multipart/form-data") {
             match parse_multipart(ct, bytes).and_then(|ps| ps.into_iter().find(|p| p.filename.is_some())) {
@@ -258,14 +258,17 @@ impl App {
         };
         let all = self.skills_all();
         let taken: Vec<String> = all.all().iter().filter(|s| s.source != crate::skills::SkillSource::User).map(|s| s.name.clone()).collect();
-        match crate::skillmgr::install_zip(&self.settings, &data, &taken) {
-            Ok(name) => {
+        let settings = self.settings.clone();
+        let res = tokio::task::spawn_blocking(move || crate::skillmgr::install_zip(&settings, &data, &taken)).await;
+        match res {
+            Ok(Ok(name)) => {
                 self.rebuild_skills();
                 let row = self.skills_all().ui_rows_with(&crate::skillmgr::disabled(&self.settings)).as_array()
                     .and_then(|a| a.iter().find(|r| r["name"] == json!(name)).cloned()).unwrap_or(Value::Null);
                 json_resp(200, json!({"ok": true, "name": name, "skill": row}))
             }
-            Err(crate::skillmgr::InstallError(st, msg)) => json_resp(st, json!({"error": msg})),
+            Ok(Err(crate::skillmgr::InstallError(st, msg))) => json_resp(st, json!({"error": msg})),
+            Err(e) => err_obj(500, &format!("install task failed: {e}"), "error"),
         }
     }
 
@@ -385,7 +388,17 @@ impl App {
 
     pub(super) fn mcp_server_enabled(&self, name: &str, bytes: &Bytes) -> Response<Body> {
         let Some(on) = bool_body(bytes, "enabled") else { return json_resp(400, json!({"error": "body must be {\"enabled\": true|false}"})) };
-        if !crate::mcp::server_name_ok(name) && !name.starts_with("plugin:") {
+        let valid_plugin = name.strip_prefix("plugin:").is_some_and(|rest| {
+            let mut parts = rest.split(':');
+            let p = parts.next().unwrap_or("");
+            let s = parts.next().unwrap_or("");
+            parts.next().is_none()
+                && !p.is_empty()
+                && !s.is_empty()
+                && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && crate::mcp::server_name_ok(s)
+        });
+        if !crate::mcp::server_name_ok(name) && !valid_plugin {
             return json_resp(400, json!({"error": "not a server name"}));
         }
         match crate::mcp::set_server_enabled(&self.settings, name, on) {
@@ -515,12 +528,32 @@ impl App {
         if choice.as_deref() == Some("never") {
             return refuse(format!("{} is set to Never in Settings > Connectors", t.name));
         }
+        if self.gate.mode_for(&sid) == crate::approvals::Mode::Plan && !t.read_only {
+            return refuse(format!("{} is blocked in Plan Mode (not read-only)", t.name));
+        }
         let p = &self.settings.permissions;
         let mut rules = crate::permrules::Rules::from_lists(&p.allow, &p.ask, &p.deny, "");
+        // P3-14: merge project .claude/settings.json and .claude/settings.local.json permission rules
+        for fname in ["settings.json", "settings.local.json"] {
+            let sp = Path::new(&chat.workdir).join(".claude").join(fname);
+            if let Ok(raw) = std::fs::read_to_string(&sp) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(po) = v.get("permissions").and_then(Value::as_object) {
+                        for (k, kind) in [("allow", crate::permrules::Kind::Allow), ("ask", crate::permrules::Kind::Ask), ("deny", crate::permrules::Kind::Deny)] {
+                            if let Some(arr) = po.get(k).and_then(Value::as_array) {
+                                for item in arr.iter().filter_map(Value::as_str) {
+                                    rules.add(kind, item, &chat.workdir);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for raw in self.gate.session_rules(&sid) {
             rules.add(crate::permrules::Kind::Allow, &raw, "");
         }
-        let pctx = crate::permrules::PathCtx { cwd: String::new(), home: String::new(), ci: cfg!(windows) };
+        let pctx = crate::permrules::PathCtx { cwd: chat.workdir.clone(), home: String::new(), ci: cfg!(windows) };
         let hit = crate::permrules::check(&rules, &t.name, &args, &pctx, &|_| false);
         if let Some(h) = hit.as_ref().filter(|h| h.kind == crate::permrules::Kind::Deny) {
             return refuse(format!("{} is blocked by the permission rule {}", t.name, h.rule));
@@ -557,8 +590,11 @@ impl App {
         eprintln!("[arc-harness] mcp app call: {} {} ok={}", t.server, t.remote, r.is_ok());
         bus().emit(&sid, "mcp_app_call", data!("server" => server.clone(), "tool" => t.name.clone(), "ok" => r.is_ok()));
         match r {
-            Ok(v) => json_resp(200, v),
-            Err(e) => json_resp(502, json!({"error": crate::gates::redact_tokens(&e).0, "status": crate::mcp::error_status(&e)})),
+            Ok(mut v) => {
+                redact_json_value(&mut v);
+                json_resp(200, v)
+            }
+            Err(e) => json_resp(502, json!({"error": crate::applog::redact_secrets(&e), "status": crate::mcp::error_status(&e)})),
         }
     }
 
@@ -578,6 +614,7 @@ impl App {
 
     // ------------------------------------------------------------ R10 memory
 
+    #[allow(clippy::result_large_err)]
     fn memory_of(&self, user: &str, scope: Option<&str>) -> Result<Memory, Response<Body>> {
         match scope.filter(|s| !s.is_empty() && *s != "account") {
             None => Memory::new(&self.settings, user).map_err(|e| err_obj(400, &e, "bad_user")),
@@ -672,3 +709,32 @@ pub const MCP_DIRECTORY: [DirEntry; 3] = [
                auth: "header", auth_documented: true, interactive: false, source: "CC mcp.md:1004-1009",
                setup_url: "https://github.com/settings/personal-access-tokens" },
 ];
+
+/// Recursively redact secrets/tokens in JSON string values (depth-bounded).
+pub(crate) fn redact_json_value(v: &mut Value) {
+    fn walk(v: &mut Value, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        match v {
+            Value::String(s) => {
+                let red = crate::applog::redact_secrets(s);
+                if red != *s {
+                    *s = red;
+                }
+            }
+            Value::Array(a) => {
+                for item in a {
+                    walk(item, depth + 1);
+                }
+            }
+            Value::Object(m) => {
+                for (_, val) in m.iter_mut() {
+                    walk(val, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(v, 0);
+}

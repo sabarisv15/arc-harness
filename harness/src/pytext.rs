@@ -25,20 +25,26 @@ pub fn cto_text(s: &str) -> String {
     let rules = RULES.get_or_init(|| {
         let r = |p: &str| regex::Regex::new(p).unwrap();
         vec![
-            // the system prompt's places
+            // the system prompt's places (both legacy prompts.SYSTEM and prompts_rw.SYSTEM)
             (r(r"in\s+the\s+app\s+and\s+in\s+check_page\s+even\s+with\s+Web\s+off\.\s+No\s+browser\s+is\s+installed\s+inside\s+the\s+sandbox;\s+when\s+check_page\s+is\s+in\s+your\s+tools,\s+it\s+opens\s+a\s+/work\s+page\s+in\s+a\s+real\s+headless\s+Chromium\s+outside\s+the\s+sandbox,\s+so\s+test\s+web\s+pages\s+with\s+check_page,\s+not\s+by\s+looking\s+for\s+a\s+browser\s+in\s+bash\."),
              "in the app even with Web off. Playwright with headless Chromium is installed in the sandbox: to test a web page you made, load the webapp-testing skill and run a Playwright script in bash."),
+            (r(r"No\s+browser\s+is\s+installed\s+inside\s+the\s+sandbox;\s+when\s+check_page\s+is\s+in\s+your\s+tools,\s+it\s+opens\s+a\s+/work\s+page\s+in\s+a\s+real\s+headless\s+Chromium\s+outside\s+the\s+sandbox,\s+so\s+test\s+web\s+pages\s+with\s+check_page,\s+not\s+by\s+looking\s+for\s+a\s+browser\s+in\s+bash\."),
+             "Playwright with headless Chromium is available in the sandbox: to test a web page you made, load the webapp-testing skill and run a Playwright script in bash."),
+            (r(r"HTML/UI\s+via\s+`check_page`"), "HTML/UI via a Playwright script (webapp-testing skill)"),
             // parity p13 (2026-11-28): the model asked with ask_user, then the permission prompt asked again. Claude Code
             // asks once, through the tool permission prompt, and an approval already in the user's request is consent.
             (r(r"needs\s+confirm_action\s+first;"), "needs the user's yes first. A user message that asks for that exact \
              action is their yes: make the call, and the application shows its own permission prompt; do not ask again \
              with ask_user. Ask with ask_user, and wait, only when the action goes beyond what they asked;"),
+            (r(r"Ask\s+via\s+`?confirm_action`?\s+before\s+irreversible\s+or\s+external\s+actions"),
+             "Confirm with the user before irreversible or external actions (an explicit user request for that action is consent; let the application permission prompt handle tool approval instead of asking twice with ask_user)"),
+            (r(r"`?confirm_action`?"), "user confirmation"),
             // Web notes and the environment line
             (r(r", and check_page pages can load only files from /work, so a page that loads scripts or fonts from a CDN shows blocked requests there"), ""),
             (r(r", and check_page pages can load any site"), ""),
             (r(r", and for a web page that loads scripts or fonts from a CDN, let check_page load them: its browser can open any site"), ""),
             (r(r"\s+When check_page is in your tools, it opens a page from the folder in a real headless Chromium\."), ""),
-            // view_pages -> read with pages
+            // view_pages -> read with pages (string range syntax matching read's JSON schema)
             (r(r"view_pages\(path=([^)]*)\) or read\(path=[^)]*\)"), "read(path=$1)"),
             (r(r"view_pages\(path="), "read(path="),
             (r(r"view_pages or read\("), "read("),
@@ -49,9 +55,10 @@ pub fn cto_text(s: &str) -> String {
             (r(r"view that region again cropped or zoomed"), "crop that region with python in bash and read the crop"),
             (r(r"\(read, grep, glob, view_pages \.\.\.\)"), "(read, grep, glob ...)"),
             (r(r"read, grep, glob and view_pages"), "read, grep and glob"),
-            (r(r"\(for view_pages\)"), "(for read with pages=[N])"),
-            (r(r"with\s+view_pages"), "as an image with read(path, pages=[N])"),
-            (r(r"view_pages"), "read(path, pages=[N])"),
+            (r(r"\(for view_pages\)"), "(for read with pages=\"1-5\")"),
+            (r(r"with\s+view_pages"), "as an image with read(path, pages=\"1-5\")"),
+            (r(r"`view_pages`"), "`read(path, pages=\"1-5\")`"),
+            (r(r"view_pages"), "read(path, pages=\"1-5\")"),
             (r(r"the OCR text of transcribe_pages"), "the page text"),
             (r(r"transcribe_pages could not read"), "The page text could not give"),
             (r(r"check_page"), "a Playwright script (webapp-testing skill)"),
@@ -247,7 +254,16 @@ mod tests {
         }
         assert!(sys.contains("load the webapp-testing skill and run a Playwright script in bash"));
         assert!(sys.contains("is their yes: make the call") && sys.contains("do not ask again with ask_user"));
-        assert!(sys.contains("as an image with read(path, pages=[N]) instead of guessing"));
+        assert!(sys.contains("as an image with read(path, pages=\"1-5\") instead of guessing"));
+        // Also verify prompts_rw::SYSTEM produces clean, non-garbled cto_text with zero removed tool names
+        let rw = cto_text(crate::prompts_rw::SYSTEM);
+        for n in ARCNAVE_ONLY_TOOLS.iter().chain(["todo_write"].iter()) {
+            assert!(!rw.contains(n), "prompts_rw::SYSTEM still names {n}: {rw}");
+        }
+        assert!(rw.contains("Playwright with headless Chromium is available in the sandbox"));
+        assert!(!rw.contains("when a Playwright script (webapp-testing skill) is in"));
+        assert!(rw.contains("read(path, pages=\"1-5\")"));
+        assert!(!rw.contains("pages=[N]"));
         // an upload notice: one way to look at a page, not the same call twice
         let n = cto_text("Look at them as images with view_pages(path=/work/docs/ab/x.pdf, pages=[N]) or read(path=/work/docs/ab/x.pdf, pages=[N]); you see");
         assert_eq!(n, "Look at them as images with read(path=/work/docs/ab/x.pdf, pages=[N]); you see");

@@ -90,9 +90,9 @@ export function cleanTask(t) {
 }
 
 let toastBox;
-export function toast(text, ms = 3200) {
-  if (!toastBox) { toastBox = h('div', { class: 'toasts', role: 'status' }); document.body.append(toastBox); }
-  const t = h('div', { class: 'toast', text });
+export function toast(text, ms = 3200, { kind } = {}) {
+  if (!toastBox) { toastBox = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'false' }); document.body.append(toastBox); }
+  const t = h('div', { class: 'toast' + (kind ? ' ' + kind : ''), role: kind === 'error' ? 'alert' : 'status', text });
   toastBox.append(t);
   setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 220); }, ms);
 }

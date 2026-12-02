@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 fn redacted(s: &Settings) -> serde_json::Value {
     let mut v = serde_json::to_value(s).unwrap_or_default();
-    for (sec, k) in [("llm", "api_key")] {
+    {
+        let (sec, k) = ("llm", "api_key");
         if v[sec][k].as_str().map(|x| !x.is_empty() && x != "EMPTY").unwrap_or(false) {
             v[sec][k] = json!("<set>");
         }
@@ -34,7 +35,7 @@ async fn main() {
     let cfg = args.get(1).filter(|_| split > 1).map(String::as_str);
     let text = args.get(split + 1..).map(|t| t.join(" ")).unwrap_or_default();
     let loaded = match cmd {
-        "config" | "health" | "ask" | "sandbox" | "tool" | "run" | "tb" | "serve" => match load_settings(cfg) {
+        "config" | "health" | "ask" | "sandbox" | "tool" | "run" | "tb" | "serve" | "adapter" | "bridge" => match load_settings(cfg) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("{e}");
@@ -156,7 +157,7 @@ async fn main() {
             let wd = std::path::Path::new(&s.paths.data_dir).join("_run_rs");
             let _ = std::fs::create_dir_all(&wd);
             let mut o = OrchOpts::new(s.clone(), &wd.to_string_lossy());
-            o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DenyAll), None, s.gates.clone(), arc_harness::events::bus().clone())));
+            o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::DenyAll), None, s.gates.clone(), arc_harness::events::bus().clone()).headless()));
             o.tools = Some(Arc::new(arc_harness::subagents::registry_with_subagents()));
             let mut orch = match Orchestrator::new(o).await {
                 Ok(x) => x,
@@ -215,7 +216,7 @@ async fn main() {
             // headless: every approval is answered "allow" (ARCNAVE_AUTO_APPROVE), and ask_user is not offered: nobody
             // answers it (Claude Code -p offers AskUserQuestion only with a permission host, CC2-08-591; TB 2.1
             // configure-git-webserver asked, got no answer and configured an imagined server)
-            o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), arc_harness::events::bus().clone())));
+            o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), arc_harness::events::bus().clone()).headless()));
             // P0-D (TB 4.0 medical-claims-processing): the task's MCP servers, written by the Harbor agent into the
             // user-scope file <data_dir>/mcp.json, are connected as a chat's are (api.rs chat_tools; mcp.md:847)
             let mc = arc_harness::mcp::connect_folder(&s, std::path::Path::new(wd)).await;
@@ -285,6 +286,24 @@ async fn main() {
             if let Err(e) = arc_harness::api::serve(s.clone()).await {
                 eprintln!("{e}");
                 arc_harness::applog::error(&format!("serve: {e}"));
+                std::process::exit(1)
+            }
+        }
+        "adapter" => {
+            // arc-harness adapter [config.yaml]: the native Rust model adapter (replaces tools/model-adapter/adapter.py)
+            let cfg = arc_harness::adapter::AdapterConfig::from_env(&s);
+            println!("adapter listening on http://{}:{} -> {}", cfg.bind_host, cfg.port, cfg.upstream_base_url);
+            if let Err(e) = arc_harness::adapter::serve(cfg).await {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        "bridge" => {
+            // arc-harness bridge [config.yaml]: the native Rust web/session bridge (replaces bridge/harness_bridge.py)
+            let cfg = arc_harness::bridge::BridgeConfig::from_env(&s);
+            println!("bridge listening on http://{}:{} -> harness {}", cfg.bind_host, cfg.port, cfg.harness_url);
+            if let Err(e) = arc_harness::bridge::serve(cfg).await {
+                eprintln!("{e}");
                 std::process::exit(1)
             }
         }

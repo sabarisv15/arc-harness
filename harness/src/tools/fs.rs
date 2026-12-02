@@ -257,7 +257,7 @@ fn known(ctx: &ToolContext, p: &Path, whole: bool) -> bool {
 pub async fn mark_bash_view(ctx: &ToolContext, cmd: &str, truncated: bool, shown_chars: Option<usize>) {
     let Some((target, mut whole)) = bash_view_target(cmd) else { return };
     let Ok(p) = tool_path(ctx, &target).await else { return };
-    if !p.is_file() {
+    if !p.is_file() || std::fs::metadata(&p).is_ok_and(|m| m.len() > 16 * 1024 * 1024) {
         return;
     }
     let Ok(data) = std::fs::read(&p) else { return };
@@ -281,7 +281,21 @@ fn link_refused(path: &str) -> String {
     format!("[error] {path} is a link (symlink or junction), and write/edit do not follow links: the file it points to may              be outside the chat's folder. Write to the real file's path instead, or remove the link first.")
 }
 
+fn has_windows_ads(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    // Allow a single drive-letter colon like `C:\...` or `C:/...`, reject any other `:` (NTFS Alternate Data Streams).
+    let rest = if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        &s[2..]
+    } else {
+        &s
+    };
+    rest.contains(':')
+}
+
 fn git_protected(ctx: &ToolContext, p: &Path) -> Option<String> {
+    if has_windows_ads(p) {
+        return Some(format!("[error] {} contains a Windows Alternate Data Stream (:) which is not allowed.", p.display()));
+    }
     let rp = resolve(p);
     let root = resolve(Path::new(&ctx.workdir));
     if !is_within(&rp, &root) {
@@ -289,7 +303,7 @@ fn git_protected(ctx: &ToolContext, p: &Path) -> Option<String> {
     }
     let rel: Vec<String> = rp.components().skip(root.components().count())
         .map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    if rel.first().map(|f| f.to_lowercase() == ".git").unwrap_or(false) {
+    if rel.first().map(|f| f.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")).unwrap_or(false) {
         return Some(format!("[error] /work/{} is under /work/.git, a protected path: git hooks and config there would run \
                              outside the sandbox. write and edit cannot change it; leave the .git folder alone.", rel.join("/")));
     }
@@ -355,7 +369,7 @@ fn sandbox_name(ctx: &ToolContext, p: &Path, path: &str) -> String {
 }
 
 /// read on a PDF / image with scan_route "image": page checks as Claude Read does, then docs::read_media.
-async fn read_media_route(ctx: &ToolContext, p: &Path, path: &str, pages: &Value) -> Result<String, String> {
+async fn read_media_route(ctx: &ToolContext, p: &Path, path: &str, pages: &Value, region: &Value, zoom: &Value) -> Result<String, String> {
     let mx = if ctx.settings.ingest.agent_image_max_pages > 0 { ctx.settings.ingest.agent_image_max_pages } else { 20 } as usize;
     let mut pl: Option<Vec<i64>> = None;
     if suffix(p) == ".pdf" {
@@ -382,7 +396,7 @@ async fn read_media_route(ctx: &ToolContext, p: &Path, path: &str, pages: &Value
         }
     }
     let pages_v = pl.map(|l| json!(l)).unwrap_or(Value::Null);
-    super::docs::read_media(ctx, &sandbox_name(ctx, p, path), &pages_v, &Value::Null, &json!(1.0)).await
+    super::docs::read_media(ctx, &sandbox_name(ctx, p, path), &pages_v, region, zoom).await
 }
 
 // ------------------------------------------------------------------ read
@@ -417,6 +431,8 @@ fn read_schema_base(s: &crate::config::Settings, _: Option<&crate::skills::Skill
     let mx = if s.ingest.agent_image_max_pages > 0 { s.ingest.agent_image_max_pages } else { 20 };
     let mut p = read_params();
     p["properties"]["pages"] = json!({"type": "string", "description": format!("PDF only: pages to show, e.g. '3', '1-5' or '1,4,7' (at most {mx})")});
+    p["properties"]["region"] = json!({"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Image/PDF only: optional crop [x0, y0, x1, y1] as 0-1 fractions from top-left"});
+    p["properties"]["zoom"] = json!({"type": "number", "description": "Image/PDF only: with region, enlarge crop 1-4x"});
     Some((Some(READ_DESC.replace("{cap}", &cap.to_string()).replace("{media}", &MEDIA_IMAGE.replace("{mx}", &mx.to_string()))), Some(p)))
 }
 
@@ -447,17 +463,20 @@ async fn read(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     let ext = suffix(&p);
     if BINARY.contains(&ext.as_str()) {
         if MEDIA.contains(&ext.as_str()) && image_route(ctx) {
-            return Ok(note + &read_media_route(ctx, &p, &path, a.get("pages").unwrap_or(&Value::Null)).await?);
+            return Ok(note + &read_media_route(
+                ctx,
+                &p,
+                &path,
+                a.get("pages").unwrap_or(&Value::Null),
+                a.get("region").unwrap_or(&Value::Null),
+                a.get("zoom").unwrap_or(&Value::Null),
+            ).await?);
         }
         let how = if MEDIA.contains(&ext.as_str()) { "view_pages(path, pages=[...])" }
                   else { "python in bash (openpyxl / python-docx / zipfile) or the matching skill" };
         // T2: the note says which file was really opened
         return Ok(format!("{note}[error] {path} is a binary {ext} file and read shows text only. Use {how}."));
     }
-    let data = match std::fs::read(&p) {
-        Ok(d) => d,
-        Err(e) => return Ok(format!("[error] cannot read {path}: {e}")),
-    };
     let offset = arg_i64(&a, "offset");
     let limit = arg_i64(&a, "limit");
     let off_v = offset.filter(|o| *o != 0).unwrap_or(1);
@@ -469,6 +488,38 @@ async fn read(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         let room = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).context_room;
         room.map(|r| r - 2 * ctx.settings.budget.context_margin_tokens).filter(|r| *r > ctx.settings.budget.read_tool_max_tokens)
     } else { None };
+    // RS-17: check metadata().len() BEFORE std::fs::read(&p) so multi-GB files never OOM the harness
+    const MAX_READ_FILE_BYTES: u64 = 32 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&p) {
+        if meta.len() > MAX_READ_FILE_BYTES {
+            return Ok(format!("{note}[error] {path} is {} MB, exceeding the 32 MB safety cap for read. Use grep or bash to inspect a slice.",
+                              meta.len() / (1024 * 1024)));
+        }
+        if !ranged && large_cap.is_none() && meta.len() > WHOLE_FILE_MAX_BYTES as u64 {
+            let nl = std::fs::File::open(&p).ok().map(|mut f| {
+                use std::io::Read;
+                let mut buf = [0u8; 65536];
+                let mut count = 1usize;
+                while let Ok(n) = f.read(&mut buf) {
+                    if n == 0 { break; }
+                    count += buf[..n].iter().filter(|b| **b == b'\n').count();
+                }
+                count
+            });
+            return Ok(match nl {
+                Some(nl) => format!("{note}[error] {path} is {} KB ({nl} lines), over the 256 KB limit for reading a whole file. \
+                                     Read a part with offset and limit (e.g. offset=1, limit=200), or grep for the lines you need.",
+                                    meta.len() / 1024),
+                None => format!("{note}[error] {path} is {} KB, over the 256 KB limit for reading a whole file. \
+                                 Read a part with offset and limit (e.g. offset=1, limit=200), or grep for the lines you need.",
+                                meta.len() / 1024),
+            });
+        }
+    }
+    let data = match std::fs::read(&p) {
+        Ok(d) => d,
+        Err(e) => return Ok(format!("[error] cannot read {path}: {e}")),
+    };
     if !ranged && large_cap.is_none() && data.len() > WHOLE_FILE_MAX_BYTES {
         let nl = data.iter().filter(|b| **b == b'\n').count() + 1;
         return Ok(format!("{note}[error] {path} is {} KB ({nl} lines), over the 256 KB limit for reading a whole file. \
@@ -729,6 +780,109 @@ fn crlf_new(new: &str) -> String {
     out
 }
 
+/// Strip `read`'s `    12| ` line-number prefix from every line if all non-empty lines carry it.
+fn strip_read_prefixes(s: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"^[ \t]*\d+\|( |$)").unwrap());
+    let lines: Vec<&str> = s.split('\n').collect();
+    let mut saw_nonempty = false;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let stripped_cr = line.strip_suffix('\r').unwrap_or(line);
+        if stripped_cr.trim().is_empty() {
+            out.push(line);
+            continue;
+        }
+        saw_nonempty = true;
+        let m = re.find(stripped_cr)?;
+        out.push(&line[m.end()..]);
+    }
+    saw_nonempty.then(|| out.join("\n"))
+}
+
+/// Find a unique contiguous line span in `text` whose lines match `old` after trimming trailing horizontal spaces/tabs.
+/// Returns the exact `(byte_start, byte_end)` slice in `text` only when there is strictly 1 match.
+fn unique_rtrim_span(text: &str, old: &str) -> Option<(usize, usize)> {
+    let old_lines: Vec<&str> = old.split('\n').map(|l| l.trim_end_matches([' ', '\t', '\r'])).collect();
+    if old_lines.is_empty() || old_lines.iter().all(|l| l.is_empty()) {
+        return None;
+    }
+    let mut spans: Vec<(usize, usize, &str)> = vec![];
+    let mut off = 0usize;
+    for chunk in text.split_inclusive('\n') {
+        let end = off + chunk.len();
+        let clean = chunk.trim_end_matches(['\n', '\r', ' ', '\t']);
+        spans.push((off, end, clean));
+        off = end;
+    }
+    if off < text.len() {
+        let rem = &text[off..];
+        spans.push((off, text.len(), rem.trim_end_matches(['\r', ' ', '\t'])));
+    }
+    let k = old_lines.len();
+    if spans.len() < k {
+        return None;
+    }
+    let old_has_trailing_nl = old.ends_with('\n');
+    let mut found: Option<(usize, usize)> = None;
+    for i in 0..=spans.len() - k {
+        if (0..k).all(|j| spans[i + j].2 == old_lines[j]) {
+            let start = spans[i].0;
+            let mut end = spans[i + k - 1].1;
+            if !old_has_trailing_nl && text[..end].ends_with('\n') {
+                end -= 1;
+                if end > start && text[..end].ends_with('\r') {
+                    end -= 1;
+                }
+            }
+            if found.is_some() {
+                return None; // ambiguous: never guess when more than one span matches
+            }
+            found = Some((start, end));
+        }
+    }
+    found
+}
+
+/// Locate the closest matching region in `text` for a failed `old` snippet so the model can correct `old`
+/// on the next turn without burning an extra `read` call.
+fn closest_match_hint(text: &str, old: &str) -> Option<String> {
+    let anchors: Vec<&str> = old.lines().map(str::trim).filter(|l| l.len() >= 4).collect();
+    if anchors.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let win = old.lines().count().clamp(1, 20);
+    let mut best_score = 0usize;
+    let mut best_idx = 0usize;
+    for i in 0..lines.len() {
+        let end = (i + win).min(lines.len());
+        let mut score = 0usize;
+        for a in &anchors {
+            if lines[i..end].iter().any(|l| l.trim() == *a || l.contains(*a)) {
+                score += 1;
+            }
+        }
+        if score > best_score {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+    if best_score == 0 {
+        return None;
+    }
+    let lo = best_idx.saturating_sub(1);
+    let hi = (best_idx + win.min(6) + 1).min(lines.len());
+    let snip: String = (lo..hi)
+        .map(|idx| format!("{:6}| {}", idx + 1, lines[idx]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!("\nClosest region (lines {}-{}):\n{snip}", lo + 1, hi))
+}
+
 async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String> {
     let path = arg_str(&a, "path").unwrap_or_default();
     if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode {
@@ -787,9 +941,29 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
             return Ok("[error] old and new are the same; nothing to change.".into());
         }
     }
-    let n = text.matches(old.as_str()).count();
+    let mut n = text.matches(old.as_str()).count();
+    let mut rtrim_span: Option<(usize, usize)> = None;
+    if n == 0 && !replace_all {
+        if let Some(stripped_old) = strip_read_prefixes(&old) {
+            let candidate = if old_crlf { stripped_old.replace('\n', "\r\n") } else { stripped_old };
+            if text.matches(candidate.as_str()).count() == 1 {
+                old = candidate;
+                if let Some(stripped_new) = strip_read_prefixes(&new) {
+                    new = if old_crlf { crlf_new(&stripped_new) } else { stripped_new };
+                }
+                n = 1;
+            }
+        }
+        if n == 0 {
+            if let Some(span) = unique_rtrim_span(&text, &old) {
+                rtrim_span = Some(span);
+                n = 1;
+            }
+        }
+    }
     if n == 0 {
-        return Ok(format!("[error] old text not found in {path}. {}", if changed {
+        let hint = closest_match_hint(&text, &old).unwrap_or_default();
+        return Ok(format!("[error] old text not found in {path}. {}{hint}", if changed {
             "The file has changed since you read it: read it again, then copy `old` from that read."
         } else {
             "Read the lines again and copy them exactly (spaces, tabs and line breaks count; leave out the '    12| ' \
@@ -815,7 +989,13 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         return Ok(format!("[error] old text matches {n} places in {path} (lines {at}). Add surrounding lines to make it \
                            unique, or set replace_all=true to change every one."));
     }
-    let out = if replace_all { text.replace(old.as_str(), &new) } else { text.replacen(old.as_str(), &new, 1) };
+    let out = if let Some((s, e)) = rtrim_span {
+        format!("{}{}{}", &text[..s], new, &text[e..])
+    } else if replace_all {
+        text.replace(old.as_str(), &new)
+    } else {
+        text.replacen(old.as_str(), &new, 1)
+    };
     ctx.checkpoint_before_write(&p);
     replace_file(&p, out.as_bytes()).map_err(|e| format!("OSError: {e}"))?; // LOG-01c-071 / LOG2E-W25-08
     {
@@ -1146,9 +1326,10 @@ fn grep_scan(a: &ScanArgs, skipped: &mut Vec<String>) -> ScanRes {
                         if !res.entries.is_empty() && lo as i64 > last + 1 {
                             res.entries.push("--".into());
                         }
-                        for j in (lo as i64).max(last + 1) as usize..=hi {
+                        let start = (lo as i64).max(last + 1) as usize;
+                        for (j, line) in lines.iter().enumerate().take(hi + 1).skip(start) {
                             let sep = if hit.contains(&j) { ":" } else { "-" };
-                            res.entries.push(format!("{shown}{sep}{}{sep}{}", j + 1, cut(lines[j])));
+                            res.entries.push(format!("{shown}{sep}{}{sep}{}", j + 1, cut(line)));
                         }
                         last = last.max(hi as i64);
                     }
@@ -1445,7 +1626,7 @@ async fn glob_tool(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     if found.is_empty() {
         return Ok(format!("(no files match {} under /work)", pystr::repr(&pattern)) + &skip_note(&skipped, "path") + &late_note);
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut out: Vec<String> = found.iter().take(GLOB_MAX).map(|(_, p)| {
         let rel = rel_posix(p, &root);
         if p.is_dir() { format!("/work/{rel}/") } else {

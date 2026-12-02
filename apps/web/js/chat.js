@@ -41,9 +41,15 @@ export class ChatScreen {
     this.suggestEl = root.querySelector('#suggestions');
 
     this.stick = true;                        // follow the stream unless the student scrolled up
+    this._lastScrollTop = 0;
+    this.scrollEl.addEventListener('wheel', (e) => { if (e.deltaY < 0) this.stick = false; }, { passive: true });
     this.scrollEl.addEventListener('scroll', () => {
       const s = this.scrollEl;
-      this.stick = s.scrollHeight - s.scrollTop - s.clientHeight < 80;
+      const top = s.scrollTop;
+      const gap = s.scrollHeight - top - s.clientHeight;
+      if (top < this._lastScrollTop - 2) this.stick = false;
+      else if (gap < 24) this.stick = true;
+      this._lastScrollTop = top;
     }, { passive: true });
     this.form.addEventListener('submit', (e) => { e.preventDefault(); this.submit(); });
     this.stopBtn.addEventListener('click', () => this.stop());
@@ -97,6 +103,7 @@ export class ChatScreen {
   newChat() {
     this.cancelTurn();
     this.chatId = null; this.busy = false; this.current = null;
+    this.listEl.querySelectorAll('img[src^="blob:"]').forEach((img) => { try { URL.revokeObjectURL(img.src); } catch {} });
     this.listEl.textContent = '';
     this.messages.forEach((m) => m.dispose());
     this.messages = [];

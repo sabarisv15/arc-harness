@@ -176,15 +176,25 @@ class Api(private val prefs: Prefs) {
 
 private fun String.toHttpUrlOrNullSafe(): HttpUrl? = this.toHttpUrlOrNull()
 
-/** The Cloud Run VM switch (android/vm-switch/main.py). */
+/** The Cloud Run VM switch (android/vm-switch/main.py). Disables redirects so X-Switch-Key is never leaked (AND-02). */
 class VmSwitch(private val prefs: Prefs) {
-    private val http = OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(90, TimeUnit.SECONDS).build()
+    private val http = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .build()
     val configured get() = prefs.switchUrl.isNotBlank() && prefs.switchKey.isNotBlank()
 
     suspend fun call(action: String): JsonObject = withContext(Dispatchers.IO) {
-        val r = Request.Builder().url(prefs.switchUrl).header("X-Switch-Key", prefs.switchKey)
+        val target = prefs.switchUrl.toHttpUrlOrNull()
+        if (target == null || !target.isHttps) {
+            throw ApiError(0, "CONFIG", "VM switch URL must be a valid https:// address")
+        }
+        val r = Request.Builder().url(target).header("X-Switch-Key", prefs.switchKey)
             .post("""{"action":"$action"}""".toRequestBody("application/json".toMediaType())).build()
         http.newCall(r).execute().use { resp ->
+            if (resp.isRedirect) throw ApiError(resp.code, "REDIRECT", "VM switch returned an unexpected redirect")
             val t = resp.body?.string() ?: ""
             val o = runCatching { Json.parseToJsonElement(t).jsonObject }.getOrNull() ?: JsonObject(emptyMap())
             if (!resp.isSuccessful) throw ApiError(resp.code, o.str("error") ?: "HTTP", o.str("detail") ?: o.str("error") ?: "HTTP ${resp.code}")

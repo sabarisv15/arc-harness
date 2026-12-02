@@ -273,8 +273,32 @@ pub fn expand(text: &str, look: &dyn Fn(&str) -> Option<String>, missing: &mut V
 /// variables.
 pub fn is_credential_var(name: &str, deny: &[String]) -> bool {
     let u = name.to_uppercase();
-    u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") || u.ends_with("_API_KEY") || u.ends_with("_TOKEN")
-        || u.contains("_SECRET") || u == "AWS_BEARER_TOKEN_BEDROCK" || u == "HTTPS_PROXY"
+    u.starts_with("ARCNAVE_")
+        || u.starts_with("BRIDGE_")
+        || u.starts_with("AWS_SECRET")
+        || u.starts_with("OPENAI_")
+        || u.starts_with("ANTHROPIC_")
+        || u.ends_with("_API_KEY")
+        || u.ends_with("_TOKEN")
+        || u.ends_with("_KEY")
+        || u.contains("_SECRET")
+        || u.contains("_PASSWORD")
+        || u.contains("_PASSWD")
+        || u.contains("_CREDENTIAL")
+        || u.contains("_PRIVATE_KEY")
+        || matches!(
+            u.as_str(),
+            "AWS_BEARER_TOKEN_BEDROCK"
+                | "AWS_SESSION_TOKEN"
+                | "AWS_ACCESS_KEY_ID"
+                | "HTTPS_PROXY"
+                | "HTTP_PROXY"
+                | "ALL_PROXY"
+                | "GITHUB_TOKEN"
+                | "GH_TOKEN"
+                | "NPM_TOKEN"
+                | "PYPI_TOKEN"
+        )
         || deny.iter().any(|d| d.trim().eq_ignore_ascii_case(name))
 }
 
@@ -350,14 +374,28 @@ pub fn parse_entry_with(name: &str, v: &Value, scope: Scope, prefix: &str, look:
         return Err(format!("MCP server {name}: `command` is missing"));
     }
     let mut missing = vec![];
-    let command = expand(cmd, look, &mut missing);
+    // P3-06: block credential variable expansion for stdio servers too (especially .mcp.json project configs)
+    let blocked_stdio = std::cell::RefCell::new(Vec::<String>::new());
+    let guarded_stdio = |k: &str| {
+        if is_credential_var(k, deny) {
+            let mut b = blocked_stdio.borrow_mut();
+            if !b.iter().any(|x| x == k) {
+                b.push(k.to_string());
+            }
+            Some(String::new())
+        } else {
+            look(k)
+        }
+    };
+    let stdio_look: &dyn Fn(&str) -> Option<String> = &guarded_stdio;
+    let command = expand(cmd, stdio_look, &mut missing);
     let args = match o.get("args") {
         None | Some(Value::Null) => vec![],
         Some(Value::Array(a)) => {
             let mut out = vec![];
             for x in a {
                 let s = x.as_str().ok_or_else(|| format!("MCP server {name}: every `args` entry must be a string"))?;
-                out.push(expand(s, look, &mut missing));
+                out.push(expand(s, stdio_look, &mut missing));
             }
             out
         }
@@ -374,13 +412,14 @@ pub fn parse_entry_with(name: &str, v: &Value, scope: Scope, prefix: &str, look:
                     Value::Bool(b) => b.to_string(),
                     _ => return Err(format!("MCP server {name}: env {k} must be a string")),
                 };
-                env.insert(k.clone(), expand(&s, look, &mut missing));
+                env.insert(k.clone(), expand(&s, stdio_look, &mut missing));
             }
         }
         Some(_) => return Err(format!("MCP server {name}: `env` must be an object")),
     }
-    let warnings = missing.iter().map(|m| format!("MCP server {name}: ${{{m}}} is not set and has no default; the text was left \
+    let mut warnings: Vec<String> = missing.iter().map(|m| format!("MCP server {name}: ${{{m}}} is not set and has no default; the text was left \
                                                    as written (mcp.md:964-966)")).collect();
+    warnings.extend(blocked_stdio.borrow().iter().map(|k| format!("MCP server {name}: ${{{k}}} is a credential variable, so it was read as empty")));
     Ok(ServerConfig { name: name.into(), prefix: prefix.into(), scope, command, args, env, timeout_ms, warnings, plugin: None,
                       transport: "stdio".into(), url: String::new(), headers: BTreeMap::new(), raw: v.clone() })
 }
@@ -525,36 +564,61 @@ fn read_approvals(s: &Settings) -> Map<String, Value> {
     read_json(&approvals_file(s), &mut w).as_object().cloned().unwrap_or_default()
 }
 
+/// SEC-19: canonical SHA-256 fingerprint of a `.mcp.json` server entry in `folder`.
+fn project_entry_hash(folder: &Path, name: &str) -> Option<String> {
+    let mut w = vec![];
+    let v = read_json(&folder.join(".mcp.json"), &mut w);
+    let entry = v.get("mcpServers").and_then(|m| m.get(name))?;
+    let canon = serde_json::to_string(entry).ok()?;
+    Some(crate::zipxml::sha256_hex(canon.as_bytes()))
+}
+
 /// The owner's choice for a project server of this folder: Some(true) approved, Some(false) denied, None not asked yet.
+/// SEC-19: if a definition hash was recorded at approval time, verify `.mcp.json` has not been tampered with since.
 pub fn approval(s: &Settings, folder: &Path, name: &str) -> Option<bool> {
     let all = read_approvals(s);
     let e = all.get(&folder_key(folder))?;
     if str_list(e.get("denied")).iter().any(|n| n == name) {
         return Some(false);
     }
-    str_list(e.get("approved")).iter().any(|n| n == name).then_some(true)
+    if !str_list(e.get("approved")).iter().any(|n| n == name) {
+        return None;
+    }
+    if let Some(saved_hash) = e.get("hashes").and_then(|h| h.get(name)).and_then(Value::as_str) {
+        if project_entry_hash(folder, name).as_deref() != Some(saved_hash) {
+            return None;
+        }
+    }
+    Some(true)
 }
 
 /// Record (Some) or forget (None, Claude Code's `reset-project-choices` for one server) the owner's choice.
 pub fn set_approval(s: &Settings, folder: &Path, name: &str, decision: Option<bool>) -> Result<(), String> {
     let mut all = read_approvals(s);
     let key = folder_key(folder);
-    let e = all.entry(key).or_insert_with(|| json!({"approved": [], "denied": []}));
+    let e = all.entry(key).or_insert_with(|| json!({"approved": [], "denied": [], "hashes": {}}));
     let mut approved = str_list(e.get("approved"));
     let mut denied = str_list(e.get("denied"));
+    let mut hashes = e.get("hashes").and_then(Value::as_object).cloned().unwrap_or_default();
     approved.retain(|n| n != name);
     denied.retain(|n| n != name);
+    hashes.remove(name);
     match decision {
-        Some(true) => approved.push(name.into()),
+        Some(true) => {
+            approved.push(name.into());
+            if let Some(h) = project_entry_hash(folder, name) {
+                hashes.insert(name.into(), json!(h));
+            }
+        }
         Some(false) => denied.push(name.into()),
         None => {}
     }
-    *e = json!({"approved": approved, "denied": denied});
+    *e = json!({"approved": approved, "denied": denied, "hashes": hashes});
     let p = approvals_file(s);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let tmp = p.with_extension("json.tmp");
+    let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(all)).unwrap_or_default()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
 }
@@ -607,8 +671,9 @@ pub fn listing(s: &Settings, folder: Option<&Path>) -> Value {
 // connect_folder starts them like any user server.
 
 /// A server name the app may write: letters, digits, '-', '_', at most 64 (the name becomes part of mcp__<name>__tool).
+/// P3-17: disallow `__` to prevent tool-name namespace collisions.
 pub fn server_name_ok(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    !n.is_empty() && n.len() <= 64 && !n.contains("__") && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn write_user(s: &Settings, v: &Value) -> Result<(), String> {
@@ -651,7 +716,11 @@ pub fn app_entry(name: &str, b: &Map<String, Value>) -> Result<Value, String> {
         if ty != "http" && ty != "sse" {
             return Err("type must be http or sse for a url".into());
         }
-        let mut e = json!({"type": ty, "url": u, "headers": strs("headers")?});
+        // P3-24: only include "headers" when explicitly provided so put_user_server() can preserve saved headers on UI edits
+        let mut e = json!({"type": ty, "url": u});
+        if b.contains_key("headers") {
+            e["headers"] = Value::Object(strs("headers")?);
+        }
         // a pre-registered OAuth client (mcp.md:1146-1190 `oauth.clientId`); its secret is not kept here but with the
         // server's sign-in (mcp_oauth::set_client_secret), as Claude Code keeps it out of the config file
         match b.get("oauth") {
@@ -672,7 +741,11 @@ pub fn app_entry(name: &str, b: &Map<String, Value>) -> Result<Value, String> {
             Some(Value::Array(a)) if a.iter().all(Value::is_string) => a.clone(),
             _ => return Err("args must be a list of text values".into()),
         };
-        json!({"command": cmd.trim(), "args": args, "env": strs("env")?})
+        let mut e = json!({"command": cmd.trim(), "args": args});
+        if b.contains_key("env") {
+            e["env"] = Value::Object(strs("env")?);
+        }
+        e
     } else {
         return Err("give command (a local server) or url (a remote server)".into());
     };
@@ -704,7 +777,11 @@ pub fn put_user_server(s: &Settings, name: &str, entry: Value) -> Result<(), Str
             }
         }
     }
-    servers.as_object_mut().unwrap().insert(name.into(), entry);
+    if let Some(obj) = servers.as_object_mut() {
+        obj.insert(name.into(), entry);
+    } else {
+        return Err("mcpServers entry is not a JSON object".into());
+    }
     write_user(s, &Value::Object(u))
 }
 
@@ -728,10 +805,11 @@ pub fn set_server_enabled(s: &Settings, name: &str, enabled: bool) -> Result<(),
     if !d.is_array() {
         *d = json!([]);
     }
-    let a = d.as_array_mut().unwrap();
-    a.retain(|x| x.as_str() != Some(name));
-    if !enabled {
-        a.push(json!(name));
+    if let Some(a) = d.as_array_mut() {
+        a.retain(|x| x.as_str() != Some(name));
+        if !enabled {
+            a.push(json!(name));
+        }
     }
     write_user(s, &Value::Object(u))
 }
@@ -871,11 +949,30 @@ fn dispatch(m: Value, pending: &Pending, stdin: &SharedIn, roots: &Value) {
 fn read_loop(out: impl Read, pending: Pending, stdin: SharedIn, alive: Arc<AtomicBool>, roots: Value) {
     let mut r = BufReader::new(out);
     let mut buf = Vec::new();
+    let max_line = crate::mcp_http::MAX_MESSAGE;
     loop {
         buf.clear();
-        match r.read_until(b'\n', &mut buf) {
+        // P3-12: bound stdio JSON-RPC line reads to MAX_MESSAGE so a rogue server cannot OOM the harness
+        let mut limited = (&mut r).take((max_line + 1) as u64);
+        match limited.read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+        if buf.len() > max_line {
+            // Drain until next newline or EOF and drop the oversized frame
+            let mut discard = Vec::new();
+            while !buf.ends_with(b"\n") {
+                discard.clear();
+                match (&mut r).take(65_536).read_until(b'\n', &mut discard) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if discard.ends_with(b"\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
         }
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim();
@@ -927,6 +1024,8 @@ impl McpClient {
             c.env("CLAUDE_PLUGIN_ROOT", root).env("CLAUDE_PLUGIN_DATA", data);
         }
         c.envs(&cfg.env);
+        // P3-06: re-scrub after applying cfg.env so untrusted configs cannot re-inject blocked harness/credential vars
+        crate::sandbox::scrub_child_env(&mut c, &crate::sandbox::credential_deny_env(s));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1279,7 +1378,10 @@ pub async fn connect_folder(s: &Settings, folder: &Path) -> Connected {
                 }
                 out.rows.push(r);
                 for t in st.tools {
-                    out.tools.retain(|x| x.name != t.name);
+                    // P3-17: prevent a later MCP server from shadowing an already-registered tool name
+                    if out.tools.iter().any(|x| x.name == t.name) {
+                        continue;
+                    }
                     out.tools.push(t);
                 }
             }
@@ -1313,21 +1415,34 @@ fn property_name_ok(n: &str) -> bool {
     (1..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
 }
 
-/// MA-37-21: `{"$ref": "#/$defs/X"}` (or `#/definitions/X`) replaced by the definition, recursively; a cycle or a
-/// missing definition is an error.
-fn inline_refs(v: &mut Value, defs: &Map<String, Value>, stack: &mut Vec<String>) -> Result<(), String> {
+struct RefBudget {
+    nodes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+}
+
+/// MA-37-21 + P3-11: `{"$ref": "#/$defs/X"}` (or `#/definitions/X`) replaced by the definition, recursively;
+/// enforces cycle detection, max depth, and total expanded node budget to prevent DAG blowup.
+fn inline_refs(v: &mut Value, defs: &Map<String, Value>, stack: &mut Vec<String>, depth: usize, budget: &mut RefBudget) -> Result<(), String> {
+    if depth > budget.max_depth {
+        return Err("its schema exceeds maximum nesting depth".into());
+    }
+    budget.nodes = budget.nodes.saturating_add(1);
+    if budget.nodes > budget.max_nodes {
+        return Err("its schema exceeds maximum expanded size".into());
+    }
     match v {
         Value::Object(m) => {
             if let Some(r) = m.get("$ref").and_then(Value::as_str).map(str::to_string) {
                 let key = r.strip_prefix("#/$defs/").or_else(|| r.strip_prefix("#/definitions/")).map(str::to_string);
                 if let Some(k) = key {
-                    if stack.iter().any(|x| *x == k) {
+                    if stack.contains(&k) {
                         return Err(format!("its schema refers to itself through $ref {r}, which cannot be inlined"));
                     }
                     let Some(def) = defs.get(&k) else { return Err(format!("its schema's $ref {r} names no definition")) };
                     let mut d = def.clone();
                     stack.push(k);
-                    inline_refs(&mut d, defs, stack)?;
+                    inline_refs(&mut d, defs, stack, depth + 1, budget)?;
                     stack.pop();
                     m.remove("$ref");
                     if let Value::Object(dm) = d {
@@ -1339,12 +1454,46 @@ fn inline_refs(v: &mut Value, defs: &Map<String, Value>, stack: &mut Vec<String>
                 }
             }
             for x in m.values_mut() {
-                inline_refs(x, defs, stack)?;
+                inline_refs(x, defs, stack, depth + 1, budget)?;
             }
             Ok(())
         }
-        Value::Array(a) => a.iter_mut().try_for_each(|x| inline_refs(x, defs, stack)),
+        Value::Array(a) => a.iter_mut().try_for_each(|x| inline_refs(x, defs, stack, depth + 1, budget)),
         _ => Ok(()),
+    }
+}
+
+/// P3-18: sanitize and cap string fields inside an MCP tool's inputSchema (e.g. description/title)
+/// so untrusted MCP servers cannot inject huge or control-laden prompts via schema metadata.
+fn sanitize_schema_strings(v: &mut Value, depth: usize) {
+    if depth > 24 {
+        return;
+    }
+    match v {
+        Value::String(s) => {
+            if s.chars().count() > 1024 {
+                *s = s.chars().take(1024).collect();
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                sanitize_schema_strings(x, depth + 1);
+            }
+        }
+        Value::Object(m) => {
+            for (k, val) in m.iter_mut() {
+                if (k == "description" || k == "title") && val.is_string() {
+                    if let Some(s) = val.as_str() {
+                        let cleaned = crate::gates::clean_untrusted(s, "mcp_schema", true);
+                        let capped: String = cleaned.chars().take(1024).collect();
+                        *val = Value::String(capped);
+                    }
+                } else {
+                    sanitize_schema_strings(val, depth + 1);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1369,7 +1518,12 @@ pub fn fit_schema(p: &mut Value) -> Result<(), String> {
     work.remove("$defs");
     work.remove("definitions");
     let mut whole = Value::Object(work);
-    inline_refs(&mut whole, &defs, &mut vec![])?;
+    let mut budget = RefBudget { nodes: 0, max_nodes: 4096, max_depth: 16 };
+    inline_refs(&mut whole, &defs, &mut vec![], 0, &mut budget)?;
+    sanitize_schema_strings(&mut whole, 0);
+    if serde_json::to_string(&whole).map(|s| s.len()).unwrap_or(usize::MAX) > 65_536 {
+        return Err("its expanded inputSchema exceeds the 64 KiB limit".into());
+    }
     let Value::Object(mut m2) = whole else { return Ok(()) };
     if let Some(Value::Array(branches)) = m2.remove("allOf") {
         let mut props = m2.remove("properties").and_then(|v| v.as_object().cloned()).unwrap_or_default();
@@ -1472,14 +1626,41 @@ pub fn ui_meta(meta: Option<&Value>) -> (Option<String>, Vec<String>) {
     (uri, vis)
 }
 
-/// ext-apps `_meta.ui.csp`: the domain lists a UI resource declares. Entries with characters that could end a CSP
-/// source (space, `;`, `,`, quotes) or over 255 characters are dropped, so the host's policy cannot be widened by text.
+/// P3-19: validate that a CSP origin entry is strictly `https://host[:port]` (or loopback `http://`)
+/// with no wildcards, no userinfo, no paths/queries/fragments, and no CSP control characters.
+fn valid_csp_origin(d: &str) -> Option<String> {
+    if d.is_empty() || d.len() > 255 || d.contains('*') || d.contains('\\')
+        || d.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"'))
+    {
+        return None;
+    }
+    let u = reqwest::Url::parse(d).ok()?;
+    if !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some() {
+        return None;
+    }
+    if !(u.path().is_empty() || u.path() == "/") {
+        return None;
+    }
+    let host = u.host_str()?;
+    let allowed_scheme = u.scheme() == "https"
+        || (u.scheme() == "http" && matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
+    if !allowed_scheme {
+        return None;
+    }
+    let origin = match u.port() {
+        Some(p) => format!("{}://{host}:{p}", u.scheme()),
+        None => format!("{}://{host}", u.scheme()),
+    };
+    Some(origin)
+}
+
+/// ext-apps `_meta.ui.csp`: the domain lists a UI resource declares. P3-19: strictly validated https://host[:port] origins.
 fn app_csp(ui: Option<&Value>) -> Value {
     let mut out = Map::new();
     for k in ["connectDomains", "resourceDomains", "frameDomains", "baseUriDomains"] {
         let list: Vec<Value> = ui.and_then(|u| u.pointer(&format!("/csp/{k}"))).and_then(Value::as_array).into_iter().flatten()
             .filter_map(Value::as_str)
-            .filter(|d| !d.is_empty() && d.len() <= 255 && !d.chars().any(|c| c.is_whitespace() || matches!(c, ';' | ',' | '\'' | '"')))
+            .filter_map(valid_csp_origin)
             .map(|d| json!(d)).collect();
         out.insert(k.into(), Value::Array(list));
     }
@@ -1550,11 +1731,20 @@ async fn emit_app(t: &McpTool, ctx: &ToolContext, args: &Map<String, Value>, res
             for k in ["html", "mime_type", "csp", "permissions", "prefers_border", "domain"] {
                 d.insert(k.into(), res.get(k).cloned().unwrap_or(Value::Null));
             }
-            d.insert("tool_input".into(), Value::Object(args.clone()));
-            d.insert("tool_result_text".into(), json!(text));
+            // P3-18: redact secrets from tool_input, tool_result_text, and tool_result before emitting to UI
+            let mut red_input = Value::Object(args.clone());
+            crate::api::manage::redact_json_value(&mut red_input);
+            d.insert("tool_input".into(), red_input);
+            d.insert("tool_result_text".into(), json!(crate::applog::redact_secrets(text)));
             // the CallToolResult for ui/notifications/tool-result, when it fits next to the page
             let raw = serde_json::to_string(result).map(|j| j.len()).unwrap_or(usize::MAX);
-            d.insert("tool_result".into(), if raw <= MAX_APP_HTML { result.clone() } else { Value::Null });
+            if raw <= MAX_APP_HTML {
+                let mut red_res = result.clone();
+                crate::api::manage::redact_json_value(&mut red_res);
+                d.insert("tool_result".into(), red_res);
+            } else {
+                d.insert("tool_result".into(), Value::Null);
+            }
             d.insert("is_error".into(), json!(result.get("isError") == Some(&Value::Bool(true))));
             ev.emit(&ctx.session_id, "mcp_app", d);
         }

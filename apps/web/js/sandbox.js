@@ -35,8 +35,11 @@ window.addEventListener('message', (e) => {
   const d = e.data;
   if (!d || typeof d !== 'object') return;
   let frame = null;
-  frames.forEach((f) => { if (f.isConnected && f.contentWindow === e.source) frame = f; });
-  if (!frame) { frames.forEach((f) => { if (!f.isConnected) frames.delete(f); }); return; }
+  frames.forEach((f) => {
+    if (!f.isConnected) { frames.delete(f); return; }
+    if (f.contentWindow === e.source) frame = f;
+  });
+  if (!frame) return;
   if (typeof d.arcnaveHeight === 'number' && isFinite(d.arcnaveHeight)) {
     frame.style.height = Math.max(60, Math.min(1400, Math.ceil(d.arcnaveHeight))) + 'px';
   }

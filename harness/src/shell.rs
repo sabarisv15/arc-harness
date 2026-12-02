@@ -131,10 +131,63 @@ pub fn shlex_tokens(cmd: &str) -> Result<Vec<String>, ParseError> {
 
 pub const RO_OPS: [&str; 6] = [";", "&&", "||", "|", "&", "\n"];
 
+/// Strip POSIX backslash-newline (`\\\n` / `\\\r\n`) line continuations outside single quotes so `r\\\nm` is joined
+/// before splitting on newlines, matching POSIX sh/bash tokenization (P3-02).
+fn strip_line_continuations(cmd: &str) -> String {
+    let cs: Vec<char> = cmd.chars().collect();
+    let n = cs.len();
+    let mut out = String::with_capacity(cmd.len());
+    let mut q = '\0';
+    let mut i = 0;
+    while i < n {
+        let ch = cs[i];
+        if q == '\'' {
+            out.push(ch);
+            if ch == '\'' {
+                q = '\0';
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            if i + 1 < n && cs[i + 1] == '\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < n && cs[i + 1] == '\r' && cs[i + 2] == '\n' {
+                i += 3;
+                continue;
+            }
+            out.push(ch);
+            if i + 1 < n {
+                out.push(cs[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if q == '"' {
+            out.push(ch);
+            if ch == '"' {
+                q = '\0';
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            q = ch;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 /// Subcommands as word lists, quotes respected; None when the command cannot be parsed. A newline ends a command
 /// like ";" (it was glued into the neighbouring word before).
 pub fn segments(cmd: &str) -> Option<Vec<Vec<String>>> {
-    let prepared = cmd.replace('\r', "").replace('\n', " ; ");
+    let prepared = strip_line_continuations(cmd).replace('\r', "").replace('\n', " ; ");
     let toks = shlex_tokens(&prepared).ok()?;
     let mut segs: Vec<Vec<String>> = vec![vec![]];
     for t in toks {
@@ -339,5 +392,16 @@ mod tests {
         assert_eq!(p("/usr/bin/rm x"), vec!["rm"]);
         assert_eq!(p("command -v rm"), vec!["command"]);
         assert_eq!(p("sudo -u bob unlink f"), vec!["unlink"]);
+    }
+
+    #[test]
+    fn line_continuation_joins_tokens_p3_02() {
+        assert_eq!(segments("r\\\nm -rf /"), Some(vec![vec!["rm".into(), "-rf".into(), "/".into()]]));
+        assert_eq!(segments("r\\\r\nm -rf /"), Some(vec![vec!["rm".into(), "-rf".into(), "/".into()]]));
+        // Inside single quotes backslash-newline is NOT stripped as a continuation
+        let sq = segments("echo 'a\\\nb'").unwrap();
+        assert_eq!(sq.len(), 1);
+        assert_eq!(sq[0][0], "echo");
+        assert!(sq[0][1].contains('\\'));
     }
 }

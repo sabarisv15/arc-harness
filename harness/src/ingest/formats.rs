@@ -261,7 +261,15 @@ pub fn rtf_to_text(raw: &[u8]) -> String {
     s.trim().to_string()
 }
 
+const MAX_FORMAT_READ_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EPUB_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn extract_rtf(path: &Path) -> Result<Vec<String>, String> {
+    if let Ok(m) = std::fs::metadata(path) {
+        if m.len() > MAX_FORMAT_READ_BYTES {
+            return Err(format!("UnsupportedFormat: RTF file exceeds {} MB limit", MAX_FORMAT_READ_BYTES >> 20));
+        }
+    }
     let raw = std::fs::read(path).map_err(|e| format!("OSError: {e}"))?;
     if !raw.starts_with(b"{\\rtf") {
         return Err("UnsupportedFormat: not an RTF file (it does not start with {\\rtf)".into());
@@ -310,6 +318,11 @@ pub fn html_to_text(html: &str) -> String {
 }
 
 pub fn extract_html(path: &Path) -> Result<Vec<String>, String> {
+    if let Ok(m) = std::fs::metadata(path) {
+        if m.len() > MAX_FORMAT_READ_BYTES {
+            return Err(format!("UnsupportedFormat: HTML file exceeds {} MB limit", MAX_FORMAT_READ_BYTES >> 20));
+        }
+    }
     let raw = std::fs::read(path).map_err(|e| format!("OSError: {e}"))?;
     let (text, _, _) = encoding_rs::UTF_8.decode(&raw);
     Ok(vec![html_to_text(&text)])
@@ -367,6 +380,8 @@ pub fn extract_epub(path: &Path) -> Result<Vec<String>, String> {
         }
     }
     let mut pages = vec![];
+    let mut seen_hrefs = std::collections::HashSet::new();
+    let mut total_bytes: usize = 0;
     for r in opf.iter().into_iter().filter(|e| local(&e.tag) == "itemref").take(EPUB_MAX_ITEMS) {
         let Some(id) = r.get("idref") else { continue };
         let Some((_, href, mt)) = items.iter().find(|(i, _, _)| i == id) else { continue };
@@ -374,9 +389,17 @@ pub fn extract_epub(path: &Path) -> Result<Vec<String>, String> {
             continue;
         }
         let name = join_href(&opf_path, href);
+        // RDT-09: deduplicate EPUB spine hrefs and cap total extracted output bytes
+        if !seen_hrefs.insert(name.clone()) {
+            continue;
+        }
         let Ok(b) = z.read(&name) else { continue };
         let t = html_to_text(&String::from_utf8_lossy(&b));
         if !t.trim().is_empty() {
+            total_bytes = total_bytes.saturating_add(t.len());
+            if total_bytes > MAX_EPUB_OUTPUT_BYTES {
+                break;
+            }
             pages.push(t);
         }
     }

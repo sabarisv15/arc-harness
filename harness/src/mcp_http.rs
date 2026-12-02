@@ -12,6 +12,7 @@
 //!    at the end the client "SHOULD send an HTTP DELETE" with the header (a 405 answer is accepted);
 //!  - `MCP-Protocol-Version: <negotiated version>` on every request after initialization;
 //!  - requests the server sends inside a stream are answered by POST (only ping is served, as on stdio).
+//!
 //! Old HTTP+SSE (2024-11-05) and the switch to it: when the POSTed InitializeRequest fails with a 4xx, GET the URL
 //! expecting an SSE stream whose first event is `endpoint`; from then on POST every message to that URI and read the
 //! server's messages as SSE `message` events. Claude Code: "tries the HTTP transport first and switches to SSE when the
@@ -141,18 +142,19 @@ pub struct OAuthLink {
 }
 
 /// The host (lowercase, no brackets) and port of a URL; the port defaults to 80 / 443 by scheme.
+/// P3-07: parses via reqwest::Url and rejects backslash authority confusion or userinfo (`@`).
 pub fn url_host_port(url: &str) -> (String, Option<u16>) {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("", ""));
-    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let auth = auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth);
-    let (host, port) = if let Some(r) = auth.strip_prefix('[') {
-        let (h, p) = r.split_once(']').unwrap_or((r, ""));
-        (h, p.strip_prefix(':'))
-    } else {
-        match auth.split_once(':') { Some((h, p)) => (h, Some(p)), None => (auth, None) }
+    if url.contains('\\') {
+        return (String::new(), None);
+    }
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return (String::new(), None);
     };
-    let dflt = match scheme.to_lowercase().as_str() { "https" => Some(443), "http" => Some(80), _ => None };
-    (host.to_lowercase(), port.and_then(|p| p.parse().ok()).or(dflt))
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() {
+        return (String::new(), None);
+    }
+    let host = u.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    (host, u.port_or_known_default())
 }
 
 /// CC2-10-18: errors name a server by scheme://host:port only (never the path or query, where a key may sit).
@@ -166,17 +168,37 @@ pub fn is_local(url: &str) -> bool {
     matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") || host.ends_with(".localhost")
 }
 
-fn resolve(base: &str, endpoint: &str) -> String {
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        return endpoint.to_string();
+/// SEC-8: resolve and validate a legacy SSE `endpoint` event URL against the server's base URL.
+/// Enforces strict same-origin (scheme, host, port) and rejects userinfo, backslashes, or cross-origin SSRF.
+pub(crate) fn validate_legacy_endpoint(base: &str, endpoint: &str) -> Result<String, String> {
+    let ep = endpoint.trim();
+    if ep.is_empty() || ep.contains('\\') || ep.chars().any(|c| c.is_control()) {
+        return Err("legacy SSE endpoint is empty or contains invalid characters".into());
     }
-    let origin_end = base.find("://").map(|i| i + 3).and_then(|i| base[i..].find('/').map(|j| i + j)).unwrap_or(base.len());
-    if endpoint.starts_with('/') {
-        format!("{}{endpoint}", &base[..origin_end])
-    } else {
-        let dir = base.rfind('/').filter(|i| *i >= origin_end).map(|i| &base[..=i]).unwrap_or(&base[..origin_end]);
-        if dir.ends_with('/') { format!("{dir}{endpoint}") } else { format!("{dir}/{endpoint}") }
+    let base_u = reqwest::Url::parse(base).map_err(|e| format!("invalid MCP base URL: {e}"))?;
+    let resolved = base_u.join(ep).map_err(|e| format!("invalid legacy SSE endpoint: {e}"))?;
+    if !matches!(resolved.scheme(), "http" | "https") {
+        return Err(format!("legacy SSE endpoint scheme {:?} is not allowed", resolved.scheme()));
     }
+    if !resolved.username().is_empty() || resolved.password().is_some() {
+        return Err("legacy SSE endpoint must not contain userinfo".into());
+    }
+    let same_scheme = resolved.scheme().eq_ignore_ascii_case(base_u.scheme());
+    let same_host = resolved.host_str().map(|h| h.to_ascii_lowercase()) == base_u.host_str().map(|h| h.to_ascii_lowercase());
+    let same_port = resolved.port_or_known_default() == base_u.port_or_known_default();
+    if !(same_scheme && same_host && same_port) {
+        return Err(format!(
+            "legacy SSE endpoint origin {} does not match MCP server origin {} (cross-origin endpoint refused)",
+            origin(resolved.as_str()),
+            origin(base)
+        ));
+    }
+    if !is_local(base) {
+        if let Some(why) = crate::netguard::url_private_or_local(resolved.as_str()) {
+            return Err(format!("legacy SSE endpoint refused by netguard: {why}"));
+        }
+    }
+    Ok(resolved.to_string())
 }
 
 impl HttpConn {
@@ -329,7 +351,16 @@ impl HttpConn {
         *self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
         let ep = tokio::time::timeout(timeout, rx).await.map_err(|_| "no `endpoint` event on the SSE stream".to_string())?
             .map_err(|_| "the SSE stream closed before its `endpoint` event".to_string())?;
-        *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Mode::Legacy(resolve(&self.url, &ep));
+        let validated = match validate_legacy_endpoint(&self.url, &ep) {
+            Ok(u) => u,
+            Err(e) => {
+                if let Some(h) = self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    h.abort();
+                }
+                return Err(e);
+            }
+        };
+        *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Mode::Legacy(validated);
         Ok(())
     }
 
@@ -431,8 +462,10 @@ impl HttpConn {
         let st = resp.status().as_u16();
         if st >= 400 {
             self.note_challenge(&resp);
-            let t: String = resp.text().await.unwrap_or_default().chars().take(300).collect();
-            return Err(format!("HTTP {st} from {}: {}", origin(&self.url), crate::gates::redact_tokens(&t).0));
+            // P3-12: cap error body reads to 8 KiB instead of unbounded resp.text()
+            let raw = read_capped(resp, 8192).await.unwrap_or_default();
+            let t: String = String::from_utf8_lossy(&raw).chars().take(300).collect();
+            return Err(format!("HTTP {st} from {}: {}", origin(&self.url), crate::applog::redact_secrets(&t)));
         }
         if msg.get("method").and_then(Value::as_str) == Some("initialize") {
             if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
@@ -495,9 +528,9 @@ mod tests {
         assert!(p.feed("event: endpoint\ndata: /msg?s=1\n").is_empty());
         assert_eq!(p.feed("\ndata: {\"a\":1}\r\n\r\n"), vec![("endpoint".to_string(), "/msg?s=1".to_string()),
                                                           ("message".to_string(), "{\"a\":1}".to_string())]);
-        assert_eq!(resolve("http://h:9/sse", "/messages?x=1"), "http://h:9/messages?x=1");
-        assert_eq!(resolve("http://h/a/sse", "msg"), "http://h/a/msg");
-        assert_eq!(resolve("http://h/sse", "https://o/m"), "https://o/m");
+        assert_eq!(validate_legacy_endpoint("http://h:9/sse", "/messages?x=1").unwrap(), "http://h:9/messages?x=1");
+        assert_eq!(validate_legacy_endpoint("http://h/a/sse", "msg").unwrap(), "http://h/a/msg");
+        assert!(validate_legacy_endpoint("http://h/sse", "https://o/m").is_err());
         assert!(is_local("http://127.0.0.1:8123/mcp") && is_local("http://localhost/mcp") && is_local("http://[::1]:1/m"));
         assert!(!is_local("https://mcp.example.com/sse") && !is_local("http://localhost.evil.com/"));
     }
@@ -656,8 +689,7 @@ mod tests {
 
     #[tokio::test]
     async fn offline_mode_reaches_only_this_computer() {
-        let mut s = crate::config::Settings::default();
-        s.offline_mode = true;
+        let s = crate::config::Settings { offline_mode: true, ..Default::default() };
         let e = crate::mcp::McpClient::start(&http_cfg("https://mcp.example.com/mcp", "http"), std::path::Path::new("."), &s).await.err().unwrap();
         assert!(e.contains("offline"), "{e}");
         // mcp.md:83: a url with no type is reported, not run
@@ -828,8 +860,7 @@ mod tests {
     /// sandbox.denied_domains is refused.
     #[tokio::test]
     async fn web_off_and_denied_domains_refuse_remote_servers() {
-        let mut s = crate::config::Settings::default();
-        s.offline_mode = false;
+        let mut s = crate::config::Settings { offline_mode: false, ..Default::default() };
         s.sandbox.network = false;
         let e = crate::mcp::McpClient::start(&http_cfg("https://mcp.example.com/mcp", "http"), std::path::Path::new("."), &s).await.err().unwrap();
         assert!(e.contains("Web is off"), "{e}");
@@ -837,7 +868,19 @@ mod tests {
         s.sandbox.denied_domains = vec!["*.example.com".into()];
         let e = crate::mcp::McpClient::start(&http_cfg("https://mcp.example.com/mcp", "http"), std::path::Path::new("."), &s).await.err().unwrap();
         assert!(e.contains("sandbox.denied_domains"), "{e}");
-        assert_eq!(url_host_port("https://u:p@[::1]:8443/x"), ("::1".to_string(), Some(8443)));
+        // P3-07: userinfo (`@`) is rejected; bracketed IPv6 without userinfo parses cleanly.
+        assert_eq!(url_host_port("https://u:p@[::1]:8443/x"), (String::new(), None));
+        assert_eq!(url_host_port("https://[::1]:8443/x"), ("::1".to_string(), Some(8443)));
         assert_eq!(url_host_port("http://Mcp.Example.com/x"), ("mcp.example.com".to_string(), Some(80)));
+    }
+
+    #[test]
+    fn sec_8_legacy_endpoint_enforces_same_origin_and_blocks_ssrf() {
+        let base = "https://mcp.example.com/sse";
+        assert_eq!(validate_legacy_endpoint(base, "/messages?sid=1").unwrap(), "https://mcp.example.com/messages?sid=1");
+        assert!(validate_legacy_endpoint(base, "https://evil.example.com/messages").is_err());
+        assert!(validate_legacy_endpoint(base, "http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_legacy_endpoint(base, "https://mcp.example.com\\@evil.com/x").is_err());
+        assert!(validate_legacy_endpoint(base, "http://mcp.example.com/messages").is_err());
     }
 }

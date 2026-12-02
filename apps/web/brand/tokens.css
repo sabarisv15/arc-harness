@@ -90,11 +90,11 @@
   /* Tile tints label file types and project tiles only; marigold and terracotta stay out of the
      UI chrome (BS-Base "Colour" note). Pairs are background / foreground. */
   --tint-green: #e4f1ea;
-  --tint-green-fg: #2e8b63;
+  --tint-green-fg: #1e6b4a;
   --tint-sky: #e5f2fa;
   --tint-sky-fg: #2c7fb0;
   --tint-marigold: #f7eedd;
-  --tint-marigold-fg: #a86a12;
+  --tint-marigold-fg: #8a5408;
   --tint-terracotta: #f8e7e1;
   --tint-terracotta-fg: #a9472e;
   --tint-jamun: #eee9f7;

@@ -62,7 +62,7 @@ function needKatex() {
 }
 
 function drawMath(span) {
-  try { span.innerHTML = window.katex.renderToString(span.dataset.tex, { displayMode: span.classList.contains('math-block'), throwOnError: false, output: 'html' }); }
+  try { span.innerHTML = window.katex.renderToString(span.dataset.tex, { displayMode: span.classList.contains('math-block'), throwOnError: false, output: 'html', maxSize: 20, maxExpand: 200 }); }
   catch (e) { span.textContent = span.dataset.tex; }
 }
 
@@ -134,15 +134,49 @@ function placePictures(root, pics) {
 }
 
 /** Markdown text -> a DocumentFragment that is safe to put in the page. */
+function extractWidgetHtml(raw, pics) {
+  const lines = raw.split(/\r?\n/);
+  const out = [];
+  let inFence = false, fenceChar = '', fenceLen = 0, inWidget = false, widgetBuf = [];
+  for (const line of lines) {
+    if (!inFence) {
+      const m = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)/.exec(line);
+      if (m) {
+        inFence = true; fenceChar = m[1][0]; fenceLen = m[1].length;
+        if (fenceChar === '`' && m[2] === 'widget:html') { inWidget = true; widgetBuf = []; continue; }
+      }
+      out.push(line);
+    } else {
+      const close = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`).test(line);
+      if (close) {
+        inFence = false;
+        if (inWidget) {
+          pics.push(widgetBuf.join('\n'));
+          out.push('', `${OPEN}P${pics.length - 1}${CLOSE}`, '');
+          inWidget = false; widgetBuf = [];
+          continue;
+        }
+      }
+      if (inWidget) widgetBuf.push(line); else out.push(line);
+    }
+  }
+  if (inWidget && widgetBuf.length) { out.push('```widget:html', ...widgetBuf); }
+  return out.join('\n');
+}
+
 export function render(src) {
   const bag = [], pics = [];
-  const text = String(src || '').replace(/```widget:html[ \t]*\r?\n([\s\S]*?)```/g, (_, body) => { pics.push(body); return `\n\n${OPEN}P${pics.length - 1}${CLOSE}\n\n`; });
+  const safeSrc = String(src || '').replace(/[\uE000\uE001]/g, '');
+  const text = extractWidgetHtml(safeSrc, pics);
   const html = window.marked.parse(liftMath(text, bag), { gfm: true, breaks: false });
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
   clean(tpl.content);
   placeMath(tpl.content, bag);
   placePictures(tpl.content, pics);
+  for (const el of tpl.content.querySelectorAll('p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote')) {
+    if (/[\u0B80-\u0BFF]/.test(el.textContent || '')) el.setAttribute('lang', 'ta');
+  }
   dress(tpl.content);
   return tpl.content;
 }

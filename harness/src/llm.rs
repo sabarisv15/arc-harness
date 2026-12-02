@@ -14,6 +14,7 @@
 //!    goes to the cloud API, as normalize_messages already did for vLLM (Python sent local file labels to Alibaba).
 //!  - L2 a Stop now also ends a retry wait and a non-streamed call: the future is dropped, the sleep and the HTTP
 //!    request with it (Python's worker thread slept out the backoff and read a non-streamed reply to its end).
+//!
 //! Kept as Python has it, on purpose: a last SSE line with no newline at the end of the body is dropped (WHATWG
 //! HTML, server-sent events: "If the file ends in the middle of an event ... the incomplete event is not dispatched"),
 //! so a body that stops there is a cut stream.
@@ -175,28 +176,26 @@ pub fn normalize_messages(messages: &[Value]) -> Vec<Value> {
     }
     let mut merged: Vec<Value> = vec![];
     for m in out {
-        let both_user = merged.last().map(|p| role(p) == Some("user")).unwrap_or(false) && role(&m) == Some("user");
-        if both_user {
-            let prev = merged.last().unwrap();
-            let (pc, mc) = (prev.get("content"), m.get("content"));
-            let (p_str, m_str) = (pc.map(|v| v.is_string()).unwrap_or(false), mc.map(|v| v.is_string()).unwrap_or(false));
-            let (p_list, m_list) = (pc.map(|v| v.is_array()).unwrap_or(false), mc.map(|v| v.is_array()).unwrap_or(false));
-            if p_str && m_str {
-                let t = format!("{}\n\n{}", pc.unwrap().as_str().unwrap(), mc.unwrap().as_str().unwrap());
-                *merged.last_mut().unwrap() = json!({"role": "user", "content": t});
-                continue;
-            }
-            if p_list || m_list {
-                let parts = |c: Option<&Value>| -> Vec<Value> {
-                    match c {
-                        Some(Value::Array(a)) => a.clone(),
-                        other => vec![json!({"type": "text", "text": py_str(other)})],
-                    }
-                };
-                let mut all = parts(pc);
-                all.extend(parts(mc));
-                *merged.last_mut().unwrap() = json!({"role": "user", "content": all});
-                continue;
+        if role(&m) == Some("user") {
+            if let Some(prev) = merged.last_mut().filter(|p| role(p) == Some("user")) {
+                let (pc, mc) = (prev.get("content"), m.get("content"));
+                if let (Some(ps), Some(ms)) = (pc.and_then(Value::as_str), mc.and_then(Value::as_str)) {
+                    let t = format!("{ps}\n\n{ms}");
+                    *prev = json!({"role": "user", "content": t});
+                    continue;
+                }
+                if pc.is_some_and(Value::is_array) || mc.is_some_and(Value::is_array) {
+                    let parts = |c: Option<&Value>| -> Vec<Value> {
+                        match c {
+                            Some(Value::Array(a)) => a.clone(),
+                            other => vec![json!({"type": "text", "text": py_str(other)})],
+                        }
+                    };
+                    let mut all = parts(pc);
+                    all.extend(parts(mc));
+                    *prev = json!({"role": "user", "content": all});
+                    continue;
+                }
             }
         }
         merged.push(m);
@@ -369,7 +368,7 @@ fn usage_into(res: &mut LlmResult, usage: &Value, server: &str) {
 
 // ------------------------------------------------------------------ request building
 
-const DS_EFFORT: [(&str, &str); 5] = [("low", "low"), ("medium", "high"), ("high", "high"), ("xhigh", "max"), ("max", "max")];
+const DS_EFFORT: [(&str, &str); 5] = [("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "max"), ("max", "max")];
 // Claude Code runs an unsupported level as the highest supported level below it (model-config docs)
 const Q4_EFFORT: [(&str, &str); 5] = [("low", "low"), ("medium", "medium"), ("high", "medium"), ("xhigh", "xhigh"),
                                       ("max", "xhigh")];
@@ -506,8 +505,12 @@ pub fn build_request(settings: &Settings, client_model: &str, messages: &[Value]
     req.insert("model".into(), json!(model));
     req.insert("messages".into(), Value::Array(normalize_messages(messages)));
     req.insert("max_tokens".into(), json!(mt));
-    req.insert("temperature".into(), json!(o.temperature.unwrap_or(temp)));
-    req.insert("top_p".into(), json!(top_p));
+    if o.temperature.is_some() || temp >= 0.0 {
+        req.insert("temperature".into(), json!(o.temperature.unwrap_or(temp)));
+    }
+    if top_p >= 0.0 {
+        req.insert("top_p".into(), json!(top_p));
+    }
     req.insert("stream".into(), json!(o.stream));
     req.insert("chat_template_kwargs".into(), Value::Object(ctk));
     if s.top_k > 0 {
@@ -552,11 +555,9 @@ fn add_tools_logprobs_extra(req: &mut Map<String, Value>, o: &RequestOpts) {
     }
 }
 
-/// Explicit prompt cache (2026-11-18 owner: "explicit cache um podu"), Claude Code's breakpoint placement: one
-/// `cache_control: {"type": "ephemeral"}` at the end of the system prompt (system prompt and tools, the same in every
-/// call of every chat) and one at the end of the last message (the whole chat so far, which the next call starts with).
-/// Model Studio's explicit cache takes the marker on a text part of a message's content; the implicit cache missed now
-/// and then (hill-image chat 2026-11-18: 0 of 17.8K cached, first token 10.2 s).
+/// Explicit prompt cache breakpoints: place one `cache_control: {"type": "ephemeral"}` at the end of the system
+/// prompt and one on the last user/assistant text message. Never rewrite `role: "tool"` string content into an array
+/// of parts, as OpenAI-compatible tool messages expect string content and DashScope stalls explicit cache on tool roles.
 fn cache_breakpoints(mut msgs: Vec<Value>) -> Vec<Value> {
     fn mark(m: &mut Value) -> bool {
         let cc = json!({"type": "ephemeral"});
@@ -580,11 +581,128 @@ fn cache_breakpoints(mut msgs: Vec<Value>) -> Vec<Value> {
     }
     let n = msgs.len();
     for i in (1..n).rev() {
-        if role(&msgs[i]) != Some("system") && mark(&mut msgs[i]) {
+        if matches!(role(&msgs[i]), Some("user" | "assistant")) && mark(&mut msgs[i]) {
             break;
         }
     }
     msgs
+}
+
+/// Append `extra` text content onto a message's `content` (handling both string and array-of-parts formats).
+fn append_content_text(target: &mut Map<String, Value>, extra: &str) {
+    if extra.is_empty() {
+        return;
+    }
+    match target.get_mut("content") {
+        Some(Value::String(s)) => {
+            if !s.is_empty() {
+                s.push_str("\n\n");
+            }
+            s.push_str(extra);
+        }
+        Some(Value::Array(parts)) => {
+            parts.push(json!({"type": "text", "text": extra}));
+        }
+        _ => {
+            target.insert("content".into(), Value::String(extra.to_string()));
+        }
+    }
+}
+
+fn content_as_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts.iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Normalize messages for DashScope prompt caching:
+/// - Merge leading consecutive `system` messages into `msgs[0]`.
+/// - Fold non-leading `system` messages (harness notes) and mid-loop synthetic harness notes into the
+///   preceding `tool` or `user` message when available, avoiding a synthetic trailing `role: "user"`
+///   turn that causes DashScope's DeepSeek chat template to strip prior `reasoning_content` and bust KV cache.
+fn normalize_dashscope_messages(raw: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(raw.len());
+    let mut in_leading_system = true;
+    for m in raw {
+        let r = role(&m).unwrap_or("");
+        if r == "system" {
+            if in_leading_system {
+                if let Some(prev) = out.last_mut().and_then(Value::as_object_mut) {
+                    let txt = content_as_text(m.get("content"));
+                    append_content_text(prev, &txt);
+                } else {
+                    out.push(m);
+                }
+            } else {
+                let txt = content_as_text(m.get("content"));
+                if !txt.trim().is_empty() {
+                    if let Some(prev) = out
+                        .last_mut()
+                        .filter(|p| matches!(role(p), Some("user" | "tool")))
+                        .and_then(Value::as_object_mut)
+                    {
+                        append_content_text(prev, &txt);
+                    } else {
+                        out.push(json!({"role": "user", "content": txt}));
+                    }
+                }
+            }
+        } else {
+            in_leading_system = false;
+            if r == "user" {
+                if is_harness_note_msg(&m) {
+                    let txt = content_as_text(m.get("content"));
+                    if let Some(prev) = out
+                        .last_mut()
+                        .filter(|p| role(p) == Some("tool"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        append_content_text(prev, &txt);
+                        continue;
+                    }
+                }
+                if let Some(prev) = out.last_mut().filter(|p| role(p) == Some("user")).and_then(Value::as_object_mut) {
+                    // Only merge plain string/text user messages; keep multimodal arrays intact by appending parts.
+                    match m.get("content") {
+                        Some(Value::Array(parts)) => {
+                            if let Some(Value::Array(prev_parts)) = prev.get_mut("content") {
+                                prev_parts.extend(parts.iter().cloned());
+                            } else {
+                                let prev_txt = content_as_text(prev.get("content"));
+                                let mut combined = Vec::with_capacity(parts.len() + 1);
+                                if !prev_txt.is_empty() {
+                                    combined.push(json!({"type": "text", "text": prev_txt}));
+                                }
+                                combined.extend(parts.iter().cloned());
+                                prev.insert("content".into(), Value::Array(combined));
+                            }
+                        }
+                        other => {
+                            let txt = content_as_text(other);
+                            append_content_text(prev, &txt);
+                        }
+                    }
+                    continue;
+                }
+            }
+            out.push(m);
+        }
+    }
+    out
+}
+
+fn is_harness_note_msg(m: &Value) -> bool {
+    if m.get("synthetic").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    match m.get("content") {
+        Some(Value::String(s)) => s.trim_start().starts_with("[Harness note]"),
+        _ => false,
+    }
 }
 
 /// Model Studio (DeepSeek page / qwen4-max-preview page): enable_thinking + reasoning_effort top-level, no vLLM-only
@@ -594,7 +712,8 @@ fn build_dashscope(settings: &Settings, model: &str, messages: &[Value], eff: &s
     let s = &settings.llm;
     let ml = model.to_lowercase();
     let q4 = ml.starts_with("qwen4") || ml.starts_with("qwen-4");
-    let last_user = messages.iter().rposition(|m| role(m) == Some("user")).map(|i| i as i64).unwrap_or(-1);
+    let last_user = messages.iter().rposition(|m| role(m) == Some("user") && !is_harness_note_msg(m))
+        .map(|i| i as i64).unwrap_or(-1);
     const KEEP: [&str; 7] = ["role", "content", "name", "tool_calls", "tool_call_id", "reasoning_content", "reasoning"];
     let msgs: Vec<Value> = messages.iter().enumerate().map(|(i, m)| {
         let mut mm: Map<String, Value> = m.as_object().map(|o| o.iter().filter(|(k, _)| KEEP.contains(&k.as_str()))
@@ -616,16 +735,17 @@ fn build_dashscope(settings: &Settings, model: &str, messages: &[Value], eff: &s
         }
         Value::Object(mm)
     }).collect();
+    let msgs = normalize_dashscope_messages(msgs);
     let thinking = o.enable_thinking != Some(false);
     let mut req = Map::new();
     req.insert("model".into(), json!(model));
     let msgs = if settings.fixes.explicit_cache { cache_breakpoints(msgs) } else { msgs };
     req.insert("messages".into(), Value::Array(msgs));
     req.insert("max_tokens".into(), json!(mt));
-    if !(q4 && o.temperature.is_none()) {
+    if !(q4 && o.temperature.is_none()) && (o.temperature.is_some() || s.temperature >= 0.0) {
         req.insert("temperature".into(), json!(o.temperature.unwrap_or(s.temperature)));
     }
-    if !q4 {
+    if !q4 && s.top_p >= 0.0 {
         req.insert("top_p".into(), json!(s.top_p));
     }
     req.insert("stream".into(), json!(o.stream));
@@ -635,23 +755,32 @@ fn build_dashscope(settings: &Settings, model: &str, messages: &[Value], eff: &s
     // call asks for 3,000, as the vLLM path already sends as thinking_token_budget) was dropped on this template, so the
     // call thought at the default effort with no cap. Model Studio's `thinking_budget` caps the thinking length (the
     // parameter used below for llm.max_thinking_tokens, checked live 2026-11-26); it is sent alone, without effort.
+    // Never exceed `mt - 1` (even when `mt <= 1024`).
     let own_budget = o.thinking_budget.filter(|b| *b > 0);
+    let budget_cap = (mt - 1).max(1);
+    let budget_floor = 1024i64.min(budget_cap);
     if let (true, Some(b)) = (thinking, own_budget) {
-        req.insert("thinking_budget".into(), json!(1024i64.max(b.min(mt - 1))));
+        req.insert("thinking_budget".into(), json!(budget_floor.max(b.min(budget_cap))));
     } else if thinking && s.max_thinking_tokens > 0 {
         // llm.max_thinking_tokens (Claude Code MAX_THINKING_TOKENS: one below the request's max output tokens at most,
-        // never below 1,024). Model Studio refuses the two together ("'reasoning_effort' and 'thinking_budget' cannot
-        // be set simultaneously", HTTP 400, checked live 2026-11-26), so the effort level is not sent with a cap.
-        req.insert("thinking_budget".into(), json!(1024i64.max(s.max_thinking_tokens.min(mt - 1))));
+        // never below 1,024 when max_tokens allows). Model Studio refuses the two together ("'reasoning_effort' and
+        // 'thinking_budget' cannot be set simultaneously", HTTP 400, checked live 2026-11-26).
+        req.insert("thinking_budget".into(), json!(budget_floor.max(s.max_thinking_tokens.min(budget_cap))));
     } else if thinking {
         let e = if eff.is_empty() { "medium" } else { eff };
-        let v = if q4 { lookup(&Q4_EFFORT, e, "medium") } else { lookup(&DS_EFFORT, e, "high") };
+        let v = if q4 { lookup(&Q4_EFFORT, e, "medium") } else { lookup(&DS_EFFORT, e, "medium") };
         req.insert("reasoning_effort".into(), json!(v));
     }
     if o.stream {
         req.insert("stream_options".into(), json!({"include_usage": true}));
     }
     add_tools_logprobs_extra(&mut req, o);
+    // DashScope omits the entire `<tools>` prompt section when `tool_choice == "none"`, invalidating 100% of
+    // the KV-cache prefix from token 0. Keep `tool_choice: "auto"` when tools are present so the prefix stays
+    // cached; the orchestrator enforces final-only behavior locally and drops tools only on repeated refusal.
+    if req.contains_key("tools") && req.get("tool_choice").and_then(Value::as_str) == Some("none") {
+        req.insert("tool_choice".into(), json!("auto"));
+    }
     Value::Object(req)
 }
 
@@ -770,13 +899,17 @@ pub fn tls_failure(msg: &str) -> bool {
     ["certificate", "tls handshake", "ssl", "invalid peer certificate", "unknownissuer"].iter().any(|k| m.contains(k))
 }
 
-/// CC1-21-9: an HTML error page is shown by its title, not its markup
+/// CC1-21-9: an HTML error page is shown by its title, not its markup.
+/// Uses `to_ascii_lowercase()` so byte indices match `txt` 1:1 even when `txt` contains multi-byte Unicode
+/// characters whose Unicode lowercase changes byte length (e.g. `İ` -> `i\u{307}`).
 pub fn error_body_text(txt: &str) -> String {
-    let low = txt.to_lowercase();
+    let low = txt.to_ascii_lowercase();
     if let (Some(a), true) = (low.find("<title>"), low.contains("<html") || low.contains("<!doctype html")) {
         if let Some(b) = low[a + 7..].find("</title>") {
-            let t = txt[a + 7..a + 7 + b].trim();
-            return format!("HTML error page: {}", t.chars().take(300).collect::<String>());
+            if let Some(slice) = txt.get(a + 7..a + 7 + b) {
+                let t = slice.trim();
+                return format!("HTML error page: {}", t.chars().take(300).collect::<String>());
+            }
         }
     }
     txt.chars().take(2000).collect()
@@ -826,8 +959,8 @@ impl LlmClient {
         // GH2-04-39: exponential backoff with jitter; LOG-01-440: the backoff is a floor even when Retry-After is small
         let backoff = (RETRY_BASE_S * 2f64.powi(attempt as i32)).min(RETRY_CAP_S);
         let mut wait = backoff + jitter(backoff);
-        if let Some(ra) = retry_after.and_then(|r| r.trim().parse::<f64>().ok()) {
-            wait = wait.max(ra.max(0.0).min(RETRY_AFTER_MAX_S));
+        if let Some(ra) = retry_after.and_then(|r| r.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) {
+            wait = wait.max(ra.clamp(0.0, RETRY_AFTER_MAX_S));
         }
         if let Some(cb) = &self.on_retry {
             cb(attempt + 1, retries, (wait * 10.0).round() / 10.0, reason);
@@ -887,13 +1020,12 @@ impl LlmClient {
                     let status = r.status().as_u16();
                     let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(String::from);
                     let txt = tokio::time::timeout(timeout, r.text()).await.ok().and_then(|t| t.ok()).unwrap_or_default();
-                    if matches!(status, 408 | 409 | 429) || status >= 500 {
-                        if attempt < retries {
+                    if (matches!(status, 408 | 409 | 429) || status >= 500)
+                        && attempt < retries {
                             self.wait_retry(attempt, retries, &format!("HTTP {status}"), retry_after.as_deref()).await;
                             attempt += 1;
                             continue;
                         }
-                    }
                     let t = error_body_text(&txt);
                     return Err(LlmError(format!("HTTP {status} from {path}: {t}")));
                 }
@@ -928,10 +1060,12 @@ impl LlmClient {
         let ch = payload.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first()).cloned()
             .unwrap_or_else(|| json!({}));
         let msg = ch.get("message").cloned().filter(|m| m.is_object()).unwrap_or_else(|| json!({}));
-        let mut res = LlmResult::default();
-        res.content = py_str(msg.get("content"));
-        res.reasoning = if !is_falsy(msg.get("reasoning_content")) { py_str(msg.get("reasoning_content")) }
-                        else { py_str(msg.get("reasoning")) };
+        let mut res = LlmResult {
+            content: py_str(msg.get("content")),
+            reasoning: if !is_falsy(msg.get("reasoning_content")) { py_str(msg.get("reasoning_content")) }
+                       else { py_str(msg.get("reasoning")) },
+            ..Default::default()
+        };
         for tc in msg.get("tool_calls").and_then(|t| t.as_array()).into_iter().flatten() {
             let f = tc.get("function").cloned().unwrap_or_else(|| json!({}));
             let id = tc.get("id").and_then(|i| i.as_str()).filter(|i| !i.is_empty()).map(String::from)
@@ -1036,8 +1170,8 @@ impl LlmClient {
                 }
             }
         }
-        if !aborted {
-            if !st.ended {
+        if !aborted
+            && !st.ended {
                 // the body ended with neither [DONE] nor a finish_reason: a connection closed mid-reply
                 let e = cut("IncompleteRead", "IncompleteRead(0 bytes read)");
                 if keep && !st.res.content.trim().is_empty() {
@@ -1045,7 +1179,6 @@ impl LlmClient {
                 }
                 return Err((e, emitted.load(std::sync::atomic::Ordering::Relaxed)));
             }
-        }
         let mut res = st.res;
         for (_, slot) in st.tools {
             let args = parse_tool_args(&Value::String(slot.args));
@@ -1298,3 +1431,85 @@ pub fn estimate_tokens(text: &str) -> i64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn error_body_text_handles_multibyte_unicode_without_panic() {
+        // Turkish capital dotted I (`İ`) expands from 2 bytes to 3 bytes under Unicode `to_lowercase()`.
+        let html = "<!DOCTYPE html><html><head><title>İİİİ Bad Gateway</title></head><body>İİİ</body></html>";
+        let got = error_body_text(html);
+        assert!(got.contains("Bad Gateway"), "got {got}");
+    }
+
+    #[test]
+    fn dashscope_normalizes_system_and_clamps_thinking_budget() {
+        let mut s = Settings::default();
+        s.llm.template = "dashscope".into();
+        s.llm.max_thinking_tokens = 4096;
+        let msgs = vec![
+            json!({"role": "system", "content": "sys1"}),
+            json!({"role": "system", "content": "sys2"}),
+            json!({"role": "user", "content": "hello"}),
+            json!({"role": "system", "content": "trailing note"}),
+        ];
+        let o = RequestOpts { max_tokens: Some(400), thinking_budget: Some(3000), ..Default::default() };
+        let req = build_dashscope(&s, "qwen3.8-flash", &msgs, "medium", 400, &o);
+        let out_msgs = req["messages"].as_array().unwrap();
+        assert_eq!(out_msgs.len(), 2, "leading systems merged & trailing system folded into user: {out_msgs:?}");
+        assert_eq!(out_msgs[0]["role"], "system");
+        assert_eq!(out_msgs[1]["role"], "user");
+        let tb = req["thinking_budget"].as_i64().unwrap();
+        assert!((1..400).contains(&tb), "thinking_budget ({tb}) must be < max_tokens (400)");
+    }
+
+    #[test]
+    fn dashscope_preserves_reasoning_across_synthetic_harness_notes() {
+        let mut s = Settings::default();
+        s.llm.template = "dashscope".into();
+        let msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "real question"}),
+            json!({"role": "assistant", "content": "", "reasoning_content": "step1 thought", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "user", "content": "[Harness note] wrap up soon."}),
+        ];
+        let req = build_dashscope(&s, "deepseek-v4.1-flash-1017", &msgs, "medium", 4096, &RequestOpts::default());
+        let out = req["messages"].as_array().unwrap();
+        assert_eq!(out.len(), 4, "synthetic [Harness note] after tool should fold into tool message: {out:?}");
+        assert_eq!(out[3]["role"], "tool");
+        assert!(out[3]["content"].as_str().unwrap_or("").contains("[Harness note] wrap up soon."));
+        assert_eq!(out[2].get("reasoning_content").and_then(Value::as_str), Some("step1 thought"),
+            "synthetic [Harness note] must not strip prior loop reasoning_content: {out:?}");
+        // Non-leading system note after tool also folds into tool message without adding a synthetic user turn
+        let msgs_sys = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "real question"}),
+            json!({"role": "assistant", "content": "", "reasoning_content": "step1 thought", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "system", "content": "[Harness note] budget note"}),
+        ];
+        let req_sys = build_dashscope(&s, "deepseek-v4.1-flash-1017", &msgs_sys, "medium", 4096, &RequestOpts::default());
+        let out_sys = req_sys["messages"].as_array().unwrap();
+        assert_eq!(out_sys.len(), 4, "non-leading system note after tool folds into tool: {out_sys:?}");
+        assert_eq!(out_sys[3]["role"], "tool");
+        assert!(out_sys[3]["content"].as_str().unwrap_or("").contains("[Harness note] budget note"));
+        // DashScope keeps tool_choice "auto" when tools are present so `<tools>` prefix stays cached
+        let o_none = RequestOpts {
+            tools: Some(vec![json!({"type": "function", "function": {"name": "bash", "parameters": {}}})]),
+            tool_choice: Some(json!("none")),
+            ..Default::default()
+        };
+        let req_none = build_dashscope(&s, "deepseek-v4.1-flash-1017", &msgs_sys, "medium", 4096, &o_none);
+        assert_eq!(req_none["tool_choice"], json!("auto"), "DashScope must not send tool_choice=none with tools: {req_none}");
+        // A real follow-up user turn still strips earlier turn reasoning_content on DeepSeek
+        let mut msgs2 = msgs.clone();
+        msgs2.push(json!({"role": "user", "content": "next real turn"}));
+        let req2 = build_dashscope(&s, "deepseek-v4.1-flash-1017", &msgs2, "medium", 4096, &RequestOpts::default());
+        let out2 = req2["messages"].as_array().unwrap();
+        assert!(out2[2].get("reasoning_content").is_none(),
+            "real follow-up user turn must strip prior turn reasoning_content on DeepSeek: {out2:?}");
+    }
+}

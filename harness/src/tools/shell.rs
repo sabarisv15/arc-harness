@@ -256,6 +256,16 @@ fn schema(s: &Settings, _: Option<&crate::skills::SkillRegistry>) -> Option<(Opt
         if keeps_jobs(s) {
             d = d.replace(JOBS_END, "Jobs keep running after this task ends, so a server the task needs stays up. ");
         }
+        // When running outside a /work container mount, do not tell the model bash starts in /work.
+        if !std::path::Path::new("/work").exists() {
+            d = d.replace("Run a shell command in the sandbox (workdir /work, Python 3)",
+                          "Run a shell command in the workspace folder (Python 3)")
+                 .replace("Each call starts a new shell in /work:",
+                          "Each call starts a new shell in the workspace folder (bash has no /work; use relative paths):");
+            let mut p = params.clone().unwrap_or_else(base_params);
+            p["properties"]["cmd"] = json!({"type": "string", "description": "the command, run with bash in the workspace folder (use relative paths, not /work)"});
+            params = Some(p);
+        }
         desc = Some(d);
     }
     if sb.backend == "native" {
@@ -284,13 +294,43 @@ const LONG_OUT_SENTENCE_BCF: &str = "Long output of a command that succeeded sho
 pub const FAIL_INLINE_CHARS: usize = 10_000;
 
 /// The head-and-tail excerpt of a failed command's result (the error is usually at the end; the first-2,000 preview of
-/// A22 hid it). `text` ends with the "[exit N ...]" line, which the tail keeps.
+/// A22 hid it). When the omitted middle contains the first compiler/test diagnostic block (Rust `error[`, TS/JS `FAIL `,
+/// Python `Traceback`, `AssertionError`, `panicked at`), keep a 3-part excerpt (head + first middle error + tail) so
+/// root-cause diagnostics are not lost between build logs and summary footers. `text` ends with `[exit N ...]`.
 pub fn failure_excerpt(text: &str) -> String {
     let c: Vec<char> = text.chars().collect();
     if c.len() <= FAIL_INLINE_CHARS {
         return text.to_string();
     }
     let half = FAIL_INLINE_CHARS / 2;
+    let head_end = half;
+    let tail_start = c.len() - half;
+    let middle_str: String = c[head_end..tail_start].iter().collect();
+    let head_str: String = c[..head_end].iter().collect();
+    const MARKERS: [&str; 6] = ["error[", "\nerror:", "\nFAIL ", "AssertionError", "Traceback (most recent", "panicked at"];
+    let head_has_diag = MARKERS.iter().any(|m| head_str.contains(m));
+    if !head_has_diag {
+        if let Some(byte_pos) = MARKERS.iter().filter_map(|m| middle_str.find(m)).min() {
+            // Walk back to start of line containing the first diagnostic marker
+            let line_start_b = middle_str[..byte_pos].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let mid_char_off = middle_str[..line_start_b].chars().count();
+            let diag_start = head_end + mid_char_off;
+            let h_keep = FAIL_INLINE_CHARS / 4;          // 2,500 chars
+            let m_keep = (FAIL_INLINE_CHARS * 35) / 100; // 3,500 chars
+            let t_keep = FAIL_INLINE_CHARS - h_keep - m_keep; // 4,000 chars
+            let diag_end = (diag_start + m_keep).min(c.len().saturating_sub(t_keep));
+            if diag_end > diag_start + 40 {
+                let h: String = c[..h_keep].iter().collect();
+                let m: String = c[diag_start..diag_end].iter().collect();
+                let t: String = c[c.len() - t_keep..].iter().collect();
+                let omitted = c.len().saturating_sub(h_keep + (diag_end - diag_start) + t_keep);
+                return format!(
+                    "{h}\n...\n[output cut: {} characters; showing first {h_keep}, first diagnostic ({} chars), and last {t_keep}, {omitted} omitted.]\n...\n{m}\n...\n{t}",
+                    c.len(), diag_end - diag_start
+                );
+            }
+        }
+    }
     let head: String = c[..half].iter().collect();
     let tail: String = c[c.len() - half..].iter().collect();
     format!("{head}\n...\n[output cut: {} characters; showing the first {half} and the last {half}, {} omitted. Re-run with a \
@@ -300,6 +340,46 @@ pub fn failure_excerpt(text: &str) -> String {
 fn cd_re() -> &'static regex::Regex {
     static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     R.get_or_init(|| regex::Regex::new(r"(^|[;&|\s(])(cd|pushd|popd|chdir)\b").unwrap())
+}
+
+/// Detect explicit outbound network invocations in shell commands so `web = false` ("Stay offline")
+/// is enforced even on `unsafe` / `native` sandbox backends that lack an OS network namespace.
+pub fn offline_network_reason(cmd: &str) -> Option<&'static str> {
+    static CLI_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SCRIPT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static GIT_NET_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let cli = CLI_RE.get_or_init(|| {
+        regex::RegexBuilder::new(
+            r"(^|[;&|(\s`])(curl|wget|ssh|scp|sftp|nc|ncat|netcat|telnet|ftp|rsync|invoke-webrequest|invoke-restmethod)\b"
+        )
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+    });
+    if cli.is_match(cmd) {
+        return Some("network CLI command");
+    }
+    let script = SCRIPT_RE.get_or_init(|| {
+        regex::RegexBuilder::new(
+            r"(urllib\.request|urllib3|http\.client|requests\.(get|post|put|delete|head|patch|request|Session)|httpx\.(get|post|put|delete|Client|AsyncClient)|aiohttp\.ClientSession|socket\.create_connection|urlopen\s*\(|fetch\s*\(\s*['\x22]https?://)"
+        )
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+    });
+    if script.is_match(cmd) {
+        return Some("outbound HTTP/socket call");
+    }
+    let git_net = GIT_NET_RE.get_or_init(|| {
+        regex::RegexBuilder::new(r"\bgit\s+(clone|fetch|pull|push|ls-remote)\b")
+            .case_insensitive(true)
+            .build()
+            .unwrap()
+    });
+    if git_net.is_match(cmd) {
+        return Some("remote git network command");
+    }
+    None
 }
 
 /// File names in the command, for the run receipt only.
@@ -430,6 +510,21 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     }
     let poll = arg_str(&a, "poll").unwrap_or_default();
     let kill = arg_str(&a, "kill").unwrap_or_default();
+    // Enforce "Stay offline" (`web == Some(false)`) on backends without an OS network namespace (`unsafe` / `native`).
+    if !cmd.is_empty() {
+        let web_off = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web == Some(false);
+        if web_off {
+            let backend = ctx.sandbox.read().await.backend.clone();
+            if backend == "unsafe" || backend == "native" {
+                if let Some(why) = offline_network_reason(&cmd) {
+                    return Ok(format!(
+                        "[not allowed] bash: Web is off for this message (stay offline), so outbound network access ({why}) \
+                         is blocked. Ask the user to turn Web on, or run local offline commands only."
+                    ));
+                }
+            }
+        }
+    }
     // CC2-24-146: a command that contains a capped substring runs at most that many times in this chat (substring
     // matching; fan-out through xargs or find -exec is not detected)
     if !cmd.is_empty() && !s.sandbox.script_caps.is_empty() {
@@ -466,7 +561,7 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         let jid = format!("job{}", jobs.n);
         if let Some(j) = jobs.jobs.get(&jid) {
             if !out.starts_with("[error]") {
-                out += &format!(" Output file: {} (stdout and stderr).", spill_name(&s, &j.out_path));
+                out += &format!(" Output file: {} (stdout and stderr; virtual /spill path — inspect with read(path=...) or bash(poll='{jid}'), not shell cat/tail, and stop with bash(kill='{jid}')).", spill_name(&s, &j.out_path));
             }
         }
         return Ok(out);
@@ -475,11 +570,16 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         return Ok("[error] bash needs cmd".into());
     }
     let mut timeout_s = arg_i64(&a, "timeout_s").filter(|t| *t != 0).unwrap_or(120).clamp(1, 600);
+    let mut near_deadline = false;
     if let Some(dl) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline {
-        timeout_s = timeout_s.min((dl - now()) as i64).max(1);
+        let rem = (dl - now()) as i64;
+        if rem < 5 {
+            near_deadline = true;
+        }
+        timeout_s = timeout_s.min(rem).max(1);
     }
     let supports = ctx.sandbox.read().await.supports_background();
-    let r = if supports && !cmd.trim_start().starts_with("sleep") {
+    let r = if supports && !near_deadline && !cmd.trim_start().starts_with("sleep") {
         let (r, jid) = run_or_move(ctx, &cmd, timeout_s as u64).await?;
         track(ctx, &cmd);
         match r {
@@ -488,10 +588,11 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
                 let jobs = ctx.jobs.lock().await;
                 let j = &jobs.jobs[&jid];
                 let mut msg = format!("Command did not complete within its {timeout_s}s timeout and was moved to the background \
-                                       as job {jid}. Its output is being written to {} (stderr: {}). Use bash(poll='{jid}', \
-                                       wait_s=...) for new output or bash(kill='{jid}') to stop it; {}",
+                                       as job {jid}. Output: {} (stderr: {}; virtual /spill paths — inspect with read(path=...) \
+                                       or bash(poll='{jid}', wait_s=...), not shell cat/tail, and stop with bash(kill='{jid}') \
+                                       instead of pkill; {})",
                                       spill_name(&s, &j.out_path), spill_name(&s, &j.out_path.with_extension("err")),
-                                      if keeps_jobs(&s) { "it keeps running after this task ends." } else { "it is stopped when this task ends." });
+                                      if keeps_jobs(&s) { "it keeps running after this task ends" } else { "it is stopped when this task ends" });
                 if cd_re().is_match(&cmd) {
                     msg += " Shell cwd remains /work; directory changes made by the backgrounded command do not apply to \
                             later commands.";

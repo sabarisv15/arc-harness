@@ -8,10 +8,13 @@ for a set of queries. Outputs results as JSON.
 import argparse
 import json
 import os
-import select
+import queue
+import shutil
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 import uuid
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -67,8 +70,38 @@ def run_single_query(
         )
         command_file.write_text(command_content)
 
+        claude_bin = shutil.which("claude")
+        if not claude_bin:
+            # STAB-09: Fallback to Arcnave / OpenAI-compatible chat completions endpoint when `claude` CLI is unavailable
+            api_base = (os.environ.get("ARCNAVE_API_URL") or os.environ.get("OPENAI_BASE_URL") or "http://127.0.0.1:47900").rstrip("/")
+            endpoint = f"{api_base}/v1/chat/completions" if not api_base.endswith("/v1") else f"{api_base}/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            tok = os.environ.get("ARCNAVE_API_TOKEN") or os.environ.get("OPENAI_API_KEY") or ""
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+            payload = json.dumps({
+                "model": model or os.environ.get("ARCNAVE_EVAL_MODEL") or "default",
+                "messages": [
+                    {"role": "system", "content": (
+                        f"Available skill: {clean_name}\nDescription: {skill_description}\n"
+                        "Reply ONLY with JSON: {\"trigger\": true} if the user query should invoke this skill, else {\"trigger\": false}."
+                    )},
+                    {"role": "user", "content": query},
+                ],
+                "temperature": 0,
+            }).encode("utf-8")
+            req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            try:
+                parsed = json.loads(content)
+                return bool(parsed.get("trigger"))
+            except Exception:
+                return '"trigger": true' in content.lower() or clean_name in content
+
         cmd = [
-            "claude",
+            claude_bin,
             "-p", query,
             "--output-format", "stream-json",
             "--verbose",
@@ -77,9 +110,6 @@ def run_single_query(
         if model:
             cmd.extend(["--model", model])
 
-        # Remove CLAUDECODE env var to allow nesting claude -p inside a
-        # Claude Code session. The guard is for interactive terminal conflicts;
-        # programmatic subprocess usage is safe.
         env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
 
         process = subprocess.Popen(
@@ -90,32 +120,38 @@ def run_single_query(
             env=env,
         )
 
+        # STAB-09: Cross-platform reader thread instead of select.select() on stdout pipe (crashes on Windows)
+        line_q: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            try:
+                assert process.stdout is not None
+                for raw_line in iter(process.stdout.readline, b""):
+                    line_q.put(raw_line.decode("utf-8", errors="replace"))
+            finally:
+                line_q.put(None)
+
+        reader_t = threading.Thread(target=_reader, daemon=True)
+        reader_t.start()
+
         triggered = False
         start_time = time.time()
-        buffer = ""
-        # Track state for stream event detection
         pending_tool_name = None
         accumulated_json = ""
 
         try:
             while time.time() - start_time < timeout:
-                if process.poll() is not None:
-                    remaining = process.stdout.read()
-                    if remaining:
-                        buffer += remaining.decode("utf-8", errors="replace")
-                    break
-
-                ready, _, _ = select.select([process.stdout], [], [], 1.0)
-                if not ready:
+                remaining_t = max(0.05, min(1.0, timeout - (time.time() - start_time)))
+                try:
+                    raw_line = line_q.get(timeout=remaining_t)
+                except queue.Empty:
+                    if process.poll() is not None:
+                        break
                     continue
-
-                chunk = os.read(process.stdout.fileno(), 8192)
-                if not chunk:
+                if raw_line is None:
                     break
-                buffer += chunk.decode("utf-8", errors="replace")
 
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
+                for line in (raw_line,):
                     line = line.strip()
                     if not line:
                         continue

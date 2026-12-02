@@ -1,70 +1,204 @@
-"""T7 test-bench adapter (not product code): lets the Arcnave harness (OpenAI chat-completions client, vLLM-style
-fields) talk to Gemini on Vertex AI and to Claude on the Anthropic Messages API.
+"""Model adapter: lets the Arcnave harness (OpenAI chat-completions client, vLLM-style
+fields) talk to Gemini on Vertex AI, Claude on the Anthropic Messages API, and Sarvam AI.
 
   python adapter.py [port]      ->  http://127.0.0.1:<port>/v1   (default 18100)
 
-Model routing by the request's "model":
-  gemini-*  -> Vertex AI OpenAI-compatible endpoint (location global). Gemini 3 returns a thought_signature with each
-               function call and rejects the next request without it (Google, "Thought signatures":
-               ai.google.dev/gemini-api/docs/thought-signatures; OpenAI compat: extra_content.google.thought_signature).
-               The harness drops unknown fields, so signatures are kept here by tool-call id and put back. A call with
-               no stored signature gets Google's documented dummy value. Access token from gcloud, refreshed.
-  claude-*  -> Anthropic Messages API, streamed. Prompt caching (cache_control on the system prompt and the last block,
-               Anthropic prompt-caching docs); adaptive thinking + output_config.effort; thinking blocks of a tool-use
-               turn are kept by tool_use id and sent back (Anthropic: "extended thinking with tool use").
-  sarvam-*  -> Sarvam AI chat completions (api.sarvam.ai/v1/chat/completions, OpenAI-compatible; docs.sarvam.ai
-               api-reference-docs/chat/chat-completions): passed through with vLLM fields dropped, reasoning_effort
-               mapped, the harness's "reasoning" history field dropped. Key in ~/.arcnave/sarvam_api_key (2026-11-10).
-vLLM-only fields (chat_template_kwargs, thinking_token_budget, vllm_xargs, min_p, top_k, bad_words) are dropped;
-chat_template_kwargs.reasoning_effort / enable_thinking are mapped. Usage per call goes to adapter_usage.jsonl.
+Security & resilience:
+  - Strict loopback Host header validation (DNS rebinding defense, SEC-16).
+  - Optional bearer token authentication via ADAPTER_API_KEY env var (SEC-16).
+  - Request body size cap (MAX_BODY_BYTES, default 20 MiB) and no shell=True (SEC-16).
+  - Conversation-scoped bounded LRU caches for SIG/THINK under lock (AD-01).
+  - Bounded concurrency semaphore, exponential backoff with jitter on 429/502/503/504,
+    and guaranteed connection cleanup (M-11).
 """
-import http.client, json, os, subprocess, sys, threading, time
+from collections import OrderedDict
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
 from itertools import chain
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# 2026-11-21 owner: "vertex la gemini neon ah connect panu app kuda" -> project/account from the environment (same
-# lines as the jury server's adapter); gemini-4-neon is refused on the arcnave15 project (403 "eligible paid billing
-# account"), so the desktop runs it with VERTEX_PROJECT=arcnave-model-1112 VERTEX_ACCOUNT=sabarisv06@gmail.com
-VERTEX_PROJECT = os.environ.get("VERTEX_PROJECT", "project-8bcf740a-a7bd-4aea-974")
-VERTEX_ACCOUNT = os.environ.get("VERTEX_ACCOUNT", "arcnave15@gmail.com")
-# 2026-11-21 owner: a separate key for the desktop app (the jury server keeps the old one) -> path from the
-# environment, same line as the jury server's adapter
+VERTEX_PROJECT = os.environ.get("VERTEX_PROJECT", "")
+VERTEX_ACCOUNT = os.environ.get("VERTEX_ACCOUNT", "")
 ANTHROPIC_KEY_FILE = os.environ.get("ANTHROPIC_KEY_FILE") or os.path.expanduser("~/.arcnave/anthropic_api_key")
-SARVAM_KEY_FILE = os.path.expanduser("~/.arcnave/sarvam_api_key")
-DUMMY_SIG = "skip_thought_signature_validator"
-EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}   # 2026-11-15: 5.5 models take xhigh; 2026-11-25 the app's Max effort = "max"
+SARVAM_KEY_FILE = os.environ.get("SARVAM_KEY_FILE") or os.path.expanduser("~/.arcnave/sarvam_api_key")
+ADAPTER_API_KEY = os.environ.get("ADAPTER_API_KEY", "").strip()
+MAX_BODY_BYTES = int(os.environ.get("ADAPTER_MAX_BODY_BYTES", str(20 * 1024 * 1024)))
+MAX_CONCURRENT = max(1, int(os.environ.get("ADAPTER_MAX_CONCURRENT", "16")))
+UPSTREAM_TIMEOUT_S = max(10, int(os.environ.get("ADAPTER_TIMEOUT_S", "900")))
+MAX_RETRIES = max(1, int(os.environ.get("ADAPTER_MAX_RETRIES", "3")))
+RETRY_STATUSES = frozenset({429, 502, 503, 504})
 
-SIG = {}      # gemini tool_call id -> extra_content
-THINK = {}    # claude first tool_use id of a turn -> [thinking blocks]
+DUMMY_SIG = "skip_thought_signature_validator"
+EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+
+_LOOPBACK_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$", re.IGNORECASE)
 _lock = threading.Lock()
+_sem = threading.BoundedSemaphore(MAX_CONCURRENT)
 _tok = {"v": None, "t": 0.0}
 
 
+class BoundedLRU:
+    """Thread-safe bounded OrderedDict LRU with TTL expiry (AD-01)."""
+
+    def __init__(self, maxsize: int = 512, ttl_s: float = 7200.0):
+        self.maxsize = max(1, int(maxsize))
+        self.ttl_s = float(ttl_s)
+        self._data: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _evict_expired(self, now: float) -> None:
+        while self._data:
+            k, (ts, _) = next(iter(self._data.items()))
+            if now - ts > self.ttl_s:
+                self._data.popitem(last=False)
+            else:
+                break
+
+    def get(self, key, default=None):
+        now = time.monotonic()
+        with self._lock:
+            self._evict_expired(now)
+            item = self._data.get(key)
+            if item is None:
+                return default
+            ts, val = item
+            if now - ts > self.ttl_s:
+                self._data.pop(key, None)
+                return default
+            self._data.move_to_end(key)
+            return val
+
+    def set(self, key, val) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._evict_expired(now)
+            self._data[key] = (now, val)
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+
+SIG = BoundedLRU(maxsize=512, ttl_s=7200.0)     # (conv_key, model, tool_call_id) -> extra_content
+THINK = BoundedLRU(maxsize=512, ttl_s=7200.0)   # (conv_key, model, tool_use_id) -> [thinking blocks]
+
+
+def is_loopback_host(host: str) -> bool:
+    """Strict loopback Host header validator rejecting [::1]evil.com and missing Host (SEC-16)."""
+    if not host or any(c.isspace() for c in host):
+        return False
+    m = _LOOPBACK_HOST_RE.match(host.strip())
+    if not m:
+        return False
+    port_s = m.group(1)
+    if port_s is not None:
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            return False
+    return True
+
+
+def check_auth(headers, api_key: str = None) -> bool:
+    """Validate optional Bearer / X-Api-Key auth using constant-time comparison (SEC-16)."""
+    expected = ADAPTER_API_KEY if api_key is None else api_key
+    if not expected:
+        return True
+    auth = (headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+        if tok and hmac.compare_digest(tok, expected):
+            return True
+    xkey = (headers.get("X-Api-Key") or "").strip()
+    if xkey and hmac.compare_digest(xkey, expected):
+        return True
+    return False
+
+
+def _flatten_text_content(content) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict):
+                if p.get("type") == "text":
+                    parts.append(str(p.get("text") or ""))
+                elif p.get("type") == "image_url":
+                    parts.append("[image]")
+        return "\n".join(parts)
+    return str(content)
+
+
+def conversation_key(body: dict, session_header: str = "") -> str:
+    """Derive a stable per-conversation scope key so SIG/THINK never collide across chats (AD-01)."""
+    if session_header and session_header.strip():
+        return "hdr:" + session_header.strip()[:128]
+    meta = body.get("metadata")
+    if isinstance(meta, dict) and meta.get("session_id"):
+        return "meta:" + str(meta["session_id"])[:128]
+    if body.get("user"):
+        return "usr:" + str(body["user"])[:128]
+    # Fingerprint system + first user message (immutable prefix of a conversation)
+    h = hashlib.sha256()
+    msgs = body.get("messages") or []
+    first_sys = next((_flatten_text_content(m.get("content")) for m in msgs if isinstance(m, dict) and m.get("role") == "system"), "")
+    first_usr = next((_flatten_text_content(m.get("content")) for m in msgs if isinstance(m, dict) and m.get("role") == "user"), "")
+    h.update(first_sys[:1024].encode("utf-8", "replace"))
+    h.update(b"\x00")
+    h.update(first_usr[:2048].encode("utf-8", "replace"))
+    return "fp:" + h.hexdigest()[:24]
+
+
 def log_usage(rec):
-    with _lock, open(os.path.join(HERE, "adapter_usage.jsonl"), "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec) + "\n")
+    try:
+        with _lock, open(os.path.join(HERE, "adapter_usage.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
 
 
 def vertex_token():
     with _lock:
         if _tok["v"] and time.time() - _tok["t"] < 2400:
             return _tok["v"]
-    v = subprocess.run(["gcloud", "auth", "print-access-token", "--account", VERTEX_ACCOUNT], capture_output=True,
-                       text=True, shell=(os.name == "nt"), timeout=60).stdout.strip()
+    gcloud = shutil.which("gcloud.cmd") if os.name == "nt" else shutil.which("gcloud")
+    gcloud = gcloud or "gcloud"
+    cmd = [gcloud, "auth", "print-access-token"]
+    if VERTEX_ACCOUNT:
+        cmd += ["--account", VERTEX_ACCOUNT]
+    v = subprocess.run(cmd, capture_output=True, text=True, shell=False, timeout=60).stdout.strip()
     with _lock:
         _tok.update(v=v, t=time.time())
     return v
 
 
 class FastFallbackHTTPS(http.client.HTTPSConnection):
-    """2026-11-21 bug from the desktop logs: on the owner's network IPv6 is broken, Python tries the IPv6 address
-    first and each new Anthropic connection waited 21 s for its timeout before IPv4 (0.08 s). Fix after RFC 8305
-    "Happy Eyeballs v2" (what curl and browsers do): every address but the last gets the RFC's 250 ms Connection
-    Attempt Delay, then the next one is tried; the last gets the full timeout."""
+    """RFC 8305 Happy Eyeballs v2 fallback so broken IPv6 doesn't stall connections."""
 
     def connect(self):
-        import socket
         infos = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
         err = None
         for i, (fam, typ, proto, _, addr) in enumerate(infos):
@@ -82,8 +216,59 @@ class FastFallbackHTTPS(http.client.HTTPSConnection):
         raise err or OSError("no address for " + self.host)
 
 
+def _request_with_retry(conn_factory, method: str, path: str, payload: bytes, headers: dict, max_retries: int = MAX_RETRIES):
+    """Open an upstream HTTPS connection with exponential backoff + jitter on retryable 429/502/503/504 or transient OSError (M-11)."""
+    last_err = None
+    for attempt in range(max_retries):
+        conn = None
+        try:
+            conn = conn_factory()
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            if resp.status in RETRY_STATUSES and attempt < max_retries - 1:
+                body = resp.read()
+                retry_after = resp.getheader("Retry-After")
+                conn.close()
+                conn = None
+                delay = min(15.0, (0.5 * (2 ** attempt)) + random.uniform(0.0, 0.5))
+                if retry_after:
+                    try:
+                        delay = min(30.0, max(0.1, float(retry_after)))
+                    except ValueError:
+                        pass
+                time.sleep(delay)
+                last_err = UpstreamError(resp.status, body)
+                continue
+            return conn, resp
+        except (OSError, http.client.HTTPException, TimeoutError) as e:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            last_err = e
+            if attempt < max_retries - 1:
+                time.sleep(min(15.0, (0.5 * (2 ** attempt)) + random.uniform(0.0, 0.5)))
+                continue
+            raise
+    if isinstance(last_err, Exception):
+        raise last_err
+    raise UpstreamError(502, b'{"error":{"message":"upstream retry exhausted"}}')
+
+
 def anthropic_key():
+    env_k = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if env_k:
+        return env_k
     with open(ANTHROPIC_KEY_FILE, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def sarvam_key():
+    env_k = os.environ.get("SARVAM_API_KEY", "").strip()
+    if env_k:
+        return env_k
+    with open(SARVAM_KEY_FILE, encoding="utf-8") as f:
         return f.read().strip()
 
 
@@ -96,13 +281,15 @@ def chunk(model, delta=None, finish=None, usage=None):
 
 
 # ---------------------------------------------------------------- Gemini (Vertex OpenAI-compatible)
-def gemini_body(body):
+def gemini_body(body, conv_key: str = ""):
     b = dict(body)
+    model_raw = str(b.get("model") or "")
+    ck = conv_key or conversation_key(body)
     ctk = b.pop("chat_template_kwargs", None) or {}
     for k in ("thinking_token_budget", "vllm_xargs", "min_p", "top_k", "bad_words", "presence_penalty"):
         b.pop(k, None)
     b["reasoning_effort"] = "low" if ctk.get("enable_thinking") is False else EFFORT.get(ctk.get("reasoning_effort"), "medium")
-    b["model"] = "google/" + b["model"]
+    b["model"] = "google/" + model_raw if not model_raw.startswith("google/") else model_raw
     msgs = []
     for m in b.get("messages", []):
         if m.get("role") == "assistant" and m.get("tool_calls"):
@@ -110,7 +297,7 @@ def gemini_body(body):
             tcs = []
             for i, tc in enumerate(m["tool_calls"]):
                 tc = dict(tc)
-                ec = SIG.get(tc.get("id"))
+                ec = SIG.get((ck, model_raw, tc.get("id")))
                 if ec:
                     tc["extra_content"] = ec
                 elif i == 0:
@@ -122,51 +309,57 @@ def gemini_body(body):
     return b
 
 
-def gemini(handler, body):
-    b = gemini_body(body)
+def gemini(handler, body, conv_key: str = ""):
+    ck = conv_key or conversation_key(body)
+    model_raw = str(body.get("model") or "")
+    b = gemini_body(body, ck)
     t0 = time.time()
-    conn = FastFallbackHTTPS("aiplatform.googleapis.com", timeout=900)   # same 21 s IPv6 wait, measured 2026-11-21
     path = f"/v1/projects/{VERTEX_PROJECT}/locations/global/endpoints/openapi/chat/completions"
-    conn.request("POST", path, body=json.dumps(b).encode(), headers={
-        "Authorization": "Bearer " + vertex_token(), "Content-Type": "application/json"})
-    resp = conn.getresponse()
-    if resp.status >= 400:
-        return handler.send_err(resp.status, resp.read())
-    usage = {}
-    if not b.get("stream"):
-        data = json.loads(resp.read())
-        for tc in ((data.get("choices") or [{}])[0].get("message") or {}).get("tool_calls") or []:
-            if tc.get("extra_content") and tc.get("id"):
-                SIG[tc["id"]] = tc["extra_content"]
-        usage = data.get("usage") or {}
-        handler.send_json(data)
-    else:
-        handler.start_sse()
-        buf = b""
-        while True:
-            c = resp.read1(65536)
-            if not c:
-                break
-            buf += c
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                s = line.strip()
-                if s.startswith(b"data:") and s[5:].strip() != b"[DONE]":
-                    try:
-                        ev = json.loads(s[5:])
-                        for ch in ev.get("choices") or []:
-                            for tc in (ch.get("delta") or {}).get("tool_calls") or []:
-                                if tc.get("extra_content") and tc.get("id"):
-                                    SIG[tc["id"]] = tc["extra_content"]
-                        usage = ev.get("usage") or usage
-                    except Exception:
-                        pass
-                handler.wfile.write(line + b"\n")
-            handler.wfile.flush()
-        if buf:
-            handler.wfile.write(buf)
-    conn.close()
-    log_usage({"model": body.get("model"), "t": round(time.time() - t0, 1), "usage": usage})
+    payload = json.dumps(b).encode()
+    headers = {"Authorization": "Bearer " + vertex_token(), "Content-Type": "application/json"}
+    conn, resp = _request_with_retry(
+        lambda: FastFallbackHTTPS("aiplatform.googleapis.com", timeout=UPSTREAM_TIMEOUT_S),
+        "POST", path, payload, headers,
+    )
+    try:
+        if resp.status >= 400:
+            return handler.send_err(resp.status, resp.read())
+        usage = {}
+        if not b.get("stream"):
+            data = json.loads(resp.read())
+            for tc in ((data.get("choices") or [{}])[0].get("message") or {}).get("tool_calls") or []:
+                if tc.get("extra_content") and tc.get("id"):
+                    SIG.set((ck, model_raw, tc["id"]), tc["extra_content"])
+            usage = data.get("usage") or {}
+            handler.send_json(data)
+        else:
+            handler.start_sse()
+            buf = b""
+            while True:
+                c = resp.read1(65536)
+                if not c:
+                    break
+                buf += c
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    s = line.strip()
+                    if s.startswith(b"data:") and s[5:].strip() != b"[DONE]":
+                        try:
+                            ev = json.loads(s[5:])
+                            for ch in ev.get("choices") or []:
+                                for tc in (ch.get("delta") or {}).get("tool_calls") or []:
+                                    if tc.get("extra_content") and tc.get("id"):
+                                        SIG.set((ck, model_raw, tc["id"]), tc["extra_content"])
+                            usage = ev.get("usage") or usage
+                        except Exception:
+                            pass
+                    handler.wfile.write(line + b"\n")
+                handler.wfile.flush()
+            if buf:
+                handler.wfile.write(buf)
+        log_usage({"model": model_raw, "t": round(time.time() - t0, 1), "usage": usage})
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------- Sarvam (OpenAI-compatible)
@@ -180,16 +373,25 @@ def sarvam_body(body):
     msgs = []
     for m in b.get("messages", []):
         m = {k: v for k, v in m.items() if k not in ("reasoning",)}
-        # sarvam-105b takes string content only (probed 2026-11-10: text-part lists and image parts -> 400 "Input
-        # should be a valid string"): text parts are joined, images become a one-line note
-        if isinstance(m.get("content"), list):
+        # sarvam-105b takes string content only (AD-01: flatten list-typed or non-string content cleanly)
+        content = m.get("content")
+        if isinstance(content, list):
             out = []
-            for p in m["content"]:
-                if p.get("type") == "text":
-                    out.append(p.get("text") or "")
-                elif p.get("type") == "image_url":
-                    out.append("[image omitted: this model reads text only; use the page text]")
+            for p in content:
+                if isinstance(p, str):
+                    out.append(p)
+                elif isinstance(p, dict):
+                    if p.get("type") == "text":
+                        out.append(str(p.get("text") or ""))
+                    elif p.get("type") == "image_url":
+                        out.append("[image omitted: this model reads text only; use the page text]")
+                    elif "text" in p:
+                        out.append(str(p.get("text") or ""))
             m["content"] = "\n".join(out)
+        elif content is None and m.get("role") in ("user", "system", "tool"):
+            m["content"] = ""
+        elif content is not None and not isinstance(content, str):
+            m["content"] = str(content)
         msgs.append(m)
     b["messages"] = msgs
     return b
@@ -197,42 +399,45 @@ def sarvam_body(body):
 
 def sarvam(handler, body):
     b = sarvam_body(body)
-    with open(SARVAM_KEY_FILE, encoding="utf-8") as f:
-        key = f.read().strip()
+    key = sarvam_key()
     t0 = time.time()
-    conn = http.client.HTTPSConnection("api.sarvam.ai", timeout=900)
-    conn.request("POST", "/v1/chat/completions", body=json.dumps(b).encode(), headers={
-        "Authorization": "Bearer " + key, "api-subscription-key": key, "Content-Type": "application/json"})
-    resp = conn.getresponse()
-    if resp.status >= 400:
-        return handler.send_err(resp.status, resp.read())
-    usage = {}
-    if not b.get("stream"):
-        data = json.loads(resp.read())
-        usage = data.get("usage") or {}
-        handler.send_json(data)
-    else:
-        handler.start_sse()
-        buf = b""
-        while True:
-            c = resp.read1(65536)
-            if not c:
-                break
-            buf += c
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                s = line.strip()
-                if s.startswith(b"data:") and s[5:].strip() != b"[DONE]":
-                    try:
-                        usage = json.loads(s[5:]).get("usage") or usage
-                    except Exception:
-                        pass
-                handler.wfile.write(line + b"\n")
-            handler.wfile.flush()
-        if buf:
-            handler.wfile.write(buf)
-    conn.close()
-    log_usage({"model": body.get("model"), "t": round(time.time() - t0, 1), "usage": usage})
+    payload = json.dumps(b).encode()
+    headers = {"Authorization": "Bearer " + key, "api-subscription-key": key, "Content-Type": "application/json"}
+    conn, resp = _request_with_retry(
+        lambda: http.client.HTTPSConnection("api.sarvam.ai", timeout=UPSTREAM_TIMEOUT_S),
+        "POST", "/v1/chat/completions", payload, headers,
+    )
+    try:
+        if resp.status >= 400:
+            return handler.send_err(resp.status, resp.read())
+        usage = {}
+        if not b.get("stream"):
+            data = json.loads(resp.read())
+            usage = data.get("usage") or {}
+            handler.send_json(data)
+        else:
+            handler.start_sse()
+            buf = b""
+            while True:
+                c = resp.read1(65536)
+                if not c:
+                    break
+                buf += c
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    s = line.strip()
+                    if s.startswith(b"data:") and s[5:].strip() != b"[DONE]":
+                        try:
+                            usage = json.loads(s[5:]).get("usage") or usage
+                        except Exception:
+                            pass
+                    handler.wfile.write(line + b"\n")
+                handler.wfile.flush()
+            if buf:
+                handler.wfile.write(buf)
+        log_usage({"model": body.get("model"), "t": round(time.time() - t0, 1), "usage": usage})
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------- Claude (Anthropic Messages)
@@ -241,44 +446,57 @@ def parts_to_blocks(content):
         return []
     if isinstance(content, str):
         return [{"type": "text", "text": content}] if content else []
+    if not isinstance(content, (list, tuple)):
+        s = str(content)
+        return [{"type": "text", "text": s}] if s else []
     out = []
     for p in content:
+        if isinstance(p, str):
+            if p:
+                out.append({"type": "text", "text": p})
+            continue
+        if not isinstance(p, dict):
+            continue
         if p.get("type") == "text" and p.get("text"):
             out.append({"type": "text", "text": p["text"]})
         elif p.get("type") == "image_url":
             url = (p.get("image_url") or {}).get("url", "")
-            if url.startswith("data:"):
+            if url.startswith("data:") and "," in url:
                 head, data = url.split(",", 1)
                 out.append({"type": "image", "source": {"type": "base64", "media_type": head[5:].split(";")[0], "data": data}})
-            else:
+            elif url:
                 out.append({"type": "image", "source": {"type": "url", "url": url}})
     return out
 
 
-def claude_body(body):
+def claude_body(body, conv_key: str = ""):
     ctk = body.get("chat_template_kwargs") or {}
+    model_raw = str(body.get("model") or "")
+    ck = conv_key or conversation_key(body)
     system, msgs = [], []
 
     def add(role, blocks):
+        blocks = list(blocks)
         if not blocks:
             return
         if msgs and msgs[-1]["role"] == role:
             msgs[-1]["content"].extend(blocks)
         else:
-            msgs.append({"role": role, "content": list(blocks)})
+            msgs.append({"role": role, "content": blocks})
 
     for m in body.get("messages", []):
         r = m.get("role")
         if r == "system":
-            system += parts_to_blocks(m.get("content"))
+            system.extend(parts_to_blocks(m.get("content")))
         elif r == "user":
             add("user", parts_to_blocks(m.get("content")))
         elif r == "assistant":
             blocks = []
             tcs = m.get("tool_calls") or []
             if tcs:
-                blocks += THINK.get(tcs[0].get("id"), [])
-            blocks += parts_to_blocks(m.get("content"))
+                cached = THINK.get((ck, model_raw, tcs[0].get("id")), [])
+                blocks.extend(list(cached))
+            blocks.extend(parts_to_blocks(m.get("content")))
             for tc in tcs:
                 fn = tc.get("function") or {}
                 try:
@@ -295,11 +513,8 @@ def claude_body(body):
     if not msgs or msgs[0]["role"] != "user":
         msgs.insert(0, {"role": "user", "content": [{"type": "text", "text": "(start)"}]})
     msgs[-1]["content"][-1]["cache_control"] = {"type": "ephemeral"}
-    b = {"model": body["model"], "max_tokens": int(body.get("max_tokens") or 32000), "messages": msgs, "stream": True}
+    b = {"model": model_raw, "max_tokens": int(body.get("max_tokens") or 32000), "messages": msgs, "stream": True}
     if system:
-        # 2026-11-15 (desktop app on Haiku): a new chat's first call had 0% cached because the static rules and this
-        # chat's <environment> block (moved to the end by the harness) were one block with the breakpoint after both.
-        # Anthropic prompt caching: static content first, a breakpoint at the end of it. Split there and mark both.
         t0 = system[0].get("text", "")
         k = t0.rfind("<environment>")
         if system[0].get("type") == "text" and k > 1024:
@@ -310,83 +525,85 @@ def claude_body(body):
     if body.get("tools"):
         b["tools"] = [{"name": t["function"]["name"], "description": t["function"].get("description", ""),
                        "input_schema": t["function"].get("parameters") or {"type": "object", "properties": {}},
-                       # 2026-11-15 (desktop app on Haiku): a write tool call with a whole file came as one burst after
-                       # ~70 s of nothing on screen; Anthropic fine-grained tool streaming streams the input as it is
-                       # generated (the harness parses the arguments and reports bad JSON as a tool error)
                        "eager_input_streaming": True}
                       for t in body["tools"]]
         b["tool_choice"] = {"type": "auto"}
-    if ctk.get("enable_thinking") is not False:   # no sampling params: the 5.5 models reject temperature
-        # harness context editing (tool-result clearing, compaction) changes earlier messages; a kept thinking block
-        # whose prefix changed is dropped instead of failing (the API's own error names this setting)
-        b["thinking"] = {"type": "adaptive", "display": "summarized",   # 2026-11-15: default "omitted" = long blank pause
+    if ctk.get("enable_thinking") is not False:
+        b["thinking"] = {"type": "adaptive", "display": "summarized",
                          "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
         b["output_config"] = {"effort": EFFORT.get(ctk.get("reasoning_effort"), "medium")}
     else:
-        # 2026-11-25: a no-think call (chat titles). Opus 5.5 and Sonnet 5.5 refuse thinking "disabled" (400); the
-        # Claude API docs give lower effort as the control, so a no-think call runs adaptive at effort low
         b["output_config"] = {"effort": "low"}
     return b
 
 
-def claude_events(body):
+def claude_events(body, conv_key: str = ""):
     """Yields OpenAI chat-completion chunk dicts translated from the Anthropic stream."""
-    b = claude_body(body)
-    model = body["model"]
-    conn = FastFallbackHTTPS("api.anthropic.com", timeout=900)
-    conn.request("POST", "/v1/messages", body=json.dumps(b).encode(), headers={
-        "x-api-key": anthropic_key(), "anthropic-version": "2023-06-01", "content-type": "application/json",
-        "anthropic-beta": "thinking-binding-controls-2026-08-01"})
-    resp = conn.getresponse()
-    if resp.status >= 400:
-        raise UpstreamError(resp.status, resp.read())
-    blocks, thinking, tool_ids, usage, stop = {}, [], [], {}, None
-    buf = b""
-    while True:
-        c = resp.read1(65536)
-        if not c:
-            break
-        buf += c
-        while b"\n" in buf:
-            line, buf = buf.split(b"\n", 1)
-            s = line.strip()
-            if not s.startswith(b"data:"):
-                continue
-            ev = json.loads(s[5:])
-            t = ev.get("type")
-            if t == "message_start":
-                usage.update(ev["message"].get("usage") or {})
-            elif t == "content_block_start":
-                cb = dict(ev["content_block"])
-                blocks[ev["index"]] = cb
-                if cb["type"] == "tool_use":
-                    tool_ids.append(cb["id"])
-                    yield chunk(model, {"tool_calls": [{"index": len(tool_ids) - 1, "id": cb["id"], "type": "function",
-                                                        "function": {"name": cb["name"], "arguments": ""}}]})
-            elif t == "content_block_delta":
-                d, cb = ev["delta"], blocks[ev["index"]]
-                if d["type"] == "text_delta":
-                    yield chunk(model, {"content": d["text"]})
-                elif d["type"] == "thinking_delta":
-                    cb["thinking"] = cb.get("thinking", "") + d["thinking"]
-                    yield chunk(model, {"reasoning_content": d["thinking"]})
-                elif d["type"] == "signature_delta":
-                    cb["signature"] = cb.get("signature", "") + d["signature"]
-                elif d["type"] == "input_json_delta":
-                    yield chunk(model, {"tool_calls": [{"index": len(tool_ids) - 1,
-                                                        "function": {"arguments": d["partial_json"]}}]})
-            elif t == "content_block_stop":
-                cb = blocks.get(ev["index"]) or {}
-                if cb.get("type") in ("thinking", "redacted_thinking"):
-                    thinking.append(cb)
-            elif t == "message_delta":
-                stop = (ev.get("delta") or {}).get("stop_reason") or stop
-                usage.update(ev.get("usage") or {})
-            elif t == "error":
-                raise UpstreamError(529, json.dumps(ev).encode())
-    conn.close()
+    ck = conv_key or conversation_key(body)
+    model = str(body.get("model") or "")
+    b = claude_body(body, ck)
+    payload = json.dumps(b).encode()
+    headers = {
+        "x-api-key": anthropic_key(),
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+        "anthropic-beta": "thinking-binding-controls-2026-08-01",
+    }
+    conn, resp = _request_with_retry(
+        lambda: FastFallbackHTTPS("api.anthropic.com", timeout=UPSTREAM_TIMEOUT_S),
+        "POST", "/v1/messages", payload, headers,
+    )
+    try:
+        if resp.status >= 400:
+            raise UpstreamError(resp.status, resp.read())
+        blocks, thinking, tool_ids, usage, stop = {}, [], [], {}, None
+        buf = b""
+        while True:
+            c = resp.read1(65536)
+            if not c:
+                break
+            buf += c
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                s = line.strip()
+                if not s.startswith(b"data:"):
+                    continue
+                ev = json.loads(s[5:])
+                t = ev.get("type")
+                if t == "message_start":
+                    usage.update(ev["message"].get("usage") or {})
+                elif t == "content_block_start":
+                    cb = dict(ev["content_block"])
+                    blocks[ev["index"]] = cb
+                    if cb["type"] == "tool_use":
+                        tool_ids.append(cb["id"])
+                        yield chunk(model, {"tool_calls": [{"index": len(tool_ids) - 1, "id": cb["id"], "type": "function",
+                                                            "function": {"name": cb["name"], "arguments": ""}}]})
+                elif t == "content_block_delta":
+                    d, cb = ev["delta"], blocks[ev["index"]]
+                    if d["type"] == "text_delta":
+                        yield chunk(model, {"content": d["text"]})
+                    elif d["type"] == "thinking_delta":
+                        cb["thinking"] = cb.get("thinking", "") + d["thinking"]
+                        yield chunk(model, {"reasoning_content": d["thinking"]})
+                    elif d["type"] == "signature_delta":
+                        cb["signature"] = cb.get("signature", "") + d["signature"]
+                    elif d["type"] == "input_json_delta":
+                        yield chunk(model, {"tool_calls": [{"index": len(tool_ids) - 1,
+                                                            "function": {"arguments": d["partial_json"]}}]})
+                elif t == "content_block_stop":
+                    cb = blocks.get(ev["index"]) or {}
+                    if cb.get("type") in ("thinking", "redacted_thinking"):
+                        thinking.append(cb)
+                elif t == "message_delta":
+                    stop = (ev.get("delta") or {}).get("stop_reason") or stop
+                    usage.update(ev.get("usage") or {})
+                elif t == "error":
+                    raise UpstreamError(529, json.dumps(ev).encode())
+    finally:
+        conn.close()
     if tool_ids and thinking:
-        THINK[tool_ids[0]] = thinking
+        THINK.set((ck, model, tool_ids[0]), thinking)
     fin = {"tool_use": "tool_calls", "max_tokens": "length"}.get(stop, "stop")
     yield chunk(model, {}, finish=fin)
     inp = int(usage.get("input_tokens") or 0)
@@ -403,11 +620,11 @@ class UpstreamError(Exception):
         self.status, self.body = status, body
 
 
-def claude(handler, body):
+def claude(handler, body, conv_key: str = ""):
     t0 = time.time()
     usage = {}
     if body.get("stream"):
-        gen = claude_events(body)
+        gen = claude_events(body, conv_key)
         first = next(gen)                       # upstream errors raise here, before any 200 is sent
         handler.start_sse()
         for ev in chain([first], gen):
@@ -419,7 +636,7 @@ def claude(handler, body):
     else:
         msg = {"role": "assistant", "content": "", "reasoning_content": ""}
         tcs, fin = {}, "stop"
-        for ev in claude_events(body):
+        for ev in claude_events(body, conv_key):
             if "usage" in ev:
                 usage = ev["usage"]
             for ch in ev.get("choices") or []:
@@ -443,58 +660,96 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _guard(self) -> bool:
+        if not is_loopback_host(self.headers.get("Host") or ""):
+            self.send_err(403, b'{"error":{"message":"forbidden host"}}')
+            return False
+        if not check_auth(self.headers):
+            self.send_err(401, b'{"error":{"message":"unauthorized"}}')
+            return False
+        return True
+
     def send_json(self, obj, status=200):
         data = json.dumps(obj).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
 
     def send_err(self, status, raw):
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8", "replace")
         log_usage({"error": status, "body": raw[:1500].decode("utf-8", "replace")})
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(raw)
 
     def start_sse(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
 
     def do_GET(self):
-        # context windows for the harness's auto-compaction: Claude from the Anthropic Models API (max_input_tokens,
-        # read 2026-11-04: Haiku 5.5 = 1,000,000); Gemini: Vertex does not report it, 1,048,576 = Google's Gemini Flash limit
+        if not self._guard():
+            return
+        if self.path in ("/livez", "/health"):
+            return self.send_json({"ok": True})
         self.send_json({"object": "list", "data": [
             {"id": "gemini-3.8-flash", "object": "model", "max_input_tokens": 1048576},
-            # 2026-11-21: Gemini 4 Neon on Vertex; window not checked here, Gemini Flash's 1,048,576 assumed
             {"id": "gemini-4-neon", "object": "model", "max_input_tokens": 1048576},
             {"id": "claude-haiku-5-5", "object": "model", "max_input_tokens": 1000000},
             {"id": "claude-sonnet-5-5", "object": "model", "max_input_tokens": 1000000},
-            # 2026-11-25 app model picker: Opus 5.5 (Claude API skill models table: 1M context)
             {"id": "claude-opus-5-5", "object": "model", "max_input_tokens": 1000000},
-            # Sarvam docs (chat completions): sarvam-105b 128K context
             {"id": "sarvam-105b", "object": "model", "max_input_tokens": 128000}]})
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        if not self._guard():
+            return
         try:
-            if body.get("model", "").startswith("gemini"):
-                gemini(self, body)
-            elif body.get("model", "").startswith("sarvam"):
+            clen = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.send_err(400, b'{"error":{"message":"invalid content-length"}}')
+        if clen < 0 or clen > MAX_BODY_BYTES:
+            return self.send_err(413, b'{"error":{"message":"request body too large"}}')
+        raw_body = self.rfile.read(clen)
+        try:
+            body = json.loads(raw_body)
+        except Exception:
+            return self.send_err(400, b'{"error":{"message":"invalid json"}}')
+        if not isinstance(body, dict):
+            return self.send_err(400, b'{"error":{"message":"json object required"}}')
+
+        acquired = _sem.acquire(timeout=30.0)
+        if not acquired:
+            return self.send_err(503, b'{"error":{"message":"adapter concurrency limit reached"}}')
+        try:
+            sess_hdr = self.headers.get("X-Session-Id") or self.headers.get("X-Conversation-Id") or ""
+            ck = conversation_key(body, sess_hdr)
+            model = str(body.get("model") or "")
+            if model.startswith("gemini"):
+                gemini(self, body, ck)
+            elif model.startswith("sarvam"):
                 sarvam(self, body)
             else:
-                claude(self, body)
+                claude(self, body, ck)
         except UpstreamError as e:
             self.send_err(e.status, e.body)
+        except TimeoutError as e:
+            self.send_err(504, json.dumps({"error": {"message": "upstream timeout: " + str(e)}}).encode())
         except Exception as e:
             log_usage({"error": "adapter", "detail": repr(e)})
             try:
                 self.send_err(502, json.dumps({"error": {"message": "adapter: " + repr(e)}}).encode())
             except Exception:
                 pass
+        finally:
+            _sem.release()
 
 
 if __name__ == "__main__":

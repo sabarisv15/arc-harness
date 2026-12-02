@@ -30,6 +30,12 @@ pub fn command() -> Option<String> {
     std::env::var("ARCNAVE_SCREEN_CMD").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// Native path (2026-11-30): the reviewed Python module is now ported to Rust (`crate::safety`), so the
+/// screen runs in-process — no subprocess, no Python requirement, and lexicons are optional (embedded
+/// fallback rules). `ARCNAVE_SCREEN_CMD` still overrides it for deployments that want the external
+/// command (a different lexicon set or a patched local copy); unconfigured = the native screen now,
+/// where before it was "no screen here".
+///
 /// The command's stdout -> a decision. Anything that is not the expected object is an error (fail closed).
 pub fn parse(out: &str) -> Result<Decision, String> {
     let v: Value = serde_json::from_str(out.trim()).map_err(|e| format!("the safety screen's answer is not JSON: {e}"))?;
@@ -43,9 +49,17 @@ pub fn parse(out: &str) -> Result<Decision, String> {
     Ok(d)
 }
 
-/// Ok(None): no screen is configured. Ok(Some(d)): the decision. Err: the screen could not decide.
+/// Ok(Some(d)): the decision (the native Rust screen, or `ARCNAVE_SCREEN_CMD` when set).
+/// Err: the screen could not decide (fail closed: no decision, no model call).
 pub async fn screen(text: &str) -> Result<Option<Decision>, String> {
-    let Some(cmd) = command() else { return Ok(None) };
+    let Some(cmd) = command() else {
+        // native in-process screen (crate::safety): sub-millisecond, no subprocess, fail-closed lexicon loading
+        let t = text.to_string();
+        return tokio::task::spawn_blocking(move || crate::safety::to_screen_decision(&crate::safety::screen_input(&t)))
+            .await
+            .map(Some)
+            .map_err(|e| e.to_string());
+    };
     let t = text.to_string();
     let (code, out, err) = tokio::task::spawn_blocking(move || crate::hooks::exec_hook(&cmd, &t, Duration::from_secs(SCREEN_TIMEOUT_S)))
         .await.map_err(|e| e.to_string())?;

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -36,8 +37,19 @@ class WebAssets(private val context: Context) : WebViewAssetLoader.PathHandler {
         if (rel.contains("..")) return null
         return try {
             val stream = context.assets.open("web/$rel")
+            val headers = mutableMapOf(
+                "Cache-Control" to "no-cache",
+                "X-Content-Type-Options" to "nosniff",
+            )
+            // SEC-32: enforce CSP on bundled HTML entrypoints
+            if (rel.endsWith(".html", ignoreCase = true)) {
+                headers["Content-Security-Policy"] =
+                    "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; " +
+                    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
+                    "connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            }
             WebResourceResponse(mime(rel), if (mime(rel).startsWith("text/") || rel.endsWith(".js")) "utf-8" else null, stream)
-                .apply { responseHeaders = mapOf("Cache-Control" to "no-cache", "X-Content-Type-Options" to "nosniff") }
+                .apply { responseHeaders = headers }
         } catch (e: IOException) { null }                        // not bundled: let the VM answer
     }
 
@@ -135,13 +147,22 @@ class WebHost(
             }
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
                 loader.shouldInterceptRequest(request.url).also {
-                    android.util.Log.d("ArcnaveWeb", "${request.method} ${request.url.path} -> ${if (it == null) "network" else "bundled " + it.mimeType}")
+                    if (BuildConfig.DEBUG) {
+                        android.util.Log.d("ArcnaveWeb", "${request.method} ${request.url.path} -> ${if (it == null) "network" else "bundled " + it.mimeType}")
+                    }
                 }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val u = request.url
+                // SEC-32 / AND-02: never allow data: main-frame navigations
+                if (u.scheme == "data" && request.isForMainFrame) return true
                 if (u.scheme == "about" || u.scheme == "data" || u.scheme == "blob") return false
-                if (u.host == host && u.scheme == "https") return false
+                if (u.host == host && u.scheme == "https" && u.userInfo.isNullOrEmpty()) return false
+                // UI-63: route tel: links to the Android dialer
+                if (request.isForMainFrame && u.scheme == "tel") {
+                    runCatching { activity.startActivity(Intent(Intent.ACTION_DIAL, u)) }
+                    return true
+                }
                 // Same rule as desktop/main.cjs will-frame-navigate: a frame may not load other sites; the main page
                 // opens outside links in the phone's browser.
                 if (request.isForMainFrame && (u.scheme == "https" || u.scheme == "http" || u.scheme == "mailto")) {
@@ -152,22 +173,60 @@ class WebHost(
         }
         wv.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(m: android.webkit.ConsoleMessage): Boolean {
-                android.util.Log.i("ArcnaveWeb", "${m.messageLevel()} ${m.sourceId()?.substringAfterLast('/')}:${m.lineNumber()} ${m.message()}")
+                if (BuildConfig.DEBUG) {
+                    android.util.Log.i("ArcnaveWeb", "${m.messageLevel()} ${m.sourceId()?.substringAfterLast('/')}:${m.lineNumber()} ${m.message()}")
+                }
                 return true
+            }
+            // UI-05: grant WebView microphone access for voice input on the app's own origin
+            override fun onPermissionRequest(request: PermissionRequest) {
+                val reqOrigin = request.origin
+                val sameOrigin = reqOrigin?.scheme == "https" && reqOrigin.host == host
+                if (sameOrigin && PermissionRequest.RESOURCE_AUDIO_CAPTURE in request.resources) {
+                    activity.runOnUiThread { activity.requestAudioPermission(request) }
+                } else {
+                    request.deny()
+                }
             }
             override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
                 val types = params.acceptTypes.filter { it.isNotBlank() }.flatMap { it.split(',') }.map { it.trim() }
                     .map { if (it.startsWith(".")) android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(it.drop(1)) ?: "*/*" else it }
-                activity.pickFiles(if (types.isEmpty()) arrayOf("*/*") else types.toTypedArray())
-                return true
+                // UI-63: if picker launch fails, resolve callback with null so file input does not wedge
+                return runCatching {
+                    activity.pickFiles(if (types.isEmpty()) arrayOf("*/*") else types.toTypedArray())
+                    true
+                }.getOrElse {
+                    fileCallback?.onReceiveValue(null)
+                    fileCallback = null
+                    false
+                }
             }
         }
         wv.setDownloadListener { url, ua, cd, mime, _ ->
-            if (!url.startsWith("https://")) { Toast.makeText(activity, "This file can be saved from the laptop app.", Toast.LENGTH_SHORT).show(); return@setDownloadListener }
+            // UI-63: support blob: Markdown/text exports via the Android share sheet
+            if (url.startsWith("blob:")) {
+                val name = URLUtil.guessFileName(url, cd, mime).ifBlank { "export.md" }
+                val safeUrl = JSONObject.quote(url)
+                val safeName = JSONObject.quote(name)
+                val safeMime = JSONObject.quote(mime.ifBlank { "text/plain" })
+                wv.evaluateJavascript(
+                    "(function(){fetch($safeUrl).then(function(r){return r.text();}).then(function(t){" +
+                    "if(window.ArcnaveAndroid){window.ArcnaveAndroid.postMessage(JSON.stringify({cmd:'share-text',filename:$safeName,mime:$safeMime,text:t}));}" +
+                    "}).catch(function(){});})()",
+                    null,
+                )
+                return@setDownloadListener
+            }
+            val parsed = runCatching { Uri.parse(url) }.getOrNull()
+            // SEC-32: only attach session cookies and download from the configured HTTPS app host
+            if (parsed == null || parsed.scheme != "https" || parsed.host != host) {
+                Toast.makeText(activity, "Downloads are only allowed from the configured Arcnave server.", Toast.LENGTH_SHORT).show()
+                return@setDownloadListener
+            }
             val name = URLUtil.guessFileName(url, cd, mime)
-            val req = DownloadManager.Request(Uri.parse(url))
+            val req = DownloadManager.Request(parsed)
                 .addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url) ?: "")
                 .addRequestHeader("User-Agent", ua)
                 .setMimeType(mime)
@@ -189,6 +248,20 @@ class WebHost(
             "vm-start" -> vm.vmPower(true)
             "vm-stop" -> if (o.optString("mode") == "vm") activity.confirmStop()
             "theme" -> activity.setPageTheme(o.optString("value"))
+            "share-text" -> {
+                val text = o.optString("text")
+                if (text.isNotBlank()) {
+                    val subject = o.optString("filename").ifBlank { "Arcnave export" }
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, subject)
+                        putExtra(Intent.EXTRA_TEXT, text)
+                    }
+                    activity.runOnUiThread {
+                        runCatching { activity.startActivity(Intent.createChooser(intent, subject)) }
+                    }
+                }
+            }
         }
     }
 

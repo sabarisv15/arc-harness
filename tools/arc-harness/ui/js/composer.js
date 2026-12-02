@@ -33,13 +33,22 @@ export class Composer {
         e.preventDefault(); this.submit();
       } else if (e.key === 'Escape' && this.busy && !this.input.value) { e.preventDefault(); this.app.page.stop(); }
     });
-    this.input.addEventListener('paste', (e) => { const fs = [...(e.clipboardData?.files || [])]; if (fs.length) { e.preventDefault(); this.addFiles(fs); } });
+    this.input.addEventListener('paste', (e) => {
+      if (e.clipboardData?.getData('text/plain')) return;
+      const fs = [...(e.clipboardData?.files || [])];
+      if (fs.length) { e.preventDefault(); this.addFiles(fs); }
+    });
     this.box.addEventListener('submit', (e) => { e.preventDefault(); if (this.sendBtn.classList.contains('stop')) this.app.page.stop(); else this.submit(); });
     // files dropped on the composer are attached
     this.el.addEventListener('dragover', (e) => { if ([...(e.dataTransfer?.types || [])].includes('Files')) { e.preventDefault(); this.el.classList.add('drop'); } });
     this.el.addEventListener('dragleave', () => this.el.classList.remove('drop'));
     this.el.addEventListener('drop', (e) => { this.el.classList.remove('drop'); const fs = [...(e.dataTransfer?.files || [])]; if (fs.length) { e.preventDefault(); this.addFiles(fs); } });
-    addEventListener('arcnave:ask', (e) => { this.setText(String(e.detail || '')); });
+    addEventListener('arcnave:ask', (e) => {
+      const t = String(e.detail || '').trim();
+      if (!t) return;
+      if (this.input.value.trim()) this.setText(this.input.value.trimEnd() + '\n' + t);
+      else this.setText(t);
+    });
     this.paint();
   }
 

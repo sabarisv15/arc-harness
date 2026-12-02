@@ -133,7 +133,7 @@ pub fn repair_tamil(text: &str) -> String {
                    ("\u{fffd}\u{0bc6}", "\u{0bca}"), ("\u{fffd}\u{0bb3}", "\u{0bcc}"), ("\u{fffd}", "")] {
         t = t.replace(a, b);
     }
-    t.replace('\u{200c}', "").replace('\u{200b}', "")
+    t.replace(['\u{200c}', '\u{200b}'], "")
 }
 
 /// Text layer of one 1-based page (pdftotext, reading order; layout keeps table columns), Tamil repaired.
@@ -439,6 +439,8 @@ fn page_text_block(ctx: &ToolContext, p: &Path, pg: usize, docdir: Option<&Path>
 /// Degrees clockwise that turn the image upright: olmOCR's cumulative loop over ROTATE_PROMPT.
 pub async fn upright_rotation(llm: &crate::llm::LlmClient, img: &[u8], mime: &str, temperature: f64) -> i64 {
     let mut cum = 0i64;
+    static ROT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let rot_re = ROT_RE.get_or_init(|| regex::Regex::new(r"\b(0|90|180|270)\b").unwrap());
     for _ in 0..ROTATE_MAX_ASKS {
         let (view, vmime) = if cum != 0 {
             match prepare_image(img, ROTATE_LONG_SIDE, cum, None, 1.0, 0) { Ok((b, m, _)) => (b, m), Err(_) => return cum }
@@ -448,7 +450,7 @@ pub async fn upright_rotation(llm: &crate::llm::LlmClient, img: &[u8], mime: &st
         let o = crate::llm::RequestOpts { enable_thinking: Some(false), max_tokens: Some(16), reasoning_effort: Some("low".into()),
                                          temperature: Some(temperature), ..Default::default() };
         let Ok(r) = llm.chat(&[json!({"role": "user", "content": content})], &o).await else { return cum };
-        let step = regex::Regex::new(r"\b(0|90|180|270)\b").unwrap().captures(&r.content).map(|c| c[1].parse().unwrap_or(0)).unwrap_or(0);
+        let step = rot_re.captures(&r.content).map(|c| c[1].parse().unwrap_or(0)).unwrap_or(0);
         if step == 0 {
             return cum;
         }
@@ -463,11 +465,25 @@ pub async fn page_rotation(ctx: &ToolContext, pdf: &Path, man: &Value, page: usi
     }
     let cfg = &ctx.settings.ingest;
     let Some(llm) = ctx.llm.as_ref().filter(|_| cfg.auto_rotate) else { return 0 };
+    // Digital PDF pages with a readable text layer are already upright; skip per-page VLM rotation checks
+    // and reserve upright_rotation for scanned/image-only pages.
+    if man.get("route").and_then(Value::as_array).and_then(|r| r.get(page.saturating_sub(1))).and_then(Value::as_str) == Some("text") {
+        return 0;
+    }
     let key = (crate::sandbox::resolve(pdf).to_string_lossy().into_owned(),
                std::fs::metadata(pdf).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i128).unwrap_or(0),
                page);
     if let Some(d) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page_rotation.get(&key) {
         return *d;
+    }
+    let p_txt = pdf.to_path_buf();
+    let min_chars = cfg.min_text_chars_for_text_route.max(1) as usize;
+    let has_text_layer = tokio::task::spawn_blocking(move || {
+        pystr::strip(&pdf_page_text(&p_txt, page, false)).chars().count() >= min_chars
+    }).await.unwrap_or(false);
+    if has_text_layer {
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).page_rotation.insert(key, 0);
+        return 0;
     }
     let p = pdf.to_path_buf();
     let img = tokio::task::spawn_blocking(move || render_pdf_page_long_side(&p, page, ROTATE_LONG_SIDE)).await.ok().and_then(|r| r.ok());
@@ -529,6 +545,12 @@ pub async fn read_media(ctx: &ToolContext, path: &str, pages: &Value, region: &V
             return Ok(note + &e); // CC1-15-86 / CC1-21-44
         }
         let data = std::fs::read(&p).map_err(|e| format!("OSError: {e}"))?;
+        let (raw_w, raw_h) = image_size(&data);
+        let (orig_w, orig_h) = if rot.rem_euclid(360) == 90 || rot.rem_euclid(360) == 270 {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
         let (data, mime, n2) = prepare_image(&data, l, rot, reg.as_ref(), z, max_bytes)?;
         if mime != "image/png" && mime != "image/jpeg" {
             return Ok(format!("[error] {name}: {mime} images need Pillow to be converted; convert it to PNG with python in bash"));
@@ -536,7 +558,20 @@ pub async fn read_media(ctx: &ToolContext, path: &str, pages: &Value, region: &V
         let label = view_label(&format!("Image {name}"), reg.as_ref(), z, rot);
         let (w, h) = image_size(&data);
         let t = attach_image(ctx, data, &mime, &label);
-        let mut out = format!("{note}{n2}[{label}: attached after this result, {w}x{h} px, ~{t} tokens]");
+        let (dims, zoom_hint) = if let (Some(r), true) = (reg, orig_w > 0 && orig_h > 0) {
+            let (ww, hh) = (orig_w as f64, orig_h as f64);
+            let cx0 = (r[0] * ww) as i64;
+            let cy0 = (r[1] * hh) as i64;
+            let cx1 = (cx0 + 1).max(py_round(r[2] * ww)).min(orig_w as i64);
+            let cy1 = (cy0 + 1).max(py_round(r[3] * hh)).min(orig_h as i64);
+            (format!("{w}x{h} px (crop x={cx0}..{cx1}, y={cy0}..{cy1} of original {orig_w}x{orig_h} px)"), "")
+        } else if orig_w > 0 && orig_h > 0 && (orig_w != w || orig_h != h) {
+            (format!("{w}x{h} px (downscaled from original {orig_w}x{orig_h} px)"),
+             "; for fine detail or small targets, call read or view_pages with region=[x0, y0, x1, y1] (0-1 fractions) and zoom=2..4")
+        } else {
+            (format!("{w}x{h} px"), "")
+        };
+        let mut out = format!("{note}{n2}[{label}: attached after this result, {dims}, ~{t} tokens{zoom_hint}]");
         if let Some(d) = &docdir {
             if d.join("pages").join("001.md").is_file() {
                 out += &format!("\n{}", page_text_block(ctx, &p, 1, Some(d), &man));

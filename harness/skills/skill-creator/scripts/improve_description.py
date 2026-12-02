@@ -10,26 +10,38 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 from scripts.utils import parse_skill_md
 
 
 def _call_claude(prompt: str, model: str | None, timeout: int = 300) -> str:
-    """Run `claude -p` with the prompt on stdin and return the text response.
+    """Call `claude -p` if available, else fall back to Arcnave's OpenAI-compatible endpoint (STAB-09)."""
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        api_base = (os.environ.get("ARCNAVE_API_URL") or os.environ.get("OPENAI_BASE_URL") or "http://127.0.0.1:47900").rstrip("/")
+        endpoint = f"{api_base}/v1/chat/completions" if not api_base.endswith("/v1") else f"{api_base}/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        tok = os.environ.get("ARCNAVE_API_TOKEN") or os.environ.get("OPENAI_API_KEY") or ""
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        payload = json.dumps({
+            "model": model or os.environ.get("ARCNAVE_EVAL_MODEL") or "default",
+            "messages": [{"role": "user", "content": prompt}],
+        }).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
 
-    Prompt goes over stdin (not argv) because it embeds the full SKILL.md
-    body and can easily exceed comfortable argv length.
-    """
-    cmd = ["claude", "-p", "--output-format", "text"]
+    cmd = [claude_bin, "-p", "--output-format", "text"]
     if model:
         cmd.extend(["--model", model])
 
-    # Remove CLAUDECODE env var to allow nesting claude -p inside a
-    # Claude Code session. The guard is for interactive terminal conflicts;
-    # programmatic subprocess usage is safe. Same pattern as run_eval.py.
     env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
 
     result = subprocess.run(

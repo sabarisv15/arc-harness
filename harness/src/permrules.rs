@@ -254,12 +254,20 @@ fn param_matches(name: &str, value: &str, args: &Map<String, Value>) -> bool {
 }
 
 /// The host of a URL, lower case, without a trailing dot (permissions.md:556).
-pub fn host_of(url: &str) -> Option<String> {
-    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
-    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let auth = auth.rsplit('@').next().unwrap_or("");
-    let host = if let Some(r) = auth.strip_prefix('[') { r.split(']').next().unwrap_or("") } else { auth.split(':').next().unwrap_or("") };
-    let h = host.trim_end_matches('.').to_lowercase();
+/// Uses `url::Url::parse` to prevent backslash authority confusion (`https://evil.com\@allowed.com/`, P3-08).
+pub fn host_of(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed = reqwest::Url::parse(&candidate).ok()?;
+    let host = parsed.host_str()?;
+    let h = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_lowercase();
     (!h.is_empty()).then_some(h)
 }
 
@@ -490,6 +498,10 @@ pub struct Seg {
     pub words: Vec<String>,
     pub reads: Vec<String>,
     pub writes: Vec<String>,
+    /// Leading `(` subshell openers trimmed from this segment.
+    pub opens_subshell: usize,
+    /// Trailing `)` subshell closers trimmed from this segment.
+    pub closes_subshell: usize,
 }
 
 fn is_redir(w: &str) -> bool {
@@ -529,29 +541,82 @@ fn seg_of(words: &[String]) -> Seg {
         s.words.remove(0);
     }
     if let Some(f) = s.words.first_mut() {
-        *f = f.trim_start_matches('(').to_string();
+        let trimmed = f.trim_start_matches('(');
+        s.opens_subshell = f.len() - trimmed.len();
+        *f = trimmed.to_string();
     }
     if let Some(l) = s.words.last_mut() {
         if !l.contains('(') {
-            *l = l.trim_end_matches(')').to_string();
+            let trimmed = l.trim_end_matches(')');
+            s.closes_subshell = l.len() - trimmed.len();
+            *l = trimmed.to_string();
         }
     }
     s.words.retain(|w| !w.is_empty() && w != ";;");
     s
 }
 
-/// The texts of `$(...)`, `<(...)` and backtick command substitutions (permissions.md:242).
-fn nested(raw: &str) -> Vec<String> {
+/// The texts of `$(...)`, `<(...)`, `>(...)` and backtick command substitutions (permissions.md:242).
+/// Quote- and escape-aware; returns `None` (fail-closed) on unclosed substitutions or quotes (SEC-6).
+fn nested(raw: &str) -> Option<Vec<String>> {
     let c: Vec<char> = raw.chars().collect();
+    let n = c.len();
     let mut out = vec![];
     let mut i = 0;
-    while i < c.len() {
-        if (c[i] == '$' || c[i] == '<' || c[i] == '>') && c.get(i + 1) == Some(&'(') {
-            let mut depth = 0;
+    let mut outer_q = '\0';
+    while i < n {
+        let ch = c[i];
+        if outer_q == '\'' {
+            if ch == '\'' {
+                outer_q = '\0';
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if outer_q == '"' {
+            if ch == '"' {
+                outer_q = '\0';
+                i += 1;
+                continue;
+            }
+        } else if ch == '\'' || ch == '"' {
+            outer_q = ch;
+            i += 1;
+            continue;
+        }
+        let is_sub = (ch == '$' && c.get(i + 1) == Some(&'('))
+            || (outer_q == '\0' && (ch == '<' || ch == '>') && c.get(i + 1) == Some(&'('));
+        if is_sub {
             let start = i + 2;
-            let mut j = i + 1;
-            while j < c.len() {
-                match c[j] {
+            let mut depth = 1usize;
+            let mut j = start;
+            let mut q = '\0';
+            while j < n && depth > 0 {
+                let cj = c[j];
+                if q == '\'' {
+                    if cj == '\'' {
+                        q = '\0';
+                    }
+                    j += 1;
+                    continue;
+                }
+                if cj == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if q == '"' {
+                    if cj == '"' {
+                        q = '\0';
+                    }
+                    j += 1;
+                    continue;
+                }
+                match cj {
+                    '\'' | '"' => q = cj,
                     '(' => depth += 1,
                     ')' => {
                         depth -= 1;
@@ -563,18 +628,42 @@ fn nested(raw: &str) -> Vec<String> {
                 }
                 j += 1;
             }
-            out.push(c[start..j.min(c.len())].iter().collect());
+            if depth != 0 || q != '\0' {
+                return None;
+            }
+            out.push(c[start..j].iter().collect());
             i = j + 1;
-        } else if c[i] == '`' {
-            let j = (i + 1..c.len()).find(|&k| c[k] == '`').unwrap_or(c.len());
-            out.push(c[i + 1..j].iter().collect());
+        } else if ch == '`' {
+            let start = i + 1;
+            let mut j = start;
+            let mut found = false;
+            while j < n {
+                if c[j] == '\\' {
+                    j += 2;
+                    continue;
+                }
+                if c[j] == '`' {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                return None;
+            }
+            out.push(c[start..j].iter().collect());
             i = j + 1;
         } else {
             i += 1;
         }
     }
-    out
+    if outer_q != '\0' {
+        return None;
+    }
+    Some(out)
 }
+
+const MAX_NEST_DEPTH: u32 = 8;
 
 /// The subcommands of a command line, split on `&& || ; | |& &` and newlines (permissions.md:240), including the ones
 /// inside command substitutions; None when the line cannot be parsed.
@@ -593,9 +682,174 @@ fn split_depth(cmd: &str, depth: u32) -> Option<Vec<Seg>> {
             }
         }
     }
-    if depth < 3 {
-        for inner in nested(&raw) {
-            out.extend(split_depth(&inner, depth + 1).unwrap_or_default());
+    let inners = nested(&raw)?;
+    if !inners.is_empty() {
+        if depth >= MAX_NEST_DEPTH {
+            return None; // SEC-6: fail closed on depth overflow
+        }
+        for inner in inners {
+            out.extend(split_depth(&inner, depth + 1)?);
+        }
+    }
+    Some(out)
+}
+
+/// PowerShell-aware command splitter (P3-09): handles backtick escapes (`` r`m `` -> `rm`), preserves `\` in Windows
+/// paths, splits on `; | && || \n`, and extracts `$(...)` / `@(...)` subexpressions. When `allow` is true, fails
+/// closed (`None`) on any backtick escape or subexpression so obfuscated PowerShell is never auto-approved.
+fn split_pwsh(cmd: &str, allow: bool) -> Option<Vec<Seg>> {
+    if allow && (cmd.contains('`') || cmd.contains("$(") || cmd.contains("@(")) {
+        return None;
+    }
+    split_pwsh_depth(cmd, 0)
+}
+
+fn split_pwsh_depth(cmd: &str, depth: u32) -> Option<Vec<Seg>> {
+    let cs: Vec<char> = cmd.chars().collect();
+    let n = cs.len();
+    let mut segs: Vec<Vec<String>> = vec![vec![]];
+    let mut cur = String::new();
+    let mut inners: Vec<String> = vec![];
+    let mut i = 0;
+    let mut q = '\0';
+    let mut quoted = false;
+    let push_word = |cur: &mut String, quoted: &mut bool, segs: &mut Vec<Vec<String>>| {
+        if !cur.is_empty() || *quoted {
+            segs.last_mut().unwrap().push(std::mem::take(cur));
+            *quoted = false;
+        }
+    };
+    while i < n {
+        let ch = cs[i];
+        if q == '\'' {
+            if ch == '\'' {
+                if i + 1 < n && cs[i + 1] == '\'' {
+                    cur.push('\'');
+                    i += 2;
+                    continue;
+                }
+                q = '\0';
+            } else {
+                cur.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '`' {
+            // PowerShell backtick escape (outside single quotes)
+            if i + 1 >= n {
+                return None;
+            }
+            let nxt = cs[i + 1];
+            match nxt {
+                '\n' => { i += 2; continue; }
+                '\r' if i + 2 < n && cs[i + 2] == '\n' => { i += 3; continue; }
+                'n' if q == '"' => cur.push('\n'),
+                'r' if q == '"' => cur.push('\r'),
+                't' if q == '"' => cur.push('\t'),
+                other => cur.push(other),
+            }
+            i += 2;
+            continue;
+        }
+        if (ch == '$' || ch == '@') && i + 1 < n && cs[i + 1] == '(' {
+            let start = i + 2;
+            let mut pdepth = 1usize;
+            let mut j = start;
+            let mut iq = '\0';
+            while j < n && pdepth > 0 {
+                let cj = cs[j];
+                if iq == '\'' {
+                    if cj == '\'' {
+                        if j + 1 < n && cs[j + 1] == '\'' { j += 2; continue; }
+                        iq = '\0';
+                    }
+                    j += 1;
+                    continue;
+                }
+                if cj == '`' {
+                    j += 2;
+                    continue;
+                }
+                if iq == '"' {
+                    if cj == '"' { iq = '\0'; }
+                    j += 1;
+                    continue;
+                }
+                match cj {
+                    '\'' | '"' => iq = cj,
+                    '(' => pdepth += 1,
+                    ')' => {
+                        pdepth -= 1;
+                        if pdepth == 0 { break; }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if pdepth != 0 || iq != '\0' {
+                return None;
+            }
+            inners.push(cs[start..j].iter().collect());
+            cur.extend(&cs[i..=j]);
+            i = j + 1;
+            continue;
+        }
+        if q == '"' {
+            if ch == '"' {
+                q = '\0';
+            } else {
+                cur.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                q = ch;
+                quoted = true;
+                i += 1;
+            }
+            ' ' | '\t' => {
+                push_word(&mut cur, &mut quoted, &mut segs);
+                i += 1;
+            }
+            ';' | '\n' | '\r' => {
+                push_word(&mut cur, &mut quoted, &mut segs);
+                segs.push(vec![]);
+                i += 1;
+            }
+            '|' => {
+                push_word(&mut cur, &mut quoted, &mut segs);
+                if i + 1 < n && cs[i + 1] == '|' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                segs.push(vec![]);
+            }
+            '&' if i + 1 < n && cs[i + 1] == '&' => {
+                push_word(&mut cur, &mut quoted, &mut segs);
+                segs.push(vec![]);
+                i += 2;
+            }
+            _ => {
+                cur.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if q != '\0' {
+        return None;
+    }
+    push_word(&mut cur, &mut quoted, &mut segs);
+    let mut out: Vec<Seg> = segs.into_iter().filter(|w| !w.is_empty()).map(|w| seg_of(&w)).collect();
+    if !inners.is_empty() {
+        if depth >= MAX_NEST_DEPTH {
+            return None;
+        }
+        for inner in inners {
+            out.extend(split_pwsh_depth(&inner, depth + 1)?);
         }
     }
     Some(out)
@@ -731,15 +985,93 @@ pub fn file_args(seg: &Seg) -> Vec<(String, bool)> {
     out
 }
 
+/// Extract the directory argument of a `cd` segment, or `None` if bare/invalid/dynamic.
+fn cd_dir(words: &[String]) -> Option<String> {
+    let (w, _) = strip_wrappers(words, false);
+    if w.first().map(String::as_str) != Some("cd") {
+        return None;
+    }
+    let mut args = &w[1..];
+    while let Some(a) = args.first() {
+        if a == "--" {
+            args = &args[1..];
+            break;
+        }
+        if a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| "LPe@".contains(c)) {
+            args = &args[1..];
+            continue;
+        }
+        break;
+    }
+    if args.len() == 1 { Some(args[0].clone()) } else { None }
+}
+
+/// Update `PathCtx` when a segment is `cd`; returns `Some(None)` if `cd` target is unknown/dynamic (P3-04).
+fn step_cwd(seg: &Seg, cur: &PathCtx) -> Option<Option<PathCtx>> {
+    let (w, _) = strip_wrappers(&seg.words, false);
+    if w.first().map(String::as_str) != Some("cd") {
+        return None;
+    }
+    let Some(target_s) = cd_dir(&seg.words) else {
+        // bare `cd` goes to home; multiple args is invalid
+        let rest_count = w.iter().skip(1).filter(|a| *a != "--" && !(a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| "LPe@".contains(c)))).count();
+        return Some(if rest_count == 0 && !cur.home.is_empty() {
+            Some(PathCtx { cwd: cur.home.clone(), home: cur.home.clone(), ci: cur.ci })
+        } else {
+            None
+        });
+    };
+    let target = target_s.as_str();
+    if target == "-" || has_glob(target) {
+        return Some(None);
+    }
+    let next = norm_path(target, cur);
+    Some(Some(PathCtx { cwd: next, home: cur.home.clone(), ci: cur.ci }))
+}
+
 /// Files a command writes, for the protected-path check: redirect and tee targets plus the paths of mkdir, touch, rm,
-/// rmdir, mv, cp and sed -i.
+/// rmdir, mv, cp and sed -i. Tracks `cd` prefixes across compound segments (P3-04).
 pub fn write_targets(cmd: &str) -> Vec<String> {
     let mut out = vec![];
+    let mut cd_prefix: Option<String> = None;
+    let join_cd = |p: String, prefix: &Option<String>| -> String {
+        if let Some(dir) = prefix {
+            let norm = p.replace('\\', "/");
+            if !norm.starts_with('/') && !drive_form(&norm) && !norm.starts_with('~') {
+                return format!("{}/{}", dir.trim_end_matches('/'), p);
+            }
+        }
+        p
+    };
     for seg in split_cmd(cmd).unwrap_or_default() {
-        out.extend(file_args(&seg).into_iter().filter(|(_, w)| *w).map(|(p, _)| p));
         let (w, _) = strip_wrappers(&seg.words, false);
+        if w.first().map(String::as_str) == Some("cd") {
+            if let Some(d) = cd_dir(&seg.words) {
+                cd_prefix = Some(join_cd(d.to_string(), &cd_prefix));
+            }
+            continue;
+        }
+        out.extend(file_args(&seg).into_iter().filter(|(_, wr)| *wr).map(|(p, _)| join_cd(p, &cd_prefix)));
         if matches!(w.first().map(String::as_str), Some("mkdir" | "touch" | "rm" | "rmdir" | "mv" | "cp")) {
-            out.extend(w[1..].iter().filter(|a| !a.starts_with('-')).cloned());
+            let mut i = 1;
+            while i < w.len() {
+                let a = &w[i];
+                if let Some(t) = a.strip_prefix("--target-directory=") {
+                    out.push(join_cd(t.to_string(), &cd_prefix));
+                } else if a == "-t" || a == "--target-directory" {
+                    if let Some(nxt) = w.get(i + 1) {
+                        out.push(join_cd(nxt.clone(), &cd_prefix));
+                        i += 1;
+                    }
+                } else if let Some(t) = a.strip_prefix("-t") {
+                    if !t.is_empty() {
+                        out.push(join_cd(t.to_string(), &cd_prefix));
+                    }
+                } else if !a.starts_with('-') {
+                    out.push(join_cd(a.clone(), &cd_prefix));
+                }
+                i += 1;
+            }
         }
     }
     out
@@ -760,7 +1092,12 @@ fn shell_kind(rules: &Rules, kind: Kind, names: &[String], fam: Fam, args: &Map<
         _ => args.get("command").and_then(Value::as_str).unwrap_or("").to_string(),
     };
     let ci = fam == Fam::Pwsh; // permissions.md:351 PowerShell matching is case-insensitive
-    let parsed = split_cmd(&cmd);
+    // P3-09: use PowerShell-aware splitter for Fam::Pwsh
+    let parsed = if fam == Fam::Pwsh {
+        split_pwsh(&cmd, kind == Kind::Allow)
+    } else {
+        split_cmd(&cmd)
+    };
     let list = shell_rules(rules, kind, names);
     if kind != Kind::Allow {
         for r in &list {
@@ -791,14 +1128,21 @@ fn shell_kind(rules: &Rules, kind: Kind, names: &[String], fam: Fam, args: &Map<
             }
         }
         // Read / Edit rules on the files the command names (permissions.md:324-331, 370-376; a Read deny also covers
-        // writes, :370)
+        // writes, :370). Track effective cwd across `cd` segments (P3-04).
         if fam == Fam::Shell {
+            let mut cur_ctx = ctx.clone();
             for seg in parsed.iter().flatten() {
+                if let Some(next_opt) = step_cwd(seg, &cur_ctx) {
+                    if let Some(next) = next_opt {
+                        cur_ctx = next;
+                    }
+                    continue;
+                }
                 for (t, write) in file_args(seg) {
                     if has_glob(&t) || t.starts_with('~') && t.len() > 1 && !t.starts_with("~/") {
                         continue;
                     }
-                    let p = norm_path(&t, ctx);
+                    let p = norm_path(&t, &cur_ctx);
                     let pr: Vec<&Rule> = rules.list(kind).iter().filter(|r| r.spec.is_some() && param_rule(r.spec.as_deref().unwrap_or("")).is_none()
                         && (if write { r.tool == "Edit" || (kind == Kind::Deny && r.tool == "Read") } else { r.tool == "Read" })).collect();
                     if let Some(r) = path_list_hit(&pr, kind, &p, ctx) {
@@ -939,29 +1283,65 @@ pub fn tool_removed(rules: &Rules, tool: &str) -> bool {
     rules.deny.iter().any(|r| r.bare_for(fam) && name_matches(&r.tool, &names, Kind::Deny))
 }
 
+/// Boolean flag allowlist for `accept_edits_bash` (P3-03): rejects unknown or value-bearing flags like `-t` /
+/// `--target-directory=` that could carry an unvalidated destination path.
+fn allowed_edit_flag(prog: &str, flag: &str) -> bool {
+    if flag.starts_with("--") {
+        return match prog {
+            "mkdir" | "rmdir" => matches!(flag, "--parents" | "--verbose"),
+            "rm" => matches!(flag, "--recursive" | "--force" | "--verbose" | "--dir" | "--interactive"),
+            "mv" => matches!(flag, "--force" | "--no-clobber" | "--verbose" | "--update"),
+            "cp" => matches!(flag, "--recursive" | "--force" | "--verbose" | "--no-clobber" | "--archive" | "--update" | "--preserve"),
+            _ => false,
+        };
+    }
+    if flag.len() <= 1 || !flag.starts_with('-') {
+        return false;
+    }
+    let short = &flag[1..];
+    match prog {
+        "mkdir" | "rmdir" => short.chars().all(|c| matches!(c, 'p' | 'v')),
+        "rm" => short.chars().all(|c| matches!(c, 'r' | 'R' | 'f' | 'v' | 'd' | 'i')),
+        "mv" => short.chars().all(|c| matches!(c, 'f' | 'n' | 'v' | 'i' | 'u')),
+        "cp" => short.chars().all(|c| matches!(c, 'r' | 'R' | 'f' | 'p' | 'v' | 'n' | 'a' | 'i' | 'u')),
+        _ => false,
+    }
+}
+
 /// acceptEdits for a shell command (permission-modes.md:269-281): every subcommand is read-only or one of mkdir,
-/// touch, rm, rmdir, mv, cp, sed on paths inside the working directories (`roots`), none protected; touch only with
+/// touch, rm, rmdir, mv, cp on paths inside the working directories (`roots`), none protected; touch only with
 /// plain paths and no prefix; rm / rmdir never on a critical path; redirect targets inside the roots.
+/// GNU `sed` is excluded (SEC-7); `cd` updates tracked CWD and rejects protected/outside dirs (P3-04);
+/// `cp`/`mv` flags are strictly allowlisted (P3-03).
 pub fn accept_edits_bash(cmd: &str, roots: &[String], ctx: &PathCtx, ro: &dyn Fn(&str) -> bool) -> bool {
     if cmd.contains("$(") || cmd.contains('`') {
         return false;
     }
     let Some(segs) = split_cmd(cmd) else { return false };
     let in_roots = |p: &str| roots.iter().any(|r| inside(p, r, ctx.ci));
+    let mut cur_ctx = ctx.clone();
     let mut any = false;
     for s in &segs {
+        if let Some(next_opt) = step_cwd(s, &cur_ctx) {
+            let Some(next) = next_opt else { return false };
+            if !in_roots(&next.cwd) || protected(&next.cwd) {
+                return false;
+            }
+            cur_ctx = next;
+            continue;
+        }
         for t in &s.writes {
             if has_glob(t) || t.starts_with('~') {
                 return false;
             }
-            let p = norm_path(t, ctx);
+            let p = norm_path(t, &cur_ctx);
             if !in_roots(&p) || protected(&p) {
                 return false;
             }
             any = true;
         }
         for t in &s.reads {
-            if has_glob(t) || !in_roots(&norm_path(t, ctx)) {
+            if has_glob(t) || !in_roots(&norm_path(t, &cur_ctx)) {
                 return false;
             }
         }
@@ -970,7 +1350,7 @@ pub fn accept_edits_bash(cmd: &str, roots: &[String], ctx: &PathCtx, ro: &dyn Fn
         }
         let (st, ok) = strip_wrappers(&s.words, true);
         let prog = st.first().map(String::as_str).unwrap_or("");
-        if !matches!(prog, "mkdir" | "touch" | "rm" | "rmdir" | "mv" | "cp" | "sed") {
+        if !matches!(prog, "mkdir" | "touch" | "rm" | "rmdir" | "mv" | "cp") {
             if ro(&quoted(&s.words)) {
                 continue;
             }
@@ -980,26 +1360,22 @@ pub fn accept_edits_bash(cmd: &str, roots: &[String], ctx: &PathCtx, ro: &dyn Fn
             return false;
         }
         let args = &st[1..];
-        let has_script = prog == "sed" && args.iter().any(|a| a == "-e" || a == "-f" || a.starts_with("--expression") || a.starts_with("--file"));
-        let mut script_seen = prog != "sed" || has_script;
-        let mut skip_next = false;
+        let mut after_dd = false;
         for a in args {
-            if skip_next {
-                skip_next = false;
+            if !after_dd && a == "--" {
+                after_dd = true;
                 continue;
             }
-            if a.starts_with('-') && a != "-" {
-                skip_next = prog == "sed" && (a == "-e" || a == "-f");
-                continue;
-            }
-            if !script_seen {
-                script_seen = true;
+            if !after_dd && a.starts_with('-') && a != "-" {
+                if !allowed_edit_flag(prog, a) {
+                    return false;
+                }
                 continue;
             }
             if has_glob(a) || a.starts_with('~') {
                 return false;
             }
-            let p = norm_path(a, ctx);
+            let p = norm_path(a, &cur_ctx);
             if !in_roots(&p) || protected(&p) {
                 return false;
             }
@@ -1019,47 +1395,81 @@ pub fn accept_edits_bash(cmd: &str, roots: &[String], ctx: &PathCtx, ro: &dyn Fn
 /// makes it the root), and a recursive removal whose target is only a command substitution (`rm -rf "$(pwd)"`).
 /// A `${DIR:?}` guard clears the variable forms (CC2-20-136). The check can miss commands (CC2-20-128).
 pub fn critical_rm_target(cmd: &str, roots: &[String], ctx: &PathCtx) -> Option<String> {
-    critical_rm_depth(cmd, roots, ctx, 0)
+    critical_rm_depth(cmd, roots, ctx, ctx, 0)
 }
 
-fn critical_rm_depth(cmd: &str, roots: &[String], ctx: &PathCtx, depth: u32) -> Option<String> {
-    let segs = split_cmd(cmd)?;
+fn critical_rm_depth(cmd: &str, roots: &[String], orig_ctx: &PathCtx, start_ctx: &PathCtx, depth: u32) -> Option<String> {
+    let raw = shell::strip_heredocs(cmd)?;
+    let mut segs = vec![];
+    for words in shell::segments(&raw)? {
+        for part in words.split(|w| w == "|&") {
+            let s = seg_of(part);
+            if !s.words.is_empty() || !s.reads.is_empty() || !s.writes.is_empty() || s.opens_subshell > 0 || s.closes_subshell > 0 {
+                segs.push(s);
+            }
+        }
+    }
+    let mut cur_ctx = start_ctx.clone();
+    let mut cwd_stack: Vec<PathCtx> = vec![];
     for s in &segs {
-        let (w, _) = strip_wrappers(&s.words, false);
-        let Some(prog) = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()) else { continue };
-        if matches!(prog.as_str(), "sh" | "bash" | "zsh" | "dash") && depth < 3 {
-            if let Some(i) = w.iter().position(|a| a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))) {
-                if let Some(script) = w.get(i + 1) {
-                    if let Some(t) = critical_rm_depth(script, roots, ctx, depth + 1) {
-                        return Some(t);
+        for _ in 0..s.opens_subshell {
+            cwd_stack.push(cur_ctx.clone());
+        }
+        if let Some(next_opt) = step_cwd(s, &cur_ctx) {
+            cur_ctx = next_opt.unwrap_or_else(|| orig_ctx.clone());
+        } else {
+            let (w, _) = strip_wrappers(&s.words, false);
+            if let Some(prog) = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()) {
+                if matches!(prog.as_str(), "sh" | "bash" | "zsh" | "dash") && depth < 3 {
+                    if let Some(i) = w.iter().position(|a| a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))) {
+                        if let Some(script) = w.get(i + 1) {
+                            if let Some(t) = critical_rm_depth(script, roots, orig_ctx, &cur_ctx, depth + 1) {
+                                return Some(t);
+                            }
+                        }
+                    }
+                } else if matches!(prog.as_str(), "rm" | "rmdir") {
+                    let mut recursive = prog == "rmdir";
+                    let mut opts = true;
+                    for a in &w[1..] {
+                        if opts && a == "--" {
+                            opts = false;
+                            continue;
+                        }
+                        if opts && a.starts_with('-') && a.len() > 1 {
+                            recursive |= a == "--recursive" || (!a.starts_with("--") && a.contains(['r', 'R']));
+                            continue;
+                        }
+                        if let Some(t) = critical_rm_arg(a, recursive, roots, orig_ctx, &cur_ctx) {
+                            return Some(t);
+                        }
                     }
                 }
             }
-            continue;
         }
-        if !matches!(prog.as_str(), "rm" | "rmdir") {
-            continue;
+        for _ in 0..s.closes_subshell {
+            if let Some(saved) = cwd_stack.pop() {
+                cur_ctx = saved;
+            }
         }
-        let mut recursive = prog == "rmdir";
-        let mut opts = true;
-        for a in &w[1..] {
-            if opts && a == "--" {
-                opts = false;
-                continue;
-            }
-            if opts && a.starts_with('-') && a.len() > 1 {
-                recursive |= a == "--recursive" || (!a.starts_with("--") && a.contains(['r', 'R']));
-                continue;
-            }
-            if let Some(t) = critical_rm_arg(a, recursive, roots, ctx) {
+    }
+    let inners = nested(&raw)?;
+    if !inners.is_empty() && depth < MAX_NEST_DEPTH {
+        for inner in inners {
+            if let Some(t) = critical_rm_depth(&inner, roots, orig_ctx, &cur_ctx, depth + 1) {
                 return Some(t);
+            }
+            if cur_ctx.cwd != orig_ctx.cwd {
+                if let Some(t) = critical_rm_depth(&inner, roots, orig_ctx, orig_ctx, depth + 1) {
+                    return Some(t);
+                }
             }
         }
     }
     None
 }
 
-fn critical_rm_arg(a: &str, recursive: bool, roots: &[String], ctx: &PathCtx) -> Option<String> {
+fn critical_rm_arg(a: &str, recursive: bool, roots: &[String], orig_ctx: &PathCtx, cur_ctx: &PathCtx) -> Option<String> {
     let t = a.trim();
     if t.is_empty() {
         return None;
@@ -1073,13 +1483,13 @@ fn critical_rm_arg(a: &str, recursive: bool, roots: &[String], ctx: &PathCtx) ->
     if recursive && sub_only {
         return Some(a.to_string());
     }
-    if t.starts_with('$') {
+    if let Some(after_dollar) = t.strip_prefix('$') {
         // ${NAME:?} fails when the variable is empty or unset, so the path cannot become the root (CC2-20-136)
         if t.starts_with("${") && t.split('}').next().is_some_and(|v| v.contains(":?")) {
             return None;
         }
         let name_end = if t.starts_with("${") { t.find('}').map(|i| i + 1) } else {
-            Some(1 + t[1..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(t.len() - 1))
+            Some(1 + after_dollar.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after_dollar.len()))
         };
         if let Some(e) = name_end {
             let rest = &t[e..];
@@ -1101,8 +1511,8 @@ fn critical_rm_arg(a: &str, recursive: bool, roots: &[String], ctx: &PathCtx) ->
     // the root, top-level and drive folders, home and the working directory or a folder above them (CC2-20-131);
     // `roots` (this chat's own scratchpad) are not critical, so cleaning them keeps working
     let _ = roots;
-    let p = norm_path(if base.is_empty() { "/" } else { base }, ctx);
-    critical(&p, &[], ctx).then(|| a.to_string())
+    let p = norm_path(if base.is_empty() { "/" } else { base }, cur_ctx);
+    critical(&p, &[], orig_ctx).then(|| a.to_string())
 }
 
 /// A session "always allow" key as a Claude Code rule (permissions.md:194, 210: the dialog saves `Bash(npm run *)`;
@@ -1361,6 +1771,29 @@ mod tests {
                     "rm -rf /tmp/x", "ls /", "rm -f \"$(pwd)\"", "sh -c 'rm -rf \"$1\"' _ x"] {
             assert!(t(cmd).is_none(), "{cmd}");
         }
+        // Container-style top-level workdir (/work): cd into a subdir then removing a file in /work via ../ is safe,
+        // while removing the workdir itself (..), escaping a subshell, or cd / && rm -rf etc must stay blocked.
+        let work_ctx = PathCtx { cwd: "/work".into(), home: "/root".into(), ci: false };
+        let tw = |cmd: &str| critical_rm_target(cmd, &["/work".into()], &work_ctx);
+        for ok in [
+            "cd unpacked && rm -f ../edited.pptx && zip -Xr ../edited.pptx .",
+            "(cd unpacked && rm -f ../out.docx && zip -Xr ../out.docx .)",
+            "( cd /work/unpacked && rm -f ../out.docx )",
+            "cd /work/sub/deep && rm -f ../../edited.xlsx",
+        ] {
+            assert!(tw(ok).is_none(), "expected safe: {ok}");
+        }
+        for bad in [
+            "cd unpacked && rm -rf ..",
+            "(cd unpacked && rm -f ../out.docx) && rm -rf .",
+            "cd / && rm -rf etc",
+            "cd ~ && rm -rf .",
+            "rm -f ../outside",
+            "echo \"$(cd unpacked && true)\" && rm -rf .",
+            "cd unpacked && bash -c 'rm -rf ..'",
+        ] {
+            assert!(tw(bad).is_some(), "expected blocked: {bad}");
+        }
     }
 
     #[test]
@@ -1369,14 +1802,67 @@ mod tests {
         let c = ctx();
         let roots = vec!["/d/proj".to_string(), "/d/extra".to_string()];
         let ro = |s: &str| s.starts_with("ls") || s.starts_with("echo");
-        for ok in ["mkdir -p build/out", "touch a.txt", "rm -rf build", "mv a b && cp b /d/extra/c", "LANG=C sed -i s/a/b/ f.txt",
-                   "timeout 5 rm x", "ls && rm x", "echo hi > notes.txt"] {
+        for ok in ["mkdir -p build/out", "touch a.txt", "rm -rf build", "mv a b && cp b /d/extra/c",
+                   "timeout 5 rm x", "ls && rm x", "echo hi > notes.txt", "cd build && cp a b"] {
             assert!(accept_edits_bash(ok, &roots, &c, &ro), "{ok}");
         }
         for no in ["rm -rf /d/other/x", "touch -d now a", "timeout 5 touch a", "LANG=C touch a", "rm -rf .", "rm -rf /d/proj",
-                   "npm test", "cp a ~/x", "touch .git/HEAD", "rm *.log", "echo hi > .bashrc", "mv a $(pwd)/b", "ls"] {
+                   "npm test", "cp a ~/x", "touch .git/HEAD", "rm *.log", "echo hi > .bashrc", "mv a $(pwd)/b", "ls",
+                   // SEC-7: GNU sed removed from acceptEdits
+                   "LANG=C sed -i s/a/b/ f.txt", "sed -n '1e calc.exe' f.txt", "sed -n '1w /c/Users/victim/.bashrc' f.txt",
+                   // P3-03: cp/mv -t / --target-directory= bypass
+                   "cp -t/tmp a.txt", "cp -t /tmp a.txt", "cp --target-directory=/d/proj/.git/hooks a.txt",
+                   "mv --target-directory=/tmp a.txt", "mv -t/d/other a.txt",
+                   // P3-04: CWD-unaware cd compound bypass
+                   "cd /d/proj/.claude && cp /d/proj/a.json settings.json",
+                   "cd .git && touch config",
+                   "cd /d/other && touch a.txt"] {
             assert!(!accept_edits_bash(no, &roots, &c, &ro), "{no}");
         }
+    }
+
+    #[test]
+    fn nested_quote_aware_and_depth_fail_closed_sec6() {
+        let r = rules(&["Bash(echo *)"], &[], &["Bash(rm *)"]);
+        // Quoted ')' inside $(...) must not truncate and drop `rm -rf /`
+        assert_eq!(bash(&r, r#"echo "$(echo ')' ; rm -rf /)""#), Some(Kind::Deny));
+        assert!(critical_rm_target(r#"echo "$(echo ')' ; rm -rf /)""#, &["/d/proj".into()], &ctx()).is_some());
+        // 4-deep nesting must still be inspected (was dropped at depth >= 3)
+        assert_eq!(bash(&r, "echo $(echo $(echo $(echo $(rm -rf /))))"), Some(Kind::Deny));
+        // Overly deep nesting (> MAX_NEST_DEPTH) fails closed for Allow
+        let deep = "echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(id)))))))))";
+        assert_eq!(bash(&r, deep), None);
+    }
+
+    #[test]
+    fn cd_tracks_cwd_for_read_deny_rules_p3_04() {
+        let r = rules(&[], &[], &["Read(./secrets/.env)"]);
+        assert_eq!(bash(&r, "cd secrets && cat .env"), Some(Kind::Deny));
+        assert_eq!(bash(&r, "cd /d/proj/secrets && head .env"), Some(Kind::Deny));
+    }
+
+    #[test]
+    fn host_of_blocks_backslash_authority_confusion_p3_08() {
+        assert_eq!(host_of(r"https://evil.com\@allowed.com/").as_deref(), Some("evil.com"));
+        let r = rules(&["WebFetch(domain:allowed.com)"], &[], &["WebFetch(domain:evil.com)"]);
+        let f = |u: &str| check(&r, "web_fetch", &a(json!({"url": u, "prompt": "p"})), &ctx(), &no_ro).map(|h| h.kind);
+        assert_eq!(f(r"https://evil.com\@allowed.com/"), Some(Kind::Deny));
+    }
+
+    #[test]
+    fn powershell_tokenizer_handles_backticks_and_subexpressions_p3_09() {
+        let r = rules(&["PowerShell(Get-ChildItem *)"], &[], &["PowerShell(Invoke-WebRequest *)", "PowerShell(rm *)"]);
+        let ps = |cmd: &str| check(&r, "PowerShell", &a(json!({"cmd": cmd})), &ctx(), &no_ro).map(|h| h.kind);
+        // Backtick-escaped command matches Deny rule
+        assert_eq!(ps("I`nvoke-WebRequest https://evil.example"), Some(Kind::Deny));
+        assert_eq!(ps("r`m -rf C:\\temp"), Some(Kind::Deny));
+        // Subexpression inside benign command matches Deny rule
+        assert_eq!(ps("Get-ChildItem $(Invoke-WebRequest https://evil.example)"), Some(Kind::Deny));
+        // Backtick or subexpression never auto-approves via Allow
+        assert_eq!(ps("Get`-ChildItem C:\\work"), None);
+        assert_eq!(ps("Get-ChildItem $(whoami)"), None);
+        // Plain allowed command works and preserves Windows backslashes
+        assert_eq!(ps(r"Get-ChildItem C:\work\src"), Some(Kind::Allow));
     }
 
     #[test]

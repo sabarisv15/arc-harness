@@ -122,16 +122,20 @@ fn split_outside_braces(s: &str) -> Vec<String> {
     out.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
 }
 
-/// `{a,b}` brace expansion with one shared budget of 1,000 patterns; a pattern that would go over it is used as written
-/// (memory.md:240-244).
-fn expand_braces(p: &str, budget: &mut usize) -> Vec<String> {
+/// `{a,b}` brace expansion with one shared budget of 1,000 patterns and max recursion depth of 16 (RDT-13);
+/// a pattern that would go over either limit is used as written (memory.md:240-244).
+fn expand_braces(p: &str, budget: &mut usize, depth: usize) -> Vec<String> {
+    const MAX_BRACE_DEPTH: usize = 16;
+    if depth >= MAX_BRACE_DEPTH {
+        return vec![p.to_string()];
+    }
     let Some(open) = p.find('{') else { return vec![p.to_string()] };
     let Some(close_rel) = p[open..].find('}') else { return vec![p.to_string()] };
     let close = open + close_rel;
     let alts: Vec<&str> = p[open + 1..close].split(',').collect();
     let mut out = vec![];
     for a in alts {
-        for x in expand_braces(&format!("{}{a}{}", &p[..open], &p[close + 1..]), budget) {
+        for x in expand_braces(&format!("{}{a}{}", &p[..open], &p[close + 1..]), budget, depth + 1) {
             if *budget == 0 {
                 return vec![p.to_string()];
             }
@@ -152,7 +156,7 @@ fn rule_regexes(patterns: &[String]) -> Vec<regex::Regex> {
         if p.contains('[') {
             continue;
         }
-        for x in expand_braces(p, &mut budget) {
+        for x in expand_braces(p, &mut budget, 0) {
             let g = if let Some(r) = x.strip_prefix('/') { r.to_string() } else if !x.contains('/') { format!("**/{x}") } else { x };
             out.push(glob_re(&g));
         }
@@ -255,6 +259,8 @@ impl ProjectMemory {
         files.sort();
         self.rules = files.into_iter().filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")))
             .filter(|f| is_inside(&canon(f), &self.root_canon))
+            // RDT-13: enforce MAX_FILE_BYTES before reading rule files into memory
+            .filter(|f| std::fs::metadata(f).map(|m| m.len() <= MAX_FILE_BYTES).unwrap_or(false))
             .map(|f| {
                 let text = read_text(&f);
                 RuleFile { rel: rel_posix(&f, &self.root), patterns: rule_regexes(&rule_paths(&text)), path: f }
@@ -336,10 +342,26 @@ impl ProjectMemory {
     }
 
     fn render(&self, parts: &[Part], notes: &[String], limit: Option<usize>) -> String {
-        let mut blocks: Vec<String> = parts.iter().filter(|p| !p.text.is_empty()).map(|p| {
-            let body = clean_untrusted(&cut(&p.text, &p.label, limit), &format!("project file {}", p.label), self.scan);
-            format!("Contents of {} (in the chat's folder):\n\n{body}", p.label)
-        }).collect();
+        // RDT-16: enforce an aggregate 60,000-char budget across all rendered project files and @imports
+        const MAX_AGGREGATE_CHARS: usize = 60_000;
+        let mut remaining = MAX_AGGREGATE_CHARS;
+        let mut blocks: Vec<String> = vec![];
+        let mut omitted = 0usize;
+        for p in parts.iter().filter(|p| !p.text.is_empty()) {
+            if remaining == 0 {
+                omitted += 1;
+                continue;
+            }
+            let eff_limit = Some(limit.map_or(remaining, |l| l.min(remaining)));
+            let piece = cut(&p.text, &p.label, eff_limit);
+            let body = clean_untrusted(&piece, &format!("project file {}", p.label), self.scan);
+            let used = body.chars().count();
+            remaining = remaining.saturating_sub(used);
+            blocks.push(format!("Contents of {} (in the chat's folder):\n\n{body}", p.label));
+        }
+        if omitted > 0 {
+            blocks.push(format!("[{omitted} additional project instruction file(s) omitted: aggregate {MAX_AGGREGATE_CHARS}-character budget reached.]"));
+        }
         if !notes.is_empty() {
             blocks.push(format!("Not loaded:\n{}", notes.iter().map(|n| format!("- {n}")).collect::<Vec<_>>().join("\n")));
         }
@@ -381,7 +403,10 @@ impl ProjectMemory {
                 let roots = [plain(&self.root), plain(&self.root_canon)];
                 let hit = roots.iter().map(|r| r.trim_end_matches('/').to_string()).find_map(|r| {
                     let (a, b) = if cfg!(windows) { (pb.to_lowercase(), r.to_lowercase()) } else { (pb.clone(), r.clone()) };
-                    a.strip_prefix(&format!("{b}/")).map(|_| pb[b.len() + 1..].to_string())
+                    // RDT-16: avoid UTF-8 byte-slice panic when Unicode case-folding changes byte length
+                    a.strip_prefix(&format!("{b}/")).map(|rest| {
+                        pb.get(b.len() + 1..).unwrap_or(rest).to_string()
+                    })
                 });
                 hit?
             } else {

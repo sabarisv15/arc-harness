@@ -9,7 +9,7 @@
 //   ui/notifications/host-context-changed (theme), ui/resource-teardown.
 // The frame is sandbox="allow-scripts" (an opaque origin, no access to this app), with the spec's default CSP plus only
 // the domains the resource declares.
-import { el, iconBtn, toast } from './util.js';
+import { el, iconBtn, toast, safeHttpUrl } from './util.js';
 import { icon } from './icons.js';
 import { api } from './api.js';
 
@@ -83,6 +83,7 @@ export function renderMcpApp(box, app, ctx) {
         return;
       }
       case 'ui/message': {
+        if (navigator.userActivation && !navigator.userActivation.isActive) { error(id, -32000, 'User interaction required'); return; }
         const text = p.content && p.content.type === 'text' ? String(p.content.text || '') : '';
         // the user's own message box gets it; it is sent at most once every 4 s and never while an answer is running
         if (!text.trim() || Date.now() - lastSend < 4000) { error(id, -32000, 'Not sent'); return; }
@@ -92,8 +93,9 @@ export function renderMcpApp(box, app, ctx) {
         return;
       }
       case 'ui/open-link': {
-        const url = String(p.url || '');
-        if (!/^https?:\/\//i.test(url)) { error(id, -32000, 'Only web links can be opened'); return; }
+        if (navigator.userActivation && !navigator.userActivation.isActive) { error(id, -32000, 'User interaction required'); return; }
+        const url = safeHttpUrl(p.url);
+        if (!url) { error(id, -32000, 'Only web links can be opened'); return; }
         window.open(url, '_blank', 'noopener,noreferrer');   // the desktop app opens it outside (or in the pane, per Settings)
         result(id, {});
         return;

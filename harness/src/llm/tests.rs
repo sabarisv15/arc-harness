@@ -70,6 +70,18 @@ fn build_request_matches_python() {
                 let e = expected.as_object_mut().unwrap();
                 e.remove("reasoning_effort");
                 e.insert("thinking_budget".into(), json!(1024i64.max(tb.min(mt - 1))));
+            } else {
+                // Intended divergence: DS_EFFORT now maps "medium" -> "medium" (DashScope supports medium directly)
+                // instead of silently escalating standard/medium effort to "high".
+                let eff_in = o.reasoning_effort.as_deref()
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| o.effort.as_ref().map(|e| e.reasoning_effort.as_str()).filter(|v| !v.is_empty()))
+                    .unwrap_or(s.llm.default_effort.as_str());
+                let ml = o.model.as_deref().unwrap_or(&model).to_lowercase();
+                let q4 = ml.starts_with("qwen4") || ml.starts_with("qwen-4");
+                if !q4 && (eff_in.is_empty() || eff_in == "medium") && expected.get("reasoning_effort") == Some(&json!("high")) {
+                    expected.as_object_mut().unwrap().insert("reasoning_effort".into(), json!("medium"));
+                }
             }
         }
         assert_eq!(got, expected, "\nyaml: {}\nopts: {}\nmessages: {}", c["yaml"], c["opts"], c["messages"]);
@@ -494,3 +506,32 @@ fn effort_cap_and_step_down() {
     let body = build_request(&s, "m", &[serde_json::json!({"role": "user", "content": "x"})], &o);
     assert!(!body.to_string().contains("\"max\""), "{body}");
 }
+
+#[test]
+fn cache_breakpoints_skips_tool_role() {
+    let msgs = vec![
+        serde_json::json!({"role": "system", "content": "sys"}),
+        serde_json::json!({"role": "user", "content": "hi"}),
+        serde_json::json!({"role": "assistant", "content": "running", "tool_calls": [{"id": "1"}]}),
+        serde_json::json!({"role": "tool", "tool_call_id": "1", "content": "tool output"}),
+    ];
+    let out = cache_breakpoints(msgs);
+    assert!(out[0]["content"].is_array(), "system should get cache_control");
+    assert!(out[2]["content"].is_array(), "last assistant text should get cache_control");
+    assert!(out[3]["content"].is_string(), "tool role content must remain a string");
+    assert_eq!(out[3]["content"].as_str(), Some("tool output"));
+}
+
+#[test]
+fn normalize_messages_handles_consecutive_malformed_user_contents_without_panic() {
+    let msgs = vec![
+        serde_json::json!({"role": "user", "content": null}),
+        serde_json::json!({"role": "user", "content": {"unexpected": 1}}),
+        serde_json::json!({"role": "user", "content": [{"type": "text", "text": "ok"}]}),
+        serde_json::json!({"role": "user", "content": "tail"}),
+    ];
+    let out = normalize_messages(&msgs);
+    assert!(!out.is_empty());
+    assert_eq!(out.last().and_then(|m| m.get("role")).and_then(|r| r.as_str()), Some("user"));
+}
+

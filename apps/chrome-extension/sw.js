@@ -72,17 +72,87 @@ async function loop() {
   } finally { looping = false; }
 }
 
-chrome.runtime.onInstalled.addListener(() => { chrome.alarms.create('arcnave-keepalive', { periodInMinutes: 0.5 }); start(); });
-chrome.runtime.onStartup.addListener(() => { chrome.alarms.create('arcnave-keepalive', { periodInMinutes: 0.5 }); start(); });
-chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'arcnave-keepalive') start(); });
-chrome.storage.onChanged.addListener((ch, area) => { if (area === 'local' && (ch.pair || ch.stopped)) start(); });
-chrome.tabs.onRemoved.addListener((id) => { attached.delete(id); if (id === agentTab) agentTab = null; });
-chrome.debugger.onDetach.addListener((src, reason) => {
-  attached.delete(src.tabId);
-  // the user pressed Cancel on "Arcnave started debugging this browser": that is the user taking over
-  if (reason === 'canceled_by_user') { stoppedByUser = true; chrome.storage.local.set({ stopped: true }); }
-});
-start();
+/** Block SSRF targets (loopback, RFC 1918, link-local/metadata, CGNAT, .local/.internal, non-http(s)) (EXT-02). */
+export function validateNavigationUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) throw new Error('bad address');
+  let u;
+  try {
+    u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : 'https://' + raw);
+  } catch {
+    throw new Error('bad address');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new Error('only http and https addresses can be opened');
+  }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) throw new Error('bad address');
+  if (isBlockedHost(host)) {
+    throw new Error('navigation to local, private, or metadata addresses is blocked');
+  }
+  return u.href;
+}
+
+export function isBlockedHost(rawHost) {
+  const h = String(rawHost || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')
+    || h.endsWith('.home.arpa') || h.endsWith('.lan') || h.endsWith('.intranet')
+    || h === 'metadata.google.internal' || h === 'metadata.goog') {
+    return true;
+  }
+  // IPv6 loopback / unspecified / link-local / ULA / IPv4-mapped
+  if (h.includes(':')) {
+    if (h === '::1' || h === '::' || h === '0:0:0:0:0:0:0:1' || h === '0:0:0:0:0:0:0:0') return true;
+    if (/^(fe[89ab][0-9a-f]:|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:)/i.test(h)) return true;
+    const mapped = h.match(/^::ffff:([0-9.]+|[0-9a-f]{1,4}:[0-9a-f]{1,4})$/i);
+    if (mapped) {
+      if (mapped[1].includes('.')) return isBlockedIPv4(mapped[1]);
+      const [hi, lo] = mapped[1].split(':').map((x) => parseInt(x, 16));
+      if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+        return isBlockedIPv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+      }
+      return true;
+    }
+    return false;
+  }
+  if (/^\d+$/.test(h)) return true; // raw integer IP
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return isBlockedIPv4(h);
+  return false;
+}
+
+function isBlockedIPv4(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;                     // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
+  if (a === 169 && b === 254) return true;                               // 169.254.0.0/16 link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;                      // 172.16.0.0/12
+  if (a === 192 && b === 168) return true;                               // 192.168.0.0/16
+  if (a === 100 && b >= 64 && b <= 127) return true;                     // 100.64.0.0/10 CGNAT
+  return false;
+}
+
+/** Whether a parsed key event can read/write/alter a sensitive field and must pass guardFocus() (EXT-01). */
+export function needsFocusGuard(k) {
+  if (!k) return true;
+  if (k.text) return true;
+  if ((k.mods & 7) !== 0) return true; // Alt/Ctrl/Meta shortcuts (e.g. ctrl+v, ctrl+c, ctrl+x, ctrl+a)
+  return k.key === 'Backspace' || k.key === 'Delete' || k.key === 'Insert';
+}
+
+if (typeof chrome !== 'undefined' && chrome.runtime) {
+  chrome.runtime.onInstalled.addListener(() => { chrome.alarms.create('arcnave-keepalive', { periodInMinutes: 0.5 }); start(); });
+  chrome.runtime.onStartup.addListener(() => { chrome.alarms.create('arcnave-keepalive', { periodInMinutes: 0.5 }); start(); });
+  chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'arcnave-keepalive') start(); });
+  chrome.storage.onChanged.addListener((ch, area) => { if (area === 'local' && (ch.pair || ch.stopped)) start(); });
+  chrome.tabs.onRemoved.addListener((id) => { attached.delete(id); if (id === agentTab) agentTab = null; });
+  chrome.debugger.onDetach.addListener((src, reason) => {
+    attached.delete(src.tabId);
+    // the user pressed Cancel on "Arcnave started debugging this browser": that is the user taking over
+    if (reason === 'canceled_by_user') { stoppedByUser = true; chrome.storage.local.set({ stopped: true }); }
+  });
+  start();
+}
 
 /* ------------------------------------------------------------------ tabs */
 async function tabOf(id) { try { return await chrome.tabs.get(id); } catch { return null; } }
@@ -127,8 +197,22 @@ async function inPage(tabId, func, arg) {
   return r && r.result;
 }
 
+/** Check whether a tab belongs to Arcnave's active agentTab or tab group (SEC-33). */
+export function isOwnedTab(t, curAgentTab = agentTab, curGroupId = groupId) {
+  if (!t || typeof t.id !== 'number') return false;
+  return t.id === curAgentTab || (curGroupId != null && t.groupId === curGroupId);
+}
+
 async function cdp(tabId, method, params) {
   if (stoppedByUser) throw new Error('The user stopped Arcnave in Chrome. Ask them before using Chrome again.');
+  // SEC-33: restrict CDP attachment strictly to owned/active http(s) tabs
+  const t = await tabOf(tabId);
+  if (!t || !isOwnedTab(t)) {
+    throw new Error('Refusing debugger attachment to a tab outside Arcnave control.');
+  }
+  if (t.url && t.url !== 'about:blank' && !/^https?:/i.test(t.url)) {
+    throw new Error('Refusing debugger attachment to a non-web tab.');
+  }
   if (!attached.has(tabId)) { await chrome.debugger.attach({ tabId }, '1.3'); attached.add(tabId); }
   return chrome.debugger.sendCommand({ tabId }, method, params || {});
 }
@@ -145,9 +229,28 @@ async function info(tab, extra) {
   return out;
 }
 
+/** Fail-closed focus guard across all frames (EXT-01): blocks sensitive fields, cross-origin iframes, and script errors. */
 async function guardFocus(tabId) {
-  const f = await inPage(tabId, arcPageFocus).catch(() => ({ sensitive: false }));
-  if (f && f.sensitive) throw new Error('The focused field is a password, payment or one-time-code field. Arcnave never types these: ask the user to type it themselves.');
+  let frames;
+  try {
+    frames = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: arcPageFocus });
+  } catch {
+    throw new Error('Cannot verify focused element safety on this page. Refusing to send input.');
+  }
+  if (!Array.isArray(frames) || !frames.length) {
+    throw new Error('Cannot verify focused element safety on this page. Refusing to send input.');
+  }
+  for (const fr of frames) {
+    const f = fr && fr.result;
+    if (!f || f.sensitive) {
+      throw new Error('The focused field is a password, payment or one-time-code field. Arcnave never types these: ask the user to type it themselves.');
+    }
+  }
+  const top = frames.find((fr) => fr.frameId === 0) || frames[0];
+  const topTag = top && top.result && String(top.result.tag || '').toLowerCase();
+  if (topTag === 'iframe' || topTag === 'frame') {
+    throw new Error('Focus is inside an embedded frame. Arcnave refuses to type into iframes to protect sensitive fields.');
+  }
 }
 
 function b64(buf) {
@@ -204,20 +307,25 @@ async function run(action, a) {
       return { tabs: mine.map((t) => ({ ...row(t), user_front_tab: !!front && t.id === front.id })) };
     }
     case 'tab_new': {
-      if (a.url && !/^https?:/i.test(a.url)) throw new Error('only http and https addresses can be opened');
-      const t = await newTab(a.url || 'about:blank');
+      const targetUrl = a.url ? validateNavigationUrl(a.url) : 'about:blank';
+      const t = await newTab(targetUrl);
       return info(await waitLoad(t.id) || t);
     }
     case 'tab_select': {
       const t = await tabOf(Number(a.id));
       if (!t) throw new Error('no tab ' + a.id);
+      const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      const allowed = isOwnedTab(t) || (front && t.id === front.id && /^https?:/i.test(t.url || ''));
+      if (!allowed) throw new Error('tab ' + a.id + ' is not managed by Arcnave');
       await chrome.tabs.update(t.id, { active: true });
       agentTab = t.id;
       return info(t);
     }
     case 'tab_close': {
       const id = Number(a.id) || agentTab;
-      if (!(await tabOf(id))) throw new Error('no tab ' + a.id);
+      const t = await tabOf(id);
+      if (!t) throw new Error('no tab ' + a.id);
+      if (!isOwnedTab(t)) throw new Error('tab ' + id + ' is not managed by Arcnave');
       await chrome.tabs.remove(id);
       if (id === agentTab) agentTab = null;
       return { closed: id };
@@ -228,9 +336,7 @@ async function run(action, a) {
   const id = tab.id;
   switch (action) {
     case 'navigate': {
-      let url;
-      try { url = new URL(/^[a-z][a-z0-9+.-]*:/i.test(a.url) ? a.url : 'https://' + a.url).href; } catch { throw new Error('bad address'); }
-      if (!/^https?:/i.test(url)) throw new Error('only http and https addresses can be opened');
+      const url = validateNavigationUrl(a.url);
       await chrome.tabs.update(id, { url, active: true });
       return info(await waitLoad(id) || tab);
     }
@@ -278,7 +384,7 @@ async function run(action, a) {
     case 'key': {
       const keys = parseKeys(a.keys);
       if (!keys.length) throw new Error('key needs keys, like "Enter" or "ctrl+a"');
-      if (keys.some((k) => k.text)) await guardFocus(id);
+      if (keys.some(needsFocusGuard)) await guardFocus(id);
       const times = Math.min(100, Math.max(1, Number(a.repeat) || 1));
       for (let r = 0; r < times; r++) {
         for (const k of keys) {
@@ -403,45 +509,47 @@ async function recDiscard() {
   return recState();
 }
 
-// navigations the user made outside the page: address bar, bookmarks, back / forward, reload (link clicks and form
-// submits are already the click / key step that caused them)
-chrome.webNavigation.onCommitted.addListener(async (d) => {
-  if (d.frameId !== 0 || !(await recLoad()) || !recOn(d.tabId)) return;
-  const q = d.transitionQualifiers || [];
-  if (q.includes('forward_back')) recPush({ action: 'navigate', url: d.url });
-  else if (d.transitionType === 'reload') recPush({ action: 'reload', url: d.url });
-  else if (['typed', 'generated', 'auto_bookmark', 'keyword', 'start_page'].includes(d.transitionType) || q.includes('from_address_bar')) recPush({ action: 'navigate', url: d.url });
-});
-chrome.webNavigation.onDOMContentLoaded.addListener(async (d) => { if (d.frameId === 0 && (await recLoad()) && recOn(d.tabId)) recInject(d.tabId); });
-// a tab the user opens in the recorded window (or from a recorded tab) is recorded too
-chrome.tabs.onCreated.addListener(async (t) => {
-  if (!(await recLoad()) || rec.stopped || !(rec.tabs.includes(t.openerTabId) || t.windowId === rec.windowId)) return;
-  rec.tabs.push(t.id);
-  recPush({ action: 'tab_new', url: webUrl(t.pendingUrl || t.url) });
-});
-chrome.tabs.onActivated.addListener(async ({ tabId }) => {
-  if (!(await recLoad()) || !recOn(tabId) || tabId === rec.lastTab) return;
-  rec.lastTab = tabId;
-  const t = await tabOf(tabId);
-  recPush({ action: 'tab_select', url: webUrl(t && t.url) });
-});
+if (typeof chrome !== 'undefined' && chrome.runtime) {
+  // navigations the user made outside the page: address bar, bookmarks, back / forward, reload (link clicks and form
+  // submits are already the click / key step that caused them)
+  chrome.webNavigation.onCommitted.addListener(async (d) => {
+    if (d.frameId !== 0 || !(await recLoad()) || !recOn(d.tabId)) return;
+    const q = d.transitionQualifiers || [];
+    if (q.includes('forward_back')) recPush({ action: 'navigate', url: d.url });
+    else if (d.transitionType === 'reload') recPush({ action: 'reload', url: d.url });
+    else if (['typed', 'generated', 'auto_bookmark', 'keyword', 'start_page'].includes(d.transitionType) || q.includes('from_address_bar')) recPush({ action: 'navigate', url: d.url });
+  });
+  chrome.webNavigation.onDOMContentLoaded.addListener(async (d) => { if (d.frameId === 0 && (await recLoad()) && recOn(d.tabId)) recInject(d.tabId); });
+  // a tab the user opens in the recorded window (or from a recorded tab) is recorded too
+  chrome.tabs.onCreated.addListener(async (t) => {
+    if (!(await recLoad()) || rec.stopped || !(rec.tabs.includes(t.openerTabId) || t.windowId === rec.windowId)) return;
+    rec.tabs.push(t.id);
+    recPush({ action: 'tab_new', url: webUrl(t.pendingUrl || t.url) });
+  });
+  chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+    if (!(await recLoad()) || !recOn(tabId) || tabId === rec.lastTab) return;
+    rec.lastTab = tabId;
+    const t = await tabOf(tabId);
+    recPush({ action: 'tab_select', url: webUrl(t && t.url) });
+  });
 
-chrome.runtime.onMessage.addListener((m, sender, reply) => {
-  if (!m || typeof m.type !== 'string') return false;
-  // the popup's "Let Arcnave use Chrome again" (after the user cancelled Chrome's debugging bar)
-  if (m.type === 'resume') { stoppedByUser = false; chrome.storage.local.set({ stopped: false }); reply({ ok: true }); return false; }
-  // a step from the recorder in a recorded tab (content scripts only reach the extension's own pages and this worker)
-  if (m.type === 'arcnave-rec') {
-    recLoad().then(() => {
-      if (sender.id === chrome.runtime.id && sender.tab && sender.frameId === 0 && recOn(sender.tab.id) && m.nonce === rec.nonce) recPush(m.step);
-    });
-    return false;
-  }
-  // Record / Stop / Save / Discard / state: only from the extension's own pages (the popup), never from a web page
-  const own = sender.id === chrome.runtime.id && typeof sender.url === 'string' && sender.url.startsWith(chrome.runtime.getURL(''));
-  if (!own || !m.type.startsWith('rec-')) return false;
-  const job = m.type === 'rec-start' ? recStart(Number(m.tabId) || 0) : m.type === 'rec-stop' ? recStop() : m.type === 'rec-save' ? recSave(m.name)
-    : m.type === 'rec-discard' ? recDiscard() : recLoad().then(recState);
-  job.then((v) => reply({ ok: true, ...v }), (e) => reply({ ok: false, error: String((e && e.message) || e), ...recState() }));
-  return true;                                        // the reply comes later
-});
+  chrome.runtime.onMessage.addListener((m, sender, reply) => {
+    if (!m || typeof m.type !== 'string') return false;
+    // the popup's "Let Arcnave use Chrome again" (after the user cancelled Chrome's debugging bar)
+    if (m.type === 'resume') { stoppedByUser = false; chrome.storage.local.set({ stopped: false }); reply({ ok: true }); return false; }
+    // a step from the recorder in a recorded tab (content scripts only reach the extension's own pages and this worker)
+    if (m.type === 'arcnave-rec') {
+      recLoad().then(() => {
+        if (sender.id === chrome.runtime.id && sender.tab && sender.frameId === 0 && recOn(sender.tab.id) && m.nonce === rec.nonce) recPush(m.step);
+      });
+      return false;
+    }
+    // Record / Stop / Save / Discard / state: only from the extension's own pages (the popup), never from a web page
+    const own = sender.id === chrome.runtime.id && typeof sender.url === 'string' && sender.url.startsWith(chrome.runtime.getURL(''));
+    if (!own || !m.type.startsWith('rec-')) return false;
+    const job = m.type === 'rec-start' ? recStart(Number(m.tabId) || 0) : m.type === 'rec-stop' ? recStop() : m.type === 'rec-save' ? recSave(m.name)
+      : m.type === 'rec-discard' ? recDiscard() : recLoad().then(recState);
+    job.then((v) => reply({ ok: true, ...v }), (e) => reply({ ok: false, error: String((e && e.message) || e), ...recState() }));
+    return true;                                        // the reply comes later
+  });
+}

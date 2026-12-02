@@ -163,6 +163,7 @@ export class Sidebar {
   }
 
   render() {
+    this.hidePreview();
     const focusId = document.activeElement && document.activeElement.closest('.sb-item')?.dataset.id;
     this.list.textContent = '';
     // Pinned (Claude: projects and pinned chats, each with its icon), then Recents (plain titles, newest first)
@@ -278,6 +279,7 @@ export class Sidebar {
 
   preview(anchor, t) {
     this.hidePreview();
+    if (!anchor || !anchor.isConnected) return;
     const c = el('div', 'sb-peek');
     c.setAttribute('role', 'tooltip');
     const head = el('div', 'sb-peek-head');
@@ -307,7 +309,7 @@ export class Sidebar {
       li.classList.remove('renaming');
       if (save && v && v !== t.title) this.h.onRename(t.id, v); else this.render();
     };
-    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); finish(true); } if (e.key === 'Escape') finish(false); });
+    inp.addEventListener('keydown', (e) => { if (e.isComposing) return; if (e.key === 'Enter') { e.preventDefault(); finish(true); } if (e.key === 'Escape') finish(false); });
     inp.addEventListener('blur', () => finish(true));
   }
 }

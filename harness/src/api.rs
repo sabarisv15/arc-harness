@@ -34,12 +34,14 @@ use hyper::body::{Frame, Incoming};
 use hyper::{HeaderMap, Method, Request, Response};
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-mod manage;
+pub(crate) mod manage;
 use manage::{chat_memory_text, MsgSwitches, CHAT_OPTIONAL_TOOLS};
 
 pub type Body = BoxBody<Bytes, Infallible>;
@@ -178,13 +180,13 @@ pub fn split_skill_command(text: &str, names: &[String]) -> (Vec<String>, String
     let rx = R.get_or_init(|| Regex::new(r"^\s*/([A-Za-z0-9][A-Za-z0-9._:-]*)(\s|$)").unwrap());
     let mut found: Vec<String> = vec![];
     let mut rest = text.to_string();
-    loop {
-        let Some(c) = rx.captures(&rest) else { break };
-        let n = c[1].to_string();
+    while let Some(c) = rx.captures(&rest) {
+        let Some(m1) = c.get(1) else { break };
+        let n = m1.as_str().to_string();
         if !names.contains(&n) || found.contains(&n) {
             break;
         }
-        let end = c.get(1).unwrap().end();
+        let end = m1.end();
         found.push(n);
         rest = rest[end..].to_string();
     }
@@ -272,6 +274,15 @@ struct RunHandle {
     done: Arc<tokio::sync::Notify>,
 }
 
+#[derive(Default)]
+pub struct ApiMetrics {
+    pub requests_total: AtomicU64,
+    pub errors_total: AtomicU64,
+    pub active_connections: AtomicU64,
+    pub chat_completions_total: AtomicU64,
+    pub tokens_total: AtomicU64,
+}
+
 pub struct App {
     pub settings: Arc<Settings>,
     pub gate: Arc<ApprovalGate>,
@@ -280,13 +291,21 @@ pub struct App {
     pub index: Arc<Index>,
     pub queue: Arc<Queue>,
     chats: Mutex<HashMap<String, Arc<Chat>>>,
+    /// Per-session initialization locks to prevent concurrent `sid` init races.
+    sid_init: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     session_user: Mutex<HashMap<String, String>>,
     idle_since: Mutex<HashMap<String, f64>>,
     health_cache: Mutex<Option<(f64, String)>>,
     pub idle_evict_s: f64,
+    /// Maximum number of idle unsubscribed chats kept warm in memory (0 = unlimited).
+    pub max_idle_chats: usize,
     pub ui_dir: PathBuf,
     /// picker row id -> its settings (Settings::for_model), built on first use
     model_cache: Mutex<HashMap<String, Arc<Settings>>>,
+    /// Sliding-window rate limiter buckets (key -> timestamps in the last 60s).
+    rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    /// Prometheus-style runtime metrics.
+    pub metrics: Arc<ApiMetrics>,
 }
 
 fn header<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
@@ -308,12 +327,16 @@ impl App {
         let index = Arc::new(Index::open(&settings.paths.index_db, "", "")?);
         let queue = Queue::open(&settings.paths.queue_db)?;
         let idle = std::env::var("ARCNAVE_SESSION_IDLE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(900.0);
+        let max_idle_chats = std::env::var("ARCNAVE_MAX_IDLE_CHATS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         // the built-in UI: ARCNAVE_UI_DIR, else <install root>/ui (Python: harness/ui)
         let ui_dir = std::env::var_os("ARCNAVE_UI_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
             .unwrap_or_else(|| crate::config::install_root().join("ui"));
-        let app = Arc::new(Self { settings, gate, skills, index, queue, chats: Mutex::new(HashMap::new()), session_user: Mutex::new(HashMap::new()),
-                                  idle_since: Mutex::new(HashMap::new()), health_cache: Mutex::new(None), idle_evict_s: idle, ui_dir,
-                                  model_cache: Mutex::new(HashMap::new()) });
+        let app = Arc::new(Self { settings, gate, skills, index, queue, chats: Mutex::new(HashMap::new()),
+                                  sid_init: Mutex::new(HashMap::new()), session_user: Mutex::new(HashMap::new()),
+                                  idle_since: Mutex::new(HashMap::new()), health_cache: Mutex::new(None), idle_evict_s: idle,
+                                  max_idle_chats, ui_dir,
+                                  model_cache: Mutex::new(HashMap::new()), rate_limits: Mutex::new(HashMap::new()),
+                                  metrics: Arc::new(ApiMetrics::default()) });
         app.register_handlers();
         Ok(app)
     }
@@ -447,22 +470,111 @@ impl App {
         scope == user || self.settings.gates.protected_scopes.iter().any(|s| s == scope)
     }
 
+    fn sid_init_lock(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.sid_init.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.entry(sid.to_string()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    }
+
+    fn effective_api_token(&self) -> String {
+        if !self.settings.api_token.is_empty() {
+            return self.settings.api_token.clone();
+        }
+        std::env::var("ARCNAVE_API_TOKEN").unwrap_or_default()
+    }
+
+    fn check_rate_limit(&self, key: &str, max_per_min: usize) -> bool {
+        if max_per_min == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let cutoff = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+        let mut map = self.rate_limits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() > 1024 {
+            map.retain(|_, q| q.back().is_some_and(|t| *t >= cutoff));
+        }
+        let q = map.entry(key.to_string()).or_default();
+        while q.front().is_some_and(|t| *t < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= max_per_min {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    fn metrics_text(&self) -> String {
+        let active_chats = self.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        format!(
+            "# HELP arc_harness_requests_total Total HTTP requests handled\n\
+             # TYPE arc_harness_requests_total counter\n\
+             arc_harness_requests_total {}\n\
+             # HELP arc_harness_errors_total Total HTTP 5xx responses\n\
+             # TYPE arc_harness_errors_total counter\n\
+             arc_harness_errors_total {}\n\
+             # HELP arc_harness_active_connections Current open TCP connections\n\
+             # TYPE arc_harness_active_connections gauge\n\
+             arc_harness_active_connections {}\n\
+             # HELP arc_harness_active_chats Current in-memory chats\n\
+             # TYPE arc_harness_active_chats gauge\n\
+             arc_harness_active_chats {}\n\
+             # HELP arc_harness_chat_completions_total Total chat completion requests\n\
+             # TYPE arc_harness_chat_completions_total counter\n\
+             arc_harness_chat_completions_total {}\n\
+             # HELP arc_harness_tokens_total Total model tokens recorded\n\
+             # TYPE arc_harness_tokens_total counter\n\
+             arc_harness_tokens_total {}\n",
+            self.metrics.requests_total.load(Ordering::Relaxed),
+            self.metrics.errors_total.load(Ordering::Relaxed),
+            self.metrics.active_connections.load(Ordering::Relaxed),
+            active_chats,
+            self.metrics.chat_completions_total.load(Ordering::Relaxed),
+            self.metrics.tokens_total.load(Ordering::Relaxed),
+        )
+    }
+
     // ------------------------------------------------------------ request entry
     pub async fn handle(self: &Arc<Self>, req: Request<Incoming>) -> Response<Body> {
+        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        let req_id = header(req.headers(), "x-request-id")
+            .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+            .map(String::from)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut resp = self.handle_inner(req).await;
+        if resp.status().is_server_error() {
+            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(hv) = hyper::header::HeaderValue::from_str(&req_id) {
+            resp.headers_mut().insert("x-request-id", hv);
+        }
+        resp
+    }
+
+    async fn handle_inner(self: &Arc<Self>, req: Request<Incoming>) -> Response<Body> {
         if let Some(r) = self.guard(&req) {
             return r;
         }
         let (parts, body) = req.into_parts();
         let path = parts.uri.path().to_string();
         let query: HashMap<String, String> = crate::pyurl::parse_qsl(parts.uri.query().unwrap_or("")).into_iter().collect();
+        // M-02: rate-limit heavy endpoints (configurable via ARCNAVE_RATE_LIMIT_PER_MIN, default 120/min)
+        if matches!(path.as_str(), "/v1/chat/completions" | "/ingest" | "/complete") {
+            let max_rpm = std::env::var("ARCNAVE_RATE_LIMIT_PER_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(120);
+            let client_key = format!("{}:{}", header(&parts.headers, "x-user").unwrap_or("local"), path);
+            if !self.check_rate_limit(&client_key, max_rpm) {
+                return json_resp(429, json!({"error": {"message": "rate limit exceeded; try again shortly", "type": "rate_limited"}}));
+            }
+        }
         let limit = if path == "/ingest" { MAX_UPLOAD_BYTES + (1 << 20) }
                     else if path == "/skills/install" { crate::skillmgr::MAX_ZIP + (1 << 20) } else { MAX_JSON_BYTES };
         if header(&parts.headers, "content-length").and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n > limit) {
             return json_resp(413, json!({"error": format!("the upload is larger than the limit of {} MB and was not ingested", MAX_UPLOAD_BYTES >> 20)}));
         }
-        let bytes = match http_body_util::Limited::new(body, limit).collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(_) => return json_resp(413, json!({"error": format!("the request is larger than the limit of {} MB", limit >> 20)})),
+        let body_timeout_s = std::env::var("ARCNAVE_BODY_TIMEOUT_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(60);
+        let bytes = match tokio::time::timeout(Duration::from_secs(body_timeout_s), http_body_util::Limited::new(body, limit).collect()).await {
+            Ok(Ok(b)) => b.to_bytes(),
+            Ok(Err(_)) => return json_resp(413, json!({"error": format!("the request is larger than the limit of {} MB", limit >> 20)})),
+            Err(_) => return json_resp(408, json!({"error": {"message": "request body read timed out", "type": "request_timeout"}})),
         };
         let h = &parts.headers;
         let m = &parts.method;
@@ -518,6 +630,9 @@ impl App {
                 Err(r) => r,
             },
             (&Method::GET, ["health"]) => self.health(query.get("model").map(String::as_str)).await,
+            (&Method::GET, ["livez"]) => json_resp(200, json!({"status": "ok"})),
+            (&Method::GET, ["readyz"]) => json_resp(200, json!({"status": "ready"})),
+            (&Method::GET, ["metrics"]) => text_resp(200, "text/plain; version=0.0.4; charset=utf-8", self.metrics_text()),
             // P3: the skills a chat can use, for the UI's `/` menu (argument-hint, user-invocable: skills.md:422-425)
             (&Method::GET, ["skills"]) => {
                 let sid = query.get("session_id").cloned().unwrap_or_default();
@@ -529,7 +644,7 @@ impl App {
                 json_resp(200, json!({"skills": reg.unwrap_or_else(|| self.skills_all()).ui_rows_with(&off)}))
             }
             // R6 skills management (ha-12512180.txt:10-30, 82-96)
-            (&Method::POST, ["skills", "install"]) => self.skill_install(h, &bytes),
+            (&Method::POST, ["skills", "install"]) => self.skill_install(h, &bytes).await,
             (&Method::POST, ["skills", name, "enabled"]) => self.skill_enabled(name, &bytes),
             (&Method::DELETE, ["skills", name]) => self.skill_delete(name),
             (&Method::GET, ["skills", name, "files"]) => self.skill_files(name),
@@ -567,17 +682,23 @@ impl App {
         }
     }
 
-    /// The token gate (settings.api_token: every route but /health), then API2: Origin and Host checks.
+    /// The token gate (settings.api_token or ARCNAVE_API_TOKEN: every route but /health, /livez, /readyz), then API2: Origin and Host checks.
     fn guard(&self, req: &Request<Incoming>) -> Option<Response<Body>> {
         let h = req.headers();
         let path = req.uri().path();
-        let tok = &self.settings.api_token;
+        let tok = self.effective_api_token();
         // M1: the OAuth callback is the browser coming back from the service's sign-in page: it has no API token and
         // no same-origin Origin; it accepts only a state this harness issued (single use, 10 minutes, mcp_oauth.rs)
         let callback = req.method() == Method::GET && path == crate::mcp_oauth::CALLBACK_PATH;
-        if !tok.is_empty() && path != "/health" && !callback {
+        let probe = matches!(path, "/health" | "/livez" | "/readyz");
+        if !tok.is_empty() && !probe && !callback {
             let got = header(h, "x-api-token").map(String::from)
-                .or_else(|| header(h, "authorization").map(|a| crate::pystr::strip(a.strip_prefix("Bearer ").unwrap_or(a)).to_string()))
+                .or_else(|| {
+                    header(h, "authorization").map(|a| {
+                        let s = if a.len() >= 7 && a[..7].eq_ignore_ascii_case("bearer ") { &a[7..] } else { a };
+                        crate::pystr::strip(s).to_string()
+                    })
+                })
                 .unwrap_or_default();
             // constant-time compare (Python hmac.compare_digest)
             let ok = got.len() == tok.len() && got.bytes().zip(tok.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
@@ -585,14 +706,10 @@ impl App {
                 return Some(json_resp(401, json!({"error": "unauthorized"})));
             }
         }
-        let loopback_host = |host: &str| {
-            let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.rsplit_once(':').map(|x| x.0).unwrap_or(host) };
-            matches!(name.to_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
-        };
         let bound_loopback = matches!(self.settings.host.as_str(), "127.0.0.1" | "localhost" | "::1");
         if bound_loopback {
             if let Some(host) = header(h, "host") {
-                if !loopback_host(host) {
+                if !is_valid_loopback_host(host) {
                     return Some(json_resp(403, json!({"error": {"message": "this harness answers only requests addressed to this computer", "type": "bad_host"}})));
                 }
             }
@@ -609,6 +726,7 @@ impl App {
     }
 
     /// A1: a body that is not a JSON object is a 400, not a crash.
+    #[allow(clippy::result_large_err)]
     fn json_body(&self, b: &[u8]) -> Result<Map<String, Value>, Response<Body>> {
         if b.is_empty() {
             return Ok(Map::new());
@@ -621,15 +739,16 @@ impl App {
     }
 
     // ------------------------------------------------------------ chat
+    #[allow(clippy::result_large_err)]
     async fn workspace_of(&self, body: &Map<String, Value>, user: &str) -> Result<AnyWorkspace, Response<Body>> {
         if let Some(f) = body.get("folder").filter(|v| !is_falsy(Some(v))) {
-            let ok = self.settings.sandbox.backend == "native" && f.as_str().is_some_and(|p| Path::new(p).is_dir());
-            if !ok {
+            let folder_path = f.as_str().filter(|p| self.settings.sandbox.backend == "native" && Path::new(p).is_dir());
+            let Some(p) = folder_path else {
                 let shown: String = f.as_str().map(String::from).unwrap_or_else(|| f.to_string()).chars().take(200).collect();
                 return Err(err_obj(400, &format!("this harness cannot work in the folder {shown}"), "bad_folder"));
-            }
+            };
             // P4: a folder chat's file checkpoints live under <data>/checkpoints (checkpointing.md:13-22)
-            let fw = FolderWorkspace::new(f.as_str().unwrap()).with_checkpoints(Path::new(&self.settings.paths.data_dir));
+            let fw = FolderWorkspace::new(p).with_checkpoints(Path::new(&self.settings.paths.data_dir));
             return Ok(AnyWorkspace::Folder(fw));
         }
         let name = s_val(body.get("workspace")).unwrap_or_else(|| "default".into());
@@ -731,6 +850,10 @@ impl App {
             Some(Err(e)) => return err_obj(400, &e, "bad_memory_scope"),
             None => None,
         };
+        self.metrics.chat_completions_total.fetch_add(1, Ordering::Relaxed);
+        // Serialize concurrent first-time initialization for the same session_id (prevents duplicate Orchestrators).
+        let _sid_guard = self.sid_init_lock(&sid);
+        let _sid_lock = _sid_guard.lock().await;
         let chat = match self.chat(&sid) {
             Some(c) => {
                 // A7: a chat keeps the folder it was opened in
@@ -1271,10 +1394,56 @@ impl App {
         h
     }
 
+    /// Immediately drop a session from in-memory maps, saving and closing its orchestrator.
+    async fn evict_session_now(self: &Arc<Self>, sid: &str) {
+        self.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
+        self.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
+        self.sid_init.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
+        let gone = self.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(sid);
+        if let Some(c) = gone {
+            // Source: hooks.md:3757-3775 - SessionEnd, reason "other"; output ignored
+            c.hooks.fire_and_forget("SessionEnd", Some("other"), data!("reason" => "other"));
+            self.gate.cancel_session(sid);
+            let mut o = c.orch.lock().await;
+            o.save_state();
+            o.close();
+        }
+        crate::checkpoints::evict_session(sid);
+        bus().drop_session(sid);
+    }
+
     /// After a run: once the session has had no run and no event subscriber for idle_evict_s, drop it from memory.
+    /// Also enforces an LRU cap (`max_idle_chats`) on unsubscribed idle sessions to bound memory under burst traffic.
     fn arm_evict(self: &Arc<Self>, sid: &str) {
         let stamp = now_s();
-        self.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(sid.to_string(), stamp);
+        let to_evict: Vec<String> = {
+            let mut idle = self.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            idle.insert(sid.to_string(), stamp);
+            if self.max_idle_chats > 0 && idle.len() > self.max_idle_chats {
+                let mut candidates: Vec<(f64, String)> = idle
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != sid && !self.busy(k) && bus().subscribers(k) == 0)
+                    .map(|(k, v)| (*v, k.clone()))
+                    .collect();
+                candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let excess = idle.len().saturating_sub(self.max_idle_chats);
+                let victims: Vec<String> = candidates.into_iter().take(excess).map(|(_, k)| k).collect();
+                for v in &victims {
+                    idle.remove(v);
+                }
+                victims
+            } else {
+                Vec::new()
+            }
+        };
+        for victim in to_evict {
+            let me = self.clone();
+            tokio::spawn(async move {
+                if !me.busy(&victim) && bus().subscribers(&victim) == 0 {
+                    me.evict_session_now(&victim).await;
+                }
+            });
+        }
         let (me, sid) = (self.clone(), sid.to_string());
         tokio::spawn(async move {
             loop {
@@ -1286,18 +1455,7 @@ impl App {
                     break;
                 }
             }
-            me.idle_since.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&sid);
-            me.session_user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&sid);
-            let gone = me.chats.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&sid);
-            if let Some(c) = gone {
-                // Source: hooks.md:3757-3775 - SessionEnd, reason "other"; output ignored
-                c.hooks.fire_and_forget("SessionEnd", Some("other"), data!("reason" => "other"));
-                me.gate.cancel_session(&sid);
-                let mut o = c.orch.lock().await;
-                o.save_state();
-                o.close();
-            }
-            bus().drop_session(&sid);
+            me.evict_session_now(&sid).await;
         });
     }
 
@@ -1321,9 +1479,15 @@ impl App {
                 return;
             }
             let mut sub = bus().subscribe(&sid, true, after, None);
-            while let Some(ev) = sub.next().await {
-                if tx.send(sse_format(&ev)).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    ev = sub.next() => {
+                        let Some(ev) = ev else { break };
+                        if tx.send(sse_format(&ev)).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -1560,6 +1724,7 @@ impl App {
     }
 
     /// The chat's orchestrator for an operation outside a run: the open chat's, or one loaded from disk for it.
+    #[allow(clippy::result_large_err)]
     async fn held_orch(&self, sid: &str, body: &Map<String, Value>, ws: &AnyWorkspace, user: &str) -> Result<Held, Response<Body>> {
         if let Some(c) = self.chat(sid) {
             return Ok(Held::Live(c.orch.clone().lock_owned().await));
@@ -1585,6 +1750,7 @@ impl App {
     }
 
     /// Owner, id and idle checks shared by the session operations; the workspace of the session.
+    #[allow(clippy::result_large_err)]
     async fn session_op(&self, h: &HeaderMap, sid: &str, body: &Map<String, Value>, idle: bool) -> Result<(String, Arc<AnyWorkspace>), Response<Body>> {
         if !valid_session_id(sid) {
             return Err(bad_session_id());
@@ -2030,7 +2196,7 @@ impl App {
                 // such runs only, never for chats
                 o.instructions_text = if o.instructions_text.is_empty() { UNATTENDED_NOTE.to_string() }
                                       else { format!("{}\n\n{UNATTENDED_NOTE}", o.instructions_text) };
-                o.approvals = Some(Arc::new(ApprovalGate::new(Some(crate::approvals::Mode::DenyAll), None, me.settings.gates.clone(), bus().clone())));
+                o.approvals = Some(Arc::new(ApprovalGate::new(Some(crate::approvals::Mode::DenyAll), None, me.settings.gates.clone(), bus().clone()).headless()));
                 let mut orch = Orchestrator::new(o).await.map_err(|e| format!("SandboxUnavailable: {e}"))?;
                 let r = orch.run(p.get("task").and_then(Value::as_str).unwrap_or("")).await;
                 orch.close();
@@ -2106,6 +2272,7 @@ fn query_map(q: &HashMap<String, String>) -> Map<String, Value> {
 }
 
 /// An orchestrator held for one operation: the open chat's (locked), or one loaded from disk and closed after.
+#[allow(clippy::large_enum_variant)]
 enum Held {
     Live(tokio::sync::OwnedMutexGuard<Orchestrator>),
     Temp(Orchestrator),
@@ -2222,28 +2389,116 @@ pub async fn serve(settings: Arc<Settings>) -> Result<(), String> {
     Ok(())
 }
 
-/// Accept connections on the listener and answer them with the app (HTTP/1.1, one task per connection).
-pub async fn serve_listener(app: Arc<App>, listener: tokio::net::TcpListener) {
-    loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
-        let app = app.clone();
-        tokio::spawn(async move {
-            let io = hyper_util::rt::TokioIo::new(stream);
-            let svc = hyper::service::service_fn(move |req| {
-                let app = app.clone();
-                async move {
-                    // audit H1: a request that ends in a server error goes to the debug log (applog)
-                    let (m, p) = (req.method().clone(), req.uri().path().to_string());
-                    let r = app.handle(req).await;
-                    if r.status().is_server_error() {
-                        crate::applog::error(&format!("HTTP {} for {m} {p}", r.status().as_u16()));
-                    }
-                    Ok::<_, Infallible>(r)
-                }
-            });
-            let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
-        });
+/// Strict `Host` header validator for loopback-bound harness (SEC-10): rejects spoofed suffixes like
+/// `[::1]evil.com`, `localhost.evil.com`, or userinfo `@`.
+pub fn is_valid_loopback_host(host: &str) -> bool {
+    if host.is_empty() || host.contains('@') || host.contains('/') || host.contains('\\') || host.chars().any(char::is_whitespace) {
+        return false;
     }
+    let valid_port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok();
+    if host.starts_with('[') {
+        return if host == "[::1]" {
+            true
+        } else if let Some(port) = host.strip_prefix("[::1]:") {
+            valid_port(port)
+        } else {
+            false
+        };
+    }
+    let (h, port) = match host.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host, None),
+    };
+    if !matches!(h.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost") {
+        return false;
+    }
+    port.is_none_or(valid_port)
+}
+
+static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+}
+
+fn install_shutdown_signals() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, handle_shutdown_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, handle_shutdown_signal as *const () as usize);
+    }
+}
+
+async fn default_shutdown_signal() {
+    install_shutdown_signals();
+    loop {
+        if SHUTDOWN_FLAG.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Accept connections on the listener and answer them with the app (HTTP/1.1, bounded concurrency,
+/// header read timeout, and graceful shutdown on SIGINT/SIGTERM).
+pub async fn serve_listener(app: Arc<App>, listener: tokio::net::TcpListener) {
+    serve_listener_with_shutdown(app, listener, default_shutdown_signal()).await;
+}
+
+/// Accept connections until `shutdown` resolves, then drain active connections cleanly.
+pub async fn serve_listener_with_shutdown<F: std::future::Future<Output = ()>>(
+    app: Arc<App>,
+    listener: tokio::net::TcpListener,
+    shutdown: F,
+) {
+    let max_conns = std::env::var("ARCNAVE_MAX_CONNS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
+    let header_timeout_s = std::env::var("ARCNAVE_HEADER_TIMEOUT_S").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(15).max(1);
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                crate::applog::info("shutdown signal received; draining active connections");
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    crate::applog::warn("connection limit reached; rejecting connection");
+                    drop(stream);
+                    continue;
+                };
+                let app = app.clone();
+                app.metrics.active_connections.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let metrics = app.metrics.clone();
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let svc = hyper::service::service_fn(move |req| {
+                        let app = app.clone();
+                        async move {
+                            // audit H1: a request that ends in a server error goes to the debug log (applog)
+                            let (m, p) = (req.method().clone(), req.uri().path().to_string());
+                            let r = app.handle(req).await;
+                            if r.status().is_server_error() {
+                                crate::applog::error(&format!("HTTP {} for {m} {p}", r.status().as_u16()));
+                            }
+                            Ok::<_, Infallible>(r)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(header_timeout_s))
+                        .serve_connection(io, svc)
+                        .await;
+                    metrics.active_connections.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+        }
+    }
+    // Wait briefly (up to 5s) for in-flight connections to drain cleanly.
+    let _ = tokio::time::timeout(Duration::from_secs(5), conn_sem.acquire_many(max_conns as u32)).await;
 }
 
 #[cfg(test)]

@@ -39,6 +39,11 @@ fn u64le(b: &[u8], i: usize) -> Option<u64> {
 
 impl Zip {
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > MAX_TOTAL {
+                return Err(format!("BadZipFile: archive file exceeds {} MB limit", MAX_TOTAL >> 20));
+            }
+        }
         Self::from_bytes(std::fs::read(path).map_err(|e| format!("OSError: {e}"))?)
     }
 
@@ -118,14 +123,25 @@ impl Zip {
         let (nlen, xlen) = (u16le(&self.data, off + 26).unwrap_or(0) as usize, u16le(&self.data, off + 28).unwrap_or(0) as usize);
         let body = self.data.get(off + 30 + nlen + xlen..off + 30 + nlen + xlen + e.2 as usize).ok_or("BadZipFile: truncated entry")?;
         match e.1 {
-            0 => Ok(body.to_vec()),
+            0 => {
+                // SEC-24: count method-0 stored entries against MAX_ENTRY and self.inflated
+                if body.len() as u64 > MAX_ENTRY {
+                    return Err(format!("BadZipFile: {name} exceeds {} MB", MAX_ENTRY >> 20));
+                }
+                let total = self.inflated.get().saturating_add(body.len() as u64);
+                if total > MAX_TOTAL {
+                    return Err(format!("BadZipFile: the archive unpacks to more than {} MB", MAX_TOTAL >> 20));
+                }
+                self.inflated.set(total);
+                Ok(body.to_vec())
+            }
             8 => {
                 let mut out = vec![];
                 flate2::read::DeflateDecoder::new(body).take(MAX_ENTRY + 1).read_to_end(&mut out).map_err(|x| format!("zlib.error: {x}"))?;
                 if out.len() as u64 > MAX_ENTRY {
                     return Err(format!("BadZipFile: {name} unpacks to more than {} MB", MAX_ENTRY >> 20));
                 }
-                let total = self.inflated.get() + out.len() as u64;
+                let total = self.inflated.get().saturating_add(out.len() as u64);
                 if total > MAX_TOTAL {
                     return Err(format!("BadZipFile: the archive unpacks to more than {} MB", MAX_TOTAL >> 20));
                 }
@@ -350,9 +366,13 @@ pub fn parse_xml(bytes: &[u8]) -> Result<Element, String> {
                 let an = a[..eq].trim().to_string();
                 let v = a[eq + 1..].trim_start();
                 let qc = v.chars().next().ok_or("ParseError: attribute value")?;
-                let ve = v[1..].find(qc).ok_or("ParseError: unclosed attribute value")? + 1;
-                raw_attrs.push((an, unescape(&v[1..ve])?));
-                a = v[ve + 1..].trim_start();
+                if qc != '"' && qc != '\'' {
+                    return Err("ParseError: unquoted attribute value".into());
+                }
+                let after_q = v.strip_prefix(qc).ok_or("ParseError: attribute value")?;
+                let ve = after_q.find(qc).ok_or("ParseError: unclosed attribute value")?;
+                raw_attrs.push((an, unescape(&after_q[..ve])?));
+                a = after_q[ve + qc.len_utf8()..].trim_start();
             }
             let mut scope = HashMap::new();
             for (k2, v) in &raw_attrs {

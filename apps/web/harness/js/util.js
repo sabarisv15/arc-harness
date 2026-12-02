@@ -135,29 +135,55 @@ export const uploadUrl = (hash) => `/api/uploads/${encodeURIComponent(hash)}/fil
 /** An attachment shown as the picture itself (sent images, as Claude's and ChatGPT's apps show them). */
 export const isImageAtt = (a) => !!a && (/^image\//.test(a.mime || '') || fileKind(a.name || '', a.mime || '').kind === 'image');
 
+/** Validate that a URL uses http: or https: (blocks javascript:, data:, vbscript:, etc.). */
+export function safeHttpUrl(u) {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : '';
+  } catch (e) {
+    return '';
+  }
+}
+
 /** 2026-11-29 audit U7: the modal dialog keyboard contract for overlays that are not a native <dialog> (WAI-ARIA APG
  *  Dialog (Modal) pattern): aria-modal, Tab and Shift+Tab stay inside, Escape closes, and the returned release() puts
  *  the focus back on the element that opened it. The caller moves the focus in. */
+const modalStack = [];
+let modalKeyBound = false;
+function onModalStackKey(e) {
+  const top = modalStack[modalStack.length - 1];
+  if (!top) return;
+  if (e.key === 'Escape' && top.onEscape) { e.preventDefault(); e.stopPropagation(); top.onEscape(); return; }
+  if (e.key !== 'Tab') return;
+  const f = top.tabbable();
+  if (!f.length) { e.preventDefault(); return; }
+  const first = f[0], last = f[f.length - 1], at = document.activeElement;
+  if (!top.box.contains(at)) { e.preventDefault(); first.focus(); }
+  else if (e.shiftKey && at === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && at === last) { e.preventDefault(); first.focus(); }
+}
 export function modalKeys(box, { onEscape } = {}) {
   const opener = document.activeElement;
   box.setAttribute('aria-modal', 'true');
   const tabbable = () => [...box.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
     .filter((x) => !x.disabled && x.getClientRects().length);
-  const onKey = (e) => {
-    if (e.key === 'Escape' && onEscape) { e.preventDefault(); e.stopPropagation(); onEscape(); return; }
-    if (e.key !== 'Tab') return;
-    const f = tabbable();
-    if (!f.length) { e.preventDefault(); return; }
-    const first = f[0], last = f[f.length - 1], at = document.activeElement;
-    if (!box.contains(at)) { e.preventDefault(); first.focus(); }
-    else if (e.shiftKey && at === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && at === last) { e.preventDefault(); first.focus(); }
-  };
-  document.addEventListener('keydown', onKey, true);
+  const entry = { box, onEscape, tabbable };
+  modalStack.push(entry);
+  if (!modalKeyBound) {
+    document.addEventListener('keydown', onModalStackKey, true);
+    modalKeyBound = true;
+  }
   let done = false;
   return (returnFocus = true) => {
     if (done) return; done = true;
-    document.removeEventListener('keydown', onKey, true);
+    const idx = modalStack.indexOf(entry);
+    if (idx >= 0) modalStack.splice(idx, 1);
+    if (!modalStack.length && modalKeyBound) {
+      document.removeEventListener('keydown', onModalStackKey, true);
+      modalKeyBound = false;
+    }
     if (returnFocus && opener && opener.isConnected && opener.focus) opener.focus({ preventScroll: true });
   };
 }
@@ -336,16 +362,17 @@ export function menu(anchor, items, { align = 'start', cls = '', swap = false } 
   requestAnimationFrame(() => { m.classList.add('in'); (items$.find((b) => b.querySelector('.menu-check')) || items$[0])?.focus({ preventScroll: true }); });
   const onDoc = (e) => { if (!m.contains(e.target) && e.target !== anchor && !anchor.contains(e.target)) closeMenu(); };
   const onKey = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeMenu(); anchor.focus(); return; }
+    if (e.key === 'Tab') { closeMenu(); return; }
+    if (!items$.length) return;
     const i = items$.indexOf(document.activeElement);
-    if (e.key === 'Escape') { e.preventDefault(); closeMenu(); anchor.focus(); }
-    else if (e.key === 'ArrowDown') { e.preventDefault(); items$[(i + 1) % items$.length].focus(); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); items$[(i + 1) % items$.length].focus(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); items$[(i - 1 + items$.length) % items$.length].focus(); }
-    else if (e.key === 'Tab') closeMenu();
   };
-  setTimeout(() => document.addEventListener('pointerdown', onDoc, true));
+  const docTimer = setTimeout(() => document.addEventListener('pointerdown', onDoc, true));
   document.addEventListener('keydown', onKey, true);
   addEventListener('resize', closeMenu, { once: true });
-  openMenu = { anchor, close() { m.remove(); anchor.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', onDoc, true); document.removeEventListener('keydown', onKey, true); } };
+  openMenu = { anchor, close() { clearTimeout(docTimer); m.remove(); anchor.setAttribute('aria-expanded', 'false'); document.removeEventListener('pointerdown', onDoc, true); document.removeEventListener('keydown', onKey, true); removeEventListener('resize', closeMenu); } };
   return m;
 }
 
@@ -358,8 +385,8 @@ export function spinner(size = 14) {
 }
 
 export function prefersReducedMotion() {
-  // the app's own Settings > Reduce motion only; motion is on by default whatever the OS says (owner 2026-11-18)
-  return document.documentElement.dataset.motion === 'reduced';
+  return document.documentElement.dataset.motion === 'reduced' ||
+    (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches);
 }
 
 export const store = {

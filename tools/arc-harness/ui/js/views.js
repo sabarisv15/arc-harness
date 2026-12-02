@@ -174,7 +174,17 @@ export class Views {
         h('button', { class: 'ib boxed', type: 'button', 'aria-label': 'Search artifacts', 'data-tip': 'Search', onclick: () => { find.hidden = !find.hidden; if (!find.hidden) find.focus(); else { find.value = ''; this.artQ = ''; draw(); } } }, icon('search', 16)),
         vb('grid', 'grid', 'Grid'), vb('list', 'rows', 'List')),
       h('div', { class: 'filters' }, chip('all', 'All'), chip('Document', 'Documents'), chip('Image', 'Images'), chip('App', 'Apps'), chip('Spreadsheet', 'Spreadsheets'), chip('Presentation', 'Presentations'), chip('Code', 'Code'), h('span', { class: 'grow' }), sb), body);
-    const open = (f) => { if (isImage(f.path)) { const imgs = shown.filter((x) => isImage(x.path)); a.lightbox(imgs.map((x) => ({ src: api.fileUrl(x.sid, x.path), name: baseName(x.path), dl: api.fileUrl(x.sid, x.path, true) })), imgs.indexOf(f)); } else { a.go('#/c/' + f.sid); setTimeout(() => a.page.sid === f.sid && a.page.openFile(f), 700); } };
+    const open = async (f) => {
+      if (isImage(f.path)) {
+        const imgs = shown.filter((x) => isImage(x.path));
+        a.lightbox(imgs.map((x) => ({ src: api.fileUrl(x.sid, x.path), name: baseName(x.path), dl: api.fileUrl(x.sid, x.path, true) })), imgs.indexOf(f));
+      } else {
+        a.sid = f.sid; a.show('page');
+        history.replaceState(null, '', '#/c/' + f.sid);
+        await a.page.open(f.sid);
+        if (a.page.sid === f.sid) a.page.openFile(f);
+      }
+    };
     let shown = [];
     const draw = () => {
       const q = this.artQ.trim().toLowerCase();

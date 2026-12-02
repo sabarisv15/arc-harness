@@ -94,6 +94,7 @@ pub fn backend_name(cfg: &IngestConfig) -> Option<String> {
     (!["", "off", "none", "false", "0"].contains(&v.as_str())).then_some(v)
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Backend {
     QwenSelf { cfg: IngestConfig, llm: LlmClient },
     /// a Python-only client: every page falls back to the default route

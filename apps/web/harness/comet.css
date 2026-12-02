@@ -306,7 +306,7 @@ html:not(.serif-answers) .answer .md { font-size: var(--text-answer); line-heigh
   .shell.panel-open .main { overflow: visible; z-index: 3; }
   .shell.panel-open .topbar { margin-right: calc(-1 * var(--pw)); background: var(--color-bg); z-index: 3; }
   html.is-desktop:not(.os-darwin) .shell.panel-open .topbar { padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)) + 10px); }
-  .shell.panel-open .panel { margin-top: 48px !important; }
+  .shell.panel-open .panel { margin-top: var(--topbar-h, 48px) !important; }
   html.is-desktop:not(.os-darwin) .shell .panel .pn-head { padding-right: 8px; height: 46px; }
   .panel .pn-head > .ib:last-child { display: none; }
 }
@@ -661,6 +661,11 @@ html.serif-answers .answer .md code, html.serif-answers .tl-say-md code { font-s
   font-family: var(--font-answer); font-weight: 400; font-size: 44px; line-height: 52px; letter-spacing: -0.015em;
   color: var(--color-text); text-align: left;          /* theme token, so dark mode follows (was #1f1e1d) */
 }
+@media (max-width: 640px) {
+  .hero, .main.is-landing .hero { flex-direction: column; gap: 10px; margin-bottom: 20px; }
+  .hero-logo { width: 32px; height: 32px; }
+  .hero-title, .main.is-landing .hero-title { font-size: 28px; line-height: 36px; text-align: center; }
+}
 .hero-composer .composer-card, .hero-composer .composer.is-agent .composer-card {
   border: 1px solid #dcdcd8; border-radius: var(--radius-surface-sheet); background: var(--color-bg);
   box-shadow: 0 1px 2px rgba(0, 0, 0, .03), 0 8px 28px -14px rgba(0, 0, 0, .14); padding: 14px 14px 12px 18px;
@@ -852,7 +857,9 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
    1126 px and added 2 px of height: an empty band to the right and a second scrollbar. CSS Overflow 3: a scroll
    container's scrollable overflow includes the transformed boxes of its positioned descendants. No light inside a
    scroll box. */
-.answer .md .table-scroll.blk-in::after { content: none; }
+.answer .md .table-scroll.blk-in::after,
+.answer .md .math-block.blk-in::after,
+.answer .md .code-block.blk-in::after { content: none; }
 @keyframes sw-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @keyframes sw-light { from { transform: translateX(-55%); opacity: 0; } 12% { opacity: 1; } 80% { opacity: 1; } to { transform: translateX(55%); opacity: 0; } }
 :root[data-theme="dark"] .answer .md .blk-in::after { mix-blend-mode: screen; }
@@ -1173,7 +1180,7 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .ag-mark { flex: none; width: 13px; height: 13px; display: grid; place-items: center; border-radius: 50%; }
 .ag-done .ag-mark { background: var(--color-text-2); color: var(--color-bg); }
 .ag-done .ag-mark svg { width: 8px; height: 8px; stroke-width: 3.5; }
-.ag-mark-sq { width: 6px; height: 6px; border-radius: 1.var(--radius-check); background: var(--color-muted); }
+.ag-mark-sq { width: 6px; height: 6px; border-radius: 1.5px; background: var(--color-muted); }
 .ag-error .ag-mark-sq { background: #d9534f; }
 .ag-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-label); font-weight: 500; color: var(--color-text); }
 .ag-time { flex: none; font-size: var(--text-micro); color: var(--color-muted); font-variant-numeric: tabular-nums; }
@@ -1183,7 +1190,7 @@ html:not(.serif-answers) .answer .md strong, html:not(.serif-answers) .tl-say-md
 .ag-stop:hover { background: var(--color-press, var(--color-hover)); color: var(--color-text); transform: scale(1.1); }
 .ag-stop:active { transform: scale(.92); }
 .ag-stop:disabled { opacity: .4; cursor: default; transform: none; }
-.ag-stop-sq { width: 7px; height: 7px; border-radius: 1.var(--radius-check); background: currentColor; }
+.ag-stop-sq { width: 7px; height: 7px; border-radius: 1.5px; background: currentColor; }
 .ag-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; padding-left: 20px; font-size: var(--text-micro); line-height: 16px; }
 .ag-act { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-2); }
 /* 2026-11-20: the shimmer is back as a light band that slides across the live line. The old one moved
@@ -1314,9 +1321,15 @@ button.ov-chip:hover { background: var(--color-hover); }
 @media (max-width: 380px) { .ov-stats { grid-template-columns: 1fr 1fr; } }
 
 /* ---- 2026-11-28 computer use bar (Claude Code computer use: "using your computer · press Esc to stop") */
-.cu-bar { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 8px;
+.cu-bar { position: fixed; top: 10px; left: 50%; translate: -50% 0; z-index: var(--z-menu, 60); display: flex; align-items: center; gap: 8px;
   max-width: min(640px, calc(100vw - 32px)); padding: 6px 6px 6px 14px; border-radius: var(--radius-pill); font-size: var(--text-label); color: #fff;
   background: color-mix(in srgb, #b42318 88%, #000); box-shadow: 0 6px 24px rgba(0,0,0,.18); animation: cm-rise 220ms var(--cm-ease) both; }
+@media (hover: none), (pointer: coarse) {
+  .tl-group .tl-copy, .file-dl { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cu-bar, .cu-dot, .ag-act.is-live::after { animation: none; }
+}
 .cu-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #fff; animation: cu-pulse 1.4s ease-in-out infinite; }
 @keyframes cu-pulse { 50% { opacity: .35; } }
 .cu-text { font-weight: 600; white-space: nowrap; }

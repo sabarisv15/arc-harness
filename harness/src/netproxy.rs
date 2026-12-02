@@ -94,7 +94,7 @@ impl AllowlistProxy {
         let h = host.trim_matches(['[', ']']).to_string();
         let named = self.domains.iter().any(|d| {
             let (pat, p) = split_entry(d);
-            pat == h.to_lowercase() && p.map_or(true, |p| p == port)
+            pat == h.to_lowercase() && p.is_none_or(|p| p == port)
         });
         if named {
             if let Some(ip) = netguard::parse_ip(&h) {
@@ -140,13 +140,57 @@ impl AllowlistProxy {
         }).await;
         let Ok(Some(end)) = read else { return };
         let (hdr, rest) = head.split_at(end);
+        // P3-10: reject bare LF or bare CR in HTTP request head to prevent HTTP request smuggling
+        let bad_crlf = hdr.iter().enumerate().any(|(i, &b)| {
+            (b == b'\n' && (i == 0 || hdr[i - 1] != b'\r'))
+                || (b == b'\r' && (i + 1 >= hdr.len() || hdr[i + 1] != b'\n'))
+        });
+        if bad_crlf {
+            let _ = c.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid line endings\n").await;
+            let _ = c.shutdown().await;
+            return;
+        }
         let text: String = hdr.iter().map(|b| *b as char).collect(); // latin-1
         let mut lines = text.split("\r\n");
         let first = lines.next().unwrap_or("");
         let mut parts = first.splitn(3, ' ');
         let (method, target) = (parts.next().unwrap_or("").to_uppercase(), parts.next().unwrap_or("").to_string());
+        if target.contains('\\') {
+            let _ = c.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid target\n").await;
+            let _ = c.shutdown().await;
+            return;
+        }
         let (host, port) = if method == "CONNECT" {
-            match target.rsplit_once(':') { Some((h, p)) => (h.to_string(), p.parse().unwrap_or(443)), None => (target.clone(), 443) }
+            // P3-21: require strict bracketed IPv6 ([::1]:443) or host:port for CONNECT
+            if let Some(rest_v6) = target.strip_prefix('[') {
+                let Some((h, p)) = rest_v6.split_once("]:") else {
+                    let _ = c.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid CONNECT target\n").await;
+                    let _ = c.shutdown().await;
+                    return;
+                };
+                let Ok(port) = p.parse::<u16>() else {
+                    let _ = c.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid CONNECT port\n").await;
+                    let _ = c.shutdown().await;
+                    return;
+                };
+                (h.to_string(), port)
+            } else {
+                match target.rsplit_once(':') {
+                    Some((h, p)) if !h.contains(':') => match p.parse::<u16>() {
+                        Ok(port) => (h.to_string(), port),
+                        Err(_) => {
+                            let _ = c.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid CONNECT port\n").await;
+                            let _ = c.shutdown().await;
+                            return;
+                        }
+                    },
+                    _ => {
+                        let _ = c.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nInvalid CONNECT target\n").await;
+                        let _ = c.shutdown().await;
+                        return;
+                    }
+                }
+            }
         } else {
             let u = crate::pyurl::urlsplit(&target);
             (u.hostname().unwrap_or_default(), u.port().unwrap_or(if u.scheme == "https" { 443 } else { 80 }))
@@ -157,9 +201,13 @@ impl AllowlistProxy {
         }
         let header_lines: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
         if why.is_empty() && method != "CONNECT" {
-            // P1: the Host header must name the host the request line names
-            let hosthdr = header_lines.iter().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("host")).map(|(_, v)| v.trim().to_string()));
-            if let Some(hh) = hosthdr {
+            // P1 + P3-10: reject multiple Host headers and verify the Host header matches the request line
+            let host_hdrs: Vec<String> = header_lines.iter()
+                .filter_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("host")).map(|(_, v)| v.trim().to_string()))
+                .collect();
+            if host_hdrs.len() > 1 {
+                why = "multiple Host headers are not allowed".into();
+            } else if let Some(hh) = host_hdrs.first() {
                 let hn = crate::pyurl::urlsplit(&format!("//{hh}")).hostname().unwrap_or_default();
                 if !hn.eq_ignore_ascii_case(host.trim_matches(['[', ']'])) {
                     why = format!("the Host header ({hh}) does not match the request ({host})");
@@ -202,22 +250,32 @@ impl AllowlistProxy {
         if !rest.is_empty() && up.write_all(rest).await.is_err() {
             return;
         }
-        let _ = tokio::io::copy_bidirectional(&mut c, &mut up).await;
+        // P3-21: cap proxy tunnel lifetime so abandoned connections cannot leak tasks forever
+        let _ = tokio::time::timeout(Duration::from_secs(600), tokio::io::copy_bidirectional(&mut c, &mut up)).await;
     }
 
     /// Listen on <folder>/proxy.sock (Unix only: the bwrap backend) and write the forwarder next to it.
     #[cfg(unix)]
     pub async fn start(self: &Arc<Self>) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(&self.folder)?;
+        let _ = std::fs::set_permissions(&self.folder, std::fs::Permissions::from_mode(0o700));
         std::fs::write(self.folder.join("fwd.py"), forwarder())?;
         let sock = self.folder.join("proxy.sock");
         let _ = std::fs::remove_file(&sock);
         let l = tokio::net::UnixListener::bind(&sock)?;
+        let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
         let me = self.clone();
+        // P3-21: bound concurrent proxy connections with a 128-permit semaphore
+        let sem = Arc::new(tokio::sync::Semaphore::new(128));
         tokio::spawn(async move {
             while let Ok((s, _)) = l.accept().await {
+                let Ok(permit) = sem.clone().acquire_owned().await else { break };
                 let me = me.clone();
-                tokio::spawn(async move { me.handle(s).await });
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    me.handle(s).await;
+                });
             }
         });
         Ok(())
@@ -229,6 +287,11 @@ type Slots = (Option<Arc<AllowlistProxy>>, Option<Arc<AllowlistProxy>>);
 fn slots() -> &'static Mutex<Slots> {
     static P: OnceLock<Mutex<Slots>> = OnceLock::new();
     P.get_or_init(|| Mutex::new((None, None)))
+}
+
+fn ensure_guard() -> &'static tokio::sync::Mutex<()> {
+    static G: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    G.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// The folder of the proxy for this network state, when it is running (the sandbox mounts it).
@@ -247,6 +310,11 @@ pub async fn ensure(s: &crate::config::Settings, web: bool) -> Option<PathBuf> {
     if let Some(f) = running(web) {
         return Some(f);
     }
+    // P3-21: serialize first-start to prevent concurrent callers from unlinking each other's proxy.sock
+    let _init = ensure_guard().lock().await;
+    if let Some(f) = running(web) {
+        return Some(f);
+    }
     let px = Arc::new(AllowlistProxy::new(std::path::Path::new(&s.paths.data_dir).join(if web { "netproxy-web" } else { "netproxy" }), domains));
     #[cfg(unix)]
     {
@@ -256,7 +324,7 @@ pub async fn ensure(s: &crate::config::Settings, web: bool) -> Option<PathBuf> {
         if slot.is_none() {
             *slot = Some(px);
         }
-        return slot.as_ref().map(|p| p.folder.clone());
+        slot.as_ref().map(|p| p.folder.clone())
     }
     #[cfg(not(unix))]
     {

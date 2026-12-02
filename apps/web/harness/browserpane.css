@@ -18,7 +18,7 @@
 }
 .bp[hidden] { display: none; }
 /* mounted on a page that is not a flex row: a fixed panel, and the body makes room for it */
-.bp.bp-fixed { position: fixed; top: 0; right: 0; bottom: 0; z-index: 40; }
+.bp.bp-fixed { position: fixed; top: 0; right: 0; bottom: 0; z-index: var(--z-browser, 38); }
 html.bp-open body:has(> .bp.bp-fixed) { padding-right: var(--bp-w, min(46vw, 820px)); }
 
 /* tab strip: the window buttons sit over the top-right corner in the desktop app (same inset as the file panel's

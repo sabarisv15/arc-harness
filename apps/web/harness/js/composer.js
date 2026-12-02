@@ -80,8 +80,9 @@ const MAX_FILES = 20, MAX_MB = 30;
 const ACCEPT = '.pdf,.png,.jpg,.jpeg,.webp,.gif,.docx,.pptx,.xlsx,.odt,.rtf,.epub,.html,.htm,.txt,.md,.csv,.json,.jsonl,.py,.js,.ts,.jsx,.tsx,.mmd,image/*,application/pdf';
 
 export class Composer {
-  constructor({ onSubmit, onStop, onFolder }) {
+  constructor({ onSubmit, onStop, onFolder, signal }) {
     this.onSubmit = onSubmit; this.onStop = onStop; this.onFolder = onFolder || (() => {});
+    this.signal = signal;
     this.folder = null; this.folderLocked = false;
     this.mode = EFFORTS.some((e) => e[0] === store.get('effortMode')) ? store.get('effortMode') : 'think';
     this.models = []; this.defaultModel = '';
@@ -90,7 +91,7 @@ export class Composer {
     // CLAUDE.md "the cloud only while the user has Web on"). Default on, remembered.
     this.web = store.get('web', true) !== false;
     // 2026-11-29: Web is switched in Settings > Capabilities (dialogs.js sends arcnave:web); the box follows at once
-    window.addEventListener('arcnave:web', (e) => { this.setWeb(!!(e.detail && e.detail.on)); });
+    window.addEventListener('arcnave:web', (e) => { this.setWeb(!!(e.detail && e.detail.on)); }, { signal });
     // extended thinking on/off (ha-8664678:27-34), remembered like Claude's toggle
     this.thinking = store.get('thinking', true) !== false;
     // per-chat switches from the + menu, reset for each new chat (Claude: memory off and research are chosen before
@@ -217,7 +218,7 @@ export class Composer {
 
 ${add}` : add;
       this.grow(); this.sync(); this.input.focus();
-    });
+    }, { signal });
     // a click inside an interactive visual sends its question (Claude's sendPrompt, ha-13979539:14); at most one every
     // 4 s and never while an answer is coming in, so a visual cannot flood the chat
     window.addEventListener('arcnave:send', (e) => {
@@ -228,18 +229,20 @@ ${add}` : add;
       if (this.input.value.trim() !== String(e.detail || '').trim()) return;
       this.lastAutoSend = Date.now();
       this.submit();
-    });
+    }, { signal });
     this.input.addEventListener('keydown', (e) => {
       if (this.slashKey(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         if (matchMedia('(pointer: coarse)').matches && !e.ctrlKey && !e.metaKey) return;   // phones: Enter = new line
         // while it answers (Claude desktop): Enter sends into the running task, Ctrl+Enter queues it for later
         e.preventDefault(); this.submit({ later: this.busy && (e.ctrlKey || e.metaKey) });
-      } else if (e.key === 'Escape' && this.busy) { e.preventDefault(); this.onStop(); }
+      } else if (e.key === 'Escape' && !e.isComposing && this.busy && !this.input.value) { e.preventDefault(); this.onStop(); }
     });
     this.input.addEventListener('paste', (e) => {
-      const files = [...(e.clipboardData && e.clipboardData.files || [])];
-      if (files.length) { e.preventDefault(); this.addFiles(files); }
+      const dt = e.clipboardData;
+      const files = [...(dt && dt.files || [])];
+      const plain = dt ? dt.getData('text/plain') : '';
+      if (files.length && !plain) { e.preventDefault(); this.addFiles(files); }
     });
     this.el.addEventListener('submit', (e) => { e.preventDefault(); this.submit(); });
     this.card.addEventListener('click', (e) => { if (e.target === this.card || e.target === bar) this.input.focus(); });
@@ -303,8 +306,9 @@ ${add}` : add;
   // ARCNAVE-DESKTOP 2026-11-02: an unsent draft (text and files) stays with its chat, as in the Claude apps; main.js
   // takes it when leaving a chat (or the new-chat page) and puts it back on return
   takeDraft() {
+    this.dictationGen = (this.dictationGen || 0) + 1;
     if (this.rec) this.stopDictation(); else if (this.recStarting) this.recCancel = true;
-    const d ={ text: this.input.value, atts: this.atts };
+    const d = { text: this.input.value, atts: this.atts };
     this.input.value = ''; this.atts = []; this.renderAtts(); this.grow(); this.sync();
     return d;
   }
@@ -323,7 +327,7 @@ ${add}` : add;
     this.send.hidden = this.busy && !hasText && !ready;
     this.stop.hidden = !this.busy || hasText || ready > 0;
     this.send.disabled = this.uploading() || (!hasText && !ready);
-    this.hint.textContent = this.uploading() ? 'Uploading…' : '';
+    if (!this.rec && !this.recTranscribing) this.hint.textContent = this.uploading() ? 'Uploading…' : '';
   }
 
   // every effort runs as the agent (tools on); Low only thinks less
@@ -797,11 +801,13 @@ ${add}` : add;
   }
 
   async openSlash() {
-    const m = /^\/([a-z0-9-]*)$/i.exec(this.input.value.slice(0, this.input.selectionStart ?? this.input.value.length));
+    const valSnap = this.input.value;
+    const m = /^\/([a-z0-9-]*)$/i.exec(valSnap.slice(0, this.input.selectionStart ?? valSnap.length));
     if (!m) { this.closeSlash(); return; }
     const q = m[1].toLowerCase();
     const rows = (await this.slashRows())
       .filter((x) => !q || x.name.toLowerCase().includes(q) || (x.description || '').toLowerCase().includes(q)).slice(0, 8);
+    if (this.input.value !== valSnap) return;
     if (!this.slash) {
       this.slash = el('div', 'c-slash'); this.slash.setAttribute('role', 'listbox'); this.slash.setAttribute('aria-label', 'Skills');
       this.card.appendChild(this.slash);
@@ -848,16 +854,25 @@ ${add}` : add;
   // ---- dictation: microphone -> 16 kHz mono WAV -> /api/transcribe (local whisper.cpp, nothing leaves the computer)
   async toggleDictation() {
     if (this.rec) { this.stopDictation(); return; }
-    if (this.recStarting) return;                      // a second click while the microphone opens
+    if (this.recStarting) { this.recCancel = true; return; }
     this.recStarting = true;
+    this.recCancel = false;
     let stream;
     try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
     catch (e) { this.recStarting = false; toast('Could not use the microphone: ' + (e.message || e.name)); return; }
     this.recStarting = false;
     if (this.recCancel) { this.recCancel = false; stream.getTracks().forEach((t) => t.stop()); return; }
-    const ac = new AudioContext();
-    const src = ac.createMediaStreamSource(stream);
-    const proc = ac.createScriptProcessor(4096, 1, 1);
+    let ac, src, proc;
+    try {
+      ac = new AudioContext();
+      src = ac.createMediaStreamSource(stream);
+      proc = ac.createScriptProcessor(4096, 1, 1);
+    } catch (e) {
+      stream.getTracks().forEach((t) => t.stop());
+      if (ac) { try { ac.close(); } catch { /* ignore */ } }
+      toast('Could not start audio recording: ' + (e.message || e.name));
+      return;
+    }
     const chunks = [];
     // 2026-11-28 (owner: "mike enable aagalanu nenaikren"): the button shows the live input level, and the loudest
     // moment is kept, so a take with no speech is not sent to Whisper (Whisper writes "you" for silence)
@@ -873,7 +888,8 @@ ${add}` : add;
     src.connect(proc); proc.connect(ac.destination);
     const t0 = Date.now();
     const dev = (stream.getAudioTracks()[0] || {}).label || 'microphone';
-    this.rec = { stream, ac, proc, src, chunks, rate: ac.sampleRate, level, dev,
+    this.dictationGen = (this.dictationGen || 0) + 1;
+    this.rec = { stream, ac, proc, src, chunks, rate: ac.sampleRate, level, dev, gen: this.dictationGen,
       timer: setInterval(() => { this.hint.textContent = `Listening… ${Math.round((Date.now() - t0) / 1000)}s`; }, 500) };
     this.hint.textContent = 'Listening…';
     this.hint.title = `Microphone: ${dev}`;
@@ -894,10 +910,12 @@ ${add}` : add;
       toast(`I could not hear you. The microphone in use is “${r.dev}”: check it is the right one and not muted (Windows Settings > Sound > Input).`, { ms: 7000 });
       return;
     }
+    this.recTranscribing = true;
     this.hint.textContent = 'Turning speech into text…';
     this.micBtn.disabled = true;
     try {
       const d = await api('/api/transcribe', { method: 'POST', raw: true, body: wav, headers: { 'Content-Type': 'audio/wav' } });
+      if (r.gen !== this.dictationGen) return;
       const text = (d && d.text || '').trim();
       if (text) {
         const v = this.input.value, at = this.input.selectionStart ?? v.length;
@@ -905,8 +923,8 @@ ${add}` : add;
         this.input.value = pre + (pre && !/\s$/.test(pre) ? ' ' : '') + text + post;
         this.grow(); this.sync(); this.focus();
       } else toast('No speech was heard.');
-    } catch (e) { toast('Dictation failed: ' + e.message); }
-    finally { this.micBtn.disabled = false; this.hint.textContent = ''; this.sync(); }
+    } catch (e) { if (r.gen === this.dictationGen) toast('Dictation failed: ' + e.message); }
+    finally { this.recTranscribing = false; this.micBtn.disabled = false; this.hint.textContent = ''; this.sync(); }
   }
 
   togglePlusOld(force) {
@@ -1031,9 +1049,16 @@ ${add}` : add;
 
   start(a) {
     a.status = 'uploading'; a.progress = 0;
-    upload(a.file, (p) => { a.progress = p; this.renderAtt(a); })
-      .then((d) => { a.status = 'ready'; a.hash = d.hash; a.pages = d.pages; this.renderAtt(a); this.sync(); })
+    a.ctrl = new AbortController();
+    upload(a.file, (p) => { a.progress = p; this.renderAtt(a); }, { signal: a.ctrl.signal })
+      .then((d) => {
+        a.ctrl = null;
+        if (!this.atts.includes(a)) return;
+        a.status = 'ready'; a.hash = d.hash; a.pages = d.pages; this.renderAtt(a); this.sync();
+      })
       .catch((e) => {
+        a.ctrl = null;
+        if (e.name === 'AbortError' || !this.atts.includes(a)) return;
         a.status = 'error'; a.error = e.message;
         // a refused file (password-protected, unsupported) gets no "try again": only a dropped connection or a server
         // error can go better on a second try
@@ -1050,6 +1075,7 @@ ${add}` : add;
   }
 
   renderAtt(a) {
+    if (!this.atts.includes(a)) return;
     // ARCNAVE: Claude-style square cards (owner 2026-11-01: "attached files konjam modern ah"); an image shows its own
     // thumbnail from the local file, nothing is uploaded for it
     if (!a.thumb && a.file && /^image\//.test(a.mime || '')) a.thumb = URL.createObjectURL(a.file);
@@ -1093,6 +1119,7 @@ ${add}` : add;
     }
     const x = iconBtn('x', `Remove ${a.name}`, { size: 14, cls: 'ib c-att-x' });
     x.addEventListener('click', () => {
+      if (a.ctrl) a.ctrl.abort();
       if (a.thumb) URL.revokeObjectURL(a.thumb);
       this.atts = this.atts.filter((y) => y !== a); this.renderAtts(); this.sync(); this.focus();
     });
@@ -1134,6 +1161,7 @@ ${add}` : add;
     if (!text && ready.length) text = ready.length === 1 ? 'Please look at the attached file.' : 'Please look at the attached files.';
     const ok = this.onSubmit({ ...this.messageOpts(text), later, attachments: ready.map((a) => ({ hash: a.hash, name: a.name, size: a.size, mime: a.mime })) });
     if (ok === false) return;
+    for (const a of this.atts) { if (a.ctrl) a.ctrl.abort(); if (a.thumb) URL.revokeObjectURL(a.thumb); }
     this.input.value = ''; this.atts = []; this.renderAtts(); this.grow(); this.sync();
     // Research stays on until its chip is turned off ("Click the indicator again to disable research", ha-11088861:5);
     // an Output applies to the message it was picked for

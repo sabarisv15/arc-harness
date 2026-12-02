@@ -62,10 +62,13 @@ fn sha1_hex(b: &[u8]) -> String {
     sha1_smol::Sha1::from(b).digest().to_string()
 }
 
-/// Bytes of a regular file, None when it does not exist (or is not a file).
+/// Per-file size cap for checkpoint snapshots (32 MiB) to prevent OOM on large binaries.
+pub const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Bytes of a regular file (never following symlinks, bounded by MAX_SNAPSHOT_BYTES), None otherwise.
 fn read_file(p: &Path) -> Option<Vec<u8>> {
     match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_file() || m.file_type().is_symlink() => std::fs::read(p).ok(),
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_SNAPSHOT_BYTES => std::fs::read(p).ok(),
         _ => None,
     }
 }
@@ -127,6 +130,13 @@ fn link_count(_p: &Path) -> u64 {
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<Store>>> {
     static R: OnceLock<Mutex<HashMap<PathBuf, Arc<Store>>>> = OnceLock::new();
     R.get_or_init(Default::default)
+}
+
+/// Evict any cached Store for `session` from the process-wide registry (CK-02).
+pub fn evict_session(session: &str) {
+    let safe = crate::workspace::safe_name(session);
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
+    r.retain(|dir, _| dir.file_name().and_then(|n| n.to_str()) != Some(safe.as_str()));
 }
 
 /// Source: checkpointing.md:22 - sessions whose snapshots were last saved more than `days` ago are deleted.
@@ -221,12 +231,23 @@ impl Store {
     /// A user message starts turn N: checkpoint N holds every path tracked so far, as it is now. Checkpoints of turns
     /// at or after N (left from before a conversation rewind) are replaced. Returns N.
     pub fn begin_turn(&self, prompt: &str) -> i64 {
+        let tracked = {
+            let idx = self.lock();
+            Self::tracked(&idx)
+        };
+        // CK-01: perform file I/O outside self.idx.lock()
+        let files: BTreeMap<String, Option<String>> = tracked
+            .into_iter()
+            .map(|p| {
+                let h = self.snapshot(Path::new(&p));
+                (p, h)
+            })
+            .collect();
         let mut idx = self.lock();
         let n = idx.next_turn.max(1);
         idx.checkpoints.retain(|c| c.turn < n);
         // Source: checkpointing.md:74-76 - a path the file tools changed stays tracked; whatever changed it since
         // (bash included) is in this snapshot
-        let files = Self::tracked(&idx).into_iter().map(|p| { let h = self.snapshot(Path::new(&p)); (p, h) }).collect();
         idx.checkpoints.push(Checkpoint { turn: n, prompt: prompt.to_string(), created: now_s(), files, changed: vec![] });
         // Source: checkpointing.md:20 - only the 100 most recent checkpoints keep their snapshots
         while idx.checkpoints.len() > MAX_CHECKPOINTS {
@@ -242,12 +263,20 @@ impl Store {
     /// Source: checkpointing.md:17 - "tracks all changes made by its file editing tools"
     pub fn track(&self, p: &Path) {
         let key = p.display().to_string();
+        {
+            let idx = self.lock();
+            let Some(cur) = idx.checkpoints.last() else { return };
+            if cur.files.contains_key(&key) {
+                return;
+            }
+        }
+        // CK-01: read/hash outside mutex
+        let h = self.snapshot(p);
         let mut idx = self.lock();
         let Some(cur) = idx.checkpoints.last() else { return };
         if cur.files.contains_key(&key) {
             return;
         }
-        let h = self.snapshot(p);
         idx.checkpoints.last_mut().unwrap().files.insert(key.clone(), h.clone());
         idx.firsts.entry(key).or_insert(h);
         self.save(&idx);
@@ -255,12 +284,21 @@ impl Store {
 
     /// The turn ended: note which tracked paths now differ from the turn's checkpoint (checkpointing.md:78).
     pub fn end_turn(&self) {
+        let files = {
+            let idx = self.lock();
+            let Some(cur) = idx.checkpoints.last() else { return };
+            cur.files.clone()
+        };
+        let changed: Vec<String> = files
+            .iter()
+            .filter(|(p, h)| read_file(Path::new(p)).map(|b| sha1_hex(&b)) != **h)
+            .map(|(p, _)| p.clone())
+            .collect();
         let mut idx = self.lock();
-        let Some(cur) = idx.checkpoints.last() else { return };
-        let changed: Vec<String> = cur.files.iter()
-            .filter(|(p, h)| read_file(Path::new(p)).map(|b| sha1_hex(&b)) != **h).map(|(p, _)| p.clone()).collect();
-        idx.checkpoints.last_mut().unwrap().changed = changed;
-        self.save(&idx);
+        if let Some(cur) = idx.checkpoints.last_mut() {
+            cur.changed = changed;
+            self.save(&idx);
+        }
     }
 
     /// A conversation rewind: the next user message is number `turn` again.
@@ -284,8 +322,11 @@ impl Store {
 
     /// Paths that a restore to `turn` would change (the disk differs from the checkpoint).
     pub fn pending_changes(&self, turn: i64) -> Vec<String> {
-        let idx = self.lock();
-        let Some(t) = Self::target(&idx, turn) else { return vec![] };
+        let t = {
+            let idx = self.lock();
+            Self::target(&idx, turn)
+        };
+        let Some(t) = t else { return vec![] };
         t.into_iter().filter(|(p, h)| read_file(Path::new(p)).map(|b| sha1_hex(&b)) != *h).map(|(p, _)| p).collect()
     }
 

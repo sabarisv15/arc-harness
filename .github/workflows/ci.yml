@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-harness:
+    name: Rust Harness (test & clippy)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: harness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: harness -> target
+      - name: Install poppler-utils for PDF ingest tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+      - name: Run cargo test
+        run: cargo test --all-targets
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  rust-harness-windows:
+    name: Rust Harness Windows (build & unit tests)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: harness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: harness -> target
+      - name: Build release binary on Windows
+        run: cargo build --release
+      - name: Run cargo check on all targets
+        run: cargo check --all-targets
+
+  python-checks:
+    name: Python (bridge, safety, vm-switch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet fastapi uvicorn httpx
+      - name: Syntax check Python sources
+        run: |
+          python3 -m py_compile bridge/harness_bridge.py
+          python3 -m py_compile apps/android/vm-switch/main.py
+          find safety -name '*.py' -print0 | xargs -0 -r python3 -m py_compile
+      - name: Run Python unit tests
+        run: |
+          PYTHONPATH=safety python3 -m unittest discover -s safety/tests -p "test_*.py" -v
+          PYTHONPATH=bridge python3 -m unittest discover -s bridge/tests -p "test_*.py" -v
+
+  node-desktop-extension:
+    name: Desktop Electron & Chrome Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax check desktop & extension JS/CJS files
+        run: |
+          for f in apps/desktop/*.cjs apps/desktop/test/*.cjs apps/chrome-extension/*.js; do
+            node --check "$f"
+          done
+      - name: Run desktop unit tests
+        working-directory: apps/desktop
+        run: npm test

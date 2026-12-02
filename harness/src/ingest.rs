@@ -176,11 +176,12 @@ fn docx_blocks(parent: &Element, styles: &BTreeMap<String, String>, out: &mut Ve
                 out.push(("block", format!("{} {text}", "#".repeat(lvl.min(6)))));
             } else if let Some(np) = num_pr {
                 let v = np.find(&format!("{W}ilvl")).and_then(|l| l.get(&format!("{W}val"))).unwrap_or("");
-                let depth = if is_digits(v) { v.parse().unwrap_or(0) } else { 0 };
+                // RDT-09: cap list nesting depth to 16
+                let depth = if is_digits(v) { v.parse::<usize>().unwrap_or(0).min(16) } else { 0 };
                 out.push(("item", format!("{}- {text}", "  ".repeat(depth))));
             } else if list.is_match(&name) {
                 let last = name.chars().last().unwrap_or(' ');
-                let depth = if last.is_ascii_digit() { (last.to_digit(10).unwrap() as i64 - 1).max(0) as usize } else { 0 };
+                let depth = last.to_digit(10).map(|d| (d as i64 - 1).clamp(0, 16) as usize).unwrap_or(0);
                 out.push(("item", format!("{}- {text}", "  ".repeat(depth))));
             } else {
                 out.push(("block", text));
@@ -193,7 +194,8 @@ fn docx_blocks(parent: &Element, styles: &BTreeMap<String, String>, out: &mut Ve
                     cells.push(tc.iter_tag(&format!("{W}p")).iter().map(|p| docx_par_text(p)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "));
                     let span = tc.find(&format!("{W}tcPr/{W}gridSpan")).and_then(|s| s.get(&format!("{W}val")));
                     if let Some(s) = span.filter(|s| is_digits(s)) {
-                        let n: usize = s.parse().unwrap_or(1);
+                        // RDT-09: cap gridSpan to 1000 to prevent OOM DoS on malicious DOCX
+                        let n: usize = s.parse::<usize>().unwrap_or(1).min(1000);
                         cells.extend(std::iter::repeat_n(String::new(), n.saturating_sub(1)));
                     }
                 }
@@ -244,11 +246,18 @@ pub fn extract_pptx(path: &Path) -> Result<Vec<String>, String> {
 }
 
 fn col_index(r: &str) -> i64 {
+    // RDT-09: checked arithmetic + cap at Excel's max column index (16_384) to prevent overflow/OOM
     let mut n = 0i64;
     for ch in r.chars().take_while(|c| c.is_ascii_alphabetic()) {
-        n = n * 26 + (ch.to_ascii_uppercase() as i64 - 64);
+        let Some(next) = n.checked_mul(26).and_then(|v| v.checked_add(ch.to_ascii_uppercase() as i64 - 64)) else {
+            return 16_384;
+        };
+        n = next;
+        if n > 16_384 {
+            return 16_384;
+        }
     }
-    n - 1
+    (n - 1).clamp(0, 16_384)
 }
 
 fn xlsx_sheets(z: &Zip) -> Vec<(String, String)> {
@@ -563,7 +572,8 @@ impl Ingestor {
                     }
                 }
             }
-            if cfg.auto_rotate && !need_vlm.is_empty() {
+            // RDT-15: skip detect_rotations VLM calls when scan_route == "image"
+            if cfg.auto_rotate && !image_route && !need_vlm.is_empty() {
                 rotation = self.detect_rotations(src, &need_vlm, session_id).await;
             }
             if image_route {
@@ -1083,10 +1093,13 @@ fn decode_qp(s: &str) -> String {
                 continue;
             }
             if i + 2 < b.len() {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
+                // RDT-08: parse hex pair from bytes instead of slicing &s[i+1..i+3] (avoids UTF-8 char-boundary panic)
+                if let Ok(hex) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                    if let Ok(v) = u8::from_str_radix(hex, 16) {
+                        out.push(v);
+                        i += 3;
+                        continue;
+                    }
                 }
             }
         }

@@ -3,6 +3,7 @@
 // UI copy the VM has, the way installed desktop apps bundle their front end. Binds 127.0.0.1 only.
 'use strict';
 const http = require('node:http');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -13,26 +14,73 @@ const TYPES = {
   '.jpg': 'image/jpeg', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.txt': 'text/plain; charset=utf-8',
 };
 
-// 2026-11-29 audit U5: the app's pages had no Content-Security-Policy. Electron security checklist item 7 "Define a
-// Content Security Policy" (electronjs.org/docs/latest/tutorial/security#7-define-a-content-security-policy): Electron
-// respects the Content-Security-Policy HTTP header, preferred over a <meta>. Narrow on purpose: the sandboxed srcdoc and
-// blob: frames the page makes (model HTML, React and MCP app previews, web/js/sandbox.js, harness/js/artifacts2.js,
-// mcpapp.js) inherit this policy on top of their own (reproduced 2026-11-29 in Chromium: a parent script-src 'self'
-// blocked their inline scripts), and they need inline scripts, eval (Babel), blob: workers and, with Web on, CDNs and
-// fonts. So script/style/img/connect limits would break them; they keep their own strict CSP meta. What is safe for
-// all of them: no plugins (object-src), no <base> that re-points the page's relative script URLs (base-uri), and no
-// other site may frame the app (frame-ancestors; header only).
-const PAGE_CSP = "object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+// SEC-11: Strict Content-Security-Policy on served HTML pages; sandboxed srcdoc/blob frames retain their own CSP meta.
+const PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+/** Validate Host header against loopback hostnames only (prevents DNS rebinding, SEC-11). */
+function isLoopbackHost(hostHeader) {
+  if (typeof hostHeader !== 'string' || !hostHeader.trim()) return false;
+  const h = hostHeader.trim().toLowerCase();
+  if (h.startsWith('[')) {
+    return /^\[::1\](:\d{1,5})?$/.test(h);
+  }
+  const idx = h.lastIndexOf(':');
+  const host = idx >= 0 ? h.slice(0, idx) : h;
+  const port = idx >= 0 ? h.slice(idx + 1) : '';
+  if (port && !/^\d{1,5}$/.test(port)) return false;
+  return host === '127.0.0.1' || host === 'localhost';
+}
+
+function tokenMatches(provided, expected) {
+  if (typeof provided !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 /** Serve `webDir`, proxy /api/* to `backend` (an origin like http://127.0.0.1:8766). Resolves the local origin. */
-function serve(webDir, backend, port = PORT) {
+function serve(webDir, backend, port = PORT, opts = {}) {
   const root = path.resolve(webDir);
   const target = new URL(backend);
+  const apiToken = typeof opts.token === 'string' && opts.token ? opts.token : null;
+  let localOrigin = '';
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url, 'http://x');
-    if (url.pathname.startsWith('/api/')) return proxy(req, res, target);
+    if (!isLoopbackHost(req.headers.host)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ code: 'FORBIDDEN_HOST', message: 'Forbidden Host header' }));
+    }
+    let url;
+    try {
+      url = new URL(req.url, 'http://127.0.0.1');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('Bad request');
+    }
+    if (url.pathname.startsWith('/api/')) {
+      const origin = req.headers.origin;
+      if (origin && localOrigin && origin !== localOrigin) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ code: 'FORBIDDEN_ORIGIN', message: 'Cross-origin request rejected' }));
+      }
+      if (apiToken) {
+        const auth = String(req.headers.authorization || '');
+        const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+        const hdr = String(req.headers['x-arcnave-token'] || '');
+        if (!tokenMatches(bearer, apiToken) && !tokenMatches(hdr, apiToken)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ code: 'UNAUTHORIZED', message: 'Missing or invalid token' }));
+        }
+      }
+      return proxy(req, res, target);
+    }
     if (url.pathname === '/' || url.pathname === '/harness') { res.writeHead(302, { Location: '/harness/' }); return res.end(); }
-    let rel = decodeURIComponent(url.pathname);
+    let rel;
+    try {
+      rel = decodeURIComponent(url.pathname);
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain' });
+      return res.end('Malformed URL');
+    }
     if (rel.endsWith('/')) rel += 'index.html';
     const file = path.resolve(root, '.' + rel);
     if (!file.startsWith(root + path.sep)) { res.writeHead(403); return res.end(); }
@@ -46,7 +94,10 @@ function serve(webDir, backend, port = PORT) {
   });
   // a fixed port keeps the origin stable, so the UI's saved settings (folders, theme, mode) survive restarts
   return new Promise((resolve) => {
-    const done = () => resolve({ origin: `http://127.0.0.1:${server.address().port}`, server });
+    const done = () => {
+      localOrigin = `http://127.0.0.1:${server.address().port}`;
+      resolve({ origin: localOrigin, server });
+    };
     server.once('error', () => server.listen(0, '127.0.0.1', done));
     server.listen(port, '127.0.0.1', done);
   });
@@ -71,4 +122,4 @@ function proxy(req, res, target) {
   req.pipe(up);
 }
 
-module.exports = { serve };
+module.exports = { serve, isLoopbackHost, PAGE_CSP };

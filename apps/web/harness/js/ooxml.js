@@ -6,6 +6,33 @@
 import { el } from './util.js';
 
 const MAX_ROWS = 500, MAX_COLS = 40;
+const MAX_ENTRY_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
+
+async function readStreamCapped(stream, maxBytes, budget) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      budget.used += value.byteLength;
+      if (total > maxBytes || budget.used > MAX_TOTAL_BYTES) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        throw new Error('Archive entry exceeds safe preview size limit');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out;
+}
 
 /** {name: Uint8Array-producing async fn} for every entry of the ZIP. */
 function unzip(buf) {
@@ -15,10 +42,11 @@ function unzip(buf) {
   if (eocd < 0) throw new Error('not a ZIP file');
   const n = v.getUint16(eocd + 10, true);
   let p = v.getUint32(eocd + 16, true);
-  const files = {};
+  const files = Object.create(null);
+  const budget = { used: 0 };
   const dec = new TextDecoder();
   for (let i = 0; i < n; i++) {
-    if (v.getUint32(p, true) !== 0x02014b50) break;
+    if (p + 46 > buf.byteLength || v.getUint32(p, true) !== 0x02014b50) break;
     const method = v.getUint16(p + 10, true), csize = v.getUint32(p + 20, true);
     const nlen = v.getUint16(p + 28, true), xlen = v.getUint16(p + 30, true), clen = v.getUint16(p + 32, true);
     const local = v.getUint32(p + 42, true);
@@ -26,10 +54,15 @@ function unzip(buf) {
     files[name] = async () => {
       const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
       const data = u8.subarray(start, start + csize);
-      if (method === 0) return data;
+      if (method === 0) {
+        if (data.byteLength > MAX_ENTRY_BYTES || (budget.used += data.byteLength) > MAX_TOTAL_BYTES) {
+          throw new Error('Archive entry exceeds safe preview size limit');
+        }
+        return data;
+      }
       if (method !== 8) throw new Error('unsupported compression');
       const s = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-      return new Uint8Array(await new Response(s).arrayBuffer());
+      return readStreamCapped(s, MAX_ENTRY_BYTES, budget);
     };
     p += 46 + nlen + xlen + clen;
   }
@@ -49,6 +82,7 @@ async function docx(files) {
   const doc = await xml(files, 'word/document.xml');
   if (!doc) throw new Error('no word/document.xml');
   const body = all(doc, 'body')[0];
+  if (!body) throw new Error('empty word/document.xml');
   const out = el('div', 'ox-doc md');
   const para = (p) => {
     const style = (all(p, 'pStyle')[0] || {}).getAttribute?.call(all(p, 'pStyle')[0], 'w:val') || '';
@@ -105,17 +139,21 @@ async function xlsx(files) {
   });
   const out = el('div', 'ox-book');
   const tabs = el('div', 'pn-seg ox-tabs'), view = el('div', 'ox-sheet');
+  let showSeq = 0;
   const show = async (i, btn) => {
+    const seq = ++showSeq;
     tabs.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
     view.textContent = '';
-    const sh = await xml(files, sheets[i].path);
+    let sh = null;
+    try { sh = await xml(files, sheets[i].path); } catch (e) { sh = null; }
+    if (seq !== showSeq) return;
     if (!sh) { view.appendChild(el('p', 'pn-note', 'This sheet could not be read.')); return; }
     const rows = all(sh, 'row').slice(0, MAX_ROWS);
     const grid = rows.map((r) => {
       const cells = [];
       for (const c of kids(r, 'c')) {
         const i2 = colIndex(c.getAttribute('r') || 'A1');
-        if (i2 >= MAX_COLS) continue;
+        if (i2 < 0 || i2 >= MAX_COLS) continue;
         const type = c.getAttribute('t'), vNode = kids(c, 'v')[0];
         let val = vNode ? vNode.textContent : '';
         if (type === 's') val = strings[+val] ?? '';
@@ -126,15 +164,16 @@ async function xlsx(files) {
       }
       return cells;
     });
-    const width = Math.max(0, ...grid.map((r) => r.length));
-    // merged ranges (<mergeCells>, ECMA-376 18.3.1.55) span their columns; a text cell with empty cells after it runs
-    // on over them, as Excel draws it. Before (2026-11-18, owner's arrear workbook) a long title in A1 widened column A
-    // to the whole title, pushing the other columns, and the right-aligned numbers under it, out of sight.
-    const span = {};                                   // "row,col" -> colspan; "row,col" -> 0 for covered cells
+    const width = Math.min(MAX_COLS, Math.max(0, ...grid.map((r) => r.length)));
+    const span = Object.create(null);                 // "row,col" -> colspan; "row,col" -> 0 for covered cells
     for (const m of all(sh, 'mergeCell')) {
       const [a, z] = (m.getAttribute('ref') || '').split(':');
       if (!a || !z) continue;
-      const r1 = +a.replace(/\D/g, ''), r2 = +z.replace(/\D/g, ''), c1 = colIndex(a), c2 = Math.min(colIndex(z), width - 1);
+      const r1 = Math.max(1, +a.replace(/\D/g, '') || 1);
+      const r2 = Math.min(+z.replace(/\D/g, '') || r1, MAX_ROWS);
+      const c1 = Math.max(0, colIndex(a));
+      const c2 = Math.min(colIndex(z), width - 1, MAX_COLS - 1);
+      if (r1 > r2 || c1 > c2) continue;
       for (let r0 = r1; r0 <= r2; r0++) for (let c = c1; c <= c2; c++) span[r0 + ',' + c] = (r0 === r1 && c === c1) ? c2 - c1 + 1 : 0;
     }
     const wrap = el('div', 'table-scroll ox-grid'), t = el('table');
@@ -190,12 +229,14 @@ async function pptx(files) {
 }
 
 /** Render a preview of an Office file into `view`. Returns false when the type is not one of these. */
-export async function officePreview(view, url, ext) {
+export async function officePreview(view, url, ext, { signal } = {}) {
   const fn = { docx, xlsx, pptx }[ext];
   if (!fn) return false;
-  const r = await fetch(url, { credentials: 'same-origin' });
+  const r = await fetch(url, { credentials: 'same-origin', signal });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const files = unzip(await r.arrayBuffer());
-  view.appendChild(await fn(files));
+  const dom = await fn(files);
+  if (signal?.aborted || !view.isConnected) return true;
+  view.appendChild(dom);
   return true;
 }

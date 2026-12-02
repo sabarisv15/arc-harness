@@ -105,7 +105,9 @@ const app = {
       this.composer.setBusy(this.busySet.has(sid));
     } else if ((m = hash.match(/^#\/(automations|artifacts|skills|p)(?:\/(.+))?$/))) {
       this.sid = null; this.page.clear(); this.page.sid = null;
-      this.show(m[1]); this.views.show(m[1], m[2] ? decodeURIComponent(m[2]) : null);
+      let param = null;
+      if (m[2]) { try { param = decodeURIComponent(m[2]); } catch { param = m[2]; } }
+      this.show(m[1]); this.views.show(m[1], param);
       this.composer.setBusy(false);
     } else {
       this.sid = null; this.page.clear(); this.page.sid = null;
@@ -166,11 +168,13 @@ const app = {
       return true;
     }
     if (isNew) {
-      db.titles[sid] = db.titles[sid] || text.slice(0, 90);
-      if (folder) db.folders[sid] = folder;
-      if (project && !project.chats.includes(sid)) project.chats.unshift(sid);
-      db.seen[sid] = Date.now() / 1000;
-      db.save('titles', 'folders', 'projects', 'seen');
+      if (!this.incognito) {
+        db.titles[sid] = db.titles[sid] || text.slice(0, 90);
+        if (folder) db.folders[sid] = folder;
+        if (project && !project.chats.includes(sid)) project.chats.unshift(sid);
+        db.seen[sid] = Date.now() / 1000;
+        db.save('titles', 'folders', 'projects', 'seen');
+      }
       this.sid = sid;
       this.page.startNew(sid);
       history.pushState(null, '', '#/c/' + sid); this.depth++;
@@ -533,6 +537,7 @@ const app = {
   },
 
   keys(e) {
+    if (e.isComposing) return;
     const mod = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
     if (document.querySelector('.dlg, .light') || this.palEl) return;
     if (!mod) { if (e.key === '/' && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || '') && (this.view === 'home' || this.view === 'page')) { e.preventDefault(); this.composer.focus(); } return; }

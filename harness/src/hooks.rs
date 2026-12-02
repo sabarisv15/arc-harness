@@ -103,7 +103,16 @@ impl HookState {
     pub fn new(settings: &Settings, effort_name: &str, deadline_s: Option<f64>) -> Self {
         let b = &settings.budget;
         let max_wall_s = match deadline_s.filter(|d| *d != 0.0) {
-            Some(d) => 30f64.max(d - (b.deadline_margin_min_s as f64).max(d * b.deadline_margin_frac)),
+            Some(d) => {
+                // Keep wrap-up margin proportional on short deadlines (deadline_margin_frac, min 10s)
+                // while preserving deadline_margin_min_s on longer deadlines (>= 5x min margin).
+                let margin = if d >= (b.deadline_margin_min_s as f64) * 5.0 {
+                    (b.deadline_margin_min_s as f64).max(d * b.deadline_margin_frac)
+                } else {
+                    (d * b.deadline_margin_frac).max(10.0)
+                };
+                30f64.max(d - margin)
+            }
             None => b.max_wall_s.max(0) as f64,
         };
         let prof = settings.efforts.get(effort_name).map(|p| p.max_steps).unwrap_or(0);
@@ -609,6 +618,7 @@ fn exec_spawn(command: &str, args: Option<&[String]>, stdin: &str, timeout: Dura
         c.args(a);
         c
     } else if cfg!(windows) {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut c = Command::new("cmd");
         #[cfg(windows)]
         {
@@ -621,6 +631,13 @@ fn exec_spawn(command: &str, args: Option<&[String]>, stdin: &str, timeout: Dura
         c.arg("-c").arg(command);
         c
     };
+    // RS-13: Put Unix hook subprocesses in their own process group so `kill_tree` cleanly kills grandchildren
+    // without risking the harness's own process group.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
     if let Some(deny) = scrub {
         crate::sandbox::scrub_child_env(&mut c, deny);
     }
@@ -645,9 +662,11 @@ fn exec_spawn(command: &str, args: Option<&[String]>, stdin: &str, timeout: Dura
         }
         drop(sin);
     });
-    let reader = |mut r: Box<dyn Read + Send>| std::thread::spawn(move || {
+    // RS-14: Cap hook stdout/stderr reads to prevent runaway output from exhausting memory.
+    const HOOK_MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
+    let reader = |r: Box<dyn Read + Send>| std::thread::spawn(move || {
         let mut b = vec![];
-        let _ = r.read_to_end(&mut b);
+        let _ = r.take(HOOK_MAX_OUTPUT_BYTES).read_to_end(&mut b);
         b
     });
     let (to, te) = (reader(Box::new(child.stdout.take().unwrap())), reader(Box::new(child.stderr.take().unwrap())));
@@ -724,14 +743,32 @@ pub fn escape_reminder_tags(text: &str) -> String {
     crate::gates::neutralise_reminders(&t)
 }
 
+/// RS-02: True when an env var name is forbidden from being interpolated into HTTP hook headers
+/// (`ARCNAVE_*`, `BRIDGE_*`, or any name in the sandbox credential denylist).
+pub fn is_denied_hook_env(name: &str, deny: &[String]) -> bool {
+    let u = name.trim().to_ascii_uppercase();
+    u.starts_with("ARCNAVE_")
+        || u.starts_with("BRIDGE_")
+        || deny.iter().any(|d| d.trim().eq_ignore_ascii_case(name.trim()))
+}
+
 /// Source: hooks.md:525-526 - `$VAR` / `${VAR}` in an HTTP hook header resolve only for names in allowedEnvVars; any
 /// other reference becomes an empty string.
+/// RS-02: Never interpolate `ARCNAVE_*` or `BRIDGE_*` even if listed in `allowedEnvVars`.
 pub fn interpolate_header(v: &str, allowed: &[String]) -> String {
+    interpolate_header_with_deny(v, allowed, &[])
+}
+
+pub fn interpolate_header_with_deny(v: &str, allowed: &[String], deny: &[String]) -> String {
     static RX: OnceLock<Regex> = OnceLock::new();
     let rx = RX.get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)").unwrap());
     rx.replace_all(v, |c: &regex::Captures| {
         let name = c.get(1).or_else(|| c.get(2)).map(|m| m.as_str()).unwrap_or("");
-        if allowed.iter().any(|a| a == name) { std::env::var(name).unwrap_or_default() } else { String::new() }
+        if !is_denied_hook_env(name, deny) && allowed.iter().any(|a| a == name) {
+            std::env::var(name).unwrap_or_default()
+        } else {
+            String::new()
+        }
     }).into_owned()
 }
 
@@ -775,12 +812,19 @@ fn truthy(v: Option<&Value>) -> bool {
 /// Source: hooks.md:420 - default timeouts: 600 s for command and http, 30 s for prompt; 30 s on UserPromptSubmit,
 /// PreModelSwitch and PostModelSwitch; SessionEnd hooks share 1.5 s, raised by a per-hook timeout up to 60 s
 /// (hooks.md:3790-3793, CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS overrides it).
+/// RS-09: Require finite positive numbers clamped to a safe upper bound so `Duration::from_secs_f64` can never panic.
 pub fn handler_timeout(event: &str, h: &Map<String, Value>) -> f64 {
+    const MAX_HOOK_TIMEOUT_S: f64 = 3600.0;
     let ty = h.get("type").and_then(Value::as_str).unwrap_or("command");
-    let own = h.get("timeout").and_then(|t| t.as_f64().or_else(|| t.as_str().and_then(|s| s.trim().parse().ok()))).filter(|t| *t > 0.0);
+    let own = h.get("timeout")
+        .and_then(|t| t.as_f64().or_else(|| t.as_str().and_then(|s| s.trim().parse().ok())))
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t.min(MAX_HOOK_TIMEOUT_S));
     if event == "SessionEnd" {
-        let env = std::env::var("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS").ok().and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| *v > 0.0).map(|v| v / 1000.0);
+        let env = std::env::var("CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS").ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v / 1000.0).min(60.0));
         return own.map(|t| t.min(60.0)).or(env).unwrap_or(1.5);
     }
     if let Some(t) = own {
@@ -835,14 +879,69 @@ fn head_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// RS-02: Validate an HTTP hook URL against SSRF targets (non-http/https schemes, cloud metadata / link-local,
+/// private RFC1918/ULA ranges, unspecified addresses, and loopback unless explicitly permitted).
+pub fn validate_http_hook_url(raw_url: &str, allow_loopback: bool) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw_url).map_err(|e| format!("http hook invalid url: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        s => return Err(format!("http hook blocked scheme: {s}")),
+    }
+    let host = parsed.host_str().ok_or_else(|| "http hook url has no host".to_string())?;
+    let host_l = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let is_local_name = host_l == "localhost" || host_l.ends_with(".localhost") || host_l == "metadata.google.internal";
+    if is_local_name {
+        if host_l == "metadata.google.internal" || !allow_loopback {
+            return Err(format!("http hook blocked host: {host}"));
+        }
+        return Ok(parsed);
+    }
+    if let Ok(ip) = host_l.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_unspecified()
+                    || v4.is_link_local()
+                    || v4.is_private()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || (v4.is_loopback() && !allow_loopback)
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                    || (v6.is_loopback() && !allow_loopback)
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_unspecified() || v4.is_link_local() || v4.is_private() || (v4.is_loopback() && !allow_loopback)
+                    })
+            }
+        };
+        if blocked {
+            return Err(format!("http hook blocked private/local address: {host}"));
+        }
+    }
+    Ok(parsed)
+}
+
 /// Source: hooks.md:1075-1086 (HTTP response handling): 2xx empty = success with no output; 2xx JSON object = JSON
 /// output; any other 2xx body, a non-2xx status or a connection failure = non-blocking error; a timeout cancels it.
-async fn run_http(h: Map<String, Value>, body: String, timeout: Duration) -> Raw {
+async fn run_http(h: Map<String, Value>, body: String, timeout: Duration, deny_env: Vec<String>) -> Raw {
     let url = s_of(h.get("url"));
     if url.is_empty() {
         return Raw { code: -1, failure: Some("http hook has no url".into()), ..Default::default() };
     }
-    let mut b = reqwest::Client::builder().timeout(timeout);
+    // RS-02: Block SSRF targets (cloud metadata, RFC1918, non-http/https, and loopback unless explicitly opted in or in unit tests).
+    let allow_loopback = cfg!(test)
+        || h.get("allowLocalhost").and_then(Value::as_bool) == Some(true)
+        || std::env::var("ARCNAVE_ALLOW_LOCAL_HTTP_HOOKS").ok().as_deref() == Some("1");
+    if let Err(msg) = validate_http_hook_url(&url, allow_loopback) {
+        return Raw { code: -1, failure: Some(msg), ..Default::default() };
+    }
+    // RS-02: Disable HTTP redirects so a public endpoint cannot 302-redirect into internal/metadata hosts.
+    let mut b = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
     if url.contains("://127.0.0.1") || url.contains("://localhost") || url.contains("://[::1]") {
         b = b.no_proxy();
     }
@@ -854,18 +953,31 @@ async fn run_http(h: Map<String, Value>, body: String, timeout: Duration) -> Raw
         .filter_map(Value::as_str).map(String::from).collect();
     let mut req = client.post(&url).header("Content-Type", "application/json").body(body);
     for (k, v) in h.get("headers").and_then(Value::as_object).into_iter().flatten() {
-        req = req.header(k.as_str(), interpolate_header(&s_of(Some(v)), &allowed));
+        req = req.header(k.as_str(), interpolate_header_with_deny(&s_of(Some(v)), &allowed, &deny_env));
     }
     match req.send().await {
         Err(e) if e.is_timeout() => Raw { code: -1, failure: Some(format!("hook timed out after {:.0}s", timeout.as_secs_f64())), timed_out: true, ..Default::default() },
         Err(e) => Raw { code: -1, failure: Some(format!("http hook request failed: {}", head_chars(&e.to_string(), 200))), ..Default::default() },
-        Ok(resp) => {
+        Ok(mut resp) => {
             let status = resp.status();
-            let text = match resp.text().await {
-                Ok(t) => t,
-                Err(e) if e.is_timeout() => return Raw { code: -1, failure: Some(format!("hook timed out after {:.0}s", timeout.as_secs_f64())), timed_out: true, ..Default::default() },
-                Err(e) => return Raw { code: -1, failure: Some(format!("http hook response failed: {}", head_chars(&e.to_string(), 200))), ..Default::default() },
-            };
+            // RS-14: Cap HTTP hook response body reads at 2 MiB to prevent OOM.
+            const MAX_HTTP_HOOK_BYTES: usize = 2 * 1024 * 1024;
+            let mut buf = Vec::new();
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remain = MAX_HTTP_HOOK_BYTES.saturating_sub(buf.len());
+                        if remain == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+                    }
+                    Ok(None) => break,
+                    Err(e) if e.is_timeout() => return Raw { code: -1, failure: Some(format!("hook timed out after {:.0}s", timeout.as_secs_f64())), timed_out: true, ..Default::default() },
+                    Err(e) => return Raw { code: -1, failure: Some(format!("http hook response failed: {}", head_chars(&e.to_string(), 200))), ..Default::default() },
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
             if !status.is_success() {
                 return Raw { code: -1, failure: Some(format!("http hook returned status {}", status.as_u16())), ..Default::default() };
             }
@@ -1107,7 +1219,8 @@ impl CommandHooks {
             match ty.as_str() {
                 "http" => {
                     let (h2, body) = (h.clone(), stdin.clone());
-                    jobs.push(Job::Sync(tokio::spawn(run_http(h2, body, timeout))));
+                    let deny = self.deny_env.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                    jobs.push(Job::Sync(tokio::spawn(run_http(h2, body, timeout, deny))));
                 }
                 "prompt" => {
                     let text = prompt_text(&s_of(h.get("prompt")), &stdin);
@@ -1561,3 +1674,41 @@ pub fn worktree_path_of(stdout: &str, cwd: &str) -> Option<String> {
 mod tests;
 #[cfg(test)]
 mod tests_p2;
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn http_hook_env_and_ssrf_blocked_rs_02() {
+        assert!(is_denied_hook_env("ARCNAVE_API_KEY", &[]));
+        assert!(is_denied_hook_env("BRIDGE_TOKEN", &[]));
+        assert!(is_denied_hook_env("AWS_SECRET_ACCESS_KEY", &["AWS_SECRET_ACCESS_KEY".into()]));
+        assert!(!is_denied_hook_env("PUBLIC_HEADER_TAG", &["AWS_SECRET_ACCESS_KEY".into()]));
+
+        assert!(validate_http_hook_url("http://169.254.169.254/latest/meta-data/", false).is_err());
+        assert!(validate_http_hook_url("http://127.0.0.1:8080/hook", false).is_err());
+        assert!(validate_http_hook_url("http://localhost/hook", false).is_err());
+        assert!(validate_http_hook_url("http://10.0.0.5/hook", false).is_err());
+        assert!(validate_http_hook_url("http://192.168.1.1/hook", false).is_err());
+        assert!(validate_http_hook_url("file:///etc/passwd", false).is_err());
+        assert!(validate_http_hook_url("https://hooks.example.com/notify", false).is_ok());
+    }
+
+    #[test]
+    fn handler_timeout_rejects_non_finite_and_clamps_rs_09() {
+        let mut h = Map::new();
+        h.insert("timeout".into(), json!("inf"));
+        let t = handler_timeout("PreToolUse", &h);
+        assert!(t.is_finite() && t > 0.0 && t <= 3600.0);
+        let _ = Duration::from_secs_f64(t);
+
+        h.insert("timeout".into(), json!("NaN"));
+        let t2 = handler_timeout("PreToolUse", &h);
+        assert!(t2.is_finite() && t2 > 0.0);
+
+        h.insert("timeout".into(), json!(1e30));
+        let t3 = handler_timeout("PreToolUse", &h);
+        assert_eq!(t3, 3600.0);
+    }
+}

@@ -86,7 +86,7 @@ $('rail-profile').addEventListener('click', openPicker);
 $('menu-profile').addEventListener('click', () => { closeMenu(); openPicker(); });
 $('pick-cancel').addEventListener('click', () => { if (chat.profile) screens.show('chat'); });
 $('rail-new').addEventListener('click', () => { if (chat.profile) { chat.newChat(); screens.show('chat'); chat.input.focus(); } });
-$('rail-theme').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') && applyStatic());
+$('rail-theme').addEventListener('click', () => { setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); applyStatic(); });
 $('rail-account').addEventListener('click', openMenu);
 document.querySelectorAll('.menu-btn').forEach((b) => b.addEventListener('click', openMenu));
 onLang(() => { applyStatic(); picker.relabel(); document.documentElement.lang = getLang(); });
