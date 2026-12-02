@@ -64,7 +64,8 @@ function pipeClient(proc) {
   let chrome = null;
   try {
     await new Promise((r) => site.listen(0, '127.0.0.1', r));
-    const S = `http://127.0.0.1:${site.address().port}`;
+    const localPort = site.address().port;
+    const S = `http://fixture.example:${localPort}`;
     const fakePane = { emit() {}, wc() { return null; }, extConnected: null };
     const settings = new Settings(path.join(OUT, 'browser.json'));
     const asks = [];
@@ -77,6 +78,7 @@ function pipeClient(proc) {
     const profile = path.join(OUT, 'chrome-profile');
     fs.rmSync(profile, { recursive: true, force: true });
     chrome = spawn(CHROME, ['--headless=new', '--user-data-dir=' + profile, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging',
+      '--host-resolver-rules=MAP fixture.example 127.0.0.1',
       '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-component-update', '--disable-background-networking', 'about:blank'],
     { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
     const cdp = pipeClient(chrome);
@@ -137,6 +139,10 @@ function pipeClient(proc) {
     check('tabs_list', r.ok && r.tabs.some((t) => t.active && /login/.test(t.url)), r.tabs);
     r = await B({ action: 'navigate', url: 'file:///C:/Windows/win.ini' });
     check('file: refused', r.ok === false, r);
+    r = await B({ action: 'navigate', url: `http://127.0.0.1:${localPort}/form` });
+    check('loopback SSRF refused', r.ok === false && /blocked/.test(r.error || ''), r);
+    r = await B({ action: 'navigate', url: 'http://169.254.169.254/latest/meta-data/' });
+    check('metadata SSRF refused', r.ok === false && /blocked/.test(r.error || ''), r);
 
     // W2 record a workflow in Chrome: the popup's Record / Stop / Save (driven through the popup page's own messages),
     // the user's input as trusted CDP Input events on a page the test opens, the recording posted to the broker
