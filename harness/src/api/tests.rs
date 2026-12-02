@@ -246,8 +246,12 @@ async fn p2_user_prompt_submit_blocks_or_adds_context() {
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("ups.out");
     std::fs::write(&out, "{\"decision\": \"block\", \"reason\": \"no homework answers\"}").unwrap();
-    // the hook blocks only prompts that mention "homework" (findstr exits 0 on a match)
-    let cmd = format!("findstr /C:homework >nul && (type \"{}\" & exit 0) || (echo Course: physics & exit 0)", out.display());
+    // the hook blocks only prompts that mention "homework" (findstr / grep exits 0 on a match)
+    let cmd = if cfg!(windows) {
+        format!("findstr /C:homework >nul && (type \"{}\" & exit 0) || (echo Course: physics & exit 0)", out.display())
+    } else {
+        format!("grep -q homework && (cat \"{}\"; exit 0) || (echo Course: physics; exit 0)", out.display())
+    };
     let s = server_with(|s| {
         s.hooks = serde_json::from_value(json!({"UserPromptSubmit": [{"hooks": [{"type": "command", "command": cmd}]}]})).unwrap();
     }).await;
@@ -481,4 +485,39 @@ fn unknown_slash_command() {
     assert_eq!(unknown_command("/work/a.txt read it", &sk), None);
     assert_eq!(unknown_command("/goal tests pass", &sk), None);
     assert_eq!(unknown_command("hello /x", &sk), None);
+}
+
+#[test]
+fn strict_loopback_host_validation() {
+    assert!(is_valid_loopback_host("127.0.0.1"));
+    assert!(is_valid_loopback_host("127.0.0.1:47900"));
+    assert!(is_valid_loopback_host("localhost"));
+    assert!(is_valid_loopback_host("LOCALHOST:47900"));
+    assert!(is_valid_loopback_host("[::1]"));
+    assert!(is_valid_loopback_host("[::1]:47900"));
+    // Spoofed/malformed Host headers (SEC-10)
+    assert!(!is_valid_loopback_host(""));
+    assert!(!is_valid_loopback_host("[::1]evil.com"));
+    assert!(!is_valid_loopback_host("[::1].evil.com:47900"));
+    assert!(!is_valid_loopback_host("localhost.evil.com"));
+    assert!(!is_valid_loopback_host("127.0.0.1.evil.com:47900"));
+    assert!(!is_valid_loopback_host("127.0.0.1@evil.com"));
+    assert!(!is_valid_loopback_host("evil.com"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_probes_metrics_and_request_id() {
+    let s = server().await;
+    let client = reqwest::Client::new();
+    let r = client.get(format!("{}/livez", s.url)).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-request-id").is_some());
+    let r = client.get(format!("{}/readyz", s.url)).header("x-request-id", "trace-abc-123").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers().get("x-request-id").and_then(|v| v.to_str().ok()), Some("trace-abc-123"));
+    let r = client.get(format!("{}/metrics", s.url)).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let txt = r.text().await.unwrap();
+    assert!(txt.contains("arc_harness_requests_total"), "{txt}");
+    assert!(txt.contains("arc_harness_active_connections"), "{txt}");
 }

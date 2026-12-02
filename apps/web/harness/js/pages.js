@@ -4,7 +4,7 @@
 // thumbnail grid (Artifacts) or hairline rows with the date on the right (Recents). Search is a palette over the page
 // with type tabs, a Recents list and an Actions list. Written for Arcnave from what the screens show; our own code,
 // logo, colours and fonts.
-import { el, iconBtn, fileKind, fmtBytes, menu, debounce, toast as toastMsg } from './util.js';
+import { el, iconBtn, fileKind, fmtBytes, menu, debounce, toast as toastMsg, safeHttpUrl } from './util.js';
 import { icon } from './icons.js';
 import { api } from './api.js';
 import { confirmDialog } from './dialogs.js';   // 2026-11-29 audit X6: the app's alert dialog for deletes
@@ -185,7 +185,7 @@ export class Pages {
     find.hidden = !field.hidden;
     const run = debounce(() => { this.q[page] = input.value.trim(); this.fill(); }, 120);
     input.addEventListener('input', run);
-    input.addEventListener('keydown', (e) => { if (e.key === 'Escape') { input.value = ''; this.q[page] = ''; field.hidden = true; find.hidden = false; this.fill(); find.focus(); } });
+    input.addEventListener('keydown', (e) => { if (!e.isComposing && e.key === 'Escape') { input.value = ''; this.q[page] = ''; field.hidden = true; find.hidden = false; this.fill(); find.focus(); } });
     input.addEventListener('blur', () => { if (!input.value) { field.hidden = true; find.hidden = false; } });
     tools.append(field, find);
     bar.append(tabs ? tabsRow(tabs, this.tab[page], (k) => { this.tab[page] = k; this.show(page); }) : el('span'), tools);
@@ -464,7 +464,7 @@ export class Pages {
       li.append(icon(fileKind(f.name, f.mime || '').icon, { size: 15 }), el('span', 'pj-file-name', f.name), el('span', 'pj-file-size', fmtBytes(f.size)));
       if (pr.managed_folder) {
         const x = iconBtn('x', `Remove ${f.name}`, { size: 13 });
-        x.addEventListener('click', async () => { try { await api(`/api/projects/${pid}/files/${encodeURIComponent(f.name)}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); } });
+        x.addEventListener('click', async () => { if (!await confirmDialog({ title: `Remove ${f.name}?`, text: 'This file will be removed from the project knowledge.' })) return; try { await api(`/api/projects/${pid}/files/${encodeURIComponent(f.name)}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); } });
         li.appendChild(x);
       }
       fl.appendChild(li);
@@ -644,7 +644,7 @@ export class Pages {
     more.setAttribute('aria-haspopup', 'menu');
     more.addEventListener('click', () => menu(more, [
       { label: 'Edit…', icon: 'pencil', onClick: () => (known ? this.connectService(known, '', s) : this.connectorForm(s)) },
-      { label: 'Remove', icon: 'trash', danger: true, onClick: async () => { try { await api(`/api/connectors/${encodeURIComponent(s.name)}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); } } },
+      { label: 'Remove', icon: 'trash', danger: true, onClick: async () => { if (!await confirmDialog({ title: `Remove ${s.name}?`, text: 'This connector will be disconnected and removed.' })) return; try { await api(`/api/connectors/${encodeURIComponent(s.name)}`, { method: 'DELETE' }); this.refresh(); } catch (e) { toastMsg(e.message); } } },
     ], { align: 'end' }));
     row.append(conMark(known ? known.name : 'custom'), t, ...(authBtn ? [authBtn] : []), sw, more);
     return row;
@@ -653,7 +653,9 @@ export class Pages {
   /** OAuth sign-in in the browser (mcp.md:1055-1258), then the page follows until it is done. */
   async signIn(name) {
     const r = await api(`/api/connectors/${encodeURIComponent(name)}/auth/start`, { method: 'POST' });
-    window.open(r.authorize_url, '_blank', 'noopener');
+    const authUrl = safeHttpUrl(r.authorize_url);
+    if (!authUrl) { toastMsg('Invalid authorization URL.'); return; }
+    window.open(authUrl, '_blank', 'noopener,noreferrer');
     toastMsg('Finish signing in in your browser, then come back.');
     const until = Date.now() + 600000;
     const poll = async () => {
@@ -694,13 +696,15 @@ export class Pages {
       fields.push(lab('Client ID', id), lab('Client secret', sec, 'Kept only on this computer, with the sign-in; never in a settings file.'));
       f.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (yes.disabled) return;
+        yes.disabled = true;
         const body = { url: c.url, oauth: { clientId: id.value.trim() } };
         if (sec.value.trim()) body.client_secret = sec.value.trim();
         try {
           await api(`/api/connectors/${encodeURIComponent(c.name)}`, { method: 'PUT', body });
           d.close(); this.refresh();
           await this.signIn(c.name);
-        } catch (er) { toastMsg(er.message); }
+        } catch (er) { toastMsg(er.message); yes.disabled = false; }
       });
     } else {
       const li1 = el('li'); li1.append('Create a personal access token on GitHub. ', link('Open GitHub tokens', c.setup_url || 'https://github.com/settings/personal-access-tokens'));
@@ -710,10 +714,12 @@ export class Pages {
       fields.push(lab('Access token', tok, 'Sent only to GitHub, as the Authorization header.'));
       f.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (yes.disabled) return;
+        yes.disabled = true;
         try {
           await api(`/api/connectors/${encodeURIComponent(c.name)}`, { method: 'PUT', body: { url: c.url, headers: { Authorization: `Bearer ${tok.value.trim()}` } } });
           d.close(); this.refresh(); toastMsg(`${c.title} connected. It is ready in your next chat.`);
-        } catch (er) { toastMsg(er.message); }
+        } catch (er) { toastMsg(er.message); yes.disabled = false; }
       });
     }
     const bar = el('div', 'dlg-bar');
@@ -769,8 +775,10 @@ export class Pages {
         const parts = cmd.value.trim().match(/"[^"]*"|\S+/g) || [];
         body = { command: (parts[0] || '').replace(/^"|"$/g, ''), args: parts.slice(1).map((x) => x.replace(/^"|"$/g, '')) };
       }
+      if (yes.disabled) return;
+      yes.disabled = true;
       try { await api(`/api/connectors/${encodeURIComponent(name.value.trim())}`, { method: 'PUT', body }); d.close(); this.refresh(); }
-      catch (er) { toastMsg(er.message); }
+      catch (er) { toastMsg(er.message); yes.disabled = false; }
     });
     document.body.appendChild(d);
     d.showModal();
@@ -804,7 +812,7 @@ export function openPalette(ctx) {
     const ql = q.toLowerCase();
     const threads = found || ctx.threads();
     if (tab === 'all' || tab === 'chats') for (const t of threads.slice(0, q ? 30 : 8)) out.push({ sec: q ? 'Chats' : 'Recents', ic: 'messageSquare', label: t.title || 'New chat', sub: '', right: agoLong(t.updated_at), run: () => go('#/c/' + t.id) });
-    if (tab === 'all' || tab === 'artifacts') for (const a of arts.filter((r) => !ql || baseName(r.path).toLowerCase().includes(ql)).slice(0, q || tab === 'artifacts' ? 30 : 4)) out.push({ sec: 'Artifacts', ic: fileKind(a.path, a.mime || '').icon, label: baseName(a.path), sub: a.thread_title || '', right: agoLong(a.at), run: () => go('#/c/' + a.thread_id) });
+    if (tab === 'all' || tab === 'artifacts') for (const a of arts.filter((r) => !ql || baseName(r.path).toLowerCase().includes(ql)).slice(0, q || tab === 'artifacts' ? 30 : 4)) out.push({ sec: 'Artifacts', ic: fileKind(a.path, a.mime || '').icon, label: baseName(a.path), sub: a.thread_title || '', right: agoLong(a.at), run: () => { d.close(); if (ctx.openArtifact) ctx.openArtifact(a); else ctx.go('#/c/' + a.thread_id); } });
     if (tab === 'all' || tab === 'projects') for (const p of ctx.projects().filter((r) => !ql || r.name.toLowerCase().includes(ql))) out.push({ sec: 'Projects', ic: 'briefcase', label: p.name, sub: 'Project', right: '', run: () => { d.close(); ctx.onProject(p.id); } });
     // 2026-11-25 (premium plan phase 4): Ctrl+K is also the command menu, as ChatGPT desktop's (Ctrl+K / Ctrl+Shift+P,
     // learn.chatgpt.com/docs/reference/commands): app actions are listed and found by name next to the chats
@@ -849,6 +857,7 @@ export function openPalette(ctx) {
   }, 160);
   input.addEventListener('input', () => { q = input.value.trim(); active = 0; if (!q) { found = null; paint(); } search(); });
   d.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (!rows.length) return;

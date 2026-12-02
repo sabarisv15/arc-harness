@@ -1,9 +1,12 @@
 package com.arcnave.phone
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Color as AColor
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -14,8 +17,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Refresh
@@ -37,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 
 class MainActivity : ComponentActivity() {
@@ -45,10 +51,30 @@ class MainActivity : ComponentActivity() {
     private var askStop by mutableStateOf(false)
     /** Page theme from the web UI (setTheme): drives the status/navigation bar colour behind the WebView. */
     private var pageDark by mutableStateOf<Boolean?>(null)
+    private var pendingAudioRequest: PermissionRequest? = null
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         web.fileCallback?.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
         web.fileCallback = null
+    }
+
+    // UI-05: runtime RECORD_AUDIO permission for WebView voice input
+    private val audioPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted: Boolean ->
+        val req = pendingAudioRequest
+        pendingAudioRequest = null
+        if (req != null) {
+            if (granted) req.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) else req.deny()
+        }
+    }
+
+    fun requestAudioPermission(request: PermissionRequest) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            request.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
+            return
+        }
+        pendingAudioRequest?.deny()
+        pendingAudioRequest = request
+        audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
     }
 
     fun pickFiles(types: Array<String>) = picker.launch(types)
@@ -59,12 +85,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         web = WebHost(this, vm)
-        setContent { ArcTheme { Root() } }
+        // UI-68: synchronize native Compose theme with the web page theme override
+        setContent { ArcTheme(darkOverride = pageDark) { Root() } }
     }
 
     override fun onResume() { super.onResume(); vm.refreshAsync() }
     override fun onPause() { super.onPause(); CookieManager.getInstance().flush() }
-    override fun onDestroy() { web.destroy(); super.onDestroy() }
+    override fun onDestroy() { pendingAudioRequest?.deny(); pendingAudioRequest = null; web.destroy(); super.onDestroy() }
 
     @Composable
     private fun Root() {
@@ -93,7 +120,15 @@ class MainActivity : ComponentActivity() {
                     }
                     BackHandler(enabled = true) {
                         val wv = web.webView
-                        if (wv != null && wv.canGoBack()) wv.goBack() else finish()
+                        if (wv == null) { finish(); return@BackHandler }
+                        // UI-62: let SPA close open drawers/modals/popovers before falling back to WebView history or exit
+                        wv.evaluateJavascript(
+                            "(function(){ return typeof window.__arcnaveBack === 'function' ? !!window.__arcnaveBack() : false; })()"
+                        ) { res ->
+                            if (res != "true") {
+                                if (wv.canGoBack()) wv.goBack() else finish()
+                            }
+                        }
                     }
                 }
             }
@@ -124,7 +159,7 @@ fun GateScreen(vm: AppViewModel) {
     val p = LocalPalette.current
     var settings by remember { mutableStateOf(false) }
     Column(
-        Modifier.fillMaxSize().systemBarsPadding().padding(horizontal = 24.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).systemBarsPadding().padding(horizontal = 24.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Mark(56.dp)
@@ -172,7 +207,7 @@ fun VmCard(vm: AppViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = { vm.vmPower(true) }, enabled = !busy && !on, modifier = Modifier.weight(1f).height(46.dp),
-                    shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = p.brand, contentColor = Color.White),
+                    shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = p.brand, contentColor = p.onBrand),
                 ) { Icon(Icons.Filled.PowerSettingsNew, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Turn on") }
                 OutlinedButton(
                     onClick = { confirmStop = true }, enabled = !busy && on, modifier = Modifier.weight(1f).height(46.dp),
@@ -197,6 +232,7 @@ fun Field(v: String, onChange: (String) -> Unit, label: String, password: Boolea
         modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = p.brand, unfocusedBorderColor = p.line, focusedLabelColor = p.brand,
+            unfocusedLabelColor = p.muted,
             unfocusedContainerColor = p.surface, focusedContainerColor = p.surface,
         ),
     )
@@ -210,7 +246,7 @@ fun SettingsSheet(vm: AppViewModel, onClose: () -> Unit) {
     var sUrl by remember { mutableStateOf(vm.prefs.switchUrl) }
     var sKey by remember { mutableStateOf("") }
     ModalBottomSheet(onDismissRequest = onClose, containerColor = p.bg) {
-        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 28.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp).imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Settings", style = TextStyle(fontFamily = FontFamily.Serif, fontSize = 24.sp, color = p.text))
             Field(server, { server = it }, "Arcnave server")
             Field(sUrl, { sUrl = it }, "VM switch link (Cloud Run)")

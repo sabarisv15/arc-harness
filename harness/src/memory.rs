@@ -148,19 +148,23 @@ impl Memory {
     }
 
     /// Temp file, then rename: a crash in the middle never leaves a half-written MEMORY.md.
+    /// RDT-23: unique temp filename per write prevents concurrent writers clobbering each other's temp file.
     fn write(&self, text: &str) {
-        let tmp = self.file.with_file_name("MEMORY.md.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
-        }
+        let tmp = self.file.with_file_name(format!("MEMORY.md.{}.tmp", uuid::Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, text).is_ok()
+            && std::fs::rename(&tmp, &self.file).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
     }
 
     pub fn note_session(&self, session_id: &str, task: &str, fin: &str) {
         let now = crate::trajectory::now_s() as i64;
-        let p = self.root.join("sessions").join(format!("{now}_{session_id}.md"));
+        // RDT-07: sanitize session_id so path traversal cannot write outside sessions/
+        let sid = crate::workspace::safe_name(session_id);
+        let p = self.root.join("sessions").join(format!("{now}_{sid}.md"));
         let task: String = task.chars().take(400).collect();
         let fin: String = fin.chars().take(600).collect();
-        let text = format!("# session {session_id}\ntask: {task}\nresult: {fin}\n");
+        let text = format!("# session {sid}\ntask: {task}\nresult: {fin}\n");
         let _ = std::fs::write(p, scan_pii(&text, self.pii).redacted); // notes feed MEMORY.md: no IDs, phones or keys
     }
 
@@ -169,6 +173,13 @@ impl Memory {
     /// appended "- "). Returns whether a line was added.
     pub fn remember(&self, fact: &str, user_claim: bool) -> bool {
         let one: String = splitlines(strip(fact)).join(" ").chars().take(300).collect();
+        if strip(&one).is_empty() {
+            return false;
+        }
+        // RDT-07: redact PII and neutralize untrusted markup before persisting to MEMORY.md
+        let redacted = scan_pii(&one, self.pii).redacted;
+        let cleaned = clean_untrusted(&redacted, "MEMORY.md", self.scan);
+        let one: String = splitlines(strip(&cleaned)).join(" ").chars().take(300).collect();
         if strip(&one).is_empty() {
             return false;
         }
@@ -220,12 +231,19 @@ impl Memory {
         parts.reverse();
         let text: String = parts.join("\n\n").chars().take(CONSOLIDATE_CHARS).collect();
         let cur = read(&self.file);
+        // RDT-17: bound existing memory sent to LLM so consolidation output stays within the 4,000-char ceiling
+        let cur_prompt = newest_within(&cur, 3500);
         let msgs = vec![json!({"role": "system", "content": py("memory.CONSOLIDATE_SYSTEM")}),
-                        json!({"role": "user", "content": format!("EXISTING MEMORY.md:\n{cur}\n\nNEW SESSION NOTES:\n{text}")})];
+                        json!({"role": "user", "content": format!("EXISTING MEMORY.md:\n{cur_prompt}\n\nNEW SESSION NOTES:\n{text}")})];
         let o = RequestOpts { enable_thinking: Some(false), max_tokens: Some(1200), ..Default::default() };
         let Ok(r) = llm.chat(&msgs, &o).await else { return read(&self.file) };
-        let new = strip(&r.content).to_string();
-        if !new.is_empty() && clen(&new) < 4000 {
+        let raw_new = strip(&r.content).to_string();
+        if !raw_new.is_empty() {
+            // RDT-17: truncate oversized output cleanly instead of discarding and re-processing `used` forever
+            let bounded = if clen(&raw_new) >= 4000 { newest_within(&raw_new, 3900) } else { raw_new };
+            // RDT-07: scrub PII and untrusted markup from consolidated memory before writing
+            let scrubbed = scan_pii(&bounded, self.pii).redacted;
+            let new = clean_untrusted(&scrubbed, "MEMORY.md", self.scan);
             let archive = dir.join("archive");
             let _ = std::fs::create_dir_all(&archive);
             // MA-11-03, MA-11-17, GH2-08-29: the memory before this consolidation is kept, so a bad merge can be undone
@@ -382,5 +400,18 @@ mod index_tests {
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc(1_795_858_200), "2026-11-28T09:30:00Z");
         assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn rdt_07_note_session_sanitizes_session_id() {
+        let d = std::env::temp_dir().join(format!("arc-mem-test-{}", uuid::Uuid::new_v4().simple()));
+        let mut s = Settings::default();
+        s.paths.memory_dir = d.display().to_string();
+        let mem = Memory::new(&s, "tester").unwrap();
+        mem.note_session("../../escape", "task", "done");
+        assert!(!mem.root.join("escape.md").exists());
+        let entries: Vec<_> = std::fs::read_dir(mem.root.join("sessions")).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

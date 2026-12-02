@@ -39,7 +39,9 @@ async fn check_search(ix: &Index, want: &Value, tag: &str) {
     }
 }
 
-fn docs() -> Vec<(&'static str, &'static str, Vec<String>, Option<Vec<String>>, &'static str)> {
+type DocRow = (&'static str, &'static str, Vec<String>, Option<Vec<String>>, &'static str);
+
+fn docs() -> Vec<DocRow> {
     vec![
         ("syllabus", "science10.pdf", vec!["Photosynthesis is how green plants make food using sunlight. ".repeat(30),
             "Chlorophyll absorbs light. The leaf has stomata for gas exchange. ".repeat(20), "Respiration releases energy from glucose.".into()],

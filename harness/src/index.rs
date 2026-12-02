@@ -260,11 +260,12 @@ impl Index {
             .unwrap_or_default().into_iter().map(to_map).collect();
         if rows.is_empty() {
             // fallback: substring LIKE on the longest query words of 3+ characters (Tamil, typos)
-            let mut words = runs(query, py_word);
+            let mut words = runs(query, |c| py_word(c) || ('\u{0B80}'..='\u{0BFF}').contains(&c));
             words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
             for w in words.into_iter().filter(|w| w.chars().count() >= 3).take(2) {
-                rows.extend(db.query("SELECT id, doc, page, chunk, text, src, label, 0.0 FROM docs WHERE scope=? AND text LIKE ? LIMIT ?",
-                                     &[scope.into(), format!("%{w}%").into(), k.into()]).unwrap_or_default().into_iter().map(to_map));
+                let esc = w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+                rows.extend(db.query("SELECT id, doc, page, chunk, text, src, label, 0.0 FROM docs WHERE scope=? AND text LIKE ? ESCAPE '\\' LIMIT ?",
+                                     &[scope.into(), format!("%{esc}%").into(), k.into()]).unwrap_or_default().into_iter().map(to_map));
                 if !rows.is_empty() {
                     break;
                 }

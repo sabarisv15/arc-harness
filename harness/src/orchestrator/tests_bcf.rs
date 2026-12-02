@@ -340,3 +340,158 @@ async fn goal_is_restored_with_the_chat_and_a_long_condition_is_refused() {
     let g = again.goal.clone().unwrap();
     assert_eq!((g.condition.as_str(), g.turns), ("sums match the printed totals", 0), "the condition carries over, the count starts again");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn length_cut_under_time_cap_boosts_max_tokens_without_compaction_thrash() {
+    // Reproduces the exact bug where time_capped_calls lowered max_tokens below effort.max_tokens
+    // on a thinking model, finish_reason="length" arrived with empty content, and length_recovery
+    // falsely triggered force_compact 3x until RunErr::Thrash aborted with stopped_by="context_full".
+    let replies = vec![
+        json!({"reasoning": "thinking deeply...", "content": "", "finish": "length", "prompt_tokens": 8000, "completion_tokens": 2400}),
+        json!({"content": "Solved cleanly after boosted retry.", "finish": "stop", "prompt_tokens": 8100, "completion_tokens": 25}),
+    ];
+    let (url, bodies) = stub_rec(replies).await;
+    let (mut s, base) = settings("lencap", &url);
+    s.fixes.time_capped_calls = true;
+    s.fixes.truncation_guard = true;
+    s.budget.max_wall_s = 120;
+    s.budget.max_steps = 0;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let mut o = OrchOpts::new(s.clone(), &base.join("work").display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run("solve hard problem").await.unwrap();
+    let b = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    assert_eq!(r.stopped_by, "final", "must finish cleanly instead of aborting with context_full");
+    assert_eq!(r.final_text, "Solved cleanly after boosted retry.");
+    assert_eq!(b.len(), 2, "exactly 2 step calls (no compaction summarization calls)");
+    let req0: Value = serde_json::from_str(&b[0]).unwrap();
+    let req1: Value = serde_json::from_str(&b[1]).unwrap();
+    let mt0 = req0["max_tokens"].as_i64().unwrap();
+    let mt1 = req1["max_tokens"].as_i64().unwrap();
+    assert!(mt0 >= 8048, "time_cap floor must leave room above thinking_budget (got {mt0})");
+    assert!(mt1 > mt0, "retry after length truncation with empty content must boost max_tokens and bypass time_cap ({mt0} -> {mt1})");
+}
+
+#[test]
+fn deadline_margin_scales_proportionally_for_short_deadlines() {
+    let d = Settings::default();
+    let short = crate::hooks::HookState::new(&d, "standard", Some(120.0));
+    assert_eq!(short.max_wall_s, 108.0, "120s deadline keeps 90% (108s) with 12s wrap-up margin");
+    let long = crate::hooks::HookState::new(&d, "standard", Some(1000.0));
+    assert_eq!(long.max_wall_s, 900.0, "1000s deadline preserves 10% fraction margin");
+}
+
+#[test]
+fn negative_sampling_omits_temperature_and_top_p_for_provider_defaults() {
+    let mut s = Settings::default();
+    s.llm.template = "dashscope".into();
+    s.llm.model = "deepseek-v4.1-flash-1017".into();
+    s.llm.temperature = -1.0;
+    s.llm.top_p = -1.0;
+    let body = crate::llm::build_request(
+        &s,
+        "deepseek-v4.1-flash-1017",
+        &[json!({"role": "user", "content": "hi"})],
+        &crate::llm::RequestOpts::default(),
+    );
+    assert!(body.get("temperature").is_none(), "negative temperature sentinel must omit temperature: {body}");
+    assert!(body.get("top_p").is_none(), "negative top_p sentinel must omit top_p: {body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn soft_budget_stop_allows_bash_verification_on_wrapup_step() {
+    let replies = vec![
+        json!({"tool_calls": [["c1", "write", {"path": "/work/a.py", "content": "print(42)\n"}]], "prompt_tokens": 1000, "completion_tokens": 50}),
+        json!({"tool_calls": [["c2", "bash", {"cmd": "python3 a.py"}]], "prompt_tokens": 1100, "completion_tokens": 30}),
+        json!({"content": "Verified output 42.", "prompt_tokens": 1200, "completion_tokens": 20}),
+    ];
+    let (url, bodies) = stub_rec(replies).await;
+    let (mut s, base) = settings("softbash", &url);
+    s.fixes.soft_budget = true;
+    s.budget.budget_notes = false;
+    s.budget.max_total_tokens = 1_000;
+    s.budget.max_steps = 0;
+    s.budget.max_wall_s = 0;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let mut o = OrchOpts::new(s.clone(), &base.join("work").display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run("write and test a.py").await.unwrap();
+    let b = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    assert_eq!(b.len(), 3, "write, soft wrap-up bash check, final answer");
+    assert!(b[1].contains("quick bash check"), "soft wrap-up note must tell model bash check is allowed");
+    assert!(b[2].contains("42"), "bash check must actually execute on soft wrap-up instead of being refused: {}", b[2]);
+    assert_eq!(r.stopped_by, "budget_stop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsafe_backend_without_work_mount_guards_work_paths_in_bash() {
+    if std::path::Path::new("/work").exists() {
+        return;
+    }
+    let replies = vec![
+        json!({"tool_calls": [["c1", "bash", {"cmd": "cat /work/a.txt"}]], "prompt_tokens": 500, "completion_tokens": 20}),
+        json!({"content": "Switched to relative path.", "prompt_tokens": 600, "completion_tokens": 20}),
+    ];
+    let (url, bodies) = stub_rec(replies).await;
+    let (mut s, base) = settings("unsafework", &url);
+    s.budget.max_steps = 0;
+    s.budget.max_wall_s = 0;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let mut o = OrchOpts::new(s.clone(), &base.join("work").display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run("read a.txt").await.unwrap();
+    let b = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    assert!(b[1].contains("has no /work mount"), "must return clear /work guard error on unsafe host: {}", b[1]);
+    assert_eq!(r.stopped_by, "final");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proactive_reasoning_cap_recovers_with_partial_reasoning_and_steps_down() {
+    // >24,000 chars of non-repeating reasoning (> standard thinking_budget 4000 * 6) with no content or tool calls.
+    // The streaming guard must cut proactively, preserve the tail in <partial_reasoning>, step down to low effort,
+    // and let the retry emit the final answer cleanly.
+    let long_thought: String = (0..1200)
+        .map(|i| format!("Step {i} checks prime residue {} with witness {}. ", (i * 37 + 11) % 997, (i * 53 + 7) % 883))
+        .collect();
+    assert!(long_thought.chars().count() > 25_000);
+    let replies = vec![
+        json!({"reasoning": long_thought, "content": "", "finish": "stop", "prompt_tokens": 500, "completion_tokens": 7000}),
+        json!({"content": "Done concisely after reasoning cap.", "finish": "stop", "prompt_tokens": 900, "completion_tokens": 20}),
+    ];
+    let (url, bodies) = stub_rec(replies).await;
+    let (mut s, base) = settings("rcap", &url);
+    s.llm.template = "dashscope".into();
+    s.llm.model = "deepseek-v4.1-flash-1017".into();
+    s.fixes.medium_effort = false;
+    s.budget.max_steps = 0;
+    s.budget.max_wall_s = 0;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let mut o = OrchOpts::new(s.clone(), &base.join("work").display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run("solve hard math").await.unwrap();
+    let b = bodies.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    assert_eq!(r.stopped_by, "final");
+    assert_eq!(r.final_text, "Done concisely after reasoning cap.");
+    assert_eq!(b.len(), 2, "must trigger proactive reasoning cap retry once: len={}", b.len());
+    let req1: Value = serde_json::from_str(&b[1]).unwrap();
+    assert!(b[1].contains("<partial_reasoning>"), "retry must preserve reasoning tail: {}", b[1]);
+    assert_eq!(req1["reasoning_effort"], "low", "retry after reasoning cap should step down effort to low: {req1}");
+}
+
+

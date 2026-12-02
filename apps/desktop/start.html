@@ -8,7 +8,7 @@
 <!-- Start page of the desktop app while Arcnave is not reachable: the VM switch (start the VM, Arcnave on it, the
      tunnel). Colours are web/brand/tokens.css values; font Onest (OFL, bundled). -->
 <style>
-  @font-face { font-family: 'Onest Variable'; font-weight: 100 900; src: url(assets/onest-latin-wght-normal.woff2) format('woff2-variations'); }
+  @font-face { font-family: 'Onest Variable'; font-weight: 100 900; font-display: swap; src: url(assets/onest-latin-wght-normal.woff2) format('woff2'); }
   :root { --bg: #ffffff; --canvas: #eef4f1; --text: #142320; --text-2: #2f3d38; --muted: #53625e; --line: rgba(20,35,32,.1);
     --line-strong: rgba(20,35,32,.16); --primary: #134e45; --primary-hover: #0e3d36; --brand: #2e8b63; --ink: #0f3b33;
     --err: #b3261e; --err-bg: #fdecea; --ok: #1e6e47; --ok-bg: #e6f4ec; --hover: rgba(20,35,32,.05); }
@@ -38,12 +38,13 @@
   .btn { margin-top: 20px; width: 100%; height: 46px; border: 0; border-radius: 14px; background: var(--primary); color: #fff;
     font: inherit; font-weight: 650; font-size: 15px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 10px; }
   .btn:hover:not(:disabled) { background: var(--primary-hover); }
+  .btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
   .btn:disabled { opacity: .6; cursor: default; }
   @media (prefers-color-scheme: dark) { .btn { color: #0c1a15; } }
   .step { margin-top: 14px; min-height: 22px; font-size: 13.5px; color: var(--text-2); }
   .err { margin-top: 14px; padding: 10px 12px; border-radius: 12px; background: var(--err-bg); color: var(--err); font-size: 13.5px; text-align: left; }
   .note { margin-top: 16px; font-size: 12.5px; color: var(--muted); }
-  .spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid rgba(255,255,255,.35); border-top-color: #fff; animation: spin .8s linear infinite; }
+  .spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid color-mix(in srgb, currentColor 30%, transparent); border-top-color: currentColor; animation: spin .8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
 </style>
@@ -58,7 +59,7 @@
       <p id="sub">The model runs on the VM. Turn it on to start the VM, start Arcnave on it and connect.</p>
       <button class="btn" id="go" type="button">Turn on</button>
       <div class="step" id="step" aria-live="polite"></div>
-      <div class="err" id="err" hidden></div>
+      <div class="err" id="err" role="alert" hidden></div>
     </div>
     <p class="note" id="note">Starting from cold takes a few minutes (the model loads on the GPU).</p>
   </div>
@@ -99,12 +100,20 @@
     d.vm.onState(show);
     $('go').onclick = async () => {
       const s = window.__last || {};
-      if (s.state === 'on') { location.href = q.get('url'); return; }
+      if (s.state === 'on') {
+        const target = q.get('url');
+        if (target) location.href = target;
+        return;
+      }
       show({ state: 'starting', step: 'Checking the VM' });
-      await d.vm.start();
+      try {
+        await d.vm.start();
+      } catch (e) {
+        show({ state: 'error', step: (e && e.message) || 'Could not start the VM. Please try again.' });
+      }
     };
     show({ state: 'off', step: 'Checking the VM…' });
-    d.vm.status().then(show);
+    d.vm.status().then(show).catch((e) => show({ state: 'error', step: (e && e.message) || 'Could not check VM status.' }));
   }
 </script>
 </body>

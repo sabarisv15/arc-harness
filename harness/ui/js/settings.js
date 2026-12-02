@@ -14,7 +14,7 @@ const KEYS = [
   ['Open settings', 'Open the settings screen', 'Ctrl + ,'], ['Search chats', 'Open the search palette', 'Ctrl + E'],
   ['Toggle sidebar', 'Show or hide the sidebar', 'Ctrl + .'], ['Back', 'Go back in navigation history', 'Ctrl + ['], ['Forward', 'Go forward in navigation history', 'Ctrl + ]'],
   ['Previous chat', 'Select the previous chat in the sidebar', 'Ctrl + Up'], ['Next chat', 'Select the next chat in the sidebar', 'Ctrl + Down'],
-  ['Send', 'Send the message', 'Enter'], ['New line', 'Add a line to the message', 'Shift + Enter'], ['Stop', 'Stop the answer (when the input is empty)', 'Esc'], ['Options', 'Open the + menu from an empty input', '/']];
+  ['Send', 'Send the message', 'Enter'], ['New line', 'Add a line to the message', 'Shift + Enter'], ['Stop', 'Stop the answer (when the input is empty)', 'Esc'], ['Focus prompt', 'Move the cursor to the prompt input', '/']];
 
 const row = (ic, title, sub, control) => h('div', { class: 'set-row' }, ic ? h('i', {}, icon(ic, 18)) : null, h('div', {}, h('b', { text: title }), sub ? h('small', { text: sub }) : null), control || null);
 const head = (t, lead) => [h('h2', { text: t }), lead ? h('p', { class: 'set-lead', text: lead }) : null];
@@ -27,7 +27,7 @@ export function openSettings(app, tab = 'general') {
   const pane = h('div', { class: 'set-pane' });
   const nav = h('div', { class: 'set-nav' }, h('div', { class: 'set-title', text: 'Arcnave — Settings' }));
   const btns = {};
-  for (const [id, ic, label] of TABS) { btns[id] = h('button', { class: 'set-tab', type: 'button', onclick: () => show(id) }, icon(ic, 17), h('span', { text: label })); nav.append(btns[id]); }
+  for (const [id, ic, label] of TABS) { btns[id] = h('button', { class: 'set-tab', type: 'button', 'aria-label': label, onclick: () => show(id) }, icon(ic, 17), h('span', { text: label })); nav.append(btns[id]); }
   const d = dialog({ body: h('div', { class: 'set' }, nav, pane), cls: 'settings', onClose: () => { openDlg = null; } });
   d.body.style.padding = '0'; d.body.style.overflow = 'hidden';
   const closeBtn = () => h('button', { class: 'ib set-close', type: 'button', 'aria-label': 'Close settings', onclick: d.close }, icon('x', 18));
@@ -72,7 +72,7 @@ export function openSettings(app, tab = 'general') {
         draw();
       };
       const add = async () => { const v = input.value.trim(); if (!v) return; try { await api.send('POST', '/memory', { fact: v }); input.value = ''; toast('Remembered.'); load(); } catch (e) { toast('Could not save: ' + e.message); } };
-      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
+      input.addEventListener('keydown', (e) => { if (!e.isComposing && e.key === 'Enter') add(); });
       find.addEventListener('input', draw);
       load();
       return [...head('Memory'),

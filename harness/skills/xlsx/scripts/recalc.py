@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import subprocess
@@ -15,10 +16,20 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from xml.etree import ElementTree as StdET
+
+try:
+    from lxml import etree as LxmlET
+except ImportError:
+    LxmlET = None
 
 from office.soffice import get_soffice_env, run_soffice
 
 from openpyxl import load_workbook
+
+SPREADSHEET_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 MACRO_FILENAME = "Module1.xba"
 SOFFICE_MISSING = "soffice not found on PATH; LibreOffice is required to recalculate"
@@ -161,6 +172,174 @@ def recalc(filename, timeout=30, force=False):
         return _recalc_with_profile(filename, abs_path, timeout, Path(profile_dir))
 
 
+def _sheet_xml_map(archive: zipfile.ZipFile) -> dict[str, str]:
+    """Return {sheet_name: zip_member_path} for an OOXML workbook."""
+    if "xl/workbook.xml" not in archive.namelist() or "xl/_rels/workbook.xml.rels" not in archive.namelist():
+        return {}
+    wb_root = StdET.fromstring(archive.read("xl/workbook.xml"))
+    rels_root = StdET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+    rels = {}
+    for rel in rels_root.findall(f"{{{PKG_REL_NS}}}Relationship"):
+        rid = rel.get("Id")
+        target = rel.get("Target")
+        if rid and target:
+            if target.startswith("/"):
+                resolved = target.lstrip("/")
+            else:
+                resolved = posixpath.normpath(posixpath.join("xl", target))
+            rels[rid] = resolved
+    out = {}
+    for sheet in wb_root.findall(f".//{{{SPREADSHEET_NS}}}sheet"):
+        name = sheet.get("name")
+        rid = sheet.get(f"{{{REL_NS}}}id")
+        if name and rid and rid in rels:
+            out[name] = rels[rid]
+    return out
+
+
+def _read_shared_strings(archive: zipfile.ZipFile) -> list[str]:
+    if "xl/sharedStrings.xml" not in archive.namelist():
+        return []
+    root = StdET.fromstring(archive.read("xl/sharedStrings.xml"))
+    strings = []
+    for si in root.findall(f"{{{SPREADSHEET_NS}}}si"):
+        parts = [t.text or "" for t in si.findall(f".//{{{SPREADSHEET_NS}}}t")]
+        strings.append("".join(parts))
+    return strings
+
+
+def _extract_recalc_values(recalc_path: str) -> dict[str, dict[str, tuple[str | None, str]]]:
+    """Extract {sheet_name: {coord: (cell_type, value_text)}} from a LibreOffice-recalculated workbook."""
+    values: dict[str, dict[str, tuple[str | None, str]]] = {}
+    with zipfile.ZipFile(recalc_path, "r") as zf:
+        shared = _read_shared_strings(zf)
+        sheet_map = _sheet_xml_map(zf)
+        for sheet_name, member in sheet_map.items():
+            if member not in zf.namelist():
+                continue
+            root = StdET.fromstring(zf.read(member))
+            sheet_vals: dict[str, tuple[str | None, str]] = {}
+            for c in root.findall(f".//{{{SPREADSHEET_NS}}}c"):
+                coord = c.get("r")
+                if not coord:
+                    continue
+                ctype = c.get("t")
+                v = c.find(f"{{{SPREADSHEET_NS}}}v")
+                if ctype == "s":
+                    if v is not None and v.text is not None:
+                        try:
+                            idx = int(v.text)
+                            if 0 <= idx < len(shared):
+                                sheet_vals[coord] = ("str", shared[idx])
+                        except ValueError:
+                            pass
+                elif ctype == "inlineStr":
+                    is_el = c.find(f"{{{SPREADSHEET_NS}}}is")
+                    if is_el is not None:
+                        txt = "".join(t.text or "" for t in is_el.findall(f".//{{{SPREADSHEET_NS}}}t"))
+                        sheet_vals[coord] = ("str", txt)
+                elif ctype in ("str", "b", "e"):
+                    if v is not None:
+                        sheet_vals[coord] = (ctype, v.text or "")
+                else:
+                    if v is not None and v.text is not None:
+                        sheet_vals[coord] = (None, v.text)
+            values[sheet_name] = sheet_vals
+    return values
+
+
+def _patch_sheet_xml(raw_xml: bytes, sheet_vals: dict[str, tuple[str | None, str]]) -> tuple[bytes, bool]:
+    """Patch only <v> and cell type `t` on formula cells (<c> with <f>), preserving all other XML and styles."""
+    if not sheet_vals:
+        return raw_xml, False
+    f_tag = f"{{{SPREADSHEET_NS}}}f"
+    v_tag = f"{{{SPREADSHEET_NS}}}v"
+    c_tag = f"{{{SPREADSHEET_NS}}}c"
+
+    if LxmlET is not None:
+        parser = LxmlET.XMLParser(remove_blank_text=False, resolve_entities=False)
+        root = LxmlET.fromstring(raw_xml, parser=parser)
+        changed = False
+        for c in root.iter(c_tag):
+            f_el = c.find(f_tag)
+            if f_el is None:
+                continue
+            coord = c.get("r")
+            if not coord or coord not in sheet_vals:
+                continue
+            ctype, vtext = sheet_vals[coord]
+            if ctype is None:
+                if "t" in c.attrib:
+                    del c.attrib["t"]
+            else:
+                c.set("t", ctype)
+            v_el = c.find(v_tag)
+            if v_el is None:
+                v_el = LxmlET.Element(v_tag)
+                f_idx = list(c).index(f_el)
+                c.insert(f_idx + 1, v_el)
+            v_el.text = vtext
+            changed = True
+        if not changed:
+            return raw_xml, False
+        return LxmlET.tostring(root, xml_declaration=True, encoding="UTF-8"), True
+
+    # Stdlib fallback: preserve all original xmlns declarations on the root element.
+    for prefix, uri in re.findall(r'xmlns(?::([A-Za-z0-9_.-]+))?="([^"]+)"', raw_xml.decode("utf-8", errors="ignore")[:4096]):
+        StdET.register_namespace(prefix, uri)
+    root = StdET.fromstring(raw_xml)
+    changed = False
+    for c in root.iter(c_tag):
+        f_el = c.find(f_tag)
+        if f_el is None:
+            continue
+        coord = c.get("r")
+        if not coord or coord not in sheet_vals:
+            continue
+        ctype, vtext = sheet_vals[coord]
+        if ctype is None:
+            c.attrib.pop("t", None)
+        else:
+            c.set("t", ctype)
+        v_el = c.find(v_tag)
+        if v_el is None:
+            v_el = StdET.Element(v_tag)
+            f_idx = list(c).index(f_el)
+            c.insert(f_idx + 1, v_el)
+        v_el.text = vtext
+        changed = True
+    if not changed:
+        return raw_xml, False
+    return StdET.tostring(root, encoding="utf-8", xml_declaration=True), True
+
+
+def _inject_cached_values(orig_path: str, recalc_path: str) -> None:
+    """Copy computed formula cached values from recalc_path into orig_path without altering styles/themes/formatting."""
+    recalc_vals = _extract_recalc_values(recalc_path)
+    orig_dir = str(Path(orig_path).parent)
+    fd, tmp_out = tempfile.mkstemp(prefix=".recalc-patch-", suffix=".xlsx", dir=orig_dir)
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(orig_path, "r") as zin:
+            sheet_map = _sheet_xml_map(zin)
+            member_to_sheet = {member: name for name, member in sheet_map.items()}
+            with zipfile.ZipFile(tmp_out, "w") as zout:
+                for info in zin.infolist():
+                    data = zin.read(info.filename)
+                    sheet_name = member_to_sheet.get(info.filename)
+                    if sheet_name and sheet_name in recalc_vals:
+                        data, _ = _patch_sheet_xml(data, recalc_vals[sheet_name])
+                    out_info = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+                    out_info.compress_type = info.compress_type
+                    out_info.external_attr = info.external_attr
+                    zout.writestr(out_info, data)
+        os.replace(tmp_out, orig_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_out)
+        raise
+
+
 def _recalc_with_profile(filename, abs_path, timeout, profile_dir: Path):
     started = time.monotonic()
     profile_url, err = setup_libreoffice_macro(profile_dir, timeout=timeout)
@@ -169,7 +348,11 @@ def _recalc_with_profile(filename, abs_path, timeout, profile_dir: Path):
 
     timeout = max(5, int(timeout - (time.monotonic() - started)))
 
-    before = _stamp(abs_path)
+    # Recalculate on a scratch copy so LibreOffice never overwrites the workbook's styles, themes, or formatting.
+    suffix = Path(abs_path).suffix or ".xlsx"
+    scratch_path = str(profile_dir / f"scratch{suffix}")
+    shutil.copy2(abs_path, scratch_path)
+    before = _stamp(scratch_path)
 
     cmd = [
         "soffice",
@@ -177,7 +360,7 @@ def _recalc_with_profile(filename, abs_path, timeout, profile_dir: Path):
         "--norestore",
         f"-env:UserInstallation={profile_url}",
         "vnd.sun.star.script:Standard.Module1.RecalculateAndSave?language=Basic&location=application",
-        abs_path,
+        scratch_path,
     ]
 
     if platform.system() == "Linux" and shutil.which("timeout"):
@@ -203,7 +386,7 @@ def _recalc_with_profile(filename, abs_path, timeout, profile_dir: Path):
         detail = (result.stderr or "").strip() or f"soffice exited {result.returncode}"
         return {"error": f"LibreOffice failed to recalculate: {detail}"}
 
-    if _stamp(abs_path) == before:
+    if _stamp(scratch_path) == before:
         return {
             "error": (
                 "LibreOffice exited cleanly but never rewrote the file, so nothing was "
@@ -212,7 +395,12 @@ def _recalc_with_profile(filename, abs_path, timeout, profile_dir: Path):
         }
 
     try:
-        wb = load_workbook(filename, data_only=True)
+        if zipfile.is_zipfile(abs_path) and zipfile.is_zipfile(scratch_path):
+            _inject_cached_values(abs_path, scratch_path)
+        else:
+            shutil.copy2(scratch_path, abs_path)
+
+        wb = load_workbook(scratch_path, data_only=True)
 
         excel_errors = [
             "#VALUE!",

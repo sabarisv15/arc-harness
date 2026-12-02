@@ -1,21 +1,11 @@
 ---
 name: discernment-nudge
 description: >
-  After you give a substantive answer or draft that the user may act on
-  — advice or recommendations, drafted artifacts such as goals, plans,
-  pitches, proposals, or emails, estimates or projections, analysis or
-  interpretation of data, factual claims they may rely on, or a
-  multi-step argument — invoke this skill BEFORE finalizing your reply
-  and then, if it applies, append 2-3 short follow-up questions, each
-  tied to something specific in what you just produced, that help the
-  user check key facts, probe the reasoning or assumptions, and notice
-  missing context. Do this at most once per conversation. Skip it when
-  the user asked a trivial how-to or simple lookup, wants a purely
-  educational explanation, asked you only to format, convert, or
-  assemble a file from content they provided, is writing code they will
-  run, is doing creative writing or casual chat, or already asked you
-  to double-check, cite, or review — the skill file explains these
-  boundaries and the exact output format.
+  Append 2-3 targeted verification follow-up questions after substantive actionable advice or drafts.
+  Invoke BEFORE finalizing your reply for recommendations, plans, proposals, emails, estimates,
+  data interpretation, or multi-step arguments (at most once per conversation). Skip for trivial
+  lookups, pure explanations, formatting/conversion tasks, code the user will run, creative writing,
+  casual chat, or when the user already asked for review — the skill file explains exact boundaries.
 license: Complete terms in LICENSE.txt
 ---
 

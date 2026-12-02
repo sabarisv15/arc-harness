@@ -40,6 +40,9 @@ pub struct RepetitionDetector {
     stats: HashMap<String, Vec<usize>>,
     last_index: usize,
     in_code_block: bool,
+    /// RDT-19: count of trailing unmatched backticks (0..=2) carried across streamed chunks so a ` ``` ` fence
+    /// split across two chunks (e.g. "``" then "`") is still detected.
+    tail_backticks: usize,
     pub hit: String,
 }
 
@@ -57,7 +60,20 @@ impl RepetitionDetector {
             return false;
         }
         let r = rx();
-        let fences = content.matches("```").count();
+        let mut fences = 0usize;
+        let mut run = self.tail_backticks;
+        for ch in content.chars() {
+            if ch == '`' {
+                run += 1;
+                if run == 3 {
+                    fences += 1;
+                    run = 0;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        self.tail_backticks = run;
         let divider = r.divider.is_match(content);
         if fences > 0 || r.table.is_match(content) || r.bullet.is_match(content) || r.num.is_match(content)
             || r.heading.is_match(content) || r.quote.is_match(content) || divider {
@@ -122,5 +138,25 @@ impl RepetitionDetector {
         }
         let periods: std::collections::HashSet<&[char]> = recent.windows(2).map(|w| &self.history[w[0]..w[1]]).collect();
         periods.len() <= CONTENT_LOOP_THRESHOLD / 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_chunk_code_fence_toggles_in_code_block_rdt_19() {
+        let mut d = RepetitionDetector::new();
+        assert!(!d.feed("hello ``"));
+        assert!(!d.feed("`python\n"));
+        assert!(d.in_code_block, "triple backtick split across chunks must enter code block");
+        let rep = "x".repeat(60);
+        for _ in 0..20 {
+            assert!(!d.feed(&rep), "repeated lines inside code block must not trigger loop");
+        }
+        assert!(!d.feed("``"));
+        assert!(!d.feed("`\n"));
+        assert!(!d.in_code_block, "closing fence split across chunks must exit code block");
     }
 }

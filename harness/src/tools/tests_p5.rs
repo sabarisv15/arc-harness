@@ -189,11 +189,15 @@ fn cc2_10_68_credentials_not_expanded_toward_remote_servers() {
     assert_eq!((c.headers["X-A"].as_str(), c.headers["X-B"].as_str(), c.headers["X-C"].as_str(), c.headers["X-D"].as_str()),
                ("", "", "", "<PLAIN>"));
     assert_eq!(c.warnings.iter().filter(|w| w.contains("credential variable")).count(), 5, "{:?}", c.warnings);
-    // a stdio server's own env still gets its variables (the rule is about remote servers)
-    let s = mcp::parse_entry_with("s", &json!({"command": "x", "env": {"T": "${GH_TOKEN}"}}), Scope::User, "s", &look, &[]).unwrap();
-    assert_eq!(s.env["T"], "<GH_TOKEN>");
+    // P3-06: credential variables are blocked for stdio servers too, while non-credential variables still expand
+    let s = mcp::parse_entry_with("s", &json!({"command": "x", "env": {"T": "${GH_TOKEN}", "P": "${PLAIN}"}}), Scope::User, "s", &look, &[]).unwrap();
+    assert_eq!(s.env["T"], "");
+    assert_eq!(s.env["P"], "<PLAIN>");
+    assert!(s.warnings.iter().any(|w| w.contains("GH_TOKEN") && w.contains("credential variable")), "{:?}", s.warnings);
     assert_eq!(mcp::url_origin("https://h.example/p/a?key=1"), "https://h.example:443");
-    assert_eq!(mcp::url_origin("http://u:pw@127.0.0.1:9000/x"), "http://127.0.0.1:9000");
+    // P3-07: userinfo in URL is rejected by url_host_port, while clean host:port parses normally
+    assert_eq!(mcp::url_origin("http://u:pw@127.0.0.1:9000/x"), "http://");
+    assert_eq!(mcp::url_origin("http://127.0.0.1:9000/x"), "http://127.0.0.1:9000");
     assert_eq!(c.raw["url"], "https://h.example/${REGION}/mcp?k=${GH_TOKEN:-x}");
 }
 

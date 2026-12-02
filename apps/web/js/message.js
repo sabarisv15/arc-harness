@@ -11,11 +11,12 @@ const MARK_FOR = { statusSearching: 'searching', statusQueue: 'reading', statusR
 
 // ARCNAVE: helpline numbers in a care card become tel: links (the same numbers index.html links in the empty state)
 const HELPLINES = /\b(14416|1098|112)\b/g;
+const HELPLINES_TEST = /\b(14416|1098|112)\b/;
 export function linkifyHelplines(root) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const nodes = [];
   let n;
-  while ((n = walker.nextNode())) if (HELPLINES.test(n.nodeValue) && !n.parentElement.closest('a, code, pre')) nodes.push(n);
+  while ((n = walker.nextNode())) if (HELPLINES_TEST.test(n.nodeValue) && !n.parentElement.closest('a, code, pre')) nodes.push(n);
   for (const node of nodes) {
     const frag = document.createDocumentFragment();
     let last = 0;

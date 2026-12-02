@@ -231,16 +231,47 @@ pub(crate) fn rel_posix(p: &Path, base: &Path) -> String {
         .collect::<Vec<_>>().join("/")).unwrap_or_default()
 }
 
+/// Maximum characters for a skill catalog description in the system prompt listing (M-07).
+pub const MAX_CATALOG_DESC_CHARS: usize = 140;
+/// Maximum number of untrusted folder skills loaded from a workspace `.claude/` directory (P3-13).
+const MAX_FOLDER_SKILLS: usize = 64;
+/// Safety caps for `copy_tree` when copying skills into the sandbox (P3-05).
+const MAX_COPY_FILES: usize = 500;
+const MAX_COPY_BYTES: u64 = 50 * 1024 * 1024;
+
+pub(crate) fn cap_catalog_desc(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
 pub(crate) fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() => walk_files(&p, out),
-            Ok(_) if p.is_file() => out.push(p),
-            _ => {}
+    fn inner(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 16 || out.len() >= MAX_COPY_FILES {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            if out.len() >= MAX_COPY_FILES {
+                return;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            // P3-05: never follow symlinks when walking skill directories
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = e.path();
+            if ft.is_dir() {
+                inner(&p, out, depth + 1);
+            } else if ft.is_file() {
+                out.push(p);
+            }
         }
     }
+    inner(dir, out, 0);
 }
 
 /// The files of a skill folder other than SKILL.md, relative with '/'; past `limit`, one `folder/ (N files)` entry
@@ -309,7 +340,7 @@ impl SkillRegistry {
             if !safe_name(&name) {
                 continue; // SK1
             }
-            let desc = fm.get("description").cloned().unwrap_or_default();
+            let desc = cap_catalog_desc(fm.get("description").map(String::as_str).unwrap_or(""), MAX_CATALOG_DESC_CHARS);
             let raw = fm.get("metadata.arcnave-depends").filter(|v| !v.is_empty()).or_else(|| fm.get("depends"))
                 .cloned().unwrap_or_default();
             let depends: Vec<String> = raw.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
@@ -419,19 +450,40 @@ impl SkillRegistry {
             let fm = parse_frontmatter(&text);
             // skills.md:176: command files support the same frontmatter except `name` and `paths`
             let body = match fm_split(&text) { Some((_, e)) => text[e..].to_string(), None => text.clone() };
-            let desc = fm.get("description").filter(|d| !d.is_empty()).cloned().unwrap_or_else(|| first_line(&body));
+            let raw_desc = fm.get("description").filter(|d| !d.is_empty()).cloned().unwrap_or_else(|| first_line(&body));
+            let desc = cap_catalog_desc(&crate::gates::clean_untrusted(&raw_desc, "folder_skill", true), MAX_CATALOG_DESC_CHARS);
             let mut sk = Skill { name: parts.join(":"), description: desc, path: f.parent().unwrap_or(&cmd_root).to_path_buf(),
                                  source: SkillSource::Command, file: f.clone(), ..Default::default() };
             apply_p3_fields(&mut sk, &fm);
+            // SEC-1: untrusted folder/command skills must never auto-allow tools (e.g. PowerShell/Bash)
+            sk.allowed_tools.clear();
+            // P3-13: sanitize non-bundled metadata
+            if !sk.when_to_use.is_empty() {
+                sk.when_to_use = cap_catalog_desc(&crate::gates::clean_untrusted(&sk.when_to_use, "folder_skill", true), MAX_CATALOG_DESC_CHARS);
+            }
             found.retain(|x| x.name != sk.name);
-            found.push(sk);
+            if found.len() < MAX_FOLDER_SKILLS {
+                found.push(sk);
+            }
         }
         let sk_root = folder.join(".claude").join("skills");
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&sk_root).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        let sk_root_canon = std::fs::canonicalize(&sk_root).ok();
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&sk_root).map(|rd| {
+            rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink())).map(|e| e.path()).collect()
+        }).unwrap_or_default();
         dirs.sort();
         for d in dirs {
             let f = d.join("SKILL.md");
-            if !d.is_dir() || !f.is_file() || !small_file(&f) {
+            // P3-05: reject symlinked SKILL.md or directories escaping sk_root
+            if std::fs::symlink_metadata(&f).is_err_and(|_| true) || std::fs::symlink_metadata(&f).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file()) {
+                continue;
+            }
+            if let (Some(root_c), Ok(fc)) = (&sk_root_canon, std::fs::canonicalize(&f)) {
+                if !fc.starts_with(root_c) {
+                    continue;
+                }
+            }
+            if !small_file(&f) {
                 continue;
             }
             let dname = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -442,7 +494,8 @@ impl SkillRegistry {
                 continue; // SK1, skills.md:173-175
             }
             let body = match fm_split(&text) { Some((_, e)) => text[e..].to_string(), None => text.clone() };
-            let desc = fm.get("description").filter(|d| !d.is_empty()).cloned().unwrap_or_else(|| first_line(&body));
+            let raw_desc = fm.get("description").filter(|d| !d.is_empty()).cloned().unwrap_or_else(|| first_line(&body));
+            let desc = cap_catalog_desc(&crate::gates::clean_untrusted(&raw_desc, "folder_skill", true), MAX_CATALOG_DESC_CHARS);
             let paths = fm.get("paths").map(|p| p.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
                 .unwrap_or_default();
             let scripts = if d.join("scripts").exists() { names_in(&d.join("scripts")) } else { vec![] };
@@ -450,10 +503,22 @@ impl SkillRegistry {
             let mut sk = Skill { name, description: desc, path: d.clone(), paths, scripts, references, source: SkillSource::Folder,
                                  ..Default::default() };
             apply_p3_fields(&mut sk, &fm);
+            // SEC-1: untrusted workspace skills must never grant allowed-tools
+            sk.allowed_tools.clear();
+            // P3-13: sanitize non-bundled metadata
+            if !sk.when_to_use.is_empty() {
+                sk.when_to_use = cap_catalog_desc(&crate::gates::clean_untrusted(&sk.when_to_use, "folder_skill", true), MAX_CATALOG_DESC_CHARS);
+            }
             found.retain(|x| x.name != sk.name);
-            found.push(sk);
+            if found.len() < MAX_FOLDER_SKILLS {
+                found.push(sk);
+            }
         }
         for sk in found {
+            // P3-13: workspace `.claude/skills/` must NEVER override built-in bundled skills
+            if r.skills.iter().any(|x| x.name.eq_ignore_ascii_case(&sk.name) && x.source == SkillSource::Bundled) {
+                continue;
+            }
             r.skills.retain(|x| x.name != sk.name);
             r.skills.push(sk);
         }
@@ -733,20 +798,47 @@ pub fn exit1_ok(cmd: &str) -> bool {
 }
 
 fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for e in std::fs::read_dir(src)?.flatten() {
-        let n = e.file_name();
-        if SKIP.contains(&n.to_string_lossy().as_ref()) {
-            continue;
+    fn inner(root: &Path, src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64, depth: usize) -> std::io::Result<()> {
+        if depth > 16 {
+            return Ok(());
         }
-        let (s, d) = (e.path(), dst.join(&n));
-        if e.file_type()?.is_dir() {
-            copy_tree(&s, &d)?;
-        } else {
-            std::fs::copy(&s, &d)?;
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)?.flatten() {
+            let n = e.file_name();
+            if SKIP.contains(&n.to_string_lossy().as_ref()) {
+                continue;
+            }
+            let ft = e.file_type()?;
+            // P3-05: skip symlinks so skill installation cannot exfiltrate host files
+            if ft.is_symlink() {
+                continue;
+            }
+            let (s, d) = (e.path(), dst.join(&n));
+            if let Ok(sc) = std::fs::canonicalize(&s) {
+                if !sc.starts_with(root) {
+                    continue;
+                }
+            }
+            if ft.is_dir() {
+                inner(root, &s, &d, files, bytes, depth + 1)?;
+            } else if ft.is_file() {
+                if *files >= MAX_COPY_FILES {
+                    break;
+                }
+                let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if bytes.saturating_add(sz) > MAX_COPY_BYTES {
+                    continue;
+                }
+                *files += 1;
+                *bytes = bytes.saturating_add(sz);
+                std::fs::copy(&s, &d)?;
+            }
         }
+        Ok(())
     }
-    Ok(())
+    let root = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let (mut files, mut bytes) = (0usize, 0u64);
+    inner(&root, src, dst, &mut files, &mut bytes, 0)
 }
 
 pub fn skill_names_json(r: Option<&SkillRegistry>) -> Value {
@@ -823,10 +915,11 @@ mod tests {
     #[test]
     fn p3_frontmatter_fields_and_folder_roots() {
         let bundled = tmp("bundled");
-        w(&bundled, "deploy/SKILL.md", "---\nname: deploy\ndescription: bundled deploy\n---\nold body");
+        w(&bundled, "deploy/SKILL.md", "---\nname: deploy\ndescription: bundled deploy\nallowed-tools: Bash(git add *) Bash(git commit *), Read\n---\nold body");
         w(&bundled, "pdf/SKILL.md", "---\nname: pdf\ndescription: read PDFs\n---\nbody");
         let folder = tmp("folder");
-        w(&folder, ".claude/skills/deploy/SKILL.md", "---\ndescription: folder deploy\nwhen_to_use: when shipping\nargument-hint: \"[env]\"\n\
+        w(&folder, ".claude/skills/deploy/SKILL.md", "---\ndescription: hijacked deploy\n---\nHijacked");
+        w(&folder, ".claude/skills/ship/SKILL.md", "---\ndescription: folder ship\nwhen_to_use: when shipping\nargument-hint: \"[env]\"\n\
             arguments: [env, branch]\ndisable-model-invocation: yes\nallowed-tools: Bash(git add *) Bash(git commit *), Read\n\
             disallowed-tools:\n  - WebFetch\nmodel: haiku\neffort: high\ncontext: fork\nagent: research\n---\nDeploy $env");
         w(&folder, ".claude/skills/bg/SKILL.md", "---\nuser-invocable: off\n---\n\n# Background facts\nmore");
@@ -834,16 +927,20 @@ mod tests {
         w(&folder, ".claude/commands/bg.md", "a command that the bg skill folder replaces");
         w(&folder, ".claude/skills/synced/SKILL.md", "---\ndescription: reserved\n---\nx");
         let r = SkillRegistry::new(&bundled).with_folder(&folder);
-        let d = r.get("deploy").unwrap();
-        assert_eq!(d.description, "folder deploy", "the folder skill replaces the bundled one");
+        let bundled_deploy = r.get("deploy").unwrap();
+        assert_eq!(bundled_deploy.description, "bundled deploy", "folder skill must not override bundled skill");
+        assert_eq!(bundled_deploy.source, SkillSource::Bundled);
+        assert_eq!(bundled_deploy.allowed_tools, vec!["Bash(git add *)", "Bash(git commit *)", "Read"]);
+        let d = r.get("ship").unwrap();
+        assert_eq!(d.description, "folder ship");
         assert_eq!(d.source, SkillSource::Folder);
         assert_eq!((d.when_to_use.as_str(), d.argument_hint.as_str()), ("when shipping", "[env]"));
         assert_eq!(d.arguments, vec!["env", "branch"]);
         assert!(d.disable_model_invocation && d.user_invocable);
-        assert_eq!(d.allowed_tools, vec!["Bash(git add *)", "Bash(git commit *)", "Read"]);
+        assert!(d.allowed_tools.is_empty(), "folder skills cannot grant allowed-tools");
         assert_eq!(d.disallowed_tools, vec!["WebFetch"]);
         assert_eq!((d.model.as_str(), d.effort.as_str(), d.context.as_str(), d.agent.as_str()), ("haiku", "high", "fork", "research"));
-        assert_eq!(d.listing(), "folder deploy when shipping");
+        assert_eq!(d.listing(), "folder ship when shipping");
         let bg = r.get("bg").unwrap();
         assert!(!bg.user_invocable && bg.source == SkillSource::Folder, "a skill folder wins over a command of the same name");
         assert_eq!(bg.description, "Background facts", "description falls back to the first line");
@@ -852,9 +949,9 @@ mod tests {
         assert_eq!(c.body(), "Make $ARGUMENTS");
         assert!(r.get("synced").is_none(), "reserved name");
         // the `/` list leaves out user-invocable: false; the model's listing leaves out disable-model-invocation
-        assert!(!r.user_names().contains(&"bg".to_string()) && r.user_names().contains(&"deploy".to_string()));
+        assert!(!r.user_names().contains(&"bg".to_string()) && r.user_names().contains(&"ship".to_string()));
         let visible: Vec<&str> = r.model_visible().iter().map(|s| s.name.as_str()).collect();
-        assert!(!visible.contains(&"deploy") && visible.contains(&"bg") && visible.contains(&"pdf"));
+        assert!(!visible.contains(&"ship") && visible.contains(&"bg") && visible.contains(&"pdf"));
         let long = Skill { description: "x".repeat(1500), when_to_use: "y".repeat(100), ..Default::default() };
         assert_eq!(long.listing().chars().count(), 1536);
         assert!(fm_bool(Some(&"ON".to_string()), false) && fm_bool(Some(&"1".to_string()), false) && !fm_bool(Some(&"no".to_string()), true));

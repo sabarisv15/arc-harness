@@ -26,6 +26,22 @@ REASON = ("Your answer says there is a picture, but it has no ```widget:lab or `
           "what to try. Do not repeat the explanation or the example that are already written.")
 
 
+_WIDGET_FENCE = re.compile(r"(?m)^ {0,3}```widget:[A-Za-z0-9_-]+\s*$")
+
+
+def _promises_picture(text: str) -> bool:
+    """True only when a picture word and a promise word appear near each other (same paragraph / <=160 chars) (PY-06)."""
+    for para in re.split(r"\n\s*\n", text):
+        p_spans = [m.span() for m in PICTURE.finditer(para)]
+        if not p_spans:
+            continue
+        for q in PROMISE.finditer(para):
+            qs, qe = q.span()
+            if any(abs(ps - qs) <= 160 or abs(pe - qe) <= 160 for ps, pe in p_spans):
+                return True
+    return False
+
+
 def main() -> int:
     try:
         ev = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")   # the harness sends UTF-8
@@ -36,9 +52,9 @@ def main() -> int:
     if ev.get("picture_pending"):      # 2026-11-07: make_picture's job adds the picture under this answer
         return 0
     text = str(ev.get("last_assistant_message") or "")
-    if "```widget:" in text:
+    if _WIDGET_FENCE.search(text):
         return 0
-    if PICTURE.search(text) and PROMISE.search(text):
+    if _promises_picture(text):
         sys.stderr.write(REASON)
         return 2
     return 0

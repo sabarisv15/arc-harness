@@ -1,13 +1,13 @@
 // Right panel: Sources of an answer (with the page image) and the chat's Files (with previews), like Perplexity's
 // sources view and Claude's artifact panel. On phones it is a full-screen sheet.
-import { el, iconBtn, fmtBytes, fileKind, fileTile, copyText, toast } from './util.js';
+import { el, iconBtn, fmtBytes, fileKind, fileTile, copyText, toast, safeHttpUrl } from './util.js';
 import { pageSrcdoc } from '../../js/sandbox.js';   // ARCNAVE: .html file -> sandboxed srcdoc + CSP
 import { icon } from './icons.js';
 import { renderTextInto } from '../../js/markdown.js';
 import { highlight } from './answer.js';
 import { officePreview } from './ooxml.js';
 import { renderMermaid, jsxSrcdoc, withErrorHook, withHooks, watchFrameErrors, versionsButton, canEdit, openEditor, selectionEdit,
-  attachArtifactApi, isDeck, deckSrcdoc, deckControls, officeRendered, slideViewer } from './artifacts2.js';
+  attachArtifactApi, isDeck, deckSrcdoc, deckControls, officeRendered, revokeOfficeBlob, slideViewer } from './artifacts2.js';
 import { confirmDialog } from './dialogs.js';
 import { API_SHIM as API_SHIM_TAG } from './artifacts2.js';
 import { api } from './api.js';
@@ -93,7 +93,11 @@ export class Panel {
     if (focus) requestAnimationFrame(() => (this.body.querySelector('button, a') || this.body).focus({ preventScroll: true }));
   }
 
-  hide() { this.el.hidden = true; }
+  hide() {
+    if (this.viewAbort) { this.viewAbort.abort(); this.viewAbort = null; }
+    revokeOfficeBlob();
+    this.el.hidden = true;
+  }
 
   render() {
     for (const [k, b] of Object.entries(this.tabBtns)) {
@@ -155,13 +159,13 @@ export class Panel {
       const li = el('li');
       const b = el('button', 'pn-src'); b.type = 'button';
       const web = s.kind === 'web';
-      const n = el('span', 'pn-n', String(web ? s.n - 100 : s.n));
+      const n = el('span', 'pn-n', String(web && s.n > 100 ? s.n - 100 : s.n));
       const t = el('span', 'pn-src-text');
       // web hits (audit B4): title, then the site and date; a click opens the page in the browser
       t.append(el('span', 'pn-src-doc', web ? s.doc : `${s.doc} · p. ${s.page}`), el('span', 'pn-src-snip', web ? [s.docId, s.page].filter(Boolean).join(' · ') : s.snippet));
       b.append(n, t);
       if (web) { b.append(icon('externalLink', { size: 14 })); b.classList.add('pn-src--web'); }
-      b.addEventListener('click', () => { if (web) { if (s.url) window.open(s.url, '_blank', 'noopener'); return; } this.detail = { type: 'source', s }; this.render(); });
+      b.addEventListener('click', () => { if (web) { const u = safeHttpUrl(s.url); if (u) window.open(u, '_blank', 'noopener,noreferrer'); return; } this.detail = { type: 'source', s }; this.render(); });
       li.appendChild(b);
       ul.appendChild(li);
     }
@@ -251,7 +255,11 @@ export class Panel {
     if (!f.upload) selectionEdit(view, f.path, { signal });
     const textual = ['code', 'doc', 'sheet'].includes(k.kind) && k.ext !== 'docx' && k.ext !== 'xlsx';
     copy.hidden = !textual;
-    if (k.kind === 'image') { const img = el('img', 'pn-img'); img.src = url; img.alt = f.path; view.appendChild(img); return; }
+    if (k.kind === 'image') {
+      const img = el('img', 'pn-img'); img.src = url; img.alt = f.path;
+      img.onerror = () => { view.textContent = ''; view.appendChild(empty('fileWarning', 'Could not load this image', 'Download it to view it in another app.')); };
+      view.appendChild(img); return;
+    }
     if (k.kind === 'pdf') { const fr = el('iframe', 'pn-pdf'); fr.src = url; fr.title = f.path; view.appendChild(fr); return; }
     if (page) {
       const tabs = el('div', 'pn-seg');
@@ -259,13 +267,15 @@ export class Panel {
       bPrev.type = bCode.type = 'button';
       tabs.append(bPrev, bCode);
       this.body.insertBefore(tabs, view);
+      let tabSeq = 0;
       const showPage = async () => {
+        const seq = ++tabSeq;
         bPrev.setAttribute('aria-pressed', 'true'); bCode.setAttribute('aria-pressed', 'false');
         view.textContent = '';
         let html = '';
-        try { const r = await fetch(url, { credentials: 'same-origin' }); if (!r.ok) throw new Error(r.status); html = await r.text(); }
-        catch (e) { view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
-        if (!view.isConnected) return;
+        try { const r = await fetch(url, { credentials: 'same-origin', signal }); if (!r.ok) throw new Error(r.status); html = await r.text(); }
+        catch (e) { if (e.name !== 'AbortError' && seq === tabSeq && view.isConnected) view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
+        if (seq !== tabSeq || signal?.aborted || !view.isConnected) return;
         const web = this.webOn();
         const fr = el('iframe', 'pn-htmlpage');
         fr.setAttribute('sandbox', 'allow-scripts');            // no same-origin, popups, forms or top navigation
@@ -277,8 +287,8 @@ export class Panel {
         // a slide deck (slides = elements with class "slide") gets the deck editor and Present (ha-17153992:84-200)
         if (own && isDeck(html)) {
           doc = deckSrcdoc(doc);
-          // 2026-11-28 audit: a deck with its own scripts is not saved from the live page (artifacts2.js deckControls)
-          view.appendChild(deckControls(fr, { signal, scripted: /<script\b/i.test(html), onSave: async (text) => {
+          // 2026-11-28 audit: a deck with its own scripts or inline handlers is not saved from the live page
+          view.appendChild(deckControls(fr, { signal, scripted: /<script\b|\bon[a-z]+\s*=|javascript:/i.test(html), onSave: async (text) => {
             try {
               await api(`/api/threads/${encodeURIComponent(this.threadId)}/files/${f.path.split('/').map(encodeURIComponent).join('/')}`,
                 { method: 'PUT', raw: true, body: text, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
@@ -294,11 +304,12 @@ export class Panel {
       };
       bPrev.addEventListener('click', showPage);
       bCode.addEventListener('click', () => {
+        tabSeq++;
         bPrev.setAttribute('aria-pressed', 'false'); bCode.setAttribute('aria-pressed', 'true');
-        this.showText(view, url, k, copy);
+        this.showText(view, url, k, copy, signal);
       });
       copy.onclick = async () => {                               // copies the source in Preview too
-        try { const r = await fetch(url, { credentials: 'same-origin' }); if (r.ok && await copyText(await r.text())) toast('Copied'); } catch (e) { /* not copied */ }
+        try { const r = await fetch(url, { credentials: 'same-origin' }); if (r.ok && await copyText(await r.text())) toast('Copied'); else toast('Could not copy'); } catch (e) { toast('Could not copy'); }
       };
       showPage();
       return;
@@ -311,21 +322,29 @@ export class Panel {
       bPrev.type = bCode.type = 'button';
       tabs.append(bPrev, bCode);
       this.body.insertBefore(tabs, view);
+      let tabSeq = 0;
       const showPrev = async () => {
+        const seq = ++tabSeq;
         bPrev.setAttribute('aria-pressed', 'true'); bCode.setAttribute('aria-pressed', 'false');
         view.textContent = '';
         let src = '';
-        try { const r = await fetch(url, { credentials: 'same-origin' }); if (!r.ok) throw new Error(r.status); src = await r.text(); }
-        catch (e) { view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
+        try { const r = await fetch(url, { credentials: 'same-origin', signal }); if (!r.ok) throw new Error(r.status); src = await r.text(); }
+        catch (e) { if (e.name !== 'AbortError' && seq === tabSeq && view.isConnected) view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
+        if (seq !== tabSeq || signal?.aborted || !view.isConnected) return;
         if (isMmd) { const box = el('div', 'mmd-view pn-mmd'); view.appendChild(box); renderMermaid(box, src); return; }
         const fr = el('iframe', 'pn-htmlpage');
         fr.setAttribute('sandbox', 'allow-scripts'); fr.setAttribute('referrerpolicy', 'no-referrer'); fr.title = f.path;
         view.appendChild(fr);
         watchFrameErrors(fr, f.path, { signal });
         if (!f.upload && this.threadId) attachArtifactApi(fr, { threadId: this.threadId, path: f.path, signal, confirm: (title, text) => confirmDialog({ title, text, confirm: 'Allow', danger: false }) });
-        try { const d = await jsxSrcdoc(src, this.webOn()); fr.srcdoc = (!f.upload && this.threadId) ? d.replace('<div id="root">', API_SHIM_TAG + '<div id="root">') : d; }
+        try {
+          const d = await jsxSrcdoc(src, this.webOn());
+          if (seq !== tabSeq || signal?.aborted || !fr.isConnected) return;
+          fr.srcdoc = (!f.upload && this.threadId) ? d.replace('<div id="root">', API_SHIM_TAG + '<div id="root">') : d;
+        }
         catch (e) {
           fr.remove();
+          if (seq !== tabSeq || !view.isConnected) return;
           const bar = el('div', 'pn-fixbar');
           bar.append(icon('circleAlert', { size: 15 }), el('span', '', 'This component does not compile: ' + String(e.message || e).split('\n')[0].slice(0, 240)));
           const fix = el('button', 'an-btn an-btn--primary an-btn--sm', 'Try fixing'); fix.type = 'button';
@@ -335,7 +354,7 @@ export class Panel {
         }
       };
       bPrev.addEventListener('click', showPrev);
-      bCode.addEventListener('click', () => { bPrev.setAttribute('aria-pressed', 'false'); bCode.setAttribute('aria-pressed', 'true'); this.showText(view, url, { ...k, kind: 'code', ext: isMmd ? 'text' : 'js' }, copy); });
+      bCode.addEventListener('click', () => { tabSeq++; bPrev.setAttribute('aria-pressed', 'false'); bCode.setAttribute('aria-pressed', 'true'); this.showText(view, url, { ...k, kind: 'code', ext: isMmd ? 'text' : 'js' }, copy, signal); });
       copy.hidden = false;
       showPrev();
       return;
@@ -357,15 +376,18 @@ export class Panel {
       // ha-17153992:86,100-108) instead of the browser's PDF viewer; other Office files keep the rendered PDF
       const surl = f.upload ? `/api/uploads/${encodeURIComponent(f.upload)}/slides`
         : `/api/threads/${encodeURIComponent(this.threadId)}/slides/${f.path.split('/').map(encodeURIComponent).join('/')}`;
+      let tabSeq = 0;
       const look = async () => {
+        const seq = ++tabSeq;
         bLook.setAttribute('aria-pressed', 'true'); bText.setAttribute('aria-pressed', 'false'); view.textContent = '';
-        try { if (deck) await slideViewer(view, surl, { signal }); else await officeRendered(view, rurl); }
-        catch (e) { view.textContent = ''; view.appendChild(empty('fileWarning', 'Could not render this file', String(e.message || e) + ' The text view still works.')); }
+        try { if (deck) await slideViewer(view, surl, { signal }); else await officeRendered(view, rurl, { signal }); }
+        catch (e) { if (e.name !== 'AbortError' && seq === tabSeq && view.isConnected) { view.textContent = ''; view.appendChild(empty('fileWarning', 'Could not render this file', String(e.message || e) + ' The text view still works.')); } }
       };
       const text = async () => {
+        const seq = ++tabSeq;
         bLook.setAttribute('aria-pressed', 'false'); bText.setAttribute('aria-pressed', 'true'); view.textContent = '';
-        try { if (await officePreview(view, url, k.ext)) return; } catch { /* below */ }
-        view.appendChild(empty('file', 'No text view for this file', 'Use “As it looks”, or download it.'));
+        try { if (await officePreview(view, url, k.ext, { signal })) return; } catch (e) { if (e.name === 'AbortError') return; }
+        if (seq === tabSeq && view.isConnected) view.appendChild(empty('file', 'No text view for this file', 'Use “As it looks”, or download it.'));
       };
       bLook.addEventListener('click', look); bText.addEventListener('click', text);
       look();
@@ -373,25 +395,25 @@ export class Panel {
     }
     // 2026-11-18: Word, Excel and PowerPoint files show their text, tables and sheets (js/ooxml.js)
     if (['docx', 'xlsx', 'pptx'].includes(k.ext)) {
-      try { if (await officePreview(view, url, k.ext)) return; }
-      catch (e) { view.appendChild(empty('fileWarning', 'Could not show this file', 'Download it to open it in another app.')); return; }
+      try { if (await officePreview(view, url, k.ext, { signal })) return; }
+      catch (e) { if (e.name !== 'AbortError' && view.isConnected) view.appendChild(empty('fileWarning', 'Could not show this file', 'Download it to open it in another app.')); return; }
     }
     if (!textual) { view.appendChild(empty('file', 'No preview for this file type', 'Download it to open it in another app.')); return; }
-    await this.showText(view, url, k, copy);
+    await this.showText(view, url, k, copy, signal);
   }
 
-  async showText(view, url, k, copy) {
+  async showText(view, url, k, copy, signal) {
     view.textContent = '';
     view.appendChild(el('div', 'an-skeleton pn-skel'));
     let text = '';
     try {
-      const res = await fetch(url, { credentials: 'same-origin' });
+      const res = await fetch(url, { credentials: 'same-origin', signal });
       if (!res.ok) throw new Error(res.status);
       text = await res.text();
-    } catch (e) { view.textContent = ''; view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); return; }
-    if (!view.isConnected) return;
+    } catch (e) { if (e.name !== 'AbortError' && view.isConnected) { view.textContent = ''; view.appendChild(empty('fileWarning', 'Could not load this file', 'It may have been removed.')); } return; }
+    if (signal?.aborted || !view.isConnected) return;
     view.textContent = '';
-    copy.onclick = async () => { if (await copyText(text)) toast('Copied'); };
+    copy.onclick = async () => { if (await copyText(text)) toast('Copied'); else toast('Could not copy'); };
     if (k.ext === 'md' || k.ext === 'txt') {
       const md = el('div', 'md pn-md');
       if (k.ext === 'md') renderTextInto(md, text); else { md.appendChild(el('pre', 'pn-plain', text)); }

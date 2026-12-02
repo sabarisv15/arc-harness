@@ -8,8 +8,10 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use regex::Regex;
 
 /// Size past which the log is rotated to `.1`.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -40,10 +42,58 @@ fn now_iso() -> String {
     format!("{}.{:03}Z", s.trim_end_matches('Z'), d.subsec_millis())
 }
 
+/// Redact common secrets, bearer tokens, JWTs, API keys, and credential key-value pairs before logging or returning.
+pub fn redact_secrets(input: &str) -> String {
+    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let pats = PATTERNS.get_or_init(|| {
+        [
+            (r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", "${1}[REDACTED]"),
+            (r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b", "[REDACTED_JWT]"),
+            (r"\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,})\b", "[REDACTED_KEY]"),
+            (r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b", "[REDACTED_AWS_KEY]"),
+            (
+                r#"(?i)((?:client_secret|refresh_token|access_token|api_key|api_token|password|passwd|secret_key)["']?\s*[:=]\s*["']?)[^\s"',;}{]{4,}"#,
+                "${1}[REDACTED]",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(p, r)| Regex::new(p).ok().map(|re| (re, r)))
+        .collect()
+    });
+    let mut out = crate::gates::redact_tokens(input).0;
+    for (re, rep) in pats {
+        out = re.replace_all(&out, *rep).into_owned();
+    }
+    out
+}
+
+fn json_logging_enabled() -> bool {
+    matches!(
+        std::env::var("ARCNAVE_LOG_JSON").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes")
+    )
+}
+
+/// Format a structured JSON log line (redacted and length-bounded).
+pub fn format_json_line(level: &str, msg: &str) -> String {
+    let clean = redact_secrets(msg);
+    let mut m: String = clean.chars().take(MAX_LINE_CHARS).collect();
+    if clean.chars().count() > MAX_LINE_CHARS {
+        m.push_str(" ...[cut]");
+    }
+    let obj = serde_json::json!({
+        "ts": now_iso(),
+        "level": level,
+        "msg": m,
+    });
+    format!("{obj}\n")
+}
+
 /// One line: newlines in the message are kept on the same line as " | " so each entry stays one line.
 pub fn format_line(level: &str, msg: &str) -> String {
-    let mut m: String = msg.chars().take(MAX_LINE_CHARS).collect();
-    if msg.chars().count() > MAX_LINE_CHARS {
+    let clean = redact_secrets(msg);
+    let mut m: String = clean.chars().take(MAX_LINE_CHARS).collect();
+    if clean.chars().count() > MAX_LINE_CHARS {
         m.push_str(" ...[cut]");
     }
     let m = m.replace("\r\n", " | ").replace(['\n', '\r'], " | ");
@@ -54,7 +104,12 @@ pub fn format_line(level: &str, msg: &str) -> String {
 pub fn write(level: &str, msg: &str) {
     let g = FILE.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(p) = g.as_ref() else { return };
-    let _ = append_rotating(p, &format_line(level, msg), MAX_BYTES);
+    let line = if json_logging_enabled() {
+        format_json_line(level, msg)
+    } else {
+        format_line(level, msg)
+    };
+    let _ = append_rotating(p, &line, MAX_BYTES);
 }
 
 /// Append `line` to `p`; a file already past `max` bytes is first renamed to `<p>.1` (replacing an older `.1`).
@@ -152,5 +207,28 @@ mod tests {
         assert_eq!(panic_text(&*a), "lit");
         assert_eq!(panic_text(&*b), "fmt 1");
         assert_eq!(panic_text(&*c), "(panic without a message)");
+    }
+
+    #[test]
+    fn redacts_bearer_jwt_api_keys_and_kv_secrets() {
+        let msg = "Authorization: Bearer super_secret_token_12345 sk-proj-abcdefghijklmnopqr \
+            eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123 \
+            client_secret=mysecretval ASIA1234567890ABCDEF";
+        let out = format_line("WARN", msg);
+        assert!(!out.contains("super_secret_token_12345"), "{out}");
+        assert!(!out.contains("sk-proj-abcdefghijklmnopqr"), "{out}");
+        assert!(!out.contains("signature123"), "{out}");
+        assert!(!out.contains("mysecretval"), "{out}");
+        assert!(!out.contains("ASIA1234567890ABCDEF"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+    }
+
+    #[test]
+    fn json_line_is_valid_and_redacted() {
+        let line = format_json_line("INFO", "token Bearer abcdefgh12345678");
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["level"], "INFO");
+        assert!(v["ts"].as_str().unwrap().ends_with('Z'));
+        assert!(!v["msg"].as_str().unwrap().contains("abcdefgh12345678"));
     }
 }

@@ -7,8 +7,9 @@
 from .config import SafetyConfig
 from .lexicon import Lexicon, LexiconError, default_lexicon, reload_default
 from .messages import get_message, pick_language, reply_text, sensitive_footer
-from .results import Action, Category, InputDecision
-from .screen import screen_input
+from .results import Action, Category, InputDecision, OutputAction, OutputDecision
+from .screen import screen_input, screen_output
 
-__all__ = ["Action", "Category", "InputDecision", "Lexicon", "LexiconError", "SafetyConfig", "default_lexicon",
-           "get_message", "pick_language", "reload_default", "reply_text", "screen_input", "sensitive_footer"]
+__all__ = ["Action", "Category", "InputDecision", "Lexicon", "LexiconError", "OutputAction", "OutputDecision",
+           "SafetyConfig", "default_lexicon", "get_message", "pick_language", "reload_default", "reply_text",
+           "screen_input", "screen_output", "sensitive_footer"]

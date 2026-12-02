@@ -348,8 +348,9 @@ select option { background: var(--color-raised); color: var(--color-text); }
 @keyframes pd-settle-cool { from { color: var(--color-text); } }
 
 @media (prefers-reduced-motion: reduce) {
+  .model-menu.mm5, .mm5 * { animation: none !important; transition: none !important; }
   .dock-shell.has-plan .composer-card { transition: none; }
-  .plan-card.is-docked, .plan-card.is-docked.leaving, .plan-card.is-docked .plan-item.fx-done .plan-text { animation: none; }
+  .plan-card.is-docked, .plan-card.is-docked.leaving, .plan-card.is-docked .plan-item.fx-now, .plan-card.is-docked .plan-item.fx-done .plan-text { animation: none; }
 }
 
 /* ================================================================ 2026-11-26: sidebar open / close (main.js slideSidebar)

@@ -12,7 +12,14 @@ const { Broker, Settings } = require('../browser.cjs');
 const { Workflows, SECRET } = require('../workflows.cjs');
 
 const OUT = path.resolve(process.argv[2] || path.join(require('node:os').tmpdir(), 'arcnave-ext-test'));
-const CHROME = process.argv[3] || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const CHROME = process.argv[3] || (process.platform === 'win32'
+  ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
+  : '/usr/bin/google-chrome');
+if (!fs.existsSync(CHROME)) {
+  const { test } = require('node:test');
+  test('chrome-extension.test.cjs (Chrome E2E — requires local Chrome binary)', { skip: `Chrome binary not found at ${CHROME}` }, () => {});
+  return;
+}
 const EXT = path.resolve(__dirname, '..', '..', 'chrome-extension');
 fs.mkdirSync(OUT, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

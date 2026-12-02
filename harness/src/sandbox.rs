@@ -130,6 +130,81 @@ pub const PROTECTED_REL: [&str; 22] = [".git/hooks", ".git/config", ".bashrc", "
     ".zprofile", ".gitconfig", ".gitmodules", ".vscode", ".idea", ".claude/settings.json", ".claude/settings.local.json",
     ".claude/hooks", ".claude/skills", ".claude/agents", ".claude/commands", ".mcp.json", "HEAD", "objects", "refs", "config"];
 
+/// Static protected paths for `srt` denyWrite rules (SEC-5): denies protected paths even before they exist so a
+/// sandboxed command cannot create `.claude/skills/`, `.mcp.json`, `.vscode/`, or a `.git` file mid-session.
+pub fn protected_static(workdir: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = PROTECTED_REL.iter().copied().filter(|rel| {
+        if *rel == "config" {
+            // A project's existing `config/` directory stays writable.
+            !std::fs::symlink_metadata(Path::new(workdir).join(rel)).is_ok_and(|md| md.is_dir())
+        } else {
+            true
+        }
+    }).collect();
+    if !std::fs::symlink_metadata(Path::new(workdir).join(".git")).is_ok_and(|md| md.is_dir()) {
+        out.push(".git");
+    }
+    out
+}
+
+/// True if `p` or any of its existing ancestor components is a symlink.
+fn has_symlink_component(p: &Path) -> bool {
+    let mut cur = PathBuf::new();
+    for c in p.components() {
+        cur.push(c.as_os_str());
+        if let Ok(md) = std::fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// SEC-2: Validate a linked git worktree's `.git` `gitdir:` file on the host BEFORE session start.
+/// Returns the canonicalized main `.git` directory only when `.git` is a regular file (not a symlink), the target
+/// contains `/.git/worktrees/`, has no symlink components, is a real directory, and holds valid git metadata
+/// (`HEAD` file + `objects/` and `refs/` directories, none symlinks).
+pub fn validate_worktree_gitdir(workdir: &str) -> Option<PathBuf> {
+    let dotgit = Path::new(workdir).join(".git");
+    let md = std::fs::symlink_metadata(&dotgit).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return None;
+    }
+    let t = std::fs::read_to_string(&dotgit).ok()?;
+    let gd = t.trim().strip_prefix("gitdir:")?.trim().replace('\\', "/");
+    let i = gd.find("/.git/worktrees/")?;
+    let main_str = &gd[..i + 5];
+    let host_main = if cfg!(windows) && main_str.starts_with("/mnt/") {
+        let rest = &main_str[5..];
+        let mut chars = rest.chars();
+        let drv = chars.next()?;
+        if !drv.is_ascii_alphabetic() || chars.next() != Some('/') {
+            return None;
+        }
+        PathBuf::from(format!("{}:/{}", drv.to_ascii_uppercase(), chars.as_str()))
+    } else if main_str.starts_with('/') || (main_str.len() >= 2 && main_str.as_bytes()[1] == b':') {
+        PathBuf::from(main_str)
+    } else {
+        Path::new(workdir).join(main_str)
+    };
+    if has_symlink_component(&host_main) {
+        return None;
+    }
+    let main_md = std::fs::symlink_metadata(&host_main).ok()?;
+    if main_md.file_type().is_symlink() || !main_md.is_dir() {
+        return None;
+    }
+    let canon = strip_verbatim(std::fs::canonicalize(&host_main).ok()?);
+    let head_ok = std::fs::symlink_metadata(canon.join("HEAD")).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+    let obj_ok = std::fs::symlink_metadata(canon.join("objects")).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    let refs_ok = std::fs::symlink_metadata(canon.join("refs")).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    if !head_ok || !obj_ok || !refs_ok {
+        return None;
+    }
+    Some(canon)
+}
+
 /// The PROTECTED_REL entries present in `workdir` (a link counts). A top-level `config` counts only as a file, as in
 /// Claude Code ("A file named config is denied even with no HEAD"); a project's config/ folder stays writable.
 pub fn protected_existing(workdir: &str) -> Vec<&'static str> {
@@ -515,6 +590,8 @@ pub struct Sandbox {
     pub isolation_reason: String,
     /// hosts web_fetch may read in this chat (shared with the orchestrator)
     pub web_hosts: Arc<Mutex<BTreeSet<String>>>,
+    /// SEC-2: validated main `.git` directory of a linked worktree, snapshotted once before session start.
+    initial_git_common: Option<PathBuf>,
 }
 
 /// argv, cwd, env (None = inherit), and a cleanup folder.
@@ -531,6 +608,7 @@ impl Sandbox {
         let cfg = &settings.sandbox;
         let _ = std::fs::create_dir_all(workdir);
         let wd = resolve(Path::new(workdir)).to_string_lossy().into_owned();
+        let initial_git_common = validate_worktree_gitdir(&wd);
         let backend = backend.map(String::from).unwrap_or_else(|| cfg.backend.clone());
         let isolation = if backend == "native" { cfg.native_isolation.clone() } else { String::new() };
         Self {
@@ -550,6 +628,7 @@ impl Sandbox {
             isolated: false,
             isolation_reason: String::new(),
             web_hosts: Arc::new(Mutex::new(BTreeSet::new())),
+            initial_git_common,
             backend,
             settings,
         }
@@ -874,25 +953,16 @@ impl Sandbox {
                 reads.push(w);
             }
         }
-        let mut deny_w: Vec<String> = protected_existing(&self.workdir).iter().map(|rel| format!("{folder}/{rel}")).collect();
-        // Claude Code sandboxing, "Filesystem isolation > Git worktrees": "when the working directory is a linked git
-        // worktree, the sandbox also allows writes to the main repository's shared .git directory so commands such as
-        // git commit can update refs and the index. Writes to hooks/ and config inside that directory remain denied."
-        // Found 2026-11-22 (EnterWorktree test): git in the worktree said "not a git repository" because the main
-        // .git was outside the folder the command could see.
-        if let Ok(t) = std::fs::read_to_string(Path::new(&self.workdir).join(".git")) {
-            if let Some(gd) = t.trim().strip_prefix("gitdir:") {
-                let gd = gd.trim().replace('\\', "/");
-                if let Some(i) = gd.find("/.git/worktrees/") {
-                    // the path is a Windows one when the Windows git made the worktree, a /mnt/... one when the sandbox's git did
-                    let main = &gd[..i + 5];
-                    if let Some(w) = if main.starts_with('/') { Some(main.to_string()) } else { wsl_path(main) } {
-                        reads.push(w.clone());
-                        writes.push(w.clone());
-                        deny_w.push(format!("{w}/hooks"));
-                        deny_w.push(format!("{w}/config"));
-                    }
-                }
+        // SEC-5: Static deny rules for all protected paths even before they exist (plus `.git` if not a dir).
+        let mut deny_w: Vec<String> = protected_static(&self.workdir).iter().map(|rel| format!("{folder}/{rel}")).collect();
+        // SEC-2: Only mount the main `.git` directory if it was already a valid, symlink-free worktree link
+        // BEFORE session start (`initial_git_common`). Never trust a `.git` file created/modified mid-session.
+        if let Some(ref main_host) = self.initial_git_common {
+            if let Some(w) = wsl_path(&main_host.to_string_lossy()) {
+                reads.push(w.clone());
+                writes.push(w.clone());
+                deny_w.push(format!("{w}/hooks"));
+                deny_w.push(format!("{w}/config"));
             }
         }
         let net = network.unwrap_or(self.network);
@@ -949,9 +1019,12 @@ impl Sandbox {
 
     /// The user's own environment minus the harness's variables (Claude Code's commands inherit it).
     pub fn native_env(&self, extra: &[(String, String)]) -> Vec<(String, String)> {
+        // SEC-21: Also strip sandbox.credentials `deny` (and `mask`) environment variables from native subprocesses.
+        let cred_deny: Vec<String> = credential_deny_env(&self.settings);
         let mut env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| {
             let u = k.to_uppercase();
-            !(u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") || u.starts_with("MSYS") || u.starts_with("ORIGINAL_PATH"))
+            let denied_cred = cred_deny.iter().any(|d| d.eq_ignore_ascii_case(k));
+            !(denied_cred || u.starts_with("ARCNAVE_") || u.starts_with("BRIDGE_") || u.starts_with("MSYS") || u.starts_with("ORIGINAL_PATH"))
         }).collect();
         let mut set = |k: &str, v: String| {
             if let Some(s) = env.iter_mut().find(|(a, _)| a.eq_ignore_ascii_case(k)) {
@@ -1158,7 +1231,7 @@ impl Sandbox {
                 Ok(p)
             }
             "native" => Ok(Prepared {
-                argv: vec![git_bash(), "-lc".into(), cmd.into()],
+                argv: vec![if cfg!(windows) { git_bash() } else { self.shell() }, "-lc".into(), cmd.into()],
                 cwd: Some(self.workdir.clone()),
                 env: Some(self.native_env(&skip(&["PATH", "HOME", "LANG", "TMPDIR", "MPLCONFIGDIR"]))),
                 cleanup: None,
@@ -1264,21 +1337,49 @@ impl Sandbox {
     /// 2026-11-25): resolve() cannot follow a dangling link, so `/work/l -> ../../outside` passed the folder check and
     /// std::fs::write then created the target outside the folder. Claude Code permissions, symlinks: "If the path
     /// Claude asks to edit or write is itself a symlink, the Edit and Write tools refuse".
+    /// RS-04: Fold `..` lexically and check `symlink_metadata` on every ancestor component under the root so
+    /// `/work/nonexistent/../evil` (dangling symlink) or `/work/link_dir/file` cannot bypass the check.
     pub fn requested_is_link(&self, p: &str) -> bool {
         let rest = |prefix: &str| p[prefix.len()..].trim_start_matches('/').to_string();
-        let cand = if p == "/work/.skills" || p.starts_with("/work/.skills/") {
-            self.skills_root().join(rest("/work/.skills"))
+        let (base, raw) = if p == "/work/.skills" || p.starts_with("/work/.skills/") {
+            let b = self.skills_root();
+            (b.clone(), b.join(rest("/work/.skills")))
         } else if let (Some(sc), true) = (&self.scratch, p == "/work/scratchpad" || p.starts_with("/work/scratchpad/")) {
-            sc.join(rest("/work/scratchpad"))
+            (sc.clone(), sc.join(rest("/work/scratchpad")))
         } else if let (Some(sc), true) = (&self.scratch, p == "/work/rows" || p.starts_with("/work/rows/")) {
-            sc.join(rest("/work/"))
+            (sc.clone(), sc.join(rest("/work/")))
         } else if p == "/work" || p.starts_with("/work/") {
-            PathBuf::from(&self.workdir).join(rest("/work"))
+            let b = PathBuf::from(&self.workdir);
+            (b.clone(), b.join(rest("/work")))
         } else {
+            let b = PathBuf::from(&self.workdir);
             let h = PathBuf::from(if self.backend == "native" { from_bash(p) } else { p.to_string() });
-            if h.is_absolute() { h } else { PathBuf::from(&self.workdir).join(h) }
+            let joined = if h.is_absolute() { h } else { b.join(h) };
+            (b, joined)
         };
-        std::fs::symlink_metadata(&cand).is_ok_and(|md| md.file_type().is_symlink())
+        // Lexical normalization folding `.` and `..` without following symlinks.
+        let mut norm = PathBuf::new();
+        for c in raw.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => { norm.pop(); }
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        // Check every component after `base` (or the full path if outside `base`) for symlinks.
+        let check_from = if let Ok(rel) = norm.strip_prefix(&base) {
+            let mut cur = base;
+            for c in rel.components() {
+                cur.push(c.as_os_str());
+                if std::fs::symlink_metadata(&cur).is_ok_and(|md| md.file_type().is_symlink()) {
+                    return true;
+                }
+            }
+            return false;
+        } else {
+            norm
+        };
+        has_symlink_component(&check_from)
     }
 
     fn native_host_path(&self, p: &str) -> Result<PathBuf, PathDenied> {
@@ -1731,3 +1832,71 @@ pub async fn make_sandbox_or_down(settings: Arc<Settings>, workdir: &str) -> (Sa
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn protected_static_includes_nonexistent_and_dotgit_sec_5() {
+        let dir = std::env::temp_dir().join(format!("arc-sb-sec5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.to_string_lossy().to_string();
+        let list = protected_static(&p);
+        assert!(list.contains(&".claude/skills"), "must deny .claude/skills before it exists");
+        assert!(list.contains(&".mcp.json"), "must deny .mcp.json before it exists");
+        assert!(list.contains(&".git"), "must deny creating .git file when .git dir does not exist");
+        // If `config/` is an existing directory, it remains writable.
+        std::fs::create_dir(dir.join("config")).unwrap();
+        let list2 = protected_static(&p);
+        assert!(!list2.contains(&"config"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_worktree_gitdir_rejects_fake_and_accepts_valid_sec_2() {
+        let dir = std::env::temp_dir().join(format!("arc-sb-sec2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_wt = dir.join("wt_fake");
+        std::fs::create_dir(&fake_wt).unwrap();
+        // Fake target without valid HEAD/objects/refs
+        let fake_target = dir.join("victim/.git/worktrees/x");
+        std::fs::create_dir_all(&fake_target).unwrap();
+        std::fs::write(fake_wt.join(".git"), format!("gitdir: {}\n", fake_target.display())).unwrap();
+        assert!(validate_worktree_gitdir(&fake_wt.to_string_lossy()).is_none());
+
+        // Real git metadata
+        let real_git = dir.join("repo/.git");
+        std::fs::create_dir_all(real_git.join("objects")).unwrap();
+        std::fs::create_dir_all(real_git.join("refs")).unwrap();
+        std::fs::create_dir_all(real_git.join("worktrees/wt1")).unwrap();
+        std::fs::write(real_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let real_wt = dir.join("wt_real");
+        std::fs::create_dir(&real_wt).unwrap();
+        std::fs::write(real_wt.join(".git"), format!("gitdir: {}\n", real_git.join("worktrees/wt1").display())).unwrap();
+        let got = validate_worktree_gitdir(&real_wt.to_string_lossy());
+        assert!(got.is_some(), "valid worktree with HEAD/objects/refs must be accepted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn requested_is_link_folds_dotdot_and_ancestors_rs_04() {
+        let dir = std::env::temp_dir().join(format!("arc-sb-rs04-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let evil = dir.join("evil");
+        std::os::unix::fs::symlink("/nonexistent/outside/target", &evil).unwrap();
+        let link_dir = dir.join("ldir");
+        std::os::unix::fs::symlink("/tmp", &link_dir).unwrap();
+
+        let sb = Sandbox::new(Arc::new(Settings::default()), &dir.to_string_lossy(), Some("native"), Some(false));
+        assert!(sb.requested_is_link("/work/nonexistent/../evil"), "must catch dangling symlink via ..");
+        assert!(sb.requested_is_link("/work/ldir/subfile"), "must catch symlink ancestor component");
+        assert!(!sb.requested_is_link("/work/plain.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

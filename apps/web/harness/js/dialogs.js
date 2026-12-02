@@ -106,7 +106,7 @@ export async function openMemory() {
         }
         render();
       };
-      e.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); fin(true); } if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); fin(false); } });
+      e.addEventListener('keydown', (ev) => { if (ev.isComposing) return; if (ev.key === 'Enter') { ev.preventDefault(); fin(true); } if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); fin(false); } });
       e.addEventListener('blur', () => fin(true));
     });
     del.addEventListener('click', async () => {
@@ -240,7 +240,7 @@ export function openSettings({ onChange, section = 'general' } = {}) {
       ['App shortcuts', [
         ['New chat', 'Start a new chat', [C, 'N']], ['Search and commands', 'Find a chat, or run an action by name', [C, 'K']],
         ['Find in this chat', 'Next match with Enter or ' + C + '+G', [C, 'F']], ['Bigger / smaller / reset size', 'The whole app', [C, '+ − 0']],
-        ['Model and effort', 'Open the model picker', [C, 'M']], ['Effort', 'Low, Medium, High, Max', [C, '1 – 4']],
+        ['Model and effort', 'Open the model picker', [C, 'M']], ['Effort', 'Low, Medium, High, Extra high, Max', [C, '1 – 5']],
         ['Open settings', 'This window', [C, ',']],
         ['Toggle sidebar', 'Show or hide the left list', [C, 'B']], ['Details panel', 'Show or hide the right bar', [C, 'Shift', 'F']], ['Copy last answer', 'Copy the newest answer', [C, 'Shift', 'C']],
       ]],
@@ -677,7 +677,7 @@ export function promptDialog({ title, text = '', placeholder = '', ok = 'Save', 
     let val = null;
     no.addEventListener('click', () => d.close());
     yes.addEventListener('click', () => { val = inp.value.trim() || null; d.close(); });
-    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (!multiline || e.ctrlKey)) { e.preventDefault(); yes.click(); } });
+    inp.addEventListener('keydown', (e) => { if (!e.isComposing && e.key === 'Enter' && (!multiline || e.ctrlKey || e.metaKey)) { e.preventDefault(); yes.click(); } });
     d.addEventListener('close', () => resolve(val));
     d.showModal();
     inp.focus();

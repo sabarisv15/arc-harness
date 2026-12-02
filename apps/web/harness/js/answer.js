@@ -2,7 +2,7 @@
 // plus what the harness UI adds: citation pills [n], code blocks with a language label, copy button and light syntax colour.
 // Segments that did not change keep their DOM nodes; widgets are drawn once.
 import { splitSegments, streamSafeText, renderTextInto, hasTamil } from '../../js/markdown.js';
-import { el, copyText, toast, spinner } from './util.js';
+import { el, copyText, toast, spinner, menu } from './util.js';
 import { icon } from './icons.js';
 import { drawSvgPicture } from '../../js/svgpicture.js';   // ARCNAVE: animated picture (```widget:svg)
 import { drawSandbox } from '../../js/sandbox.js';         // ARCNAVE: interactive picture (```widget:html), locked iframe
@@ -137,7 +137,22 @@ export class AnswerView {
         if (s && s.page != null) b.appendChild(el('span', 'cite-page', `p.${s.page}`));
         if (nums.length > 1) b.appendChild(el('span', 'cite-more', `+${nums.length - 1}`));
         b.setAttribute('aria-label', nums.map((x) => { const y = this.sourceBy.get(x); return y ? `Source ${x}: ${y.doc}, page ${y.page}` : `Source ${x}`; }).join('; '));
-        b.addEventListener('click', (e) => { e.stopPropagation(); this.onCite && this.onCite(n, b, 'click'); });
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (nums.length > 1) {
+            menu(b, nums.map((x) => {
+              const y = this.sourceBy.get(x);
+              return {
+                label: y ? `${shortDoc(y.doc)}${y.page != null ? ' · p.' + y.page : ''}` : `Source ${x}`,
+                hint: y && y.snippet ? y.snippet.slice(0, 60) : '',
+                icon: y && y.kind === 'upload' ? 'fileText' : 'bookOpen',
+                onClick: () => this.onCite && this.onCite(x, b, 'click'),
+              };
+            }), { align: 'start' });
+          } else {
+            this.onCite && this.onCite(n, b, 'click');
+          }
+        });
         b.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') this.onCite && this.onCite(n, b, 'hover'); });
         frag.appendChild(b);
         last = m.index + m[0].length;

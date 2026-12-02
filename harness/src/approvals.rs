@@ -149,12 +149,33 @@ pub fn deletes_only_in_scratch(cmd: &str, scratch: &str) -> bool {
         return false;
     }
     let inside = |p: &str| { let n = norm(p); n == root || n.starts_with(&(root.clone() + "/")) };
-    let bad = |w: &str| w.is_empty() || w.contains(['$', '`', '~', '{', '\n']) || w.split(['/', '\\']).any(|c| c == "..");
+    // RS-03: Also reject unexpanded wildcards (`*`, `?`, `[`, `]`) that could match symlinks or unintended paths.
+    let bad = |w: &str| w.is_empty() || w.contains(['$', '`', '~', '{', '\n', '*', '?', '[', ']']) || w.split(['/', '\\']).any(|c| c == "..");
     if cmd.contains("<<") || cmd.contains(['>', '<', '$', '`', '(', ')']) {
         return false;
     }
+    let scratch_canon = std::fs::canonicalize(scratch).ok();
+    let host_safe = |p: &std::path::Path| -> bool {
+        // Reject if any existing component along `p` is a symlink.
+        let mut cur = std::path::PathBuf::new();
+        for c in p.components() {
+            cur.push(c.as_os_str());
+            if let Ok(md) = std::fs::symlink_metadata(&cur) {
+                if md.file_type().is_symlink() {
+                    return false;
+                }
+            }
+        }
+        // If scratch exists on disk and target exists, verify canonicalized target stays inside canonicalized scratch.
+        if let (Some(sc), Ok(tc)) = (&scratch_canon, std::fs::canonicalize(p)) {
+            if !tc.starts_with(sc) {
+                return false;
+            }
+        }
+        true
+    };
     let Some(segs) = shell::segments(cmd) else { return false };
-    let (mut cwd_in, mut deleted) = (false, false);
+    let (mut cwd_in, mut cwd_path, mut deleted) = (false, None::<std::path::PathBuf>, false);
     for seg in &segs {
         let prog = seg[0].as_str();
         let args: Vec<&str> = seg[1..].iter().map(String::as_str).collect();
@@ -164,7 +185,12 @@ pub fn deletes_only_in_scratch(cmd: &str, scratch: &str) -> bool {
                 if bad(d) || !d.starts_with('/') && !(d.len() > 2 && d.as_bytes()[1] == b':') {
                     return false;
                 }
+                let dp = std::path::PathBuf::from(d);
+                if !host_safe(&dp) {
+                    return false;
+                }
                 cwd_in = inside(d);
+                cwd_path = if cwd_in { Some(dp) } else { None };
             }
             "rm" => {
                 let mut ops = 0;
@@ -177,7 +203,16 @@ pub fn deletes_only_in_scratch(cmd: &str, scratch: &str) -> bool {
                     }
                     if bad(a) { return false; }
                     let abs = a.starts_with('/') || (a.len() > 2 && a.as_bytes()[1] == b':');
-                    if abs { if !inside(a) || norm(a) == root { return false; } } else if !cwd_in { return false; }
+                    let target_path = if abs {
+                        if !inside(a) || norm(a) == root { return false; }
+                        std::path::PathBuf::from(a)
+                    } else {
+                        if !cwd_in { return false; }
+                        cwd_path.as_ref().map(|c| c.join(a)).unwrap_or_else(|| std::path::PathBuf::from(scratch).join(a))
+                    };
+                    if !host_safe(&target_path) {
+                        return false;
+                    }
                     ops += 1;
                 }
                 if ops == 0 { return false; }
@@ -253,7 +288,9 @@ pub fn needs_approval(tool: &str, args: &Map<String, Value>, g: &GatesConfig) ->
         let p = ALWAYS_PREFIX.iter().find(|(c, _)| *c == cat).map(|(_, p)| *p).unwrap_or(cat);
         return Some(format!("{p}: {short}"));
     }
-    if let Some(m) = destructive().find(&cmd) {
+    // RS-01: Iterate all destructive matches so an earlier un-gated category (e.g. `curl` when `network` is disabled)
+    // cannot short-circuit and mask a later gated command (e.g. `rm -rf /`).
+    for m in destructive().find_iter(&cmd) {
         let word = m.as_str().split_whitespace().next().unwrap_or("").to_lowercase();
         if ["curl", "wget", "ssh", "scp"].contains(&word.as_str()) {
             if has("network") {
@@ -342,6 +379,9 @@ pub struct ApprovalGate {
     pub mode: Mode,
     /// None = no time limit (Agent SDK: approval callbacks can stay pending indefinitely); Stop still ends a wait.
     pub timeout: Option<Duration>,
+    /// Headless / non-interactive run with no human approver attached: any prompt that is not auto-approved fails
+    /// closed immediately instead of blocking indefinitely waiting for a UI response.
+    pub headless: bool,
     gates: GatesConfig,
     bus: Arc<EventBus>,
     pending: Mutex<HashMap<String, Pending>>,
@@ -391,10 +431,17 @@ impl ApprovalGate {
     pub fn new(mode: Option<Mode>, timeout: Option<Duration>, gates: GatesConfig, bus: Arc<EventBus>) -> Self {
         let mode = mode.unwrap_or(if std::env::var("ARCNAVE_AUTO_APPROVE").as_deref() == Ok("1") { Mode::BypassPermissions }
                                   else { Mode::Default });
-        Self { mode, timeout, gates, bus, pending: Mutex::new(HashMap::new()), parent: Mutex::new(HashMap::new()),
+        Self { mode, timeout, headless: false, gates, bus, pending: Mutex::new(HashMap::new()), parent: Mutex::new(HashMap::new()),
                always: Mutex::new(HashSet::new()),
                session_rules: Mutex::new(HashMap::new()), unisolated: Mutex::new(HashSet::new()),
                session_mode: Mutex::new(HashMap::new()) }
+    }
+
+    /// Mark this gate as headless (no interactive approver attached): forced prompts fail closed immediately instead
+    /// of blocking forever waiting for a human response.
+    pub fn headless(mut self) -> Self {
+        self.headless = true;
+        self
     }
 
     pub fn needs_approval(&self, tool: &str, args: &Map<String, Value>) -> Option<String> {
@@ -534,7 +581,7 @@ impl ApprovalGate {
             self.bus.emit(session, "approval_auto", crate::data!("action" => action, "details" => details, "approved" => true));
             return Answer { ok: true, ..Default::default() };
         }
-        if mode == Mode::DontAsk {
+        if mode == Mode::DontAsk || self.headless {
             self.bus.emit(session, "approval_auto", crate::data!("action" => action, "details" => details, "approved" => false));
             return Answer::default();
         }
@@ -589,9 +636,10 @@ impl ApprovalGate {
     }
 
     /// One question; any answer text is accepted. None when nobody can answer (not interactive) or on the timeout.
+    /// RS-15: Check the session's effective mode (`mode_for(session)`) rather than only the global default mode.
     pub async fn ask(&self, session: &str, question: &str, options: &[String], multi_select: bool, header: &str,
                      details: &str) -> Option<Value> {
-        if !self.mode.prompts() {
+        if !self.mode_for(session).prompts() || self.headless {
             return None;
         }
         let (id, rx) = self.register(session, "question");
@@ -805,16 +853,16 @@ mod tests {
         let sp = "/c/Users/HAI/AppData/Local/Temp/arcnave/t_90b50fb141-g0/scratchpad";
         // the reproduced case (chat t_90b50fb141, subagent 4) and close variants: no prompt
         for ok in [format!("cd {sp} && rm -f check1.py check2.py check3.py"), format!("rm -f {sp}/a.py {sp}/answers/x.md"),
-                   format!("cd {sp}/answers && rm -rf old && ls"), format!("cd \"{sp}\" ; rm -- check*.py")] {
+                   format!("cd {sp}/answers && rm -rf old && ls"), format!("cd \"{sp}\" ; rm -- check1.py")] {
             assert!(deletes_only_in_scratch(&ok, sc), "{ok}");
         }
-        // everything else still asks
-        for no in [format!("rm -f check1.py"), format!("cd {sp} && rm -rf ../../x"), format!("cd {sp} && cd /d/work && rm -f a"),
+        // everything else still asks (including wildcards like check*.py after glob hardening)
+        for no in ["rm -f check1.py".to_string(), format!("cd {sp} && rm -rf ../../x"), format!("cd {sp} && cd /d/work && rm -f a"),
                    format!("rm -rf {sp}"), format!("rm -f {sp}/../other.py"), format!("cd {sp} && rm -f $HOME/x"),
                    format!("cd {sp} && rm -f a && python x.py"), format!("cd {sp} && echo $(rm -rf /d) && rm a"),
-                   format!("cd {sp} && rm -f a > /d/log"), format!("cd {sp} && ls | xargs rm -f"), format!("rm -f /d/arcnave/x"),
+                   format!("cd {sp} && rm -f a > /d/log"), format!("cd {sp} && ls | xargs rm -f"), "rm -f /d/arcnave/x".to_string(),
                    format!("cd {sp} && rm -f ~/x"), format!("cd {sp} && rm -i a"), format!("cd {sp}2 && rm -f a"),
-                   format!("cd {sp} && ls")] {
+                   format!("cd \"{sp}\" ; rm -- check*.py"), format!("cd {sp} && ls")] {
             assert!(!deletes_only_in_scratch(&no, sc), "{no}");
         }
     }
@@ -893,5 +941,65 @@ mod tests {
         // dontAsk: nobody answered
         let d = ApprovalGate::new(Some(Mode::DontAsk), None, GatesConfig::default(), bus);
         assert!(!d.confirm_noted("s", "x", "", false, None).await.by_user);
+    }
+
+    #[test]
+    fn needs_approval_no_short_circuit_rs_01() {
+        let g = GatesConfig { require_approval_for: vec!["delete".into()], ..Default::default() };
+        let mut args = Map::new();
+        args.insert("cmd".into(), json!("curl https://example.com && rm -rf /"));
+        let why = needs_approval("bash", &args, &g);
+        assert!(why.as_deref().is_some_and(|w| w.starts_with("destructive command:")), "got {why:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_only_in_scratch_rejects_symlinks_and_wildcards_rs_03() {
+        let dir = std::env::temp_dir().join(format!("arc-appr-rs03-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = dir.join("scratch");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = scratch.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let sc = scratch.to_string_lossy();
+        assert!(!deletes_only_in_scratch(&format!("cd {sc}/escape && rm -rf target"), &sc));
+        assert!(!deletes_only_in_scratch(&format!("rm -rf {sc}/escape"), &sc));
+        assert!(!deletes_only_in_scratch(&format!("cd {sc} && rm -rf *"), &sc));
+        std::fs::write(scratch.join("ok.txt"), "hi").unwrap();
+        assert!(deletes_only_in_scratch(&format!("rm -f {sc}/ok.txt"), &sc));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ask_respects_session_mode_override_rs_15() {
+        let bus = EventBus::new(100);
+        // Global mode is Default (prompts), session override is DontAsk (does not prompt).
+        let gate = ApprovalGate::new(Some(Mode::Default), Some(std::time::Duration::from_secs(1)), GatesConfig::default(), bus);
+        gate.set_session_mode("s_dont_ask", Some(Mode::DontAsk));
+        assert!(gate.ask("s_dont_ask", "proceed?", &[], false, "", "").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn headless_gate_fails_closed_without_blocking() {
+        let bus = EventBus::new(100);
+        // timeout is None: without headless(), a forced prompt would hang forever.
+        let gate = ApprovalGate::new(Some(Mode::BypassPermissions), None, GatesConfig::default(), bus).headless();
+        // Normal non-forced call auto-approves under BypassPermissions.
+        assert!(gate.confirm("s1", "deletes files: rm foo", "rm foo", false, None).await);
+        // Forced prompt (e.g. critical_rm / ask rule / must_ask) fails closed immediately instead of hanging.
+        let forced = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.confirm_noted("s1", "removal of a critical path: rm /", "rm -rf /", true, None),
+        ).await.expect("headless confirm must not deadlock");
+        assert!(!forced.ok && !forced.by_user);
+        // Interactive question returns None immediately even if session mode is Default.
+        gate.set_session_mode("s1", Some(Mode::Default));
+        let q = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.ask("s1", "continue?", &[], false, "", ""),
+        ).await.expect("headless ask must not deadlock");
+        assert!(q.is_none());
     }
 }

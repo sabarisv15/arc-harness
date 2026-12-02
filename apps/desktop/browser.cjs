@@ -16,7 +16,12 @@
 // insertText / capturePage, and the Electron security checklist (5: handle permission requests from remote content,
 // 13/14: limit navigation and new windows; no preload or Node in remote content).
 'use strict';
-const { WebContentsView, session, dialog, app } = require('electron');
+let WebContentsView, session, dialog, app;
+try {
+  ({ WebContentsView, session, dialog, app } = require('electron'));
+} catch {
+  // Running in plain Node (unit tests) without Electron installed
+}
 const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -31,12 +36,13 @@ const HANDS_ON = new Set(['screenshot', 'click', 'type', 'key', 'scroll']);   //
 const ALL = new Set(['navigate', 'back', 'forward', 'reload', 'screenshot', 'click', 'type', 'key', 'scroll', 'read_page',
   'find', 'get_text', 'tabs_list', 'tab_new', 'tab_select', 'tab_close']);
 const REC_WORLD = 1077;                               // the recorder's isolated world (any id but 0 and Electron's 999)
+const AGENT_WORLD = 1078;                             // isolated world for agent pageRun/guardFocus (SEC-30)
 const RECORDING_NOTE = 'The user is recording a workflow in the built-in browser. Wait until they stop recording, or use Chrome.';
 const PASSWORD_NOTE = 'This page asks for a password or other sign-in secret. Never type it: ask the user to sign in '
   + 'themselves in the browser, then continue.';
 
 const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
-const writeJson = (f, v) => { try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(v, null, 2)); } catch { /* best effort */ } };
+const writeJson = (f, v, opts) => { try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(v, null, 2), opts); } catch { /* best effort */ } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const withTimeout = (p, ms, msg) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(msg)), ms))]);
 
@@ -53,20 +59,40 @@ function siteOf(host) {
   return p.slice(-n).join('.');
 }
 
+/** Unconditionally block link-local and cloud metadata hosts (SSRF defense-in-depth). */
+function isBlockedMetadataHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h) return false;
+  if (h === 'metadata.google.internal' || h === 'metadata.goog') return true;
+  if (h === 'fd00:ec2::254') return true;
+  if (/^169\.254\./.test(h)) return true;
+  if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  return false;
+}
+
 /** What the user typed in the address bar, or the agent sent, as an http(s) URL; null for anything else (file:,
- *  javascript:, chrome: ... are never opened). Words without a dot become a search (searchUrl, %s = the words). */
+ *  javascript:, chrome:, link-local/cloud metadata ... are never opened). Words without a dot become a search (searchUrl, %s = the words). */
 function toUrl(input, searchUrl) {
   let s = String(input || '').trim();
   if (!s) return null;
   if (/^about:blank$/i.test(s)) return 'about:blank';
   if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^(localhost|[\w.-]+):\d+/i.test(s)) {
-    try { const u = new URL(s); return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null; } catch { return null; }
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      if (isBlockedMetadataHost(u.hostname)) return null;
+      return u.href;
+    } catch { return null; }
   }
   if (/\s/.test(s) || (!s.includes('.') && !/^localhost(:\d+)?(\/|$)/i.test(s))) {
     return searchUrl ? String(searchUrl).replace('%s', encodeURIComponent(s)) : null;
   }
   const local = /^(localhost|127\.|\[::1\])/i.test(s);
-  try { return new URL((local ? 'http://' : 'https://') + s).href; } catch { return null; }
+  try {
+    const u = new URL((local ? 'http://' : 'https://') + s);
+    if (isBlockedMetadataHost(u.hostname)) return null;
+    return u.href;
+  } catch { return null; }
 }
 
 /* ------------------------------------------------------------------ settings + approved sites (userData/browser.json) */
@@ -279,6 +305,7 @@ class Pane {
   back() { const wc = this.wc(); if (wc && wc.navigationHistory.canGoBack()) { this.recUser({ action: 'back' }); wc.navigationHistory.goBack(); } return true; }
   forward() { const wc = this.wc(); if (wc && wc.navigationHistory.canGoForward()) { this.recUser({ action: 'forward' }); wc.navigationHistory.goForward(); } return true; }
   reload() { const wc = this.wc(); if (wc) { this.recUser({ action: 'reload', url: wc.getURL() }); wc.reload(); } return true; }
+  stop() { const wc = this.wc(); if (wc) wc.stop(); return true; }
 
   /* ---------------- record a workflow (ha-12012173:85-91) ---------------- */
   recordState() { const r = this.rec; return { on: !!r && !r.stopped, stopped: !!r && !!r.stopped, steps: r ? r.steps.length : 0 }; }
@@ -369,7 +396,12 @@ class Pane {
 
   /* ---------------- agent actions (broker) ---------------- */
   async js(wc, fn, arg, ms = 10000) {
-    return withTimeout(wc.executeJavaScript(`(${fn.toString()})(${JSON.stringify(arg || {})})`, true), ms, 'the page did not answer in time');
+    const code = `(${fn.toString()})(${JSON.stringify(arg || {})})`;
+    // SEC-30: execute in an isolated world so untrusted page scripts cannot tamper with guardFocus / DOM helpers
+    const run = typeof wc.executeJavaScriptInIsolatedWorld === 'function'
+      ? wc.executeJavaScriptInIsolatedWorld(AGENT_WORLD, [{ code }], true)
+      : wc.executeJavaScript(code, true);
+    return withTimeout(run, ms, 'the page did not answer in time');
   }
 
   /** Wait until a navigation the action started has finished (or 15 s). */
@@ -588,7 +620,7 @@ class Broker {
     return new Promise((resolve) => {
       const done = () => {
         this.port = this.server.address().port;
-        writeJson(this.file, { port: this.port, token: this.token, pid: process.pid, url: `http://127.0.0.1:${this.port}` });
+        writeJson(this.file, { port: this.port, token: this.token, pid: process.pid, url: `http://127.0.0.1:${this.port}` }, { mode: 0o600 });
         resolve(this.port);
       };
       this.server.once('error', () => { this.server.removeAllListeners('error'); this.server.listen(0, '127.0.0.1', done); });

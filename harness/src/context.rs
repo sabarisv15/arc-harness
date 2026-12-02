@@ -246,8 +246,11 @@ impl Context {
         // never inside it; measured on Harness-Bench 2026-11-27 (same coding rule: system prompt only 46.0, also as a
         // user note 61.5). normalize_messages merges this note into the first user turn.
         let project_user = !self.project.is_empty();
-        if !self.memory.is_empty() {
-            let block = if self.settings.fixes.memory_tool { crate::prompts::memory_tool_block(&self.memory) } else { crate::prompts::memory_block(&self.memory) };
+        // Keep mutable memory index out of the static system prompt when memory_tool or system_rewrite is active
+        // so editing /memories/MEMORY.md never invalidates the cross-chat system-prompt KV-cache prefix.
+        let memory_user = !self.memory.is_empty() && (self.settings.fixes.memory_tool || self.settings.fixes.system_rewrite);
+        if !self.memory.is_empty() && !memory_user {
+            let block = crate::prompts::memory_block(&self.memory);
             out.push(json!({"role": "system", "content": block}));
         }
         // 2026-11-16: the per-chat <environment> block (this chat's folder and scratch paths) goes in the conversation
@@ -260,6 +263,14 @@ impl Context {
         // normalize_messages merges this note into the first user turn.
         if !self.env_tail.is_empty() {
             out.push(json!({"role": "user", "content": format!("[Harness note] {}", self.env_tail)}));
+        }
+        if memory_user {
+            let block = if self.settings.fixes.memory_tool {
+                crate::prompts::memory_tool_block(&self.memory)
+            } else {
+                crate::prompts::memory_block(&self.memory)
+            };
+            out.push(json!({"role": "user", "content": format!("[Harness note] {block}")}));
         }
         if project_user {
             out.push(json!({"role": "user", "content": format!("[Harness note] {}", self.project)}));
@@ -355,6 +366,101 @@ impl Context {
         let result = if self.settings.fixes.claude_tools_only && !matches!(name, "read" | "bash" | "grep" | "web_fetch" | "write" | "edit")
             { crate::pytext::cto_text(result) } else { result.to_string() };
         self.messages.push(json!({"role": "tool", "tool_call_id": call_id, "name": name, "content": result}));
+    }
+
+    /// Attach tool-returned images directly inside the `role: "tool"` message's multimodal content array so
+    /// reasoning models keep their KV cache intact (a synthetic `role: "user"` turn forces chat templates to strip
+    /// all prior `reasoning_content`, collapsing prefix cache). Falls back via `move_tool_images_to_user()` if an
+    /// upstream provider rejects multimodal `role: "tool"`.
+    pub fn add_tool_result_with_images(&mut self, call_id: &str, name: &str, result: &str, images: &[Image]) -> Value {
+        if images.is_empty() {
+            self.add_tool_result(call_id, name, result);
+            return self.messages.last().cloned().unwrap_or(Value::Null);
+        }
+        let result = if self.settings.fixes.claude_tools_only && !matches!(name, "read" | "bash" | "grep" | "web_fetch" | "write" | "edit")
+            { crate::pytext::cto_text(result) } else { result.to_string() };
+        let mut parts = vec![json!({"type": "text", "text": result})];
+        for (k, im) in images.iter().enumerate() {
+            let k = k + 1;
+            let label = if im.label.is_empty() { format!("image {k}") } else { im.label.clone() };
+            let mime = if im.mime.is_empty() { "image/png" } else { &im.mime };
+            let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&im.data));
+            parts.push(json!({"type": "text", "text": format!("Image {k}: {label}")}));
+            parts.push(json!({"type": "image_url", "image_url": {"url": url}, "_label": label,
+                              "_tokens": if im.tokens != 0 { im.tokens } else { 1200 }}));
+        }
+        let m = json!({"role": "tool", "tool_call_id": call_id, "name": name, "content": parts});
+        self.messages.push(m.clone());
+        m
+    }
+
+    /// True if any `role: "tool"` message currently embeds an image part.
+    pub fn has_tool_images(&self) -> bool {
+        self.messages.iter().any(|m| {
+            role(m) == "tool"
+                && m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| parts.iter().any(is_image_part))
+        })
+    }
+
+    /// Fallback for strict providers that reject multimodal `role: "tool"` messages: flatten each multimodal tool
+    /// message back to plain string content and emit its images in a `role: "user"` message immediately after the
+    /// contiguous block of `role: "tool"` responses. Returns the number of image parts moved.
+    pub fn move_tool_images_to_user(&mut self) -> usize {
+        if !self.has_tool_images() {
+            return 0;
+        }
+        let mut out: Vec<Value> = Vec::with_capacity(self.messages.len() + 2);
+        let mut pending_imgs: Vec<(String, Vec<Value>)> = vec![];
+        let mut moved = 0usize;
+        let flush = |out: &mut Vec<Value>, pending: &mut Vec<(String, Vec<Value>)>| {
+            for (tname, mut img_parts) in pending.drain(..) {
+                let mut parts = vec![json!({"type": "text", "text": format!("[Images from {tname}]")})];
+                parts.append(&mut img_parts);
+                out.push(json!({"role": "user", "content": parts}));
+            }
+        };
+        for m in self.messages.drain(..) {
+            if role(&m) != "tool" {
+                flush(&mut out, &mut pending_imgs);
+                out.push(m);
+                continue;
+            }
+            let has_img = m.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(is_image_part));
+            if !has_img {
+                out.push(m);
+                continue;
+            }
+            let mut mm = m.clone();
+            let tname = mm.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+            let parts = mm.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut text_head = String::new();
+            let mut img_parts = vec![];
+            for (idx, p) in parts.into_iter().enumerate() {
+                if idx == 0 && p.get("type").and_then(Value::as_str) == Some("text") {
+                    text_head = p.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                } else {
+                    if is_image_part(&p) {
+                        moved += 1;
+                    }
+                    img_parts.push(p);
+                }
+            }
+            mm["content"] = json!(text_head);
+            out.push(mm);
+            if !img_parts.is_empty() {
+                pending_imgs.push((tname, img_parts));
+            }
+        }
+        flush(&mut out, &mut pending_imgs);
+        self.messages = out;
+        if moved > 0 {
+            self.anchor = None;
+        }
+        moved
     }
 
     /// Keep a harness note in the history where it was sent; a note equal to the message just before is not doubled.
@@ -831,8 +937,22 @@ impl Context {
         Ok(before - self.estimated_tokens())
     }
 
-    fn auto_clear(&mut self, info: &mut Map<String, Value>, before: i64) -> i64 {
-        let trig = self.settings.budget.clear_tool_results_after_tokens;
+    /// Effective threshold for `clear_old_tool_results`:
+    /// - `> 0`: fixed token threshold (backward-compatible explicit config)
+    /// - `0`: disabled
+    /// - `< 0`: auto-scale to 75% of the model's `auto_compact` trigger so large-window models (200K-1M)
+    ///   never suffer premature KV-cache wipes while small-window models still clear before compaction.
+    fn clear_trigger(&self, compact_trigger: i64) -> i64 {
+        let cfg = self.settings.budget.clear_tool_results_after_tokens;
+        if cfg < 0 {
+            (compact_trigger * 3) / 4
+        } else {
+            cfg
+        }
+    }
+
+    fn auto_clear(&mut self, info: &mut Map<String, Value>, before: i64, compact_trigger: i64) -> i64 {
+        let trig = self.clear_trigger(compact_trigger);
         if !(self.settings.fixes.clear_tool_results && trig > 0 && before >= trig) {
             return before;
         }
@@ -848,9 +968,9 @@ impl Context {
     }
 
     /// O (BUILD-08-15): near the clearing point the model is told once; re-armed by every clear.
-    fn clear_warning(&mut self, info: &mut Map<String, Value>, tokens: i64) {
+    fn clear_warning(&mut self, info: &mut Map<String, Value>, tokens: i64, compact_trigger: i64) {
         let f = &self.settings.fixes;
-        let trig = self.settings.budget.clear_tool_results_after_tokens;
+        let trig = self.clear_trigger(compact_trigger);
         if !(f.clear_warning && f.clear_tool_results && trig > 0) {
             return;
         }
@@ -874,8 +994,8 @@ impl Context {
         let trigger = (win / 2).max(win - reserve);
         info.insert("trigger".into(), json!(trigger));
         let tb = info["tokens_before"].as_i64().unwrap_or(0);
-        let before = self.auto_clear(&mut info, tb);
-        self.clear_warning(&mut info, before);
+        let before = self.auto_clear(&mut info, tb, trigger);
+        self.clear_warning(&mut info, before, trigger);
         let forced = fx && std::mem::take(&mut self.force_compact);
         if forced {
             info.insert("forced".into(), json!(true));
@@ -923,23 +1043,75 @@ impl Context {
     }
 
     /// Last-resort context: the user's messages + the latest summary + the last assistant/tool pair.
+    /// STAB-06: Collect kept indices in a `BTreeSet<usize>` and emit strictly in original chronological order,
+    /// ensuring no orphaned `role: "tool"` message appears without its owning `assistant` tool_calls message.
     pub fn minimal(&mut self) {
+        let len = self.messages.len();
+        if len == 0 {
+            return;
+        }
+        let mut kept: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let users: Vec<usize> = self.messages.iter().enumerate().filter(|(_, m)| is_typed_user(m)).map(|(i, _)| i).collect();
-        let head: Vec<usize> = if users.is_empty() { (0..self.messages.len().min(1)).collect() } else { users };
-        let summ: Vec<usize> = (1..self.messages.len()).filter(|&i| is_summary(&self.messages[i])).last().into_iter().collect();
-        let mut start = if self.messages.len() > 3 { self.tail_start(2).max(1) } else { 1 };
-        while start > 1 && start < self.messages.len() && (role(&self.messages[start]) == "tool" || is_list(&self.messages[start])) {
+        if users.is_empty() {
+            kept.insert(0);
+        } else {
+            kept.extend(users);
+        }
+        if let Some(summ_i) = (1..len).rfind(|&i| is_summary(&self.messages[i])) {
+            kept.insert(summ_i);
+        }
+        let mut start = if len > 3 { self.tail_start(2).max(1) } else { 1 };
+        while start > 1 && start < len && (role(&self.messages[start]) == "tool" || is_list(&self.messages[start])) {
             start -= 1;
         }
-        let keep: Vec<usize> = head.iter().chain(summ.iter()).copied().collect();
-        let mut out: Vec<Value> = keep.iter().map(|&i| self.messages[i].clone()).collect();
-        let tail: Vec<Value> = (start..self.messages.len()).filter(|i| !keep.contains(i)).map(|i| self.messages[i].clone()).collect();
-        let dropped = self.messages.len().saturating_sub(out.len() + tail.len());
-        if self.settings.fixes.budget_context_fixes && dropped > 0 {
-            // A19 (Claude Code changelog: tell Claude when compaction had to leave the oldest messages out)
+        for i in start..len {
+            kept.insert(i);
+        }
+        // Guarantee no orphaned `role: "tool"` messages: if a tool message is kept, include its owning assistant
+        // message (walking back past contiguous tool messages), or drop the tool message if none exists.
+        let snapshot: Vec<usize> = kept.iter().copied().collect();
+        for i in snapshot {
+            if role(&self.messages[i]) == "tool" {
+                let mut j = i;
+                let mut found_assistant = false;
+                while j > 0 {
+                    j -= 1;
+                    let r = role(&self.messages[j]);
+                    if r == "assistant" {
+                        if self.messages[j].get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+                            kept.insert(j);
+                            found_assistant = true;
+                        }
+                        break;
+                    } else if r != "tool" {
+                        break;
+                    }
+                }
+                if !found_assistant {
+                    kept.remove(&i);
+                }
+            }
+        }
+        let dropped = len.saturating_sub(kept.len());
+        let mut out: Vec<Value> = Vec::with_capacity(kept.len() + 1);
+        let mut note_inserted = false;
+        let mut prev_idx: Option<usize> = None;
+        for i in kept {
+            if !note_inserted && self.settings.fixes.budget_context_fixes && dropped > 0 {
+                if let Some(p) = prev_idx {
+                    if i > p + 1 {
+                        // A19 (Claude Code changelog: tell Claude when compaction had to leave the oldest messages out)
+                        out.push(json!({"role": "system", "content": dropped_note(dropped)}));
+                        note_inserted = true;
+                    }
+                }
+            }
+            out.push(self.messages[i].clone());
+            prev_idx = Some(i);
+        }
+        if !note_inserted && self.settings.fixes.budget_context_fixes && dropped > 0 {
             out.push(json!({"role": "system", "content": dropped_note(dropped)}));
         }
-        out.extend(tail);
         self.messages = out;
         self.drop_anchor();
         self.mask_old_observations(1, 0);
@@ -1023,3 +1195,99 @@ mod tests;
 mod tests_bcf;
 #[cfg(test)]
 mod tests_p4;
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn minimal_preserves_order_and_no_orphaned_tool_stab_06() {
+        let mut ctx = Context::new(Arc::new(Settings::default()), "sys", "", "", "", "");
+        ctx.messages = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "system", "content": "[summary] earlier summary"}),
+            json!({"role": "user", "content": "turn 2"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "name": "read", "content": "ok"}),
+            json!({"role": "assistant", "content": "done"}),
+        ];
+        ctx.minimal();
+        let contents: Vec<String> = ctx.messages.iter().map(|m| m["content"].as_str().unwrap_or("").to_string()).collect();
+        let i_t1 = contents.iter().position(|c| c == "turn 1").unwrap();
+        let i_t2 = contents.iter().position(|c| c == "turn 2").unwrap();
+        let i_done = contents.iter().position(|c| c == "done").unwrap();
+        assert!(i_t1 < i_t2 && i_t2 < i_done, "chronological order must be preserved: {contents:?}");
+        // Verify no orphaned role:"tool" message exists
+        for (i, m) in ctx.messages.iter().enumerate() {
+            if role(m) == "tool" {
+                assert!(i > 0 && (role(&ctx.messages[i - 1]) == "assistant" || role(&ctx.messages[i - 1]) == "tool"));
+            }
+        }
+    }
+
+    #[test]
+    fn negative_clear_threshold_scales_with_model_compact_trigger() {
+        let mut s = Settings::default();
+        s.budget.clear_tool_results_after_tokens = -1;
+        let ctx = Context::new(Arc::new(s), "sys", "", "", "", "");
+        assert_eq!(ctx.clear_trigger(32_768), 24_576, "64K local VM window scales down cleanly");
+        assert_eq!(ctx.clear_trigger(167_000), 125_250, "200K model avoids premature 45K cache wipe");
+        assert_eq!(ctx.clear_trigger(931_904), 698_928, "1M model scales to 75% of trigger");
+        // Positive and zero thresholds remain unchanged
+        let mut s_pos = Settings::default();
+        s_pos.budget.clear_tool_results_after_tokens = 1_000;
+        let ctx_pos = Context::new(Arc::new(s_pos), "sys", "", "", "", "");
+        assert_eq!(ctx_pos.clear_trigger(167_000), 1_000);
+        let mut s_zero = Settings::default();
+        s_zero.budget.clear_tool_results_after_tokens = 0;
+        let ctx_zero = Context::new(Arc::new(s_zero), "sys", "", "", "", "");
+        assert_eq!(ctx_zero.clear_trigger(167_000), 0);
+    }
+
+    #[test]
+    fn tool_images_stay_in_tool_role_and_fallback_cleanly() {
+        let mut ctx = Context::new(Arc::new(Settings::default()), "sys", "", "", "", "");
+        ctx.add_user("inspect img.png");
+        ctx.add_assistant("", Some(vec![
+            json!({"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"img.png\"}"}}),
+            json!({"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.txt\"}"}}),
+        ]), "thinking before tool call");
+        let img = Image { mime: "image/png".into(), data: vec![1, 2, 3, 4], label: "img.png".into(), tokens: 1200 };
+        ctx.add_tool_result_with_images("c1", "read", "[image attached]", &[img]);
+        ctx.add_tool_result("c2", "read", "hello");
+        // No synthetic user turn was added after the tool results (preserves KV cache).
+        assert_eq!(ctx.messages.iter().filter(|m| role(m) == "user").count(), 1);
+        assert!(ctx.has_tool_images());
+        // normalize_messages preserves the multimodal role:"tool" array and strips private keys.
+        let norm = crate::llm::normalize_messages(&ctx.build(&[]));
+        let t1 = norm.iter().find(|m| m.get("tool_call_id").and_then(Value::as_str) == Some("c1")).unwrap();
+        let parts = t1["content"].as_array().unwrap();
+        assert!(parts.iter().any(|p| p["type"] == "image_url" && p.get("_label").is_none()));
+        // Fallback moves images into a role:"user" message placed AFTER the contiguous role:"tool" block.
+        let moved = ctx.move_tool_images_to_user();
+        assert_eq!(moved, 1);
+        assert!(!ctx.has_tool_images());
+        assert_eq!(ctx.messages.len(), 5);
+        assert_eq!(role(&ctx.messages[2]), "tool");
+        assert_eq!(ctx.messages[2]["content"].as_str(), Some("[image attached]"));
+        assert_eq!(role(&ctx.messages[3]), "tool");
+        assert_eq!(role(&ctx.messages[4]), "user");
+        assert!(ctx.messages[4]["content"].as_array().unwrap().iter().any(is_image_part));
+    }
+
+    #[test]
+    fn mask_old_images_works_on_tool_role_images() {
+        let mut ctx = Context::new(Arc::new(Settings::default()), "sys", "", "", "", "");
+        let img1 = Image { mime: "image/png".into(), data: vec![1, 2], label: "p1.png".into(), tokens: 1200 };
+        let img2 = Image { mime: "image/png".into(), data: vec![3, 4], label: "p2.png".into(), tokens: 1200 };
+        ctx.add_tool_result_with_images("c1", "read", "page 1", &[img1]);
+        ctx.add_tool_result_with_images("c2", "read", "page 2", &[img2]);
+        let saved = ctx.mask_old_images(1, Some(1));
+        assert!(saved > 0);
+        // First tool message image was stubbed; second still has its image_url.
+        assert!(!ctx.messages[0]["content"].as_array().unwrap().iter().any(is_image_part));
+        assert!(ctx.messages[1]["content"].as_array().unwrap().iter().any(is_image_part));
+    }
+}

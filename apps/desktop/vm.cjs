@@ -38,12 +38,54 @@ sudo docker start qwen38-tp1 > /dev/null 2>&1
 for i in $(seq 160); do curl -sf -m 3 localhost:8000/v1/models >/dev/null && { echo "vLLM READY $((i*5))s"; echo LIVE_DONE; exit 0; }; sleep 5; done
 echo "@@ The model did not start (see sudo docker logs qwen38-tp1 on the VM)"`;
 
+/** Validate TCP port is a safe integer in 1..=65535 (SEC-15). */
+function validatePort(val, fallback) {
+  const n = Number(val);
+  if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
+  if (fallback !== undefined) return fallback;
+  throw new Error(`Invalid TCP port: ${val}`);
+}
+
+/** Validate a gcloud config identifier (instance name, project, zone, account, user) against shell/flag injection. */
+function validateIdent(val, label) {
+  const s = String(val || '').trim();
+  if (!s || !/^[a-zA-Z0-9._@:-]+$/.test(s) || s.startsWith('-')) {
+    throw new Error(`Invalid ${label}: ${val}`);
+  }
+  return s;
+}
+
+/** Resolve gcloud executable directly without a shell (SEC-15). On Windows, prefer python + gcloud.py or gcloud.exe. */
+function resolveGcloud(env) {
+  if (process.platform !== 'win32') return { bin: 'gcloud', prefixArgs: [] };
+  const pathEnv = (env && (env.PATH || env.Path)) || process.env.PATH || process.env.Path || '';
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const d of dirs) {
+    const exe = path.join(d, 'gcloud.exe');
+    if (fs.existsSync(exe)) return { bin: exe, prefixArgs: [] };
+    const pyScript = path.resolve(d, '..', 'lib', 'gcloud.py');
+    if (fs.existsSync(pyScript)) {
+      const py = (env && env.CLOUDSDK_PYTHON) || path.resolve(d, '..', 'platform', 'bundledpython', 'python.exe');
+      if (fs.existsSync(py)) return { bin: py, prefixArgs: [pyScript] };
+    }
+    const cmd = path.join(d, 'gcloud.cmd');
+    if (fs.existsSync(cmd)) return { bin: cmd, prefixArgs: [] };
+  }
+  return { bin: 'gcloud.cmd', prefixArgs: [] };
+}
+
 class Vm {
   constructor(cfg = {}, onState = () => {}) {
     this.c = { ...DEFAULTS, ...cfg };
+    this.c.name = validateIdent(this.c.name, 'VM name');
+    this.c.project = validateIdent(this.c.project, 'GCP project');
+    this.c.zone = validateIdent(this.c.zone, 'GCP zone');
+    this.c.account = validateIdent(this.c.account, 'GCP account');
+    this.c.user = validateIdent(this.c.user, 'SSH user');
+    this.c.port = validatePort(this.c.port, DEFAULTS.port);
     this.model = !!this.c.model;
-    this.lport = this.model ? (this.c.modelPort || 18000) : this.c.port;     // local end of the tunnel
-    this.rport = this.model ? 8000 : this.c.port;                            // VM end
+    this.lport = this.model ? validatePort(this.c.modelPort, 18000) : this.c.port;     // local end of the tunnel
+    this.rport = this.model ? 8000 : this.c.port;                                       // VM end
     this.url = this.model ? `http://127.0.0.1:${this.lport}/v1/models` : `http://127.0.0.1:${this.c.port}/harness/`;
     this.onState = onState;
     this.state = { state: 'off', step: '' };
@@ -63,12 +105,13 @@ class Vm {
 
   base() { return ['--project', this.c.project, '--zone', this.c.zone, '--account', this.c.account]; }
 
-  /** gcloud with args; resolves {code, out, err}. onLine gets each stdout line. */
+  /** gcloud with args; resolves {code, out, err}. onLine gets each stdout line. Never uses shell: true (SEC-15). */
   gcloud(args, { onLine, timeout = 0 } = {}) {
     return new Promise((resolve) => {
-      // gcloud is gcloud.cmd on Windows, which needs a shell; every arg is quoted, none holds a double quote
-      const cmd = ['gcloud', ...args.map((a) => (/^[\w@.:=\/-]+$/.test(a) ? a : `"${a}"`))].join(' ');
-      const p = spawn(cmd, { shell: true, windowsHide: true, env: this.env() });
+      const env = this.env();
+      const { bin, prefixArgs } = resolveGcloud(env);
+      const safeArgs = [...prefixArgs, ...args.map((a) => String(a))];
+      const p = spawn(bin, safeArgs, { shell: false, windowsHide: true, env });
       let out = '', err = '', buf = '';
       p.stdout.on('data', (d) => {
         out += d; buf += d;
@@ -78,7 +121,7 @@ class Vm {
       p.stderr.on('data', (d) => { err += d; });
       const t = timeout ? setTimeout(() => kill(p), timeout) : null;
       p.on('close', (code) => { if (t) clearTimeout(t); resolve({ code, out, err }); });
-      p.on('error', (e) => resolve({ code: -1, out, err: String(e) }));
+      p.on('error', (e) => { if (t) clearTimeout(t); resolve({ code: -1, out, err: String(e) }); });
     });
   }
 
@@ -145,28 +188,27 @@ class Vm {
    *  tunnel kept 127.0.0.1:8766, the new one could bind only ::1, and the app's requests went to the dead one. */
   async freeStaleTunnels() {
     if (process.platform !== 'win32') return;
-    const pat = `*-L*${this.lport}:127.0.0.1:${this.rport}*`;
-    const iap = `*start-iap-tunnel*--local-host-port=127.0.0.1:${this.lport}*`;
+    const lport = validatePort(this.lport);
+    const rport = validatePort(this.rport);
+    const pat = `*-L*${lport}:127.0.0.1:${rport}*`;
+    const iap = `*start-iap-tunnel*--local-host-port=127.0.0.1:${lport}*`;
     const ps = `Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -like '${pat}' -or $_.CommandLine -like '${iap}') -and $_.Name -match '^(putty|ssh|plink|python|cmd)' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
-    await new Promise((r) => { const p = spawn('powershell', ['-NoProfile', '-Command', ps], { windowsHide: true }); p.on('close', r); p.on('error', r); });
+    await new Promise((r) => { const p = spawn('powershell', ['-NoProfile', '-Command', ps], { shell: false, windowsHide: true }); p.on('close', r); p.on('error', r); });
     await sleep(800);
   }
 
   openTunnel() {
     this.closeTunnel();
-    // Model mode: Google's IAP TCP forwarding (gcloud compute start-iap-tunnel), one IAP connection per TCP connection.
-    // The ssh -L tunnel carried every request inside one PuTTY stream and stalled under parallel requests (2026-11-01:
-    // 6 image requests at once, 2 answered and 4 hung until the timeout; start-iap-tunnel: 12/12 in 7 s). Needs the
-    // firewall rule allow-iap-vllm (tcp:8000 from IAP's 35.235.240.0/20 only). Bridge mode keeps ssh -L: the VM's bridge
-    // listens on 127.0.0.1 only.
-    // bind IPv4 explicitly (ssh -L bind_address:port:host:hostport): the local proxy connects to 127.0.0.1
+    const lport = validatePort(this.lport);
+    const rport = validatePort(this.rport);
     const args = this.model
-      ? ['compute', 'start-iap-tunnel', this.c.name, String(this.rport), `--local-host-port=127.0.0.1:${this.lport}`, ...this.base()]
+      ? ['compute', 'start-iap-tunnel', this.c.name, String(rport), `--local-host-port=127.0.0.1:${lport}`, ...this.base()]
       : ['compute', 'ssh', `${this.c.user}@${this.c.name}`, ...this.base(), '--tunnel-through-iap', '--',
-        '-L', `127.0.0.1:${this.lport}:127.0.0.1:${this.rport}`, '-N'];
-    // gcloud runs PuTTY on Windows, which takes no OpenSSH -o keepalive options: a tunnel that hangs after the network
-    // drops is caught by the watchdog below (two failed checks, 20 s apart) and opened again
-    const p = spawn(['gcloud', ...args].join(' '), { shell: true, windowsHide: true, env: this.env(), stdio: 'ignore' });
+        '-L', `127.0.0.1:${lport}:127.0.0.1:${rport}`, '-N'];
+    // Direct invocation without shell: true (SEC-15)
+    const env = this.env();
+    const { bin, prefixArgs } = resolveGcloud(env);
+    const p = spawn(bin, [...prefixArgs, ...args], { shell: false, windowsHide: true, env, stdio: 'ignore' });
     this.tunnel = p;
     p.on('exit', () => {
       if (this.tunnel !== p) return;
@@ -254,4 +296,4 @@ async function waitFor(url, ms) {
   return false;
 }
 
-module.exports = { Vm, ping, waitFor };
+module.exports = { Vm, ping, waitFor, validatePort, validateIdent, resolveGcloud };

@@ -11,6 +11,12 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const OUT = path.resolve(process.argv[2] || path.join(require('node:os').tmpdir(), 'arcnave-main-test'));
+const ELECTRON_EXE = path.join(__dirname, '..', 'node_modules', 'electron', 'dist', process.platform === 'win32' ? 'electron.exe' : 'electron');
+if (!fs.existsSync(ELECTRON_EXE)) {
+  const { test } = require('node:test');
+  test('main-integration.test.cjs (Electron main integration — requires installed Electron binary)', { skip: `Electron binary not found at ${ELECTRON_EXE}` }, () => {});
+  return;
+}
 const UD = path.join(OUT, 'userData');
 fs.rmSync(UD, { recursive: true, force: true });
 fs.mkdirSync(UD, { recursive: true });

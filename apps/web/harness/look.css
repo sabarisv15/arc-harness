@@ -261,3 +261,12 @@ html:is(.serif-answers, :not(.serif-answers)) .answer > .md:first-child > p:firs
 :root .activity .tl-say-md p { margin: 0; }
 :root:is(.serif-answers, :not(.serif-answers)) .activity .tl-say-md > p + p { margin-top: .75em; }
 :root .activity .tl-say { animation: none; }
+
+@media (pointer: coarse) {
+  :root :is(.c-stop, .composer.is-followup .c-stop, .c-send.c-stop),
+  :root[data-theme] :is(.c-stop, .composer.is-followup .c-stop, .c-send.c-stop),
+  :root .ib, :root .topbar .ib, :root .composer .c-bar .ib {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

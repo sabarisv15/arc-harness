@@ -37,7 +37,10 @@ formula cell reads back as `None` to anything reading cached values — `pandas`
 python scripts/recalc.py output.xlsx [timeout_seconds]   # default 30
 ```
 
-LibreOffice computes every formula, the file is **rewritten in place**, and you get JSON:
+LibreOffice computes every formula on a **scratch copy**, then `recalc.py` injects only the
+evaluated cached values back into formula cells of `output.xlsx` without rewriting styles,
+themes, or untouched formatting (never run raw `soffice --convert-to xlsx` over an existing
+workbook in place, as LibreOffice re-serializes styles across the whole file). You get JSON:
 `status` (`success` | `errors_found`), `total_formulas`, `total_errors`, and an
 `error_summary` naming up to 100 cells per error type (`locations_truncated` says how many it
 withheld — trust `total_errors`, not the length of the list). Fix what it names and run it

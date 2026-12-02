@@ -187,22 +187,34 @@ impl Queue {
         self.running.store(false, Ordering::SeqCst);
     }
 
-    /// One poll: watch folders, then claim and start the due jobs (at most `concurrency` per poll).
+    /// One poll: watch folders, then claim and start the due jobs (at most available semaphore permits).
+    /// RDT-10: acquires semaphore permits BEFORE claiming jobs in SQLite so jobs are never stuck in `running` waiting on permits.
     pub fn poll_once(self: &Arc<Self>, concurrency: usize, sem: &Arc<tokio::sync::Semaphore>) -> Vec<tokio::task::JoinHandle<()>> {
         self.poll_watches();
+        let avail = sem.available_permits().min(concurrency);
+        if avail == 0 {
+            return vec![];
+        }
         let now = now_s();
         let ids: Vec<String> = self.db().query("SELECT id FROM jobs WHERE status='pending' AND run_at<=? ORDER BY run_at LIMIT ?",
-                                               &[now.into(), concurrency.into()]).unwrap_or_default()
+                                               &[now.into(), avail.into()]).unwrap_or_default()
             .into_iter().filter_map(|r| r[0].as_str().map(String::from)).collect();
         let mut started = vec![];
         for jid in ids {
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                break;
+            };
             let claimed = self.db().execute("UPDATE jobs SET status='running', started=?, attempts=attempts+1 WHERE id=? AND status='pending'",
                                             &[now.into(), jid.clone().into()]).unwrap_or(0);
             if claimed != 1 {
+                drop(permit);
                 continue; // claimed by another poller already
             }
-            let (me, sem) = (self.clone(), sem.clone());
-            started.push(tokio::spawn(async move { me.run_one(&jid, &sem).await }));
+            let me = self.clone();
+            started.push(tokio::spawn(async move {
+                let _permit = permit;
+                me.run_one_claimed(&jid).await;
+            }));
         }
         started
     }
@@ -227,6 +239,10 @@ impl Queue {
 
     pub async fn run_one(&self, jid: &str, sem: &tokio::sync::Semaphore) {
         let _permit = sem.acquire().await;
+        self.run_one_claimed(jid).await;
+    }
+
+    async fn run_one_claimed(&self, jid: &str) {
         let Some(job) = self.get(jid) else { return };
         let kind = job["kind"].as_str().unwrap_or("").to_string();
         let attempts = job["attempts"].as_i64().unwrap_or(0);
@@ -311,20 +327,35 @@ impl Queue {
 }
 
 /// Files under `root` matching a glob pattern (`*` / `?` within a name, `**` across folders), as full paths.
+/// RDT-11: skips symlinks and enforces max depth (16) and file cap (10,000) to avoid symlink loops or DoS.
 fn glob_files(root: &Path, pattern: &str) -> Vec<String> {
+    const MAX_GLOB_DEPTH: usize = 16;
+    const MAX_GLOB_FILES: usize = 10_000;
     let rx = crate::skills::glob_re(pattern);
     let mut out = vec![];
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        if out.len() >= MAX_GLOB_FILES {
+            break;
+        }
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if out.len() >= MAX_GLOB_FILES {
+                break;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = e.path();
-            if p.is_dir() {
-                if pattern.contains("**") || pattern.contains('/') {
-                    stack.push(p);
+            if ft.is_dir() {
+                if depth < MAX_GLOB_DEPTH && (pattern.contains("**") || pattern.contains('/')) {
+                    stack.push((p, depth + 1));
                 }
-            } else if let Ok(rel) = p.strip_prefix(root) {
-                if rx.is_match(&rel.to_string_lossy().replace('\\', "/")) {
-                    out.push(p.display().to_string());
+            } else if ft.is_file() {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    if rx.is_match(&rel.to_string_lossy().replace('\\', "/")) {
+                        out.push(p.display().to_string());
+                    }
                 }
             }
         }

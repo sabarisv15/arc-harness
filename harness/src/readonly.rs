@@ -39,18 +39,27 @@ fn is_digits(s: &str) -> bool {
 /// True when the flags take a read-only program out of "only reads files in the folder".
 fn write_form(words: &[String]) -> bool {
     let (w0, rest) = (words[0].as_str(), &words[1..]);
-    let ops = rest.iter().filter(|w| !w.starts_with('-')).count();
+    let mut after_dd = false;
+    let mut ops = 0usize;
     for f in rest {
+        if !after_dd && f == "--" {
+            after_dd = true;
+            continue;
+        }
+        // P3-01: `-` (stdin) and any argument after `--` are positional operands, not flags.
+        if after_dd || f == "-" || !f.starts_with('-') {
+            ops += 1;
+            continue;
+        }
         if f.starts_with("--") && f.len() > 2 {
             let name = f[2..].split('=').next().unwrap_or("").to_lowercase();
             if !name.is_empty() && RO_BAD_LONG.iter().any(|b| b.starts_with(&name)) {
                 return true;
             }
-        } else if f.starts_with('-') && f.chars().count() > 1 && w0 != "find" {
-            if f[1..].chars().any(|c| bad_short(w0).contains(c)) {
+        } else if f.starts_with('-') && f.chars().count() > 1 && w0 != "find"
+            && f[1..].chars().any(|c| bad_short(w0).contains(c)) {
                 return true;
             }
-        }
     }
     match w0 {
         "find" => rest.iter().any(|w| FIND_ACTIONS.contains(&w.as_str())),
@@ -270,6 +279,111 @@ pub fn read_only_command(cmd: &str, roots: &[String]) -> bool {
     true
 }
 
+/// Strictly read-only `git` subcommands safe to run concurrently alongside other read-only commands.
+const RO_GIT_SUBCOMMANDS: [&str; 12] = [
+    "status", "log", "diff", "show", "rev-parse", "ls-files",
+    "ls-tree", "describe", "grep", "blame", "cat-file", "shortlog",
+];
+
+fn is_read_only_git(clean: &[String]) -> bool {
+    if clean.first().map(String::as_str) != Some("git") {
+        return false;
+    }
+    let mut i = 1usize;
+    // Skip read-only global flags like `-C <dir>`, `--no-pager`, `--git-dir=<d>`, `--work-tree=<d>`.
+    while i < clean.len() {
+        let w = clean[i].as_str();
+        if w == "-C" || w == "--git-dir" || w == "--work-tree" {
+            i += 2;
+            continue;
+        }
+        if w == "--no-pager" || w == "-P" || w.starts_with("--git-dir=") || w.starts_with("--work-tree=") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(sub) = clean.get(i).map(String::as_str) else { return false };
+    if !RO_GIT_SUBCOMMANDS.contains(&sub) {
+        return false;
+    }
+    // Reject output-writing flags such as `--output=...` or `-o`.
+    !clean[i + 1..].iter().any(|a| a == "-o" || a.starts_with("--output"))
+}
+
+/// True when a shell command is purely read-only and safe to execute in parallel with other read-only tools
+/// (either passes `read_only_command` or uses only read-only programs plus read-only `git` inspection subcommands).
+pub fn parallel_safe_bash(cmd: &str, roots: &[String]) -> bool {
+    if read_only_command(cmd, roots) {
+        return true;
+    }
+    if crate::pystr::strip(cmd).is_empty() || cmd.chars().count() > RO_MAX_CHARS || cmd.contains('`') || cmd.contains("$(") || expands(cmd) {
+        return false;
+    }
+    let Some(segs) = segments(cmd) else { return false };
+    let glob = unquoted_glob(cmd);
+    for words in segs {
+        if words.iter().any(|w| !w.is_empty() && only_ops(w)) {
+            return false;
+        }
+        let mut clean: Vec<String> = vec![];
+        let mut i = 0;
+        while i < words.len() {
+            let w = words[i].as_str();
+            let nxt = words.get(i + 1).map(String::as_str).unwrap_or("");
+            if w.starts_with('<') {
+                return false;
+            }
+            if [">", ">>", ">|", "&>", "&>>"].contains(&w) {
+                if nxt != "/dev/null" {
+                    return false;
+                }
+            } else if w == ">&" {
+                if nxt != "1" && nxt != "2" {
+                    return false;
+                }
+            } else if w.contains('>') {
+                return false;
+            } else {
+                clean.push(w.to_string());
+                i += 1;
+                continue;
+            }
+            if clean.last().is_some_and(|l| is_digits(l)) {
+                clean.pop();
+            }
+            i += 2;
+        }
+        if clean.is_empty() {
+            continue;
+        }
+        if is_read_only_git(&clean) {
+            continue;
+        }
+        if !RO_WORDS.contains(&clean[0].as_str()) {
+            return false;
+        }
+        if glob && GLOB_FLAG_PROGRAMS.contains(&clean[0].as_str()) {
+            return false;
+        }
+        if clean[1..].iter().any(|w| w.starts_with("//") || w.starts_with("\\\\")) {
+            return false;
+        }
+        if write_form(&clean) {
+            return false;
+        }
+        if clean[0] == "cd" {
+            match cd_target(&clean) {
+                Some(t) if cd_inside(t, roots) => {}
+                _ => return false,
+            }
+        } else if !roots.is_empty() && outside_roots(&clean, roots) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Approval keys for "always": one per subcommand ("npm run", "git commit", "python"); none when a key would cover more
 /// than the approval card shows.
 pub fn command_keys(cmd: &str) -> Vec<String> {
@@ -390,6 +504,17 @@ mod tests {
         }
         for cmd in ["ls *.ts", "head src/*.py", "cat *.md", "find . -name '*.py'", "sort \"*\"", "grep x 'a*b' notes.txt"] {
             assert!(read_only_command(cmd, &roots), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn uniq_stdin_output_file_is_not_read_only_p3_01() {
+        let roots = vec!["/d/f".to_string()];
+        for cmd in ["uniq - /d/f/out.txt", "uniq - out.txt", "uniq -- -in -out", "echo hi | uniq - target.txt"] {
+            assert!(!read_only_command(cmd, &roots), "{cmd} must not be read-only");
+        }
+        for cmd in ["uniq -c a.txt", "uniq -", "echo hi | uniq"] {
+            assert!(read_only_command(cmd, &roots), "{cmd} should be read-only");
         }
     }
 }

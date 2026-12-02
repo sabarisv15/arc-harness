@@ -97,14 +97,28 @@ fn py_alnum_or_mark(c: char) -> bool {
 /// signs), and a name that had to be changed, or has capitals (Windows folders ignore case), gets "_" + 8 hex of its
 /// SHA-1, so two different names never share a folder. Names that need no change ("owner", "t_00455bd46b") are as
 /// before, so existing folders are found.
+fn is_windows_device(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
 pub fn safe_name(s: &str) -> String {
     let mut out: String = s.chars().map(|c| if py_alnum_or_mark(c) || "-_.".contains(c) { c } else { '_' }).take(64).collect();
+    // WS-01: strip trailing dots/spaces (invalid on Windows)
+    let trimmed = out.trim_end_matches(['.', ' ']).to_string();
+    out = trimmed;
     if out.trim_matches('.').is_empty() {
         out = "x".into();
     } else if out.starts_with('.') {
         out = format!("_{}", &out[1..]);
     }
-    if out != s || s.chars().any(|c| c.to_lowercase().ne(std::iter::once(c))) {
+    let reserved = is_windows_device(&out);
+    if reserved || out != s || s.chars().any(|c| c.to_lowercase().ne(std::iter::once(c))) {
         out = format!("{out}_{}", &sha1_smol::Sha1::from(s).digest().to_string()[..8]);
     }
     out
@@ -416,14 +430,10 @@ fn py_str(v: &Value) -> String {
 }
 
 /// Path order as Python sorts Paths on this OS (Windows compares case-folded).
-fn path_key(name: &str) -> String {
-    if cfg!(windows) { name.to_lowercase() } else { name.to_string() }
-}
-
 fn sorted_dir(d: &Path) -> Vec<(String, PathBuf)> {
     let mut v: Vec<(String, PathBuf)> = std::fs::read_dir(d).into_iter().flatten().flatten()
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect();
-    v.sort_by(|a, b| path_key(&a.0).cmp(&path_key(&b.0)));
+    v.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
     v
 }
 
@@ -432,6 +442,13 @@ fn sorted_dir(d: &Path) -> Vec<(String, PathBuf)> {
 /// manifest.json that is not an object no longer breaks every following message (WS4), and hidden folders are not
 /// walked at all (Python walked .git/objects and then dropped them).
 pub fn files_note(workdir: &Path) -> String {
+    files_note_excluding(workdir, None)
+}
+
+/// Same as `files_note`, while also skipping an internal runtime directory (e.g. `paths.data_dir`) if it sits inside
+/// the workspace so trajectories, debug logs, and harness runtime files are never surfaced to the model.
+pub fn files_note_excluding(workdir: &Path, exclude_dir: Option<&Path>) -> String {
+    let excl = exclude_dir.and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())));
     let mut docs = vec![];
     for (dname, d) in sorted_dir(&workdir.join("docs")) {
         let man = d.join("manifest.json");
@@ -448,17 +465,23 @@ pub fn files_note(workdir: &Path) -> String {
         }
     }
     let mut made: Vec<(std::time::SystemTime, String)> = vec![];
-    fn walk(dir: &Path, rel: &mut Vec<String>, out: &mut Vec<(std::time::SystemTime, String)>) {
+    fn walk(dir: &Path, excl: Option<&Path>, rel: &mut Vec<String>, out: &mut Vec<(std::time::SystemTime, String)>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || name == "__pycache__" || (rel.is_empty() && name == "docs") {
                 continue;
             }
+            if let Some(ex) = excl {
+                let p = std::fs::canonicalize(e.path()).unwrap_or_else(|_| e.path());
+                if p == ex || p.starts_with(ex) {
+                    continue;
+                }
+            }
             let Ok(ft) = e.file_type() else { continue };
             rel.push(name);
             if ft.is_dir() {
                 if rel.len() < 3 {
-                    walk(&e.path(), rel, out);
+                    walk(&e.path(), excl, rel, out);
                 }
             } else if let Ok(md) = std::fs::metadata(e.path()) {
                 if md.is_file() {
@@ -469,7 +492,7 @@ pub fn files_note(workdir: &Path) -> String {
             rel.pop();
         }
     }
-    walk(workdir, &mut vec![], &mut made);
+    walk(workdir, excl.as_deref(), &mut vec![], &mut made);
     made.sort_by(|a, b| b.cmp(a));
     if docs.is_empty() && made.is_empty() {
         return String::new();

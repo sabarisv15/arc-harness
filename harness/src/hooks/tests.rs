@@ -197,7 +197,35 @@ fn fixes_pieces_match_python() {
 #[tokio::test]
 async fn command_hooks_match_python() {
     let g = golden();
-    let cfg: BTreeMap<String, Vec<Value>> = serde_json::from_value(g["command_hooks"]["config"].clone()).unwrap();
+    let mut cfg: BTreeMap<String, Vec<Value>> = serde_json::from_value(g["command_hooks"]["config"].clone()).unwrap();
+    // The golden fixture was recorded on Windows (cmd.exe unquoted JSON, `&`, Windows python.exe).
+    // Translate those commands to POSIX sh on non-Windows so every assertion still exercises the full hook engine.
+    let mut cmd_map: Vec<(String, String)> = vec![];
+    if !cfg!(windows) {
+        for entries in cfg.values_mut() {
+            for entry in entries.iter_mut() {
+                if let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                    for h in hooks.iter_mut() {
+                        if let Some(orig) = h.get("command").and_then(Value::as_str).map(String::from) {
+                            let posix = if orig.starts_with("echo {") {
+                                format!("echo '{}'", &orig[5..])
+                            } else if orig.contains("1>&2 & exit") {
+                                orig.replace("1>&2 & exit", "1>&2; exit")
+                            } else if orig.contains("D:/arcnave/.venv/Scripts/python.exe") {
+                                orig.replace("\"D:/arcnave/.venv/Scripts/python.exe\"", "python3")
+                            } else {
+                                orig.clone()
+                            };
+                            if posix != orig {
+                                cmd_map.push((posix.clone(), orig));
+                                h["command"] = json!(posix);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let tmp = std::env::temp_dir().join(format!("arc-hooks-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -211,12 +239,25 @@ async fn command_hooks_match_python() {
         assert_eq!(json!(r.context), want["context"], "{key}");
         assert_eq!(json!(r.ask), want["ask"], "{key}");
         assert_eq!(json!(r.ask_reason), want["ask_reason"], "{key}");
-        assert_eq!(json!(r.runs), want["runs"], "{key}");
+        let mut runs = json!(r.runs);
+        if !cfg!(windows) {
+            if let Some(arr) = runs.as_array_mut() {
+                for rec in arr.iter_mut() {
+                    if let Some(c) = rec.get("command").and_then(Value::as_str).map(String::from) {
+                        if let Some((_, orig)) = cmd_map.iter().find(|(p, _)| *p == c) {
+                            rec["command"] = json!(orig);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(runs, want["runs"], "{key}");
     }
     assert!(tmp.join("data").join("spill").join("s1").join("hook-001-PreToolUse.txt").exists());
     // a hook that outlives its timeout is killed with its children
     let t0 = Instant::now();
-    let (code, _, err) = exec_hook("ping -n 30 127.0.0.1 >nul", "", Duration::from_secs(1));
+    let slow_cmd = if cfg!(windows) { "ping -n 30 127.0.0.1 >nul" } else { "sleep 30" };
+    let (code, _, err) = exec_hook(slow_cmd, "", Duration::from_secs(1));
     assert_eq!(code, -1);
     assert!(err.starts_with("hook timed out after 1s"), "{err}");
     assert!(t0.elapsed() < Duration::from_secs(8));
@@ -300,8 +341,9 @@ fn tool_in() -> Map<String, Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hook_failures_give_user_notices() {
     let d = hk_dir("notice");
+    let sep = if cfg!(windows) { "&" } else { ";" };
     // other exit code, plain stdout: "Failed with non-blocking status code: <first stderr line>"
-    let h = hk_of(&d, &[("PreToolUse", None, vec![hc("echo something broke 1>&2 & exit 1")])]);
+    let h = hk_of(&d, &[("PreToolUse", None, vec![hc(&format!("echo something broke 1>&2 {sep} exit 1"))])]);
     let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
     assert!(!r.blocked && r.failed, "{r:?}");
     assert_eq!(r.notices, vec!["PreToolUse:bash hook error: Failed with non-blocking status code: something broke".to_string()]);
@@ -311,24 +353,29 @@ async fn hook_failures_give_user_notices() {
     let r = h.run("PostToolUse", Some("bash"), tool_in()).await;
     assert!(r.failed && r.notices.len() == 1 && r.notices[0].starts_with("PostToolUse:bash hook error: Hook output is not valid JSON: "), "{r:?}");
     // UserPromptSubmit timeout: cancelled, output discarded, the prompt goes on; the notice names hook and timeout
-    let mut t = hc("ping -n 5 127.0.0.1 >nul & echo late");
+    let (slow, slow_prefix) = if cfg!(windows) {
+        ("ping -n 5 127.0.0.1 >nul & echo late", "UserPromptSubmit hook error: Hook \"ping")
+    } else {
+        ("sleep 5; echo late", "UserPromptSubmit hook error: Hook \"sleep")
+    };
+    let mut t = hc(slow);
     t["timeout"] = json!(1);
     let h = hk_of(&d, &[("UserPromptSubmit", None, vec![t])]);
     let r = h.run("UserPromptSubmit", None, obj(&json!({"prompt": "hi"}))).await;
     assert!(!r.blocked && r.context.is_empty() && r.timed_out, "{r:?}");
-    assert!(r.notices[0].starts_with("UserPromptSubmit hook error: Hook \"ping") && r.notices[0].contains("did not respond before its timeout (1s)"), "{r:?}");
+    assert!(r.notices[0].starts_with(slow_prefix) && r.notices[0].contains("did not respond before its timeout (1s)"), "{r:?}");
     // W005-3: PreToolUse exit 127 - the check may not have run
-    let h = hk_of(&d, &[("PreToolUse", None, vec![hc("echo not found 1>&2 & exit 127")])]);
+    let h = hk_of(&d, &[("PreToolUse", None, vec![hc(&format!("echo not found 1>&2 {sep} exit 127"))])]);
     let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
     assert!(!r.blocked && r.runs[0]["failed"].as_str().unwrap().contains("may not have run"), "{r:?}");
     assert!(r.notices[0].contains("not found") && r.notices[0].contains("may not have run"), "{r:?}");
     // CC2-08-113: Stop exit 2, empty stdout, missing-file stderr: non-blocking
-    let h = hk_of(&d, &[("Stop", None, vec![hc("echo /bin/sh: x.sh: No such file or directory 1>&2 & exit 2")])]);
+    let h = hk_of(&d, &[("Stop", None, vec![hc(&format!("echo /bin/sh: x.sh: No such file or directory 1>&2 {sep} exit 2"))])]);
     let r = h.run("Stop", None, Map::new()).await;
     assert!(!r.blocked && r.failed, "{r:?}");
     assert_eq!(r.notices, vec!["Stop hook error: Failed with non-blocking status code: /bin/sh: x.sh: No such file or directory".to_string()]);
     // ... but another Stop exit 2 still blocks
-    let h = hk_of(&d, &[("Stop", None, vec![hc("echo keep going 1>&2 & exit 2")])]);
+    let h = hk_of(&d, &[("Stop", None, vec![hc(&format!("echo keep going 1>&2 {sep} exit 2"))])]);
     assert!(h.run("Stop", None, Map::new()).await.blocked);
 }
 
@@ -336,13 +383,21 @@ async fn hook_failures_give_user_notices() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pretooluse_timeout_blocks_the_call() {
     let d = hk_dir("pto");
-    let mut slow = hc("ping -n 5 127.0.0.1 >nul");
+    let mut slow = hc(if cfg!(windows) { "ping -n 5 127.0.0.1 >nul" } else { "sleep 5" });
     slow["timeout"] = json!(1);
-    let allow = hc("echo {\"hookSpecificOutput\": {\"permissionDecision\": \"allow\"}}");
+    let allow = hc(if cfg!(windows) {
+        "echo {\"hookSpecificOutput\": {\"permissionDecision\": \"allow\"}}"
+    } else {
+        "echo '{\"hookSpecificOutput\": {\"permissionDecision\": \"allow\"}}'"
+    });
     let h = hk_of(&d, &[("PreToolUse", None, vec![slow.clone(), allow])]);
     let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
     assert!(r.blocked && !r.allow && r.reason.contains("did not respond before its timeout (1s)"), "{r:?}");
-    let deny = hc("echo {\"hookSpecificOutput\": {\"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"no\"}}");
+    let deny = hc(if cfg!(windows) {
+        "echo {\"hookSpecificOutput\": {\"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"no\"}}"
+    } else {
+        "echo '{\"hookSpecificOutput\": {\"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"no\"}}'"
+    });
     let h = hk_of(&d, &[("PreToolUse", None, vec![slow, deny])]);
     let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
     assert!(r.blocked && r.reason == "no", "{r:?}");
@@ -383,14 +438,14 @@ async fn dedupe_once_effort_and_prompt_floor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exec_form_hooks() {
     let d = hk_dir("exec");
-    let mut e = hc("cmd");
-    e["args"] = json!(["/C", "exit", "3"]);
+    let mut e = hc(if cfg!(windows) { "cmd" } else { "/bin/sh" });
+    e["args"] = if cfg!(windows) { json!(["/C", "exit", "3"]) } else { json!(["-c", "exit 3"]) };
     let h = hk_of(&d, &[("PreToolUse", None, vec![e])]);
     let r = h.run("PreToolUse", Some("bash"), tool_in()).await;
     assert_eq!(r.runs[0]["exit"], 3, "{r:?}");
     // placeholders are substituted into each argument as a plain string
-    let mut e = hc("cmd");
-    e["args"] = json!(["/C", "echo", "${CLAUDE_PROJECT_DIR}"]);
+    let mut e = hc(if cfg!(windows) { "cmd" } else { "echo" });
+    e["args"] = if cfg!(windows) { json!(["/C", "echo", "${CLAUDE_PROJECT_DIR}"]) } else { json!(["${CLAUDE_PROJECT_DIR}"]) };
     let h = hk_of(&d, &[("UserPromptSubmit", None, vec![e])]);
     let r = h.run("UserPromptSubmit", None, obj(&json!({"prompt": "hi"}))).await;
     assert_eq!(r.context, vec![d.display().to_string()], "{r:?}");
@@ -406,7 +461,7 @@ async fn exec_form_hooks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn async_rewake_and_close() {
     let d = hk_dir("rewake");
-    let mut a = hc("echo rewake finding 1>&2 & exit 2");
+    let mut a = hc(if cfg!(windows) { "echo rewake finding 1>&2 & exit 2" } else { "echo rewake finding 1>&2; exit 2" });
     a["asyncRewake"] = json!(true);
     let h = hk_of(&d, &[("PostToolUse", None, vec![a])]);
     let r = h.run("PostToolUse", Some("bash"), tool_in()).await;
@@ -420,7 +475,7 @@ async fn async_rewake_and_close() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(got, vec![("PostToolUse".to_string(), "rewake finding".to_string())]);
-    let mut a = hc("ping -n 3 127.0.0.1 >nul & echo late 1>&2 & exit 2");
+    let mut a = hc(if cfg!(windows) { "ping -n 3 127.0.0.1 >nul & echo late 1>&2 & exit 2" } else { "sleep 2; echo late 1>&2; exit 2" });
     a["asyncRewake"] = json!(true);
     let h = hk_of(&d, &[("PostToolUse", None, vec![a])]);
     let _ = h.run("PostToolUse", Some("bash"), tool_in()).await;
@@ -434,7 +489,7 @@ async fn async_rewake_and_close() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupt_kills_running_hooks() {
     let d = hk_dir("intr");
-    let h = Arc::new(hk_of(&d, &[("PreToolUse", None, vec![hc("ping -n 30 127.0.0.1 >nul")])]));
+    let h = Arc::new(hk_of(&d, &[("PreToolUse", None, vec![hc(if cfg!(windows) { "ping -n 30 127.0.0.1 >nul" } else { "sleep 30" })])]));
     let h2 = h.clone();
     let t0 = Instant::now();
     let j = tokio::spawn(async move { h2.run("PreToolUse", Some("bash"), tool_in()).await });

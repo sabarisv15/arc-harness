@@ -45,12 +45,12 @@ fi
 PROJECT_NAME="$1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPONENTS_TARBALL="$SCRIPT_DIR/shadcn-components.tar.gz"
+HAS_TARBALL=0
 
-# Check if components tarball exists
-if [ ! -f "$COMPONENTS_TARBALL" ]; then
-  echo "❌ Error: shadcn-components.tar.gz not found in script directory"
-  echo "   Expected location: $COMPONENTS_TARBALL"
-  exit 1
+if [ -f "$COMPONENTS_TARBALL" ]; then
+  HAS_TARBALL=1
+else
+  echo "ℹ️  Optional shadcn-components.tar.gz not bundled; will scaffold base utils and components directory."
 fi
 
 echo "🚀 Creating new React + Vite project: $PROJECT_NAME"
@@ -272,9 +272,22 @@ echo "📦 Installing shadcn/ui dependencies..."
 pnpm install @radix-ui/react-accordion @radix-ui/react-aspect-ratio @radix-ui/react-avatar @radix-ui/react-checkbox @radix-ui/react-collapsible @radix-ui/react-context-menu @radix-ui/react-dialog @radix-ui/react-dropdown-menu @radix-ui/react-hover-card @radix-ui/react-label @radix-ui/react-menubar @radix-ui/react-navigation-menu @radix-ui/react-popover @radix-ui/react-progress @radix-ui/react-radio-group @radix-ui/react-scroll-area @radix-ui/react-select @radix-ui/react-separator @radix-ui/react-slider @radix-ui/react-slot @radix-ui/react-switch @radix-ui/react-tabs @radix-ui/react-toast @radix-ui/react-toggle @radix-ui/react-toggle-group @radix-ui/react-tooltip
 pnpm install sonner cmdk vaul embla-carousel-react react-day-picker react-resizable-panels date-fns react-hook-form @hookform/resolvers zod
 
-# Extract shadcn components from tarball
-echo "📦 Extracting shadcn/ui components..."
-tar -xzf "$COMPONENTS_TARBALL" -C src/
+# Extract shadcn components from tarball if present, otherwise scaffold src/lib/utils.ts
+if [ "$HAS_TARBALL" -eq 1 ]; then
+  echo "📦 Extracting shadcn/ui components..."
+  tar -xzf "$COMPONENTS_TARBALL" -C src/
+else
+  echo "📝 Scaffolding src/lib/utils.ts and src/components/ui/..."
+  mkdir -p src/lib src/components/ui
+  cat > src/lib/utils.ts << 'EOF'
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+EOF
+fi
 
 # Create components.json for reference
 echo "📝 Creating components.json config..."

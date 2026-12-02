@@ -158,7 +158,7 @@ async fn reserve_warning_forced_compact_and_drop_notes() {
         c.messages.push(json!({"role": "assistant", "content": "plants make food ".repeat(100)}));
     }
     let t = c.total_tokens();
-    assert!(t >= 42_500 && t < 50_000, "{t}");
+    assert!((42_500..50_000).contains(&t), "{t}");
     let info = c.enforce(Some(&llm)).await.unwrap();
     assert_eq!(info.get("compact_warning"), Some(&json!(true)));
     let info = c.enforce(Some(&llm)).await.unwrap();

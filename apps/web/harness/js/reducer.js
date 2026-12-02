@@ -31,7 +31,9 @@ const addItem = (run, type, key) => {
 };
 
 export function reduce(run, ev) {
-  if (ev.seq) run.lastSeq = Math.max(run.lastSeq, ev.seq);
+  const seq = ev.seq ?? ev._seq;
+  if (seq) run.lastSeq = Math.max(run.lastSeq, seq);
+  if (ev.event) run.lastEvent = ev.event;
   const ts = ev.ts || Date.now() / 1000;
   switch (ev.event) {
     case 'run.started':
@@ -208,6 +210,7 @@ export function reduce(run, ev) {
       break;
     case 'run.blocked':
       run.status = 'blocked'; run.endedAt = ts; run.blocked = { reply: ev.reply || '', category: ev.category || '' };
+      closeRunning(run, ts);
       break;
     case 'error':
       run.status = 'error'; run.endedAt = ts;
@@ -223,6 +226,8 @@ export function reduce(run, ev) {
 function closeRunning(run, ts) {
   for (const s of Object.values(run.steps)) if (s.status === 'running') { s.status = 'stopped'; s.duration = ts - s.start; }
   for (const a of Object.values(run.approvals)) if (a.status === 'pending') a.status = 'expired';
+  for (const g of Object.values(run.agents || {})) if (g.status === 'running') { g.status = 'stopped'; g.end = ts; g.stopping = false; }
+  if (run.picture && run.picture.status === 'running') { run.picture.status = 'failed'; run.picture.end = ts; }
 }
 
 export function parsePlan(text) {

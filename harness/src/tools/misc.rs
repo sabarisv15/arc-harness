@@ -258,7 +258,8 @@ fn inject_permitted(ctx: &ToolContext, sb: &crate::sandbox::Sandbox, cmd: &str, 
         rules.add(Kind::Allow, raw, "");
     }
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    let pctx = PathCtx { cwd: crate::sandbox::to_bash(&ctx.workdir), home: crate::sandbox::to_bash(&home), ci: cfg!(windows) };
+    let active_wd = if sb.workdir.is_empty() { ctx.workdir.as_str() } else { sb.workdir.as_str() };
+    let pctx = PathCtx { cwd: crate::sandbox::to_bash(active_wd), home: crate::sandbox::to_bash(&home), ci: cfg!(windows) };
     let roots = vec![sb.bash_path(None)];
     let ro = |c: &str| crate::readonly::read_only_command(c, &roots);
     let mut args = Map::new();
@@ -276,7 +277,16 @@ fn inject_permitted(ctx: &ToolContext, sb: &crate::sandbox::Sandbox, cmd: &str, 
 /// argument placeholders and ${CLAUDE_*} variables. A failed or refused command aborts the whole invocation.
 /// `skill_shell_execution`: bundled-only (folder skills get "[shell command execution disabled by policy]", the
 /// placeholder of skills.md:770), all, or none.
-async fn render_body(ctx: &ToolContext, sk: &crate::skills::Skill, args: Option<&str>, sb: &crate::sandbox::Sandbox) -> Result<String, String> {
+/// Cap inline skill `` !`cmd` `` stdout to prevent context/token bombs (RDT-18).
+const MAX_SKILL_SHELL_OUT_CHARS: usize = 16_384;
+
+async fn render_body(
+    ctx: &ToolContext,
+    sk: &crate::skills::Skill,
+    args: Option<&str>,
+    sb: &crate::sandbox::Sandbox,
+    mutate_parent_rules: bool,
+) -> Result<String, String> {
     use crate::skills::{exit1_ok, shell_pieces, substitute_args, substitute_vars, Piece, SkillSource};
     let native = sb.backend == "native";
     let skill_dir = match (sk.source, ctx.skills.as_ref().and_then(|r| r.folder.clone())) {
@@ -330,14 +340,25 @@ async fn render_body(ctx: &ToolContext, sk: &crate::skills::Skill, args: Option<
         if r.timed_out || (r.exit_code != 0 && !(r.exit_code == 1 && exit1_ok(&c))) {
             return Err(format!("Shell command failed for pattern \"{pat}\" (exit {}): {}", r.exit_code, crate::pystr::strip(&text)));
         }
-        out.push_str(text.trim_end());
+        let trimmed = text.trim_end();
+        if trimmed.chars().count() > MAX_SKILL_SHELL_OUT_CHARS {
+            let cut: String = trimmed.chars().take(MAX_SKILL_SHELL_OUT_CHARS).collect();
+            out.push_str(&cut);
+            out.push_str("\n...[output truncated]");
+        } else {
+            out.push_str(trimmed);
+        }
     }
     for rest in text_parts {
         out.push_str(rest);
     }
-    {
+    // RDT-06: never leak forked skill tool lists into the parent session's skill_allow/skill_deny;
+    // SEC-1: never apply allowed-tools from untrusted folder skills.
+    if mutate_parent_rules {
         let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.skill_allow.extend(allow);
+        if !sk.from_folder() {
+            st.skill_allow.extend(allow);
+        }
         st.skill_deny.extend(sk.disallowed_tools.iter().map(|r| substitute_vars(r, &vars)));
     }
     Ok(out)
@@ -367,7 +388,7 @@ async fn one(ctx: &ToolContext, name: &str, needed_by: &str, args: Option<&str>)
                  or view_pages; Bash -> bash; subagents -> run_subagent; present_files -> name the deliverables in the final \
                  answer's \"Files:\" line.";
     }
-    let mut body = render_body(ctx, sk, args, &sb).await?;
+    let mut body = render_body(ctx, sk, args, &sb, true).await?;
     if sk.from_folder() {
         // P3: a skill from the chosen folder is project content: cleaned like the folder's other files
         attrs += " source=\"folder\"";
@@ -425,7 +446,7 @@ pub async fn load_into_args(ctx: &ToolContext, name: &str, args: Option<&str>) -
 async fn run_forked(ctx: &ToolContext, sk: &crate::skills::Skill, args: Option<&str>) -> String {
     let body = {
         let sb = ctx.sandbox.read().await;
-        match render_body(ctx, sk, args, &sb).await {
+        match render_body(ctx, sk, args, &sb, false).await {
             Ok(b) => b,
             Err(e) => return format!("[error] skill {} was not run: {e}", sk.name),
         }
@@ -488,7 +509,15 @@ pub const DEFERRED: [(&str, &str); 6] = [
 /// The deferred tools of this configuration: Claude Code's rarely used built-in tools with fixes.claude_tools_only
 /// (the Arcnave-only ones are not offered at all then), DEFERRED otherwise.
 pub fn deferred_for(s: &crate::config::Settings) -> &'static [(&'static str, &'static str)] {
-    if s.fixes.claude_tools_only { &super::claude::CLAUDE_DEFERRED } else { &DEFERRED }
+    if s.fixes.claude_tools_only {
+        if s.fixes.picture_job && s.fixes.prompt_visual_explain {
+            &super::claude::CLAUDE_DEFERRED_WITH_PICTURE
+        } else {
+            &super::claude::CLAUDE_DEFERRED
+        }
+    } else {
+        &DEFERRED
+    }
 }
 
 /// The deferred tools a query names: "select:a,b" picks by name; other words match names and descriptions.
@@ -573,7 +602,7 @@ pub fn tools() -> Vec<Tool> {
                run: run_tool_search, read_only: true, schema_fn: Some(tool_search_schema), available: Some(defer_on) },
         Tool { name: "load_skill", description: SKILL_DESC.into(), parameters: json!({"type": "object", "properties": {
                    "name": {"type": "string", "description": "skill name from the list"}}, "required": ["name"]}),
-               run: run_skill, read_only: true, schema_fn: Some(skill_schema), available: None },
+               run: run_skill, read_only: false, schema_fn: Some(skill_schema), available: None },
         Tool { name: "ask_user", description: ASK_DESC.into(), parameters: json!({"type": "object", "properties": {
                    "question": {"type": "string", "description": "one question"},
                    "options": {"type": "array", "items": {"type": "string"}, "description": "optional choices (2-4)"},

@@ -39,27 +39,36 @@ export async function api(path, { method = 'GET', body, raw, headers = {}, signa
   return data;
 }
 
-export function upload(file, onProgress) {
+const cleanHdr = (v) => String(v ?? '').replace(/[\r\n]+/g, ' ').trim();
+
+export function upload(file, onProgress, { signal } = {}) {
   // XHR for upload progress (fetch has none). Raw body + X-Filename (no multipart dependency in the harness).
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new DOMException('aborted', 'AbortError')); return; }
     const x = new XMLHttpRequest();
     x.open('POST', BASE + '/api/uploads');
-    x.setRequestHeader('X-CSRF-Token', csrf);
-    x.setRequestHeader('X-Filename', encodeURIComponent(file.name).replace(/%20/g, ' '));
-    x.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    x.setRequestHeader('X-CSRF-Token', cleanHdr(csrf));
+    x.setRequestHeader('X-Filename', cleanHdr(encodeURIComponent(file.name).replace(/%20/g, ' ')));
+    x.setRequestHeader('Content-Type', cleanHdr(file.type || 'application/octet-stream'));
+    const cleanup = () => { signal && signal.removeEventListener('abort', onAbort); };
+    const onAbort = () => { try { x.abort(); } catch (e) { /* ignore */ } };
+    signal && signal.addEventListener('abort', onAbort, { once: true });
     x.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
+    x.onabort = () => { cleanup(); reject(new DOMException('aborted', 'AbortError')); };
     x.onload = () => {
+      cleanup();
       let d = null; try { d = JSON.parse(x.responseText); } catch (e) { /* not JSON */ }
       if (x.status >= 200 && x.status < 300) resolve(d);
       else { if (x.status === 401) onAuthLost(); reject(new ApiError(d || {}, x.status)); }
     };
-    x.onerror = () => reject(new ApiError({ code: 'NETWORK', message: 'Upload failed: no connection.', retryable: true }));
+    x.onerror = () => { cleanup(); reject(new ApiError({ code: 'NETWORK', message: 'Upload failed: no connection.', retryable: true })); };
     x.send(file);
   });
 }
 
 /** Read one SSE response; calls onBlock(event) per event. Resolves when the body ends. Idle watchdog: pings every 15 s. */
 async function readEvents(res, signal, onBlock, idleMs = 45000) {
+  if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
   const reader = res.body.getReader();
   const dec = new TextDecoder('utf-8');
   let buf = '', idle;
@@ -75,11 +84,17 @@ async function readEvents(res, signal, onBlock, idleMs = 45000) {
       buf += dec.decode(value, { stream: true });
       let m;
       while ((m = /\r?\n\r?\n/.exec(buf))) {
+        if (signal && signal.aborted) { try { reader.cancel(); } catch (e) { /* closed */ } return; }
         const block = buf.slice(0, m.index);
         buf = buf.slice(m.index + m[0].length);
         const ev = parseSseBlock(block);
-        if (ev && onBlock(ev) === 'stop') return;
+        if (ev && onBlock(ev) === 'stop') { try { reader.cancel(); } catch (e) { /* closed */ } return; }
       }
+    }
+    buf += dec.decode();
+    if (buf.trim() && !(signal && signal.aborted)) {
+      const ev = parseSseBlock(buf);
+      if (ev) onBlock(ev);
     }
   } finally {
     clearTimeout(idle);
@@ -103,15 +118,16 @@ async function readEvents(res, signal, onBlock, idleMs = 45000) {
  */
 export async function streamRun({ path, body, runId = null, lastSeq = 0, signal, onEvent, onReconnect, onConnected }) {
   const st = { rid: runId, last: lastSeq, terminal: null };
-  let first = !!path, attempt = 0;
+  let first = !!path, attempt = 0, emptyEofs = 0;
   for (;;) {
+    if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
     let res = null;
     try {
       res = first
         ? await fetch(BASE + path, { method: 'POST', signal, credentials: 'same-origin', body: JSON.stringify(body),
-          headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream', 'X-CSRF-Token': csrf } })
+          headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream', 'X-CSRF-Token': cleanHdr(csrf) } })
         : await fetch(`${BASE}/api/runs/${encodeURIComponent(st.rid)}/events`, { signal, credentials: 'same-origin',
-          headers: { 'Accept': 'text/event-stream', 'Last-Event-ID': String(st.last) } });
+          headers: { 'Accept': 'text/event-stream', 'Last-Event-ID': cleanHdr(st.last) } });
     } catch (e) {
       if (e.name === 'AbortError') throw e;
       if (first) throw new ApiError({ code: 'NETWORK', message: 'Cannot reach the harness. Check that it is running.', retryable: true });
@@ -127,18 +143,28 @@ export async function streamRun({ path, body, runId = null, lastSeq = 0, signal,
       }
       if (attempt && onConnected) onConnected();
       attempt = 0;
+      let sawAny = false;
       try {
         await readEvents(res, signal, (ev) => {
+          sawAny = true;
           const seq = ev.seq ?? ev._seq;
           if (seq != null) { if (seq <= st.last) return; st.last = seq; }
           if (ev.run_id && !st.rid) st.rid = ev.run_id;
-          onEvent(ev);
+          const r = onEvent(ev);
           if (TERMINAL.has(ev.event)) { st.terminal = ev; return 'stop'; }
+          if (r === 'stop') return 'stop';
         });
       } catch (e) {
         if (e.name === 'AbortError') throw e;
       }
       if (st.terminal) return st.terminal;
+      if (signal && signal.aborted) throw new DOMException('aborted', 'AbortError');
+      if (!sawAny) {
+        emptyEofs += 1;
+        if (emptyEofs >= 5) throw new ApiError({ code: 'CONNECTION_LOST', message: 'Stream ended without a final response.', retryable: true });
+      } else {
+        emptyEofs = 0;
+      }
     }
     if (!st.rid) {
       throw new ApiError({ code: 'CONNECTION_LOST', message: 'Lost the connection to the harness.', retryable: true });

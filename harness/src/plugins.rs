@@ -161,11 +161,28 @@ fn mcp_add(into: &mut Vec<(String, Value)>, entries: Vec<(String, Value)>) {
     }
 }
 
+/// Check that a default path inside `dir` is not a symlink and resolves within `dir` (P3-15).
+fn safe_default_path(dir: &Path, rel: &str, expect_dir: bool) -> Option<PathBuf> {
+    let p = comp_path(dir, rel, rel, expect_dir).ok()?;
+    if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    Some(p)
+}
+
 /// Load one plugin folder.
 pub fn load_dir(dir: &Path, data_root: &Path) -> Result<Plugin, String> {
     let folder = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mf = dir.join(".claude-plugin").join("plugin.json");
-    let manifest = if mf.is_file() { read_json(&mf)? } else { Value::Null };
+    let manifest = if mf.exists() {
+        let safe_mf = comp_path(dir, "./.claude-plugin/plugin.json", "manifest", false)?;
+        if std::fs::symlink_metadata(&safe_mf).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{}: manifest must not be a symlink", mf.display()));
+        }
+        read_json(&safe_mf)?
+    } else {
+        Value::Null
+    };
     if !manifest.is_null() && !manifest.is_object() {
         return Err(format!("{}: the manifest must be an object", mf.display()));
     }
@@ -177,8 +194,8 @@ pub fn load_dir(dir: &Path, data_root: &Path) -> Result<Plugin, String> {
     let mut p = Plugin { name: name.clone(), root: dir.to_path_buf(), data: data.clone(), ..Default::default() };
     let src = |k: &str| format!("plugin {name}: {k}");
     // skills: the default folder plus the manifest's (plugins-reference.md:153, 410-413)
-    if dir.join("skills").is_dir() {
-        p.skill_dirs.push(dir.join("skills"));
+    if let Some(sd) = safe_default_path(dir, "./skills", true) {
+        p.skill_dirs.push(sd);
     }
     for raw in manifest.get("skills").map(path_list).unwrap_or_default() {
         match comp_path(dir, &raw, "skills", true) {
@@ -199,16 +216,27 @@ pub fn load_dir(dir: &Path, data_root: &Path) -> Result<Plugin, String> {
             }
         }
         None => {
-            let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("agents")).map(|rd| rd.flatten().map(|e| e.path())
-                .filter(|f| f.is_file() && f.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))).collect()).unwrap_or_default();
-            files.sort();
-            p.agent_files = files;
+            if let Some(adir) = safe_default_path(dir, "./agents", true) {
+                let root_c = std::fs::canonicalize(dir).ok();
+                let mut files: Vec<PathBuf> = std::fs::read_dir(&adir).map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink()))
+                        .map(|e| e.path())
+                        .filter(|f| {
+                            f.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                                && root_c.as_ref().is_none_or(|rc| std::fs::canonicalize(f).is_ok_and(|fc| fc.starts_with(rc)))
+                        })
+                        .collect()
+                }).unwrap_or_default();
+                files.sort();
+                p.agent_files = files;
+            }
         }
     }
     // hooks: hooks/hooks.json first, then what the manifest declares (plugins-reference.md:259-263, 414)
     let mut hooks = BTreeMap::new();
-    if dir.join("hooks").join("hooks.json").is_file() {
-        hooks_file(&dir.join("hooks").join("hooks.json"), &mut hooks, &mut p.warnings);
+    if let Some(hf) = safe_default_path(dir, "./hooks/hooks.json", false) {
+        hooks_file(&hf, &mut hooks, &mut p.warnings);
     }
     let decl = match manifest.get("hooks") {
         Some(Value::Array(a)) => a.clone(),
@@ -232,8 +260,8 @@ pub fn load_dir(dir: &Path, data_root: &Path) -> Result<Plugin, String> {
     expand_hooks(&mut hooks, dir, &data);
     p.hooks = hooks;
     // MCP servers: .mcp.json first, then the manifest's, a later name replacing an earlier (plugins-reference.md:304)
-    if dir.join(".mcp.json").is_file() {
-        match read_json(&dir.join(".mcp.json")) {
+    if let Some(mp) = safe_default_path(dir, "./.mcp.json", false) {
+        match read_json(&mp) {
             Ok(v) => mcp_add(&mut p.mcp, crate::mcp::server_map(&v, true)),
             Err(e) => p.warnings.push(e),
         }

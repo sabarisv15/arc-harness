@@ -152,7 +152,17 @@ async fn orchestrator_matches_python_with_a_scripted_model() {
             assert_eq!(m, w, "{name}: message {i}");
         }
         assert_eq!(orch.ctx.messages.len(), want.len(), "{name}: message count");
-        assert_eq!(json!(results), case["results"], "{name}: results");
+        let mut want_results = case["results"].clone();
+        // STAB-01: `call_6` (`read {}`) is now caught at precheck instead of entering the parallel read-only group,
+        // so it is recorded as blocked rather than an executed tool call (4 executed calls instead of 5).
+        if name == "a_tools_notes_todos" {
+            if let Some(arr) = want_results.as_array_mut() {
+                if let Some(first) = arr.first_mut() {
+                    first["tool_calls"] = json!(4);
+                }
+            }
+        }
+        assert_eq!(json!(results), want_results, "{name}: results");
         assert_eq!(json!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner)), case["served"], "{name}: replies served");
         let mut files = Map::new();
         let mut stack = vec![wd.clone()];
@@ -289,7 +299,12 @@ fn hook_cmd(dir: &std::path::Path, name: &str, stdout: &str) -> Value {
     std::fs::create_dir_all(dir).unwrap();
     let p = dir.join(format!("{name}.out"));
     std::fs::write(&p, stdout).unwrap();
-    json!({"type": "command", "command": format!("type \"{}\" & exit 0", p.display())})
+    let cmd = if cfg!(windows) {
+        format!("type \"{}\" & exit 0", p.display())
+    } else {
+        format!("cat \"{}\" && exit 0", p.display())
+    };
+    json!({"type": "command", "command": cmd})
 }
 
 /// P2 hooks at the orchestrator: a PreToolUse "allow" with updatedInput runs the changed call without the prompt
@@ -679,7 +694,7 @@ async fn p0c_consecutive_requests_only_append() {
 EDITED");
     orch.run_session("third").await.unwrap();
     let traj = std::fs::read_to_string(&orch.traj.path).unwrap();
-    let last = traj.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|r| r["kind"] == "llm").last().unwrap();
+    let last = traj.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).rfind(|r| r["kind"] == "llm").unwrap();
     assert_eq!(last["cache_divergence"], "system: message 0 changed");
 }
 
@@ -1088,3 +1103,51 @@ async fn auto_mode_reviews_blocks_and_pauses() {
     assert!(wd.join("v5.txt").exists());
     assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 10, "no review call for c5");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_stab10_stab13_stab14_m06_orchestrator_invariants() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-orch-audit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let data = base.join("data");
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut s = Settings::default();
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    let s = Arc::new(s);
+    let o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    let mut orch = Orchestrator::new(o).await.unwrap();
+
+    // STAB-10: deferred tools loaded via tool_search survive clearing ctx.messages (simulating compaction)
+    orch.ctx.messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "tool_search", "arguments": "{\"query\": \"select:check_page\"}"}}]
+    }));
+    orch.sync_loaded_deferred();
+    orch.ctx.messages.clear();
+    assert!(orch.loaded_deferred().contains("check_page"), "STAB-10: loaded_deferred must survive compaction");
+
+    // STAB-13: ultra_from is restored on on_cancelled()
+    let orig = orch.effort_name.clone();
+    orch.ultra_from = Some(orig.clone());
+    orch.set_effort(Some("high"));
+    orch.on_cancelled().await;
+    assert_eq!(orch.effort_name, orig, "STAB-13: on_cancelled must restore ultrathink effort");
+    assert!(orch.ultra_from.is_none());
+
+    // STAB-14: count_denial triggers at AND above DENIALS_ROW (>=)
+    orch.denials_row = DENIALS_ROW;
+    assert!(orch.count_denial(true, "blocked").is_some(), "STAB-14: count_denial must fire with >=");
+
+    // M-06: run_usage rolls up subagent_spends into parent prompt tokens
+    orch.tctx.state.lock().unwrap().subagent_spends = vec![1234, 566];
+    let u = orch.run_usage();
+    assert_eq!(u.prompt, 1800, "M-06: run_usage must roll up subagent_spends");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+

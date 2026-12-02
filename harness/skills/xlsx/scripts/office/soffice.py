@@ -15,9 +15,13 @@ not be completed" and converts nothing. get_soffice_env() stays public for the
 callers that build their own argv (they must pass -env:UserInstallation too).
 """
 
+import atexit
 import contextlib
+import hashlib
 import os
+import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 from collections.abc import Iterable
@@ -30,7 +34,8 @@ def get_soffice_env() -> dict:
 
     if _needs_shim():
         shim = _ensure_shim()
-        env["LD_PRELOAD"] = str(shim)
+        if shim is not None:
+            env["LD_PRELOAD"] = str(shim)
 
     return env
 
@@ -46,11 +51,13 @@ def run_soffice(args: Iterable[str], **kwargs) -> subprocess.CompletedProcess:
         return subprocess.run(["soffice"] + args, env=get_soffice_env(), **kwargs)
 
 
-
-_SHIM_SO = Path(tempfile.gettempdir()) / "lo_socket_shim.so"
+_PRIVATE_SHIM_DIR: Path | None = None
+_SHIM_HASH: str | None = None
 
 
 def _needs_shim() -> bool:
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        return False
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.close()
@@ -59,19 +66,62 @@ def _needs_shim() -> bool:
         return True
 
 
-def _ensure_shim() -> Path:
-    if _SHIM_SO.exists():
-        return _SHIM_SO
+def _private_shim_dir() -> Path:
+    """Create or reuse a strictly user-private 0o700 directory for the compiled shim (PKG-01)."""
+    global _PRIVATE_SHIM_DIR
+    if _PRIVATE_SHIM_DIR is not None and _PRIVATE_SHIM_DIR.is_dir():
+        return _PRIVATE_SHIM_DIR
+    d = Path(tempfile.mkdtemp(prefix="arcnave_lo_shim_"))
+    os.chmod(d, 0o700)
+    _PRIVATE_SHIM_DIR = d
+    atexit.register(lambda p=d: shutil.rmtree(p, ignore_errors=True))
+    return d
 
-    src = Path(tempfile.gettempdir()) / "lo_socket_shim.c"
-    src.write_text(_SHIM_SOURCE)
-    subprocess.run(
-        ["gcc", "-shared", "-fPIC", "-o", str(_SHIM_SO), str(src), "-ldl"],
-        check=True,
-        capture_output=True,
-    )
-    src.unlink()
-    return _SHIM_SO
+
+def _is_safe_owned_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        return False
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return False
+    return True
+
+
+def _ensure_shim() -> Path | None:
+    """Compile and verify the AF_UNIX shim inside a private 0o700 directory; never trust shared /tmp (PKG-01)."""
+    global _SHIM_HASH
+    if os.name == "nt":
+        return None
+    gcc = shutil.which("gcc")
+    if not gcc:
+        return None
+    d = _private_shim_dir()
+    shim_so = d / "lo_socket_shim.so"
+    if shim_so.exists() and _is_safe_owned_file(shim_so) and _SHIM_HASH:
+        if hashlib.sha256(shim_so.read_bytes()).hexdigest() == _SHIM_HASH:
+            return shim_so
+
+    src = d / "lo_socket_shim.c"
+    src.write_text(_SHIM_SOURCE, encoding="utf-8")
+    os.chmod(src, 0o600)
+    try:
+        subprocess.run(
+            [gcc, "-shared", "-fPIC", "-o", str(shim_so), str(src), "-ldl"],
+            check=True,
+            capture_output=True,
+        )
+    finally:
+        src.unlink(missing_ok=True)
+    os.chmod(shim_so, 0o700)
+    if not _is_safe_owned_file(shim_so):
+        raise PermissionError("compiled LibreOffice shim failed ownership/permission check")
+    _SHIM_HASH = hashlib.sha256(shim_so.read_bytes()).hexdigest()
+    return shim_so
 
 
 

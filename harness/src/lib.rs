@@ -7,11 +7,13 @@
 //! "into_inner: consumes this error indicating that a lock is poisoned, returning the underlying guard to allow access
 //! regardless") document recovering the guard, which keeps the rest of the app working after one failed run.
 
+pub mod adapter;
 pub mod api;
 pub mod applog;
 pub mod checkpoints;
 pub mod approvals;
 pub mod automode;
+pub mod bridge;
 pub mod config;
 pub mod context;
 pub mod events;
@@ -42,8 +44,10 @@ pub mod project_memory;
 pub mod pyurl;
 pub mod queue;
 pub mod repetition;
+pub mod safety;
 pub mod sandbox;
 pub mod screen;
+pub mod soffice;
 pub mod shell;
 pub mod skillmgr;
 pub mod skills;

@@ -9,7 +9,45 @@ const fs = require('node:fs');
 const path = require('node:path');
 const net = require('node:net');
 
-const DEFAULTS = { root: 'D:\\arcnave', harnessPort: 47900, bridgePort: 47866, modelPort: 18000 };
+/** Resolve local runtime root cleanly without hardcoded machine paths (PKG-02, M-14). */
+function defaultRoot() {
+  if (process.env.ARCNAVE_ROOT) return path.resolve(process.env.ARCNAVE_ROOT);
+  if (process.resourcesPath && (
+    fs.existsSync(path.join(process.resourcesPath, 'bridge')) ||
+    fs.existsSync(path.join(process.resourcesPath, 'harness')) ||
+    fs.existsSync(path.join(process.resourcesPath, 'tools', 'arc-harness'))
+  )) {
+    return process.resourcesPath;
+  }
+  return path.resolve(__dirname, '..', '..');
+}
+
+/** Validate TCP port is a safe integer in 1..=65535 (SEC-15). */
+function validatePort(val, fallback) {
+  const n = Number(val);
+  if (Number.isInteger(n) && n >= 1 && n <= 65535) return n;
+  if (fallback !== undefined) return fallback;
+  throw new Error(`Invalid TCP port: ${val}`);
+}
+
+function findPython(root) {
+  const candidates = process.platform === 'win32'
+    ? [path.join(root, '.venv', 'Scripts', 'python.exe'), path.join(root, 'python', 'python.exe')]
+    : [path.join(root, '.venv', 'bin', 'python3'), path.join(root, '.venv', 'bin', 'python')];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
+function findHarnessExe(root) {
+  const name = process.platform === 'win32' ? 'arc-harness.exe' : 'arc-harness';
+  const candidates = [
+    path.join(root, 'tools', 'arc-harness', name),
+    path.join(root, 'harness', 'target', 'release', name),
+    path.join(root, name),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
+const DEFAULTS = { harnessPort: 47900, bridgePort: 47866, modelPort: 18000 };
 // 2026-11-29 audit H4: the harness, bridge and model adapter had no exit handler, so one that died stayed dead until the
 // app was restarted. Electron crash-reporting tutorial ("Reacting to crashes at runtime",
 // electronjs.org/docs/latest/tutorial/crash-reporting): log the reason and exit code and restart, with a counter that
@@ -22,7 +60,10 @@ const RESTART_WINDOW_MS = 60000;
 class Local {
   /** cfg = config.json "local"; opts.onState({name, state: 'restarted'|'failed', code, signal}) hears about sidecars. */
   constructor(cfg = {}, opts = {}) {
-    this.c = { ...DEFAULTS, ...cfg };
+    this.c = { root: defaultRoot(), ...DEFAULTS, ...cfg };
+    this.c.harnessPort = validatePort(this.c.harnessPort, DEFAULTS.harnessPort);
+    this.c.bridgePort = validatePort(this.c.bridgePort, DEFAULTS.bridgePort);
+    this.c.modelPort = validatePort(this.c.modelPort, DEFAULTS.modelPort);
     this.sups = [];                               // supervised sidecars: {name, child, crashes, gaveUp}
     this.stopping = false;
     this.onState = typeof opts.onState === 'function' ? opts.onState : () => {};
@@ -65,15 +106,15 @@ class Local {
   }
 
   static available(cfg = {}) {
-    const root = (cfg && cfg.root) || DEFAULTS.root;
-    // 2026-11-22: the Python harness was deleted; the Rust exe is the harness. harness\harness\api.py is still accepted
-    // (a marker file there keeps builds from before this change in local mode).
-    return fs.existsSync(path.join(root, '.venv', 'Scripts', 'python.exe'))
-      && (fs.existsSync(path.join(root, 'tools', 'arc-harness', 'arc-harness.exe')) || fs.existsSync(path.join(root, 'harness', 'harness', 'api.py')));
+    const root = (cfg && cfg.root) || defaultRoot();
+    const exe = findHarnessExe(root);
+    if (fs.existsSync(exe)) return true;
+    const py = findPython(root);
+    return fs.existsSync(py) && fs.existsSync(path.join(root, 'harness', 'harness', 'api.py'));
   }
 
-  /** The data folder (config "local": {"dataDir"}, default <root>\data); the harness's own is <dataDir>\harness. */
-  static dataDir(cfg = {}) { return (cfg && cfg.dataDir) || path.join((cfg && cfg.root) || DEFAULTS.root, 'data'); }
+  /** The data folder (config "local": {"dataDir"}, default <root>/data); the harness's own is <dataDir>/harness. */
+  static dataDir(cfg = {}) { return (cfg && cfg.dataDir) || path.join((cfg && cfg.root) || defaultRoot(), 'data'); }
 
   get origin() { return `http://127.0.0.1:${this.c.bridgePort}`; }
 
@@ -102,7 +143,7 @@ class Local {
     // a harness or bridge left by a crashed app holds the ports. The PowerShell check costs ~2 s (measured 2026-11-18,
     // most of the time the window stayed blank), so it runs only when one of the ports is actually taken
     if (await open(this.c.harnessPort) || await open(this.c.bridgePort)) await freeOwn(this.c);
-    const r = this.c.root, py = path.join(r, '.venv', 'Scripts', 'python.exe');
+    const r = this.c.root, py = findPython(r);
     const data = Local.dataDir(this.c);
     fs.mkdirSync(path.join(data, 'harness'), { recursive: true });
     fs.mkdirSync(path.join(data, 'web'), { recursive: true });   // the bridge serves a UI folder; the app ships its own (serve.cjs)
@@ -119,17 +160,22 @@ class Local {
     // BRIDGE_LLM_KEY_FILE.
     const modelUrl = this.c.modelUrl || `http://127.0.0.1:${this.c.modelPort}/v1`;
     const keyFile = this.c.modelKeyFile ? this.c.modelKeyFile.replace(/^~(?=[\\/])/, require('node:os').homedir()) : '';
-    // 2026-11-25 owner: "sonnet 5.5, haiku 5.5, opus 5.5 ... elathaum connect panu": the Claude rows of the composer's
-    // model picker (harness config `models`) go through the T7 adapter on 127.0.0.1:18100 (tools\model-adapter\adapter.py,
-    // Anthropic Messages API). It was started by hand before; the app starts it now with the desktop key (config.json
-    // "local": {"anthropicKeyFile": ...} overrides it). One already listening there is used as it is.
+    const exe = findHarnessExe(r);
+    const hasPy = fs.existsSync(py);
     const adapter = path.join(r, 'tools', 'model-adapter', 'adapter.py');
     const adapterPort = this.c.adapterPort || 18100;
-    if (fs.existsSync(adapter) && !(await open(adapterPort))) {
-      const akey = (this.c.anthropicKeyFile || '~/.arcnave/anthropic_api_key_desktop').replace(/^~(?=[\\/])/, require('node:os').homedir());
-      const ao = { cwd: path.dirname(adapter), windowsHide: true,
-        stdio: ['ignore', log('adapter.log'), log('adapter.log')], env: this.env({ ANTHROPIC_KEY_FILE: akey }) };
-      this.supervise('adapter', () => spawn(py, [adapter, String(adapterPort)], ao), 'adapter.log');   // audit H4
+    if (!(await open(adapterPort))) {
+      if (this.c.adapter !== 'python' && fs.existsSync(exe) && this.c.adapterUpstreamUrl) {
+        const ao = { cwd: path.join(r, 'harness'), windowsHide: true,
+          stdio: ['ignore', log('adapter.log'), log('adapter.log')],
+          env: this.env({ ADAPTER_HOST: '127.0.0.1', ADAPTER_PORT: String(adapterPort), ADAPTER_UPSTREAM_URL: this.c.adapterUpstreamUrl }) };
+        this.supervise('adapter', () => spawn(exe, ['adapter'], ao), 'adapter.log');
+      } else if (hasPy && fs.existsSync(adapter)) {
+        const akey = (this.c.anthropicKeyFile || '~/.arcnave/anthropic_api_key_desktop').replace(/^~(?=[\\/])/, require('node:os').homedir());
+        const ao = { cwd: path.dirname(adapter), windowsHide: true,
+          stdio: ['ignore', log('adapter.log'), log('adapter.log')], env: this.env({ ANTHROPIC_KEY_FILE: akey }) };
+        this.supervise('adapter', () => spawn(py, [adapter, String(adapterPort)], ao), 'adapter.log');   // audit H4
+      }
     }
     const henv = { ARCNAVE_CONFIG: path.join(r, 'harness', 'config.desktop.yaml'), ARCNAVE_DATA_DIR: path.join(data, 'harness'),
       ARCNAVE_API_TOKEN: token, ARCNAVE_PORT: String(this.c.harnessPort), ARCNAVE_HOST: '127.0.0.1',
@@ -139,40 +185,45 @@ class Local {
       // reads it for each call (the file is gone when the app is closed)
       ARCNAVE_BROWSER_BROKER: path.join(data, 'harness', 'browser-broker.json') };
     const hopts = () => ({ cwd: path.join(r, 'harness'), windowsHide: true, stdio: ['ignore', log('harness.log'), log('harness.log')], env: this.env(henv) });
-    // 2026-11-16 owner: "desktop app ku switch panu" -> the Rust port of the harness (same routes, same data folder;
-    // source in <root>\harness since 2026-11-22, built exe copied to <root>\tools\arc-harness\arc-harness.exe). config.json
-    // "local": {"harness": "python"} went back to harness/api.py; that Python harness was deleted 2026-11-22 (owner:
-    // "python harness vendam, rust is default"; CLAUDE.md "Do not bring Python harness code back"). 2026-11-29 audit X1:
-    // its fallback (python -m harness.api, waited on for up to 60 s more on the splash) is removed; the setting is ignored.
-    const exe = path.join(r, 'tools', 'arc-harness', 'arc-harness.exe');
-    // 2026-11-16 owner: "desktop-la podu" -> the new app (source <root>\harness\ui, copied to
-    // <root>\tools\arc-harness\ui). The Rust harness serves it itself (GET /, /static/*), so there is no bridge and no
-    // local UI server: the window loads the harness, and main.cjs adds the harness token to the window's requests.
-    // The bridge was where every message met the safety screen (CLAUDE.md "Screen first"); without it the harness
-    // runs the same Python screen itself (ARCNAVE_SCREEN_CMD -> tools\arc-harness\screen_cli.py) and refuses a
-    // message it cannot screen. config.json "local": {"ui": "old"} brings back the bridge and the old UI; so does a
-    // missing ui folder.
+    // Rust arc-harness ships native safety screening built in (crate::safety), so newUi needs only the UI folder.
     const uiDir = path.join(r, 'tools', 'arc-harness', 'ui');
-    const screenCli = path.join(r, 'tools', 'arc-harness', 'screen_cli.py');
-    // 2026-11-18 owner: keep the app's own UI (apps/web/harness) and refine it ("ippo irukradha maathu"); the 2026-11-16
-    // new app needs "ui": "new" now
-    const newUi = this.c.ui === 'new' && fs.existsSync(path.join(uiDir, 'index.html')) && fs.existsSync(screenCli);
+    const newUi = this.c.ui === 'new' && fs.existsSync(path.join(uiDir, 'index.html'));
     this.harness = '';
     this.ui = 'old';
     this.token = token;
-    // the bridge only calls the harness per request, so it starts at the same time as the harness (2026-11-18: it took
-    // ~2.7 s on its own after the harness was up, all of it on a blank window)
-    if (!newUi) {
-      const bo = { cwd: path.join(r, 'bridge'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
-        env: this.env({ BRIDGE_HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`, BRIDGE_HARNESS_TOKEN: token,
-          BRIDGE_USER: 'owner', BRIDGE_PASSWORD: this.password,
-          BRIDGE_LLM_URL: modelUrl, BRIDGE_LLM_KEY_FILE: keyFile, ARCNAVE_DATA_DIR: path.join(data, 'harness'),
-          BRIDGE_DATA: path.join(data, 'bridge'), BRIDGE_WEB: path.join(data, 'web'), BRIDGE_SAFETY_PATH: path.join(r, 'safety') }) };
-      this.supervise('bridge', () => spawn(py, ['harness_bridge.py', String(this.c.bridgePort)], bo), 'bridge.log');   // audit H4
-    }
     if (!fs.existsSync(exe)) { this.note('harness.log', `no harness at ${exe}`); return false; }
+    // Prefer native Rust `arc-harness bridge` (no Python runtime required); fall back to Python bridge only if requested.
+    if (!newUi) {
+      const usePyBridge = this.c.bridge === 'python' && hasPy && fs.existsSync(path.join(r, 'bridge', 'harness_bridge.py'));
+      if (usePyBridge) {
+        const bo = { cwd: path.join(r, 'bridge'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
+          env: this.env({ BRIDGE_HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`, BRIDGE_HARNESS_TOKEN: token,
+            BRIDGE_USER: 'owner', BRIDGE_PASSWORD: this.password,
+            BRIDGE_LLM_URL: modelUrl, BRIDGE_LLM_KEY_FILE: keyFile, ARCNAVE_DATA_DIR: path.join(data, 'harness'),
+            BRIDGE_DATA: path.join(data, 'bridge'), BRIDGE_WEB: path.join(data, 'web'), BRIDGE_SAFETY_PATH: path.join(r, 'safety') }) };
+        this.supervise('bridge', () => spawn(py, ['harness_bridge.py', String(this.c.bridgePort)], bo), 'bridge.log');   // audit H4
+      } else {
+        const webRoot = fs.existsSync(path.join(r, 'web', 'harness')) ? path.join(r, 'web', 'harness') : path.join(r, 'apps', 'web', 'harness');
+        const studentWebRoot = fs.existsSync(path.join(r, 'web')) ? path.join(r, 'web') : path.join(r, 'apps', 'web');
+        const bo = { cwd: path.join(r, 'harness'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
+          env: this.env({
+            ARCNAVE_CONFIG: path.join(r, 'harness', 'config.desktop.yaml'),
+            ARCNAVE_DATA_DIR: path.join(data, 'harness'),
+            ARCNAVE_API_TOKEN: token,
+            BRIDGE_HOST: '127.0.0.1',
+            BRIDGE_PORT: String(this.c.bridgePort),
+            HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`,
+            BRIDGE_USER: 'owner',
+            BRIDGE_PASSWORD: this.password,
+            BRIDGE_DATA_DIR: path.join(data, 'bridge'),
+            BRIDGE_WEB_ROOT: webRoot,
+            BRIDGE_STUDENT_WEB_ROOT: studentWebRoot,
+          }) };
+        this.supervise('bridge', () => spawn(exe, ['bridge'], bo), 'bridge.log');   // audit H4
+      }
+    }
     const o = hopts();
-    if (newUi) o.env = this.env({ ...henv, ARCNAVE_UI_DIR: uiDir, ARCNAVE_SCREEN_CMD: `"${py}" "${screenCli}"`, ARCNAVE_SAFETY_PATH: path.join(r, 'safety') });
+    if (newUi) o.env = this.env({ ...henv, ARCNAVE_UI_DIR: uiDir });
     const h = this.supervise('harness', () => spawn(exe, ['serve'], o), 'harness.log');   // audit H4
     // ready = the port accepts connections (a start-up crash is restarted by supervise and still counts here)
     if (!(await waitOpen(this.c.harnessPort, 20000))) {
@@ -203,14 +254,16 @@ function killTree(p) {
  *  launcher parent), only when it is a harness/bridge process. */
 function freeOwn(c) {
   if (process.platform !== 'win32') return Promise.resolve();
-  const ps = `Get-NetTCPConnection -State Listen -LocalPort ${c.harnessPort},${c.bridgePort} -ErrorAction SilentlyContinue | ForEach-Object {
+  const hPort = validatePort(c.harnessPort, DEFAULTS.harnessPort);
+  const bPort = validatePort(c.bridgePort, DEFAULTS.bridgePort);
+  const ps = `Get-NetTCPConnection -State Listen -LocalPort ${hPort},${bPort} -ErrorAction SilentlyContinue | ForEach-Object {
     $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.OwningProcess)"
     if ($p -and (($p.Name -eq 'arc-harness.exe' -and $p.CommandLine -like '*serve*') -or ($p.Name -eq 'python.exe' -and ($p.CommandLine -like '*harness.api*' -or $p.CommandLine -like '*harness_bridge.py*')))) {
       Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
       $q = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)"
       if ($q -and $q.Name -eq 'python.exe') { Stop-Process -Id $q.ProcessId -Force -ErrorAction SilentlyContinue }
     } }`;
-  return new Promise((r) => { const p = spawn('powershell', ['-NoProfile', '-Command', ps], { windowsHide: true }); p.on('close', r); p.on('error', r); });
+  return new Promise((r) => { const p = spawn('powershell', ['-NoProfile', '-Command', ps], { shell: false, windowsHide: true }); p.on('close', r); p.on('error', r); });
 }
 
 function open(port) {
@@ -228,4 +281,4 @@ async function waitOpen(port, ms) {
   return false;
 }
 
-module.exports = { Local };
+module.exports = { Local, defaultRoot, validatePort };

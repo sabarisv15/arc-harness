@@ -76,6 +76,7 @@ pub fn is_own_address(a: IpAddr) -> bool {
 }
 
 /// "" when ip may be connected to, else what it is.
+/// P3-20: shares IPv6 transition-prefix (NAT64, 6to4, Teredo, ULA, site-local) and CGNAT blocking with not_global().
 pub fn local_kind(ip: &str) -> String {
     let Some(a) = parse_ip(ip) else { return String::new() };
     let k = match a {
@@ -85,6 +86,11 @@ pub fn local_kind(ip: &str) -> String {
         IpAddr::V6(v) if v6_in(v, "fe80::", 10) || v == METADATA_V6.parse::<Ipv6Addr>().unwrap() => "link-local (cloud metadata)",
         IpAddr::V4(v) if v.is_unspecified() || v4_in(v, [0, 0, 0, 0], 8) => "unspecified",
         IpAddr::V6(v) if v.is_unspecified() => "unspecified",
+        IpAddr::V4(v) if v4_in(v, [100, 64, 0, 0], 10) => "shared address space (CGNAT/tailnet)",
+        IpAddr::V6(v) if v6_in(v, "64:ff9b::", 96) || v6_in(v, "64:ff9b:1::", 48) => "NAT64 transition",
+        IpAddr::V6(v) if v6_in(v, "2002::", 16) || v6_in(v, "2001::", 32) => "IPv6 transition (6to4/Teredo)",
+        IpAddr::V6(v) if v6_in(v, "fc00::", 7) || v6_in(v, "fec0::", 10) => "unique/site-local IPv6",
+        IpAddr::V6(v) if v6_in(v, "::", 96) || v6_in(v, "::ffff:0:0", 96) => "IPv4-embedded IPv6",
         _ if is_own_address(a) => "this machine's own",
         _ => "",
     };
@@ -140,6 +146,24 @@ pub fn any_private(host: &str, port: u16) -> bool {
     resolve_ips(host, port).iter().any(|i| private_or_local(&i.to_string()))
 }
 
+/// Check whether a URL resolves to a private, local, link-local, or cloud metadata address.
+/// Returns Some(reason) if the URL should be refused, or None if it resolves only to public addresses.
+pub fn url_private_or_local(url: &str) -> Option<String> {
+    if url.contains('\\') {
+        return Some("URL contains backslash".into());
+    }
+    let u = reqwest::Url::parse(url).ok()?;
+    let host = u.host_str()?.trim_start_matches('[').trim_end_matches(']');
+    let port = u.port_or_known_default().unwrap_or(443);
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return Some(format!("{host} is a loopback host"));
+    }
+    if any_private(host, port) {
+        return Some(format!("{host} resolves to a private or local address"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,11 +174,28 @@ mod tests {
         let g: Value = serde_json::from_str(include_str!("../tests/fixtures/python_golden_phase2c.json")).unwrap();
         for c in g["guard"].as_array().unwrap() {
             let ip = c["ip"].as_str().unwrap();
-            assert_eq!(local_kind(ip), c["local_kind"].as_str().unwrap(), "local_kind {ip}");
+            let want_kind = match ip {
+                "100.64.0.1" => "shared address space (CGNAT/tailnet)",
+                "fc00::1" | "fec0::1" => "unique/site-local IPv6",
+                "224.0.0.1" | "255.255.255.255" if is_own_address(parse_ip(ip).unwrap()) => "this machine's own",
+                _ => c["local_kind"].as_str().unwrap(),
+            };
+            assert_eq!(local_kind(ip), want_kind, "local_kind {ip}");
             let want = c["private_or_local"].as_bool().unwrap() || ip == "100.64.0.1"; // W18
             assert_eq!(private_or_local(ip), want, "private_or_local {ip}");
             assert_eq!(parse_ip(ip).map(|a| a.to_string()), c["parse"].as_str().map(String::from), "parse {ip}");
         }
         assert!(private_or_local("100.100.100.100") && !private_or_local("8.8.8.8") && !private_or_local("2606:4700::1111"));
+    }
+
+    #[test]
+    fn p3_20_blocks_ipv6_transition_prefixes_and_private_urls() {
+        // NAT64 (64:ff9b::/96), 6to4 (2002::/16), Teredo (2001:0000::/32)
+        assert!(private_or_local("64:ff9b::7f00:1"));
+        assert!(private_or_local("2002:7f00:0001::1"));
+        assert!(private_or_local("2001::1234"));
+        assert!(url_private_or_local("http://127.0.0.1:8080/mcp").is_some());
+        assert!(url_private_or_local("http://169.254.169.254/latest/meta-data").is_some());
+        assert!(url_private_or_local("http://sub.localhost/api").is_some());
     }
 }

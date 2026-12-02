@@ -279,7 +279,7 @@ impl TimeNotes {
     }
     pub fn due(&mut self, wall: f64, limit: f64) -> Option<(f64, String)> {
         let frac = wall / limit.max(1.0);
-        let hit = TIME_MARKS.iter().filter(|(t, _)| frac >= *t && !self.done.contains(t)).last()?;
+        let hit = TIME_MARKS.iter().rfind(|(t, _)| frac >= *t && !self.done.contains(t))?;
         for (t, _) in TIME_MARKS.iter().filter(|(t, _)| *t <= hit.0) {
             if !self.done.contains(t) {
                 self.done.push(*t);

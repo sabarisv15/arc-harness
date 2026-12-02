@@ -27,17 +27,14 @@ export const db = {
 export const SKILL_INFO = {
   'algorithmic-art': ['Algorithmic art', 'Generative art in code (p5.js) with parameters you can explore', 'spark'],
   'canvas-design': ['Canvas design', 'Posters and visual designs as PNG or PDF', 'image'],
-  chart: ['Charts', 'Bar, line, pie and scatter charts from a CSV file', 'rows'],
   'discernment-nudge': ['Discernment', 'Built-in guidance Arcnave follows while it works', 'shield'],
   docx: ['Word documents', 'Create, read and edit Word documents (.docx)', 'note'],
   'frontend-design': ['Interface design', 'Design direction when building or reshaping a user interface', 'layout'],
-  'neet-solver': ['NEET solver', 'NEET and Class 11–12 questions and numericals, solved step by step', 'bulb'],
   pdf: ['PDF', 'Read, merge, split, rotate, watermark and create PDF files', 'file'],
   pptx: ['Presentations', 'Create, read and edit PowerPoint decks (.pptx)', 'screen'],
-  research: ['Research', 'A cited report drawn from several of your documents', 'telescope'],
   'skill-creator': ['Skill creator', 'Create, improve and test skills', 'wand'],
-  'tamil-terms': ['Tamil terms', 'Samacheer Kalvi textbook Tamil terms for science and maths', 'books'],
   'theme-factory': ['Themes', 'Ready-made colour and font themes for slides, documents and pages', 'sun'],
+  'webapp-testing': ['Web app testing', 'Test local web applications with Playwright: screenshots, browser logs, UI checks', 'screen'],
   xlsx: ['Spreadsheets', 'Create, read and edit spreadsheets (.xlsx, .csv)', 'grid'],
 };
 export const skillTitle = (n) => (SKILL_INFO[n] ? SKILL_INFO[n][0] : n);

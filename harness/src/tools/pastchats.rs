@@ -80,11 +80,30 @@ fn is_subagent(sid: &str) -> bool {
     R.get_or_init(|| regex::Regex::new(r"-sub[a-z]{1,3}\d+$").unwrap()).is_match(sid)
 }
 
+const MAX_SCAN_FILES: usize = 200;
+const MAX_STATE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TOTAL_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+
 fn owner(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines().take(5).filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|r| r.get("kind").and_then(Value::as_str) == Some("session_start"))
-        .and_then(|r| r.get("user").and_then(Value::as_str).map(String::from))
+    use std::io::{BufRead, BufReader};
+    let f = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(f);
+    let mut line = String::new();
+    for _ in 0..5 {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 {
+            break;
+        }
+        if line.len() > 65_536 {
+            continue;
+        }
+        if let Ok(r) = serde_json::from_str::<Value>(&line) {
+            if r.get("kind").and_then(Value::as_str) == Some("session_start") {
+                return r.get("user").and_then(Value::as_str).map(String::from);
+            }
+        }
+    }
+    None
 }
 
 fn content_text(c: &Value) -> String {
@@ -106,8 +125,13 @@ pub struct PastChat {
     pub turns: Vec<(String, String)>,
 }
 
-fn load_chat(s: &Settings, sid: &str, mtime: i64) -> Option<PastChat> {
+fn load_chat(s: &Settings, sid: &str, mtime: i64, bytes_budget: &mut u64) -> Option<PastChat> {
     let p = Path::new(&s.paths.trajectories_dir).join(format!("{sid}.state.json"));
+    let sz = std::fs::metadata(&p).ok()?.len();
+    if sz > MAX_STATE_FILE_BYTES || bytes_budget.saturating_add(sz) > MAX_TOTAL_SCAN_BYTES {
+        return None;
+    }
+    *bytes_budget = bytes_budget.saturating_add(sz);
     let d: Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
     let mut turns = vec![];
     for m in d.get("messages").and_then(Value::as_array).into_iter().flatten() {
@@ -135,8 +159,9 @@ fn load_chat(s: &Settings, sid: &str, mtime: i64) -> Option<PastChat> {
 pub fn chats_in_scope(s: &Settings, scope: &PastChatScope) -> Vec<PastChat> {
     let mut out: Vec<PastChat> = vec![];
     let mut seen = std::collections::BTreeSet::new();
-    for p in crate::trajectory::Trajectory::list_sessions(None, s).into_iter().take(SCAN_LIMIT * 3) {
-        if out.len() >= SCAN_LIMIT {
+    let mut bytes_loaded: u64 = 0;
+    for p in crate::trajectory::Trajectory::list_sessions(None, s).into_iter().take(MAX_SCAN_FILES) {
+        if out.len() >= SCAN_LIMIT || bytes_loaded >= MAX_TOTAL_SCAN_BYTES {
             break;
         }
         let sid = p.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
@@ -162,7 +187,7 @@ pub fn chats_in_scope(s: &Settings, scope: &PastChatScope) -> Vec<PastChat> {
         // branch, so the chat's older sessions are searched too: their turns join the newest one (one row per chat)
         if seen.contains(&cid) {
             let mtime = 0;
-            if let Some(old) = load_chat(s, &sid, mtime) {
+            if let Some(old) = load_chat(s, &sid, mtime, &mut bytes_loaded) {
                 if let Some(c) = out.iter_mut().find(|c| c.chat_id == cid) {
                     c.turns.extend(old.turns);
                 }
@@ -171,7 +196,7 @@ pub fn chats_in_scope(s: &Settings, scope: &PastChatScope) -> Vec<PastChat> {
         }
         let mtime = p.metadata().ok().and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-        if let Some(c) = load_chat(s, &sid, mtime) {
+        if let Some(c) = load_chat(s, &sid, mtime, &mut bytes_loaded) {
             if c.turns.is_empty() {
                 continue;
             }
@@ -254,7 +279,7 @@ pub fn rank(chats: Vec<PastChat>, query: &str, limit: usize) -> Vec<(i64, PastCh
 pub fn parse_time(t: &str) -> Option<i64> {
     let t = t.trim();
     if let Ok(n) = t.parse::<f64>() {
-        return Some(n as i64);
+        return n.is_finite().then_some(n as i64);
     }
     let t = t.trim_end_matches('Z');
     let (date, time) = t.split_once(['T', ' ']).unwrap_or((t, ""));

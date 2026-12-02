@@ -10,7 +10,10 @@ const LAB_URL = new URL('./lab/lab.js', import.meta.url);
 const SIMS_URL = new URL('./lab/sims.js', import.meta.url);
 let code = null;
 function loadCode() {
-  if (!code) code = Promise.all([fetch(LAB_URL).then((r) => r.text()), fetch(SIMS_URL).then((r) => r.text())]);
+  if (!code) {
+    const get = (u) => fetch(u).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); });
+    code = Promise.all([get(LAB_URL), get(SIMS_URL)]).catch((e) => { code = null; throw e; });
+  }
   return code;
 }
 
@@ -37,10 +40,11 @@ export function drawLab(slot, src) {
   const note = (t) => { const p = document.createElement('p'); p.className = 'widget-missing'; p.textContent = t; slot.appendChild(p); };
   if (!spec) { note(L.bad); return slot; }
   loadCode().then(([lab, sims]) => {
+    if (!slot.isConnected) return;
     // the spec is re-serialised (numbers and plain ids only) and '<' is escaped, so it cannot close the script tag
     const json = JSON.stringify(spec).replace(/</g, '\\u003c');
     const html = '<div id="lab"></div><script>' + lab + '\n' + sims + '\n;ArcnaveLab.run(' + json + ', window.ARCNAVE_SIMS);<\/script>';
     drawSandbox(slot, html, { label: true, labelText: L.label, maxSize: 400000 });   // our own code, not model HTML
-  }).catch(() => note(L.bad));
+  }).catch(() => { if (slot.isConnected) note(L.bad); });
   return slot;
 }

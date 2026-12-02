@@ -28,11 +28,15 @@ needs them (as Claude Code and ChatGPT do). The chat shows a file for download o
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import re
+import shutil
+import tempfile
 from urllib.parse import urlparse
 import secrets
 import sys
@@ -44,7 +48,7 @@ from urllib.parse import quote, unquote
 import httpx
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 HERE = Path(__file__).resolve().parent
@@ -114,14 +118,241 @@ PERM_MODES = ("ask", "accept_edits", "plan", "auto")
 FILES_LINE = re.compile(r"(?im)^[\s*_>`-]*files?\s*(?:made)?\s*[:\-][*_\s]*(.+)$")
 TERMINAL = {"run.completed", "run.cancelled", "run.blocked", "error"}
 
-sys.path.insert(0, str(Path(os.environ.get("BRIDGE_SAFETY_PATH", str(HERE.parent / "src"))).expanduser()))
-from arcnave.safety import reply_text, screen_input, sensitive_footer  # noqa: E402  (fail closed: no screen, no start)
+_SAFETY_CANDIDATES = [
+    Path(os.environ.get("BRIDGE_SAFETY_PATH", "")).expanduser() if os.environ.get("BRIDGE_SAFETY_PATH") else None,
+    HERE.parent / "safety",
+    HERE.parent / "src",
+]
+for _sp in _SAFETY_CANDIDATES:
+    if _sp and (_sp / "arcnave" / "safety").is_dir():
+        sys.path.insert(0, str(_sp))
+        break
+from arcnave.safety import reply_text, screen_input, screen_output, sensitive_footer  # noqa: E402  (fail closed: no screen, no start)
 
-USER = {"id": "u1", "login": LOGIN, "name": LOGIN.capitalize(), "role": "admin"}
+# ------------------------------------------------------------------ auth & multi-user config (M-09)
+def hash_password(password: str, *, scheme: str = "pbkdf2_sha256", iterations: int = 200_000) -> str:
+    """Hash a password with PBKDF2-HMAC-SHA256 or scrypt for storage in BRIDGE_PASSWORD / ARCNAVE_USERS_JSON."""
+    salt = secrets.token_bytes(16)
+    if scheme == "scrypt":
+        dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+        return f"scrypt$16384$8$1${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=32)
+    return f"pbkdf2_sha256${iterations}${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+
+
+def verify_password(plain: str, stored: str) -> bool:
+    """Verify a password against PBKDF2/scrypt hash or plaintext dev env using constant-time comparison (M-09)."""
+    if not stored or plain is None:
+        return False
+    plain_b = str(plain).encode("utf-8")
+    if stored.startswith("pbkdf2_sha256$"):
+        try:
+            _, it_s, salt_b64, dk_b64 = stored.split("$", 3)
+            dk = hashlib.pbkdf2_hmac("sha256", plain_b, base64.b64decode(salt_b64), int(it_s), dklen=32)
+            return hmac.compare_digest(dk, base64.b64decode(dk_b64))
+        except Exception:
+            return False
+    if stored.startswith("scrypt$"):
+        try:
+            _, n_s, r_s, p_s, salt_b64, dk_b64 = stored.split("$", 5)
+            dk = hashlib.scrypt(plain_b, salt=base64.b64decode(salt_b64), n=int(n_s), r=int(r_s), p=int(p_s), dklen=32)
+            return hmac.compare_digest(dk, base64.b64decode(dk_b64))
+        except Exception:
+            return False
+    return hmac.compare_digest(str(plain), stored)
+
+
+def _load_users() -> dict[str, dict]:
+    raw = os.environ.get("ARCNAVE_USERS_JSON", "").strip()
+    users: dict[str, dict] = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            items = parsed.values() if isinstance(parsed, dict) else parsed
+            for idx, item in enumerate(items or []):
+                if not isinstance(item, dict) or not item.get("login") or not item.get("password"):
+                    continue
+                lg = str(item["login"]).strip()
+                users[lg] = {
+                    "id": str(item.get("id") or f"u{idx + 1}"),
+                    "login": lg,
+                    "name": str(item.get("name") or lg.capitalize()),
+                    "role": str(item.get("role") or "user"),
+                    "password": str(item["password"]),
+                }
+        except Exception:
+            pass
+    if not users:
+        users[LOGIN] = {"id": "u1", "login": LOGIN, "name": LOGIN.capitalize(), "role": "admin", "password": PASSWORD}
+    return users
+
+
+USERS: dict[str, dict] = _load_users()
+USER = {k: v for k, v in next(iter(USERS.values())).items() if k != "password"}
 SESSIONS: dict[str, dict] = {}
 THREADS: dict[str, dict] = {}
 RUNS: dict[str, "Run"] = {}
 UPLOADS: dict[str, dict] = {}
+_ACTIVE_PROCS: set = set()
+_BG_TASKS: list[asyncio.Task] = []
+_LOGIN_FAILS: dict[str, list[float]] = {}
+_LOGIN_LOCKED: dict[str, float] = {}
+LOGIN_MAX_ATTEMPTS = int(os.environ.get("ARCNAVE_LOGIN_MAX_ATTEMPTS", "5"))
+LOGIN_WINDOW_S = int(os.environ.get("ARCNAVE_LOGIN_WINDOW_S", "300"))
+LOGIN_LOCKOUT_S = int(os.environ.get("ARCNAVE_LOGIN_LOCKOUT_S", "300"))
+TRUST_PROXY = os.environ.get("ARCNAVE_TRUST_PROXY", "").strip() in ("1", "true", "yes")
+ALLOWED_HOSTS: set[str] = {
+    h.strip().lower() for h in os.environ.get("ARCNAVE_ALLOWED_HOSTS", "").split(",") if h.strip()
+}
+_ALLOWED_ROOTS_DYNAMIC: set[Path] = set()
+_SENSITIVE_DIR_NAMES = frozenset({
+    ".ssh", ".aws", ".gnupg", ".arcnave", ".kube", ".docker", "appdata", "system32", "syswow64", "startup",
+})
+_SENSITIVE_ABS_PREFIXES = ("/etc", "/proc", "/sys", "/dev", "/root", "/boot")
+
+
+def register_allowed_root(path: str | Path) -> Path:
+    """Register an OS-picker-approved workspace root (SEC-4)."""
+    rp = Path(os.path.realpath(str(path)))
+    _ALLOWED_ROOTS_DYNAMIC.add(rp)
+    return rp
+
+
+def _configured_allowed_roots() -> list[Path]:
+    roots: list[Path] = list(_ALLOWED_ROOTS_DYNAMIC)
+    env_roots = os.environ.get("ARCNAVE_ALLOWED_ROOTS", "").strip()
+    if env_roots:
+        for part in env_roots.split(os.pathsep):
+            if part.strip():
+                roots.append(Path(os.path.realpath(os.path.expanduser(part.strip()))))
+    for managed in (DATA / "projects", HDATA / "workspaces"):
+        roots.append(Path(os.path.realpath(str(managed))))
+    return roots
+
+
+# ------------------------------------------------------------------ atomic I/O, locking, streaming, audit & retention (BR-06, SEC-25, M-13)
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def load_json_safe(path: Path, default):
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        with contextlib.suppress(OSError):
+            quarantine = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
+            os.replace(path, quarantine)
+        return default
+    except OSError:
+        return default
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path):
+    """Cross-process exclusive file lock for MEMORY.md read-modify-write (BR-06)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        f.close()
+
+
+async def read_body_capped(req: Request, max_bytes: int) -> bytes | None:
+    """Stream request body with a hard byte cap; returns None if payload exceeds max_bytes (SEC-25)."""
+    cl = req.headers.get("content-length")
+    if cl:
+        try:
+            if int(cl) > max_bytes:
+                return None
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in req.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def audit_log(event: str, **fields) -> None:
+    """Append a structured security audit event to DATA/audit.jsonl (M-13)."""
+    try:
+        p = DATA / "audit.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"ts": round(time.time(), 3), "event": event, **fields}
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def cleanup_stale_files(max_age_days: int = 30, render_cache_max_mb: int = 512) -> dict:
+    """Disk retention/cleanup helper for render_cache, stale run logs, and temp files (M-13, BR-12)."""
+    removed = 0
+    cutoff = time.time() - max(1, max_age_days) * 86400
+    runs_dir = DATA / "runs"
+    if runs_dir.is_dir():
+        for p in runs_dir.glob("*.jsonl"):
+            with contextlib.suppress(OSError):
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+                    removed += 1
+    rc = DATA / "render_cache"
+    if rc.is_dir():
+        entries = []
+        total_bytes = 0
+        for p in rc.iterdir():
+            with contextlib.suppress(OSError):
+                st = p.stat()
+                sz = st.st_size if p.is_file() else sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+                total_bytes += sz
+                entries.append((st.st_mtime, sz, p))
+        entries.sort(key=lambda x: x[0])
+        cap = max(16, render_cache_max_mb) * 1024 * 1024
+        for mtime, sz, p in entries:
+            if mtime < cutoff or total_bytes > cap:
+                with contextlib.suppress(OSError):
+                    if p.is_dir():
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        p.unlink()
+                    total_bytes -= sz
+                    removed += 1
+    return {"removed": removed}
 
 
 def now() -> float:
@@ -144,12 +375,11 @@ def tpath(tid: str) -> Path:
 
 
 def save(t: dict) -> None:
+    if t.get("incognito"):  # BR-16: incognito threads must never be written to disk
+        return
     p = tpath(t["id"])
-    p.parent.mkdir(parents=True, exist_ok=True)
     keep = {k: v for k, v in t.items() if k != "running_run"}
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(keep, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(p)
+    atomic_write_text(p, json.dumps(keep, ensure_ascii=False))
 
 
 def read_run_file(rp: Path) -> dict | None:
@@ -180,37 +410,42 @@ def read_run_file(rp: Path) -> dict | None:
 
 def load_all() -> None:
     for p in sorted((DATA / "threads").glob("*.json")):
-        try:
-            t = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        t = load_json_safe(p, None)
+        if not isinstance(t, dict) or not t.get("id"):
             continue
         t["running_run"] = None
         if t.get("incognito"):
             with contextlib.suppress(OSError):
                 p.unlink()
             continue
+        if t.get("deleted"):  # BR-12: do not load soft-deleted threads into RAM
+            continue
         # a run cut off by a restart left a question without an answer: say so (contract error RUN_LOST). Its steps,
         # saved while it ran (Run.persist), stay with the thread so the user can see how far it got (audit F07).
         if t["messages"] and t["messages"][-1]["role"] == "user":
             partial = ""
+            last_rid = None
             for rp in sorted((DATA / "runs").glob("r_*.json*")) if (DATA / "runs").exists() else []:
                 r = read_run_file(rp)
                 if r is None:
                     continue
                 if r.get("thread") == t["id"]:
                     rid = rp.stem
+                    last_rid = rid
                     t["runs"][rid] = {"status": "lost", "mode": r.get("mode"), "web": r.get("web"), "events": r.get("events") or []}
                     partial = "".join(e.get("text", "") for e in r.get("events") or [] if e.get("event") == "answer.delta")
                     with contextlib.suppress(Exception):
                         rp.unlink()
             t["messages"].append({"id": new_id("m_"), "role": "assistant", "created_at": now(), "stopped": True,
+                                  "run_id": last_rid,  # BR-14: attach recovered run_id
                                   "text": (partial + "\n\n" if partial.strip() else "") +
                                           "(This answer was lost: the server restarted while it was running. Send the "
                                           "message again.)", "error": "RUN_LOST"})
             save(t)
         THREADS[t["id"]] = t
-    with contextlib.suppress(Exception):
-        UPLOADS.update(json.loads((DATA / "uploads.json").read_text(encoding="utf-8")))
+    saved_uploads = load_json_safe(DATA / "uploads.json", {})
+    if isinstance(saved_uploads, dict):
+        UPLOADS.update(saved_uploads)
     load_projects()
     load_sessions()
 
@@ -219,39 +454,30 @@ SESSION_DAYS = 30                                   # = the arc_session cookie's
 
 
 def load_sessions() -> None:
-    """ARCNAVE-DESKTOP: sign-ins survive a restart. The app starts a new bridge on every launch, and sessions kept only
-    in memory made the owner sign in each time. Only SHA-256 hashes of the tokens are stored (never the tokens), and a
-    session ends with its cookie (30 days) or at sign-out."""
-    with contextlib.suppress(Exception):
-        old = time.time() - SESSION_DAYS * 86400
-        saved = json.loads((DATA / "sessions.json").read_text(encoding="utf-8"))
-        SESSIONS.update({h: s for h, s in saved.items() if s.get("created", 0) > old})
+    """ARCNAVE-DESKTOP: sign-ins survive a restart. Only SHA-256 hashes of the tokens are stored (never the tokens),
+    and a session ends with its cookie (30 days) or at sign-out."""
+    old = time.time() - SESSION_DAYS * 86400
+    saved = load_json_safe(DATA / "sessions.json", {})
+    if isinstance(saved, dict):
+        SESSIONS.update({h: s for h, s in saved.items() if isinstance(s, dict) and s.get("created", 0) > old})
 
 
 def save_sessions() -> None:
-    p = DATA / "sessions.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(SESSIONS), encoding="utf-8")
-    tmp.replace(p)
+    atomic_write_text(DATA / "sessions.json", json.dumps(SESSIONS))
 
 
 PROJECTS: dict[str, dict] = {}
 
 
 def load_projects() -> None:
-    with contextlib.suppress(Exception):
-        PROJECTS.update(json.loads((DATA / "projects.json").read_text(encoding="utf-8")))
+    saved = load_json_safe(DATA / "projects.json", {})
+    if isinstance(saved, dict):
+        PROJECTS.update(saved)
 
 
 def save_projects() -> None:
-    """ARCNAVE-DESKTOP: Claude Projects (support.claude.com "What are projects?"): a name, instructions that apply to
-    every chat in the project, and knowledge; here the knowledge is an optional local folder the project's chats work in."""
-    pth = DATA / "projects.json"
-    pth.parent.mkdir(parents=True, exist_ok=True)
-    tmp = pth.with_suffix(".tmp")
-    tmp.write_text(json.dumps(PROJECTS, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(pth)
+    """ARCNAVE-DESKTOP: Claude Projects: a name, instructions that apply to every chat in the project, and knowledge."""
+    atomic_write_text(DATA / "projects.json", json.dumps(PROJECTS, ensure_ascii=False, indent=1))
 
 
 def project_row(pr: dict) -> dict:
@@ -264,19 +490,15 @@ def project_row(pr: dict) -> dict:
 
 def save_uploads() -> None:
     """Uploaded files stay attachable after a restart (the harness keeps their parsed pages by content hash)."""
-    p = DATA / "uploads.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(UPLOADS, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(p)
+    atomic_write_text(DATA / "uploads.json", json.dumps(UPLOADS, ensure_ascii=False))
 
 
-def new_thread(folder: str | None = None) -> dict:
+def new_thread(folder: str | None = None, owner_id: str | None = None) -> dict:
     """folder: ARCNAVE-DESKTOP, the local folder a desktop-app chat works in (fixed when the chat is made). The harness
     works in it directly (native backend); None = the chat's own workspace."""
     t = {"id": new_id("t_"), "title": "New chat", "created_at": now(), "updated_at": now(), "pinned": False,
          "project": "default", "folder": folder, "deleted": False, "messages": [], "runs": {}, "gen": 0,
-         "started_sessions": [], "running_run": None, "made": {}}
+         "started_sessions": [], "running_run": None, "made": {}, "owner_id": owner_id or USER["id"]}
     THREADS[t["id"]] = t
     save(t)
     return t
@@ -1015,9 +1237,18 @@ class Run:
             task = (context_of(unseen) + self.text) if unseen else self.text
         pr = PROJECTS.get(self.thread.get("project") or "")
         if first_in_session and pr and (pr.get("instructions") or "").strip():
+            # SEC-27 / M-05: screen project instructions before injecting into model prompt
+            pr_instr = pr["instructions"].strip()
+            pr_dec = screen_input(pr_instr)
+            pr_blocks = pr_dec.blocks_model() if callable(pr_dec.blocks_model) else pr_dec.blocks_model
+            if pr_blocks:
+                self.status = "blocked"
+                self.answer = reply_text(pr_dec)
+                await self.emit("run.blocked", reply=self.answer, category=getattr(pr_dec.category, "value", None) or "")
+                return
             # Claude Projects: the project's instructions apply to every chat in it
             task = (f"Project instructions (set by the user for every chat in the project \"{pr['name']}\"):\n"
-                    f"{pr['instructions'].strip()}\n\n" + task)
+                    f"{pr_instr}\n\n" + task)
         # ARCNAVE: "/name ..." at the start of the typed text names skills to load (Claude Code user-invoked skills); sent
         # apart because older chat context may come before the text. The harness keeps only real skill names.
         # a design system picked for this message goes next to the question (ha-17153992.txt:61)
@@ -1061,24 +1292,29 @@ class Run:
                         raise HarnessError(code, msg)
                     async for _ in r.aiter_raw():
                         pass                        # the content is taken from the event bus; this keeps the run going
-            finally:
+                # BR-04: wait for receipt ONLY on normal stream completion, never on CancelledError or HTTP error
                 with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(self.saw_receipt.wait(), 20)
-                await asyncio.sleep(0.3)            # the last bus events (final, receipt) arrive just after the stream
+                    await asyncio.wait_for(self.saw_receipt.wait(), 5)
+                await asyncio.sleep(0.15)           # brief drain for trailing bus events (final, receipt)
+            finally:
+                opened.cancel()
                 bus_task.cancel()
                 with contextlib.suppress(BaseException):
                     await bus_task
         await self.close_verify()
         if self.stopped_by == "error":
-            # 2026-11-06: the harness ends an errored run with an empty final and the cause in the receipt's first line
-            # ("Run stopped by an error: ..."); it was dropped and the user read "finished without writing an answer".
-            # Claude Code names the cause of a failed request (code.claude.com/docs/en/errors), so it goes to the
-            # error event the UI labels; a partial answer stays in the chat (run() keeps self.answer).
             raise HarnessError(*run_error(getattr(self, "receipt_text", "")))
         if not self.answer.strip() and self.final_text:
             await self.say(self.final_text)
         if not self.answer.strip():
             await self.say("(The agent finished without writing an answer. Open the steps above to see what it did.)")
+        # SEC-27 / M-05: screen assistant output before finalizing
+        out_dec = screen_output(self.answer, streamed=True)
+        if not out_dec.ok:
+            self.status = "blocked"
+            self.answer = reply_text(out_dec)
+            await self.emit("run.blocked", reply=self.answer, category=getattr(out_dec.category, "value", None) or "")
+            return
         if footer:
             await self.say("\n\n" + footer)
         await self.diff_files()
@@ -1149,7 +1385,8 @@ class Run:
                 t["messages"].append({"id": new_id("m_"), "role": "assistant", "text": self.answer, "run_id": self.id,
                                       "created_at": now(), "stopped": self.status == "cancelled",
                                       "route": getattr(self, "route", "agent")})
-            t["runs"][self.id] = {"status": self.status, "mode": self.mode, "web": self.web, "events": self.events}
+            t["runs"][self.id] = {"status": self.status, "mode": self.mode, "web": self.web,
+                                  "events": coalesce_deltas(self.events)}  # BR-12: compact deltas before persisting
             t["running_run"] = None
             t["updated_at"] = now()
             save(t)
@@ -1157,9 +1394,7 @@ class Run:
                 (DATA / "runs" / f"{self.id}.jsonl").unlink(missing_ok=True)   # the thread file holds it now
             # a finished run leaves memory after 10 minutes; its events live in the thread file (audit 2026-11-07 F05)
             asyncio.get_running_loop().call_later(600, RUNS.pop, self.id, None)
-            if self.after:
-                # messages sent during this run that the harness could not add to it: the first runs now as a normal
-                # message, the others wait behind it
+            if self.after and self.status == "done":  # BR-11: do not auto-fire queued messages after cancel/error/block
                 start_followup(t, self.after[0], self.after[1:])
 
 
@@ -1289,23 +1524,18 @@ def mem_enabled() -> bool:
 
 
 def mem_change(old_line: str | None, new_line: str | None) -> bool:
-    """Change one line of the memory file and leave the rest of its text as it is: old_line None appends new_line,
-    new_line None removes old_line, both replace it. Before 2026-11-10 every edit rebuilt the file from its "- "
-    lines only, which deleted the headings, sub-bullets and prose the harness's consolidation writes. False when
-    old_line is not in the file."""
+    """Change one line of the memory file under a cross-process file lock and atomic replace (BR-06)."""
     p = mem_off_file() if not mem_enabled() else mem_file()
-    lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else ["# Memory"]
-    if old_line is None:
-        lines.append(new_line or "")
-    elif old_line in lines:
-        i = lines.index(old_line)
-        lines[i:i + 1] = [] if new_line is None else [new_line]
-    else:
-        return False
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    tmp.replace(p)
+    with _file_lock(p.with_name(p.name + ".lock")):
+        lines = p.read_text(encoding="utf-8").splitlines() if p.exists() else ["# Memory"]
+        if old_line is None:
+            lines.append(new_line or "")
+        elif old_line in lines:
+            i = lines.index(old_line)
+            lines[i:i + 1] = [] if new_line is None else [new_line]
+        else:
+            return False
+        atomic_write_text(p, "\n".join(lines) + "\n")
     return True
 
 
@@ -1387,42 +1617,138 @@ async def schedule_memory_consolidation() -> None:
 async def lifespan(_app):
     (DATA / "threads").mkdir(parents=True, exist_ok=True)
     load_all()
-    asyncio.create_task(schedule_memory_consolidation())
-    asyncio.create_task(learn_memory_tool())
-    asyncio.create_task(sched_loop())          # 2026-11-28 parity: scheduled tasks (ha-13854387)
+    with contextlib.suppress(Exception):
+        cleanup_stale_files()
+    _BG_TASKS.clear()
+    _BG_TASKS.append(asyncio.create_task(schedule_memory_consolidation()))
+    _BG_TASKS.append(asyncio.create_task(learn_memory_tool()))
+    _BG_TASKS.append(asyncio.create_task(sched_loop()))          # 2026-11-28 parity: scheduled tasks (ha-13854387)
     with contextlib.suppress(Exception):
         await share_server_sync()               # shared chat links (ha-9547008), only when there are any
-    yield
+    try:
+        yield
+    finally:
+        # M-12: graceful shutdown — cancel active runs, background tasks, share server, and reap child processes
+        run_tasks = []
+        for r in list(RUNS.values()):
+            if getattr(r, "task", None) and not r.task.done():
+                r.task.cancel()
+                run_tasks.append(r.task)
+        for tsk in list(_BG_TASKS):
+            if not tsk.done():
+                tsk.cancel()
+        if run_tasks or _BG_TASKS:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(
+                    asyncio.gather(*run_tasks, *_BG_TASKS, return_exceptions=True),
+                    timeout=5.0,
+                )
+        global _share_srv
+        if _share_srv:
+            _share_srv.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(_share_srv.wait_closed(), timeout=2.0)
+            _share_srv = None
+        for proc in list(_ACTIVE_PROCS):
+            with contextlib.suppress(Exception):
+                if proc.returncode is None:
+                    proc.kill()
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+            _ACTIVE_PROCS.discard(proc)
 
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
+def is_https_req(req: Request) -> bool:
+    """Detect HTTPS directly or via trusted reverse proxy X-Forwarded-Proto (M-09, M-10)."""
+    if req.url.scheme == "https":
+        return True
+    xfp = (req.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return xfp == "https"
+
+
+def client_ip(req: Request) -> str:
+    if TRUST_PROXY:
+        xff = (req.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if xff:
+            return xff
+    return req.client.host if req.client else "127.0.0.1"
+
+
 def session_of(req: Request) -> dict | None:
     tok = req.cookies.get("arc_session")
-    return SESSIONS.get(hashlib.sha256(tok.encode()).hexdigest()) if tok else None
+    if not tok:
+        return None
+    h = hashlib.sha256(tok.encode()).hexdigest()
+    s = SESSIONS.get(h)
+    if not s:
+        return None
+    # BR-18 / M-09: enforce runtime session TTL expiry
+    if time.time() - float(s.get("created") or 0) > SESSION_DAYS * 86400:
+        SESSIONS.pop(h, None)
+        with contextlib.suppress(OSError):
+            save_sessions()
+        return None
+    return s
+
+
+def _user_of(req: Request) -> dict:
+    s = session_of(req)
+    if s and isinstance(s.get("user"), dict):
+        return s["user"]
+    return USER
+
+
+def _can_access_thread(t: dict, user: dict) -> bool:
+    """Tenant isolation when multi-user mode (ARCNAVE_USERS_JSON) is configured (M-09)."""
+    if len(USERS) <= 1 or user.get("role") == "admin":
+        return True
+    owner = t.get("owner_id")
+    return not owner or owner == user.get("id")
 
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_LOOPBACK_HOST_RE = re.compile(r"^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$")
+_HOST_PORT_RE = re.compile(r"^([a-z0-9.-]+|\[[0-9a-f:]+\])(?::(\d{1,5}))?$")
 
 
 def host_is_loopback(host: str) -> bool:
-    """The Host header names this machine (port ignored). `[::1]:8766` -> ::1."""
+    """Strict full-string Host header check for loopback only (BR-02): rejects `[::1]evil.com`."""
     h = (host or "").strip().lower()
-    if h.startswith("["):
-        h = h[1:h.find("]")] if "]" in h else h[1:]
-    else:
-        h = h.rsplit(":", 1)[0] if h.count(":") == 1 else h
-    return h in LOOPBACK_HOSTS
+    m = _LOOPBACK_HOST_RE.fullmatch(h)
+    if not m:
+        return False
+    if m.group(1) is not None:
+        port = int(m.group(1))
+        if not (1 <= port <= 65535):
+            return False
+    return True
+
+
+def host_is_allowed(host: str) -> bool:
+    """Allow loopback hosts plus any explicit ARCNAVE_ALLOWED_HOSTS behind a TLS reverse proxy (BR-02, M-10)."""
+    if host_is_loopback(host):
+        return True
+    if not ALLOWED_HOSTS:
+        return False
+    h = (host or "").strip().lower()
+    m = _HOST_PORT_RE.fullmatch(h)
+    if not m:
+        return False
+    if m.group(2) is not None and not (1 <= int(m.group(2)) <= 65535):
+        return False
+    return m.group(1) in ALLOWED_HOSTS
+
+
+_EMBEDDABLE_PATH_RE = re.compile(r"^/api/(?:threads/[^/]+/(?:view|render)/|uploads/[^/]+/render$|slides/)")
 
 
 @app.middleware("http")
 async def auth_mw(req: Request, call_next):
     p = req.url.path
-    # ARCNAVE 2026-11-25 (security audit, hardening): DNS rebinding. The bridge listens on 127.0.0.1 only, so a request
-    # whose Host is another name came through a rebound DNS name. MCP transport spec (Streamable HTTP, security
-    # warning): validate Origin/Host to prevent DNS rebinding and bind to localhost; the harness guard does the same.
-    if not host_is_loopback(req.headers.get("host", "")):
+    # BR-02 / M-10: strict Host validation against DNS rebinding while supporting ARCNAVE_ALLOWED_HOSTS
+    if not host_is_allowed(req.headers.get("host", "")):
         return err(403, "FORBIDDEN", "This address is not served here.")
     if p.startswith("/api/") and p not in ("/api/auth/login", "/api/health"):
         s = session_of(req)
@@ -1432,9 +1758,35 @@ async def auth_mw(req: Request, call_next):
         if req.method not in ("GET", "HEAD") and not secrets.compare_digest(str(req.headers.get("x-csrf-token") or ""), s["csrf"]):
             return err(403, "FORBIDDEN", "Missing or wrong CSRF token.")
     res = await call_next(req)
-    if not p.startswith("/api/"):
+    # M-10: baseline security headers on all responses
+    res.headers.setdefault("X-Content-Type-Options", "nosniff")
+    res.headers.setdefault("Referrer-Policy", "no-referrer")
+    if not _EMBEDDABLE_PATH_RE.match(p):
+        res.headers.setdefault("X-Frame-Options", "DENY")
+    if is_https_req(req):
+        res.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if not p.startswith("/api/") and p not in ("/livez", "/readyz"):
         res.headers["Cache-Control"] = "no-cache"
     return res
+
+
+@app.get("/livez")
+async def livez():
+    """M-12: fast process liveness probe (no upstream model/harness calls)."""
+    return {"ok": True, "pid": os.getpid()}
+
+
+@app.get("/readyz")
+async def readyz():
+    """M-12: bounded readiness probe checking harness connectivity."""
+    try:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=1.5, read=2.5, write=1.5, pool=1.5)) as c:
+            r = await c.get(f"{HARNESS}/health", headers=HHEAD)
+        if r.status_code == 200:
+            return {"ok": True, "harness": "up"}
+    except Exception:
+        pass
+    return JSONResponse({"ok": False, "harness": "down"}, status_code=503)
 
 
 @app.get("/")
@@ -1471,15 +1823,42 @@ async def login(req: Request):
     # preflight (OWASP CSRF prevention cheat sheet, "custom request headers" / content type); the UI sends JSON.
     if not (req.headers.get("content-type") or "").lower().startswith("application/json"):
         return err(415, "UNSUPPORTED", "Send the sign-in as JSON.")
+    ip = client_ip(req)
+    t_now = time.time()
+    # M-09: per-IP brute-force lockout
+    if _LOGIN_LOCKED.get(ip, 0) > t_now:
+        audit_log("auth.locked", ip=ip)
+        return err(429, "RATE_LIMITED", "Too many failed sign-in attempts. Wait a few minutes and try again.", True)
     body = await req.json()
     await asyncio.sleep(0.3)
-    if body.get("login") != LOGIN or not secrets.compare_digest(str(body.get("password") or ""), PASSWORD):
+    req_login = str((body or {}).get("login") or "").strip()
+    req_pass = str((body or {}).get("password") or "")
+    u = USERS.get(req_login)
+    if not u or not verify_password(req_pass, u["password"]):
+        fails = [ts for ts in _LOGIN_FAILS.get(ip, []) if t_now - ts < LOGIN_WINDOW_S]
+        fails.append(t_now)
+        _LOGIN_FAILS[ip] = fails
+        if len(fails) >= LOGIN_MAX_ATTEMPTS:
+            _LOGIN_LOCKED[ip] = t_now + LOGIN_LOCKOUT_S
+            _LOGIN_FAILS.pop(ip, None)
+            audit_log("auth.lockout", ip=ip, login=req_login)
+        else:
+            audit_log("auth.failure", ip=ip, login=req_login)
         return err(401, "AUTH", "That user name and password do not match.")
+    _LOGIN_FAILS.pop(ip, None)
+    _LOGIN_LOCKED.pop(ip, None)
+    # Prune expired sessions before creating a new one (M-09)
+    cutoff = t_now - SESSION_DAYS * 86400
+    for h_old in [h_k for h_k, sv in SESSIONS.items() if float(sv.get("created") or 0) <= cutoff]:
+        SESSIONS.pop(h_old, None)
     tok, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(16)
-    SESSIONS[hashlib.sha256(tok.encode()).hexdigest()] = {"csrf": csrf, "created": time.time()}
+    public_user = {k: v for k, v in u.items() if k != "password"}
+    SESSIONS[hashlib.sha256(tok.encode()).hexdigest()] = {"csrf": csrf, "created": t_now, "user": public_user}
     save_sessions()
-    r = JSONResponse({"user": USER, "csrf": csrf})
-    r.set_cookie("arc_session", tok, httponly=True, samesite="lax", max_age=30 * 86400, path="/")
+    audit_log("auth.login", ip=ip, login=req_login, user_id=public_user["id"])
+    r = JSONResponse({"user": public_user, "csrf": csrf})
+    r.set_cookie("arc_session", tok, httponly=True, samesite="lax", secure=is_https_req(req),
+                 max_age=SESSION_DAYS * 86400, path="/")
     return r
 
 
@@ -1487,8 +1866,9 @@ async def login(req: Request):
 async def logout(req: Request):
     tok = req.cookies.get("arc_session")
     if tok:
-        SESSIONS.pop(hashlib.sha256(tok.encode()).hexdigest(), None)
+        s = SESSIONS.pop(hashlib.sha256(tok.encode()).hexdigest(), None)
         save_sessions()
+        audit_log("auth.logout", ip=client_ip(req), login=(s or {}).get("user", {}).get("login"))
     r = Response(status_code=204)
     r.delete_cookie("arc_session", path="/")
     return r
@@ -1496,7 +1876,9 @@ async def logout(req: Request):
 
 @app.get("/api/me")
 async def me(req: Request):
-    return {**USER, "csrf": session_of(req)["csrf"], "modes_allowed": list(EFFORT), "settings": {"memory": mem_enabled()}}
+    s = session_of(req) or {}
+    u = s.get("user") if isinstance(s.get("user"), dict) else USER
+    return {**u, "csrf": s.get("csrf", ""), "modes_allowed": list(EFFORT), "settings": {"memory": mem_enabled()}}
 
 
 def thread_row(t: dict) -> dict:
@@ -1509,10 +1891,31 @@ def thread_row(t: dict) -> dict:
 
 
 def folder_of(body: dict) -> str | None:
-    """ARCNAVE-DESKTOP: an existing local folder from the request, else None."""
+    """SEC-4: Restrict folder selection strictly to configured/registered workspace roots with realpath containment."""
     f = body.get("folder")
-    if isinstance(f, str) and f.strip() and Path(f).is_dir():
-        return str(Path(f).resolve())
+    if not isinstance(f, str) or not f.strip():
+        return None
+    try:
+        real = Path(os.path.realpath(os.path.expanduser(f.strip())))
+    except OSError:
+        return None
+    if not real.is_dir():
+        return None
+    # Reject filesystem roots (e.g. / or C:\)
+    if real == real.parent:
+        return None
+    real_posix = real.as_posix().lower()
+    for pref in _SENSITIVE_ABS_PREFIXES:
+        if real_posix == pref or real_posix.startswith(pref + "/"):
+            return None
+    for part in real.parts:
+        if part.lower() in _SENSITIVE_DIR_NAMES:
+            return None
+    allowed_roots = _configured_allowed_roots()
+    for root in allowed_roots:
+        with contextlib.suppress(ValueError, OSError):
+            if real == root or real.is_relative_to(root):
+                return str(real)
     return None
 
 
@@ -1730,8 +2133,15 @@ async def delete_thread(tid: str):
     t = get_thread(tid)
     if not t:
         return err(404, "NOT_FOUND", "This chat does not exist.")
+    # BR-11: cancel any active run on this thread before marking deleted
+    rid = t.get("running_run")
+    if rid and rid in RUNS:
+        run_obj = RUNS[rid]
+        if getattr(run_obj, "task", None) and not run_obj.task.done():
+            run_obj.task.cancel()
     t["deleted"] = True
     save(t)
+    audit_log("thread.delete", thread_id=tid)
     # 2026-11-28 audit: a deleted chat's shared links stop working (ha-9547008:81 "If you delete the artifact: Everyone
     # you invited loses access."); before, its snapshot stayed served
     sh = shares()
@@ -1747,7 +2157,7 @@ async def delete_thread(tid: str):
 
 
 async def sse_from(run: Run, after: int):
-    i = after
+    i = max(0, int(after))  # BR-08: guard negative Last-Event-ID
     while True:
         while i < len(run.events):
             ev = run.events[i]
@@ -1755,9 +2165,14 @@ async def sse_from(run: Run, after: int):
             yield f"id: {ev['seq']}\nevent: {ev['event']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
             if ev["event"] in TERMINAL:
                 return
+        if run.status != "running":  # BR-08: never spin forever if a run ended without a terminal event
+            return
         try:
             async with run.cond:
-                await asyncio.wait_for(run.cond.wait_for(lambda: len(run.events) > i), 15)
+                await asyncio.wait_for(
+                    run.cond.wait_for(lambda: len(run.events) > i or run.status != "running"),
+                    15,
+                )
         except asyncio.TimeoutError:
             yield ": ping\n\n"
 
@@ -1841,7 +2256,9 @@ async def start_run(tid: str, req: Request):
         idx = next((i for i, m in enumerate(t["messages"]) if m["id"] == body["regenerate_of"]), None)
         if idx is None or t["messages"][idx]["role"] != "assistant":
             return err(400, "BAD_REQUEST", "Nothing to regenerate.")
-        user_msg = next(m for m in reversed(t["messages"][:idx]) if m["role"] == "user")
+        user_msg = next((m for m in reversed(t["messages"][:idx]) if m["role"] == "user"), None)
+        if user_msg is None:  # BR-05: avoid StopIteration 500 if no preceding user message exists
+            return err(400, "BAD_REQUEST", "Nothing to regenerate.")
         uidx = t["messages"].index(user_msg)
         # 2026-11-25 (UI premium plan phase 3): the replaced answer is kept as an earlier version of this question's
         # answer, shown with < 1/N > arrows (Claude "Try again" keeps 1/N versions; ChatGPT keeps regenerated answers).
@@ -1868,9 +2285,12 @@ async def start_run(tid: str, req: Request):
         t["gen"] += 1
         context = context_of(t["messages"][:uidx])
     else:
+        # BR-05: validate non-empty text and target user message BEFORE mutating thread messages/branches
+        if not text:
+            return err(400, "BAD_REQUEST", "Type a message first.")
         if body.get("edit_of"):
             idx = next((i for i, m in enumerate(t["messages"]) if m["id"] == body["edit_of"]), None)
-            if idx is None:
+            if idx is None or t["messages"][idx].get("role") != "user":
                 return err(400, "BAD_REQUEST", "The message to edit was not found.")
             # 2026-11-28 parity: the old question and everything after it stay as a branch of this message (Claude keeps
             # each edit as a version, < k/N >; ha-16761823:56), instead of being deleted
@@ -1886,8 +2306,6 @@ async def start_run(tid: str, req: Request):
             del t["messages"][idx:]
             t["gen"] += 1
             context = context_of(t["messages"])
-        if not text:
-            return err(400, "BAD_REQUEST", "Type a message first.")
         if not body.get("edit_of") and t.pop("needs_context", False):
             context = context_of(t["messages"])   # after a branch switch the new harness session needs the turns before
         atts = [h for h in body.get("attachments") or [] if h in UPLOADS]
@@ -1931,15 +2349,18 @@ async def cancel(rid: str):
 
 @app.post("/api/runs/{rid}/agents/{agent}/stop")
 async def stop_agent(rid: str, agent: str):
-    """Stop one helper agent of a running answer (Claude Code's agent view: stop a single agent); the answer goes on and
-    the main agent gets the helper's partial result."""
+    """Stop one helper agent of a running answer; the answer goes on and the main agent gets the helper's partial result."""
     run = RUNS.get(rid)
-    if not re.fullmatch(r"[\w.-]{1,200}", agent):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", agent) or ".." in agent:
         return err(400, "BAD_AGENT", "This helper is not known.")
     if not run or run.status != "running":
         return err(409, "NOT_RUNNING", "This answer has already finished.")
-    async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
-        r = await c.post(f"{HARNESS}/sessions/{run.session}/subagents/{agent}/stop", headers={"X-User": LOGIN, **HHEAD})
+    try:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
+            r = await c.post(f"{HARNESS}/sessions/{quote(run.session, safe='')}/subagents/{quote(agent, safe='')}/stop",
+                             headers={"X-User": LOGIN, **HHEAD})
+    except httpx.HTTPError:
+        return err(502, "HARNESS_DOWN", "The harness is not reachable right now.", True)
     ok = r.status_code == 200 and bool(r.json().get("ok"))
     return JSONResponse({"ok": ok})
 
@@ -1951,16 +2372,18 @@ async def send_now(rid: str):
     run = RUNS.get(rid)
     if not run or run.status != "running":
         return err(409, "NOT_RUNNING", "This answer has already finished.")
-    async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
-        r = await c.post(f"{HARNESS}/sessions/{run.session}/send_now", headers={"X-User": LOGIN, **HHEAD})
+    try:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
+            r = await c.post(f"{HARNESS}/sessions/{quote(run.session, safe='')}/send_now", headers={"X-User": LOGIN, **HHEAD})
+    except httpx.HTTPError:
+        return err(502, "HARNESS_DOWN", "The harness is not reachable right now.", True)
     ok = r.status_code == 200 and bool(r.json().get("ok"))
     return JSONResponse({"ok": ok})
 
 
 @app.post("/api/runs/{rid}/permission_mode")
 async def run_permission_mode(rid: str, req: Request):
-    """2026-11-28: the picker changed while this answer runs; Claude Code applies a mode change to the running session
-    (permission-modes.md:166-235). Plan mode still waits for the next message (the harness says next_message)."""
+    """2026-11-28: the picker changed while this answer runs; Claude Code applies a mode change to the running session."""
     run = RUNS.get(rid)
     if not run or run.status != "running":
         return JSONResponse({"ok": False, "next_message": True})
@@ -1969,8 +2392,12 @@ async def run_permission_mode(rid: str, req: Request):
     if mode not in PERM_MODES:
         return err(400, "BAD_MODE", "Unknown permission mode.")
     run.opts["permission_mode"] = mode
-    async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
-        r = await c.post(f"{HARNESS}/sessions/{run.session}/permission_mode", json={"mode": mode}, headers={"X-User": LOGIN, **HHEAD})
+    try:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(10)) as c:
+            r = await c.post(f"{HARNESS}/sessions/{quote(run.session, safe='')}/permission_mode", json={"mode": mode},
+                             headers={"X-User": LOGIN, **HHEAD})
+    except httpx.HTTPError:
+        return err(502, "HARNESS_DOWN", "The harness is not reachable right now.", True)
     d = r.json() if r.status_code == 200 else {}
     return JSONResponse({"ok": bool(d.get("ok")), "mode": d.get("mode"), "next_message": bool(d.get("next_message"))})
 
@@ -1990,18 +2417,22 @@ async def approve(rid: str, aid: str, req: Request):
     comment = body.get("comment")
     if isinstance(comment, str) and comment.strip():
         payload["comment"] = comment.strip()[:2000]
-    async with httpx.AsyncClient(verify=SSL_CTX, timeout=15) as c:
-        r = await c.post(f"{HARNESS}/approve", json=payload, headers={"X-User": LOGIN, **HHEAD})
+    try:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=15) as c:
+            r = await c.post(f"{HARNESS}/approve", json=payload, headers={"X-User": LOGIN, **HHEAD})
+    except httpx.HTTPError:
+        return err(502, "HARNESS_DOWN", "The harness is not reachable right now.", True)
     if not r.json().get("ok"):
         return err(404, "NOT_FOUND", "This request is not waiting any more.")
+    audit_log("run.approval", run_id=rid, approval_id=aid, approved=payload.get("approved"))
     return {"ok": True}
 
 
 @app.post("/api/uploads")
 async def upload(req: Request):
     name = Path(unquote(req.headers.get("x-filename") or "file")).name[:120]
-    data = await req.body()
-    if len(data) > 30 * 1024 * 1024:            # 2026-11-28 parity: Claude allows 30 MB per file in chat (ha-8241126:32)
+    data = await read_body_capped(req, 30 * 1024 * 1024)  # SEC-25: stream with hard 30 MB cap
+    if data is None:
         return err(413, "TOO_LARGE", "Files can be up to 30 MB.")
     if not data:
         return err(400, "BAD_REQUEST", "The file is empty.")
@@ -2184,12 +2615,15 @@ async def instructions_put(req: Request):
     text = str((body or {}).get("text") or "").replace("\r\n", "\n").strip()
     if len(text) > INSTRUCTIONS_MAX:
         return err(400, "BAD_REQUEST", f"Keep the instructions under {INSTRUCTIONS_MAX} characters.")
-    f = instructions_file()
-    f.parent.mkdir(parents=True, exist_ok=True)
     if text:
-        tmp = f.with_name(f.name + ".tmp")
-        tmp.write_text(text + "\n", encoding="utf-8")
-        os.replace(tmp, f)
+        # SEC-27 / M-05: screen user instructions before saving
+        dec = screen_input(text)
+        blocks = dec.blocks_model() if callable(dec.blocks_model) else dec.blocks_model
+        if blocks:
+            return err(400, "BLOCKED", reply_text(dec))
+    f = instructions_file()
+    if text:
+        atomic_write_text(f, text + "\n")
     elif f.exists():
         f.unlink()
     return {"text": text, "max": INSTRUCTIONS_MAX}
@@ -2202,19 +2636,29 @@ async def memory_get():
 
 @app.post("/api/memory")
 async def memory_add(req: Request):
-    text = str((await req.json()).get("text") or "").strip()
+    text = re.sub(r"[\r\n\u2028\u2029]+", " ", str((await req.json()).get("text") or "")).strip()
     if not text:
         return err(400, "BAD_REQUEST", "Write something to remember.")
+    # SEC-27 / M-05: screen memory additions before writing to MEMORY.md
+    dec = screen_input(text)
+    blocks = dec.blocks_model() if callable(dec.blocks_model) else dec.blocks_model
+    if blocks:
+        return err(400, "BLOCKED", reply_text(dec))
     mem_add(text)
     return mem_payload()
 
 
 @app.patch("/api/memory/{mid}")
 async def memory_edit(mid: str, req: Request):
-    text = str((await req.json()).get("text") or "").strip()
+    text = re.sub(r"[\r\n\u2028\u2029]+", " ", str((await req.json()).get("text") or "")).strip()
+    if text:
+        dec = screen_input(text)
+        blocks = dec.blocks_model() if callable(dec.blocks_model) else dec.blocks_model
+        if blocks:
+            return err(400, "BLOCKED", reply_text(dec))
     for i in mem_items():
         if i["id"] == mid and text:
-            new = "- " + text.replace("\n", " ")[:300] + (" (user claim)" if i["user_claim"] else "")
+            new = "- " + text[:300] + (" (user claim)" if i["user_claim"] else "")
             f_line = i["_line"]
             if mem_change(f_line, new):
                 mem_drop_file(f_line)        # the edited text is the memory now; its old file must not contradict it
@@ -2492,11 +2936,11 @@ async def file_put(tid: str, path: str, req: Request):
         return err(404, "NOT_FOUND", "Only text files made in this chat can be edited here.")
     if t["running_run"]:
         return err(409, "THREAD_BUSY", "Wait for the answer to finish before editing its files.")
-    data = await req.body()
-    if len(data) > VIEW_MAX:
+    data = await read_body_capped(req, VIEW_MAX)  # SEC-25
+    if data is None:
         return err(413, "TOO_LARGE", "This file is too large to edit here.")
     ver_add(tid, path, f.read_bytes(), "model")
-    f.write_bytes(data)
+    atomic_write_bytes(f, data)
     ver_add(tid, path, data, "you")
     return {"ok": True, "size": len(data)}
 
@@ -2580,14 +3024,14 @@ async def project_file_add(pid: str, req: Request):
     name = Path(unquote(req.headers.get("x-filename") or "file")).name[:120]
     if not name or name.startswith("."):
         return err(400, "BAD_REQUEST", "That file name cannot be used.")
-    data = await req.body()
-    if len(data) > 30 * 1024 * 1024:
+    data = await read_body_capped(req, 30 * 1024 * 1024)  # SEC-25
+    if data is None:
         return err(413, "TOO_LARGE", "Files can be up to 30 MB.")
     if not data:
         return err(400, "BAD_REQUEST", "The file is empty.")
     d = project_knowledge_dir(pr)
     p = free_name(d, name)
-    p.write_bytes(data)
+    atomic_write_bytes(p, data)
     name = p.name
     pr["updated_at"] = now()
     save_projects()
@@ -2605,9 +3049,11 @@ async def project_text_add(pid: str, req: Request):
     text = str(body.get("text") or "")
     if not text.strip():
         return err(400, "BAD_REQUEST", "Write something first.")
+    if len(text.encode("utf-8")) > 2 * 1024 * 1024:  # SEC-25: cap project text note to 2 MB
+        return err(413, "TOO_LARGE", "Text notes can be up to 2 MB.")
     d = project_knowledge_dir(pr)
     p = free_name(d, f"{title}.md")
-    p.write_text(text, encoding="utf-8")
+    atomic_write_text(p, text)
     return {"ok": True, "name": p.name}
 
 
@@ -2750,9 +3196,24 @@ async def export_all():
 # ------------------------------------------------------------------ skills, connectors, plugins: the harness's own lists
 # (ha-12512180 skills on/off, upload, delete; ha-11176164 connectors; ha-16761823:34 plugins)
 
+_SAFE_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_CONN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def _valid_seg(name: str, *, allow_colon: bool = False) -> bool:
+    """BR-01: Prevent internal API path traversal in skill/connector/plugin names."""
+    if not name or ".." in name or "/" in name or "\\" in name:
+        return False
+    rx = _SAFE_CONN_RE if allow_colon else _SAFE_SEG_RE
+    return bool(rx.fullmatch(name))
+
+
 async def hcall(method: str, path: str, **kw):
-    async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=5, read=60, write=60, pool=5)) as c:
-        r = await c.request(method, f"{HARNESS}{path}", headers={"X-User": LOGIN, **HHEAD, **kw.pop("headers", {})}, **kw)
+    try:
+        async with httpx.AsyncClient(verify=SSL_CTX, timeout=httpx.Timeout(connect=5, read=60, write=60, pool=5)) as c:
+            r = await c.request(method, f"{HARNESS}{path}", headers={"X-User": LOGIN, **HHEAD, **kw.pop("headers", {})}, **kw)
+    except httpx.HTTPError as e:  # BR-15: structured 502 instead of raw 500 traceback
+        return err(502, "HARNESS_DOWN", f"The harness is not reachable ({type(e).__name__}).", True)
     try:
         data = r.json()
     except Exception:
@@ -2767,30 +3228,40 @@ async def hcall(method: str, path: str, **kw):
 
 @app.post("/api/skills/{name}/enabled")
 async def skill_enable(name: str, req: Request):
-    return await hcall("POST", f"/skills/{quote(name)}/enabled", json=await req.json())
+    if not _valid_seg(name):
+        return err(400, "BAD_REQUEST", "Invalid skill name.")
+    return await hcall("POST", f"/skills/{quote(name, safe='')}/enabled", json=await req.json())
 
 
 @app.post("/api/skills/install")
 async def skill_install(req: Request):
-    data = await req.body()
-    if len(data) > 30 * 1024 * 1024:
+    data = await read_body_capped(req, 30 * 1024 * 1024)  # SEC-25
+    if data is None:
         return err(413, "TOO_LARGE", "A skill ZIP can be up to 30 MB.")
+    if not data:
+        return err(400, "BAD_REQUEST", "The file is empty.")
     return await hcall("POST", "/skills/install", content=data, headers={"Content-Type": "application/zip"})
 
 
 @app.delete("/api/skills/{name}")
 async def skill_delete(name: str):
-    return await hcall("DELETE", f"/skills/{quote(name)}")
+    if not _valid_seg(name):
+        return err(400, "BAD_REQUEST", "Invalid skill name.")
+    return await hcall("DELETE", f"/skills/{quote(name, safe='')}")
 
 
 @app.get("/api/skills/{name}/files")
 async def skill_files(name: str):
-    return await hcall("GET", f"/skills/{quote(name)}/files")
+    if not _valid_seg(name):
+        return err(400, "BAD_REQUEST", "Invalid skill name.")
+    return await hcall("GET", f"/skills/{quote(name, safe='')}/files")
 
 
 @app.get("/api/skills/{name}/file")
 async def skill_file(name: str, path: str):
-    return await hcall("GET", f"/skills/{quote(name)}/file", params={"path": path})
+    if not _valid_seg(name):
+        return err(400, "BAD_REQUEST", "Invalid skill name.")
+    return await hcall("GET", f"/skills/{quote(name, safe='')}/file", params={"path": path})
 
 
 @app.get("/api/connectors")
@@ -2805,16 +3276,22 @@ async def connectors_list():
 # 3.3 pchar) and the harness matches raw path segments without decoding, so %3A never matched
 @app.put("/api/connectors/{name}")
 async def connector_put(name: str, req: Request):
+    if not _valid_seg(name, allow_colon=True):
+        return err(400, "BAD_REQUEST", "Invalid connector name.")
     return await hcall("PUT", f"/mcp/servers/{quote(name, safe=':')}", json=await req.json())
 
 
 @app.delete("/api/connectors/{name}")
 async def connector_delete(name: str):
+    if not _valid_seg(name, allow_colon=True):
+        return err(400, "BAD_REQUEST", "Invalid connector name.")
     return await hcall("DELETE", f"/mcp/servers/{quote(name, safe=':')}")
 
 
 @app.post("/api/connectors/{name}/enabled")
 async def connector_enable(name: str, req: Request):
+    if not _valid_seg(name, allow_colon=True):
+        return err(400, "BAD_REQUEST", "Invalid connector name.")
     return await hcall("POST", f"/mcp/servers/{quote(name, safe=':')}/enabled", json=await req.json())
 
 
@@ -2827,20 +3304,20 @@ async def connectors_directory():
 
 @app.post("/api/connectors/{name}/auth/start")
 async def connector_auth_start(name: str):
-    """OAuth sign-in for a remote connector (mcp.md:1055-1258): the UI opens authorize_url in the system browser; the
-    service sends the browser back to the harness's own callback on 127.0.0.1."""
+    if not _valid_seg(name, allow_colon=True):
+        return err(400, "BAD_REQUEST", "Invalid connector name.")
     return await hcall("POST", f"/mcp/servers/{quote(name, safe=':')}/auth/start", json={})
 
 
 @app.post("/api/connectors/{name}/logout")
 async def connector_logout(name: str):
+    if not _valid_seg(name, allow_colon=True):
+        return err(400, "BAD_REQUEST", "Invalid connector name.")
     return await hcall("POST", f"/mcp/servers/{quote(name, safe=':')}/logout", json={})
 
 
 @app.post("/api/threads/{tid}/mcp-call")
 async def mcp_call(tid: str, req: Request):
-    """tools/call from an interactive connector's view (MCP Apps spec, SEP-1865): only that server's app tools, in this
-    chat's harness session; the harness applies the tool's permission and asks when it must."""
     t = get_thread(tid)
     if not t:
         return err(404, "NOT_FOUND", "This chat does not exist.")
@@ -2859,7 +3336,9 @@ async def plugins_list():
 
 @app.post("/api/plugins/{name}/enabled")
 async def plugin_enable(name: str, req: Request):
-    return await hcall("POST", f"/plugins/{quote(name)}/enabled", json=await req.json())
+    if not _valid_seg(name):
+        return err(400, "BAD_REQUEST", "Invalid plugin name.")
+    return await hcall("POST", f"/plugins/{quote(name, safe='')}/enabled", json=await req.json())
 
 
 # ------------------------------------------------------------------ scheduled tasks (ha-13854387)
@@ -3069,26 +3548,27 @@ main{{max-width:760px;margin:0 auto;padding:32px 16px 64px}} h1{{font-size:22px;
 .a td,.a th{{border:1px solid var(--line);padding:4px 8px}} footer{{color:var(--mut);font-size:12px;border-top:1px solid var(--line);margin-top:40px;padding-top:12px}}
 </style></head><body><main><h1>{title}</h1><div class="meta">Shared {when} · a snapshot; later messages are not included</div>
 <div id="c"></div><footer>Shared from Arcnave. Arcnave can make mistakes; check important facts.</footer></main>
-<script>{marked}</script><script>
+<script nonce="__ARC_NONCE__">{marked}</script><script nonce="__ARC_NONCE__">
 const M={msgs};const c=document.getElementById('c');
+const _esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const _ren={{html(t){{return _esc(typeof t==='string'?t:(t&&t.raw)||'');}}}};
+if(typeof marked!=='undefined'&&marked.use)marked.use({{renderer:_ren}});
 for(const m of M){{const d=document.createElement('div');d.className=m.r==='user'?'u':'a';
-if(m.r==='user')d.textContent=m.t;else{{d.innerHTML=marked.parse(m.t,{{async:false}});d.querySelectorAll('script,iframe,object,embed').forEach(n=>n.remove());
+if(m.r==='user')d.textContent=m.t;else{{d.innerHTML=(typeof marked!=='undefined')?marked.parse(m.t,{{async:false}}):_esc(m.t);
+d.querySelectorAll('script,iframe,object,embed,template,svg,style,meta,base,form,link,math,noscript').forEach(n=>n.remove());
 d.querySelectorAll('*').forEach(n=>[...n.attributes].forEach(a=>{{const v=a.value.replace(/[\\u0000-\\u0020\\u007f]+/g,'');
-if(/^on/i.test(a.name)||/^javascript:/i.test(v)){{n.removeAttribute(a.name);return}}
+if(/^on/i.test(a.name)||/^javascript:/i.test(v)||/^data:/i.test(v)||/^vbscript:/i.test(v)){{n.removeAttribute(a.name);return}}
 if(/^(href|src|xlink:href|action|formaction|poster|srcset)$/i.test(a.name)){{const s=/^([a-z][a-z0-9+.\\-]*):/i.exec(v);if(s&&!/^(https?|mailto)$/i.test(s[1]))n.removeAttribute(a.name)}}}}));}}c.appendChild(d);}}
 </script></body></html>"""
 
 
 def shares() -> dict:
-    with contextlib.suppress(Exception):
-        return json.loads((DATA / "shares.json").read_text(encoding="utf-8"))
-    return {}
+    d = load_json_safe(DATA / "shares.json", {})
+    return d if isinstance(d, dict) else {}
 
 
 def shares_save(d: dict) -> None:
-    p = DATA / "shares.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    atomic_write_text(DATA / "shares.json", json.dumps(d, ensure_ascii=False, indent=1))
 
 
 def lan_ip() -> str:
@@ -3118,16 +3598,24 @@ async def share_create(tid: str):
     msgs = [{"r": m["role"], "t": m.get("text") or ""} for m in t["messages"] if (m.get("text") or "").strip()]
     marked_js = (WEB / "vendor" / "marked.umd.js").read_text(encoding="utf-8") if (WEB / "vendor" / "marked.umd.js").is_file() else ""
     import html as _h
+    safe_msgs = (
+        json.dumps(msgs, ensure_ascii=False)
+        .replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     page = SHARE_PAGE.format(title=_h.escape(t["title"]), when=time.strftime("%b %d, %Y"),
                              marked=marked_js.replace("</script", "<\\/script"),
-                             msgs=json.dumps(msgs, ensure_ascii=False).replace("</", "<\\/"))
+                             msgs=safe_msgs)
     token = secrets.token_urlsafe(16)
     d = DATA / "shares"
     d.mkdir(parents=True, exist_ok=True)
-    (d / f"{token}.html").write_text(page, encoding="utf-8")
+    atomic_write_text(d / f"{token}.html", page)
     sh = shares()
     sh[token] = {"thread_id": tid, "title": t["title"], "at": now(), "messages": len(msgs)}
     shares_save(sh)
+    audit_log("share.create", thread_id=tid, token=token)
     bind_err = await share_server_sync()
     if bind_err:                         # 2026-11-28 audit: a failed bind was hidden and the link never opened (bug in code)
         return err(503, "SHARE_SERVER_DOWN", f"The link was saved, but this computer could not serve it: {bind_err}", True)
@@ -3149,64 +3637,79 @@ async def share_delete(token: str):
     shares_save(sh)
     with contextlib.suppress(OSError):
         (DATA / "shares" / f"{token}.html").unlink()
+    audit_log("share.delete", token=token)
     await share_server_sync()            # 2026-11-28 audit: the server stops when no links remain (its own docstring)
     return Response(status_code=204)
 
 
 _share_srv = None
+_share_lock = asyncio.Lock()
 
 
 async def share_server_sync() -> str:
-    """A tiny read-only server for shared snapshots only: GET /s/<token>. On 127.0.0.1, or on the LAN address when the
-    user turned on "Share on my network". It serves nothing else (no API, no files). Returns "" or why it could not bind."""
+    """A tiny read-only server for shared snapshots only: GET /s/<token>. Guarded by _share_lock (BR-13)."""
     global _share_srv
-    st = settings_get()
-    # 2026-11-28 audit: bind only the one LAN address the link names, not every interface (0.0.0.0), per Python asyncio
-    # start_server(host=...) docs; the link already uses lan_ip()
-    want = (lan_ip() if st.get("share_lan") else "127.0.0.1", int(st.get("share_port") or 47870))
-    if _share_srv and getattr(_share_srv, "_arc_bind", None) == want and shares():
-        return ""   # 2026-11-28 audit: "and shares()": with no links left the server now stops (it kept running)
-    if _share_srv:
-        _share_srv.close()
-        with contextlib.suppress(Exception):
-            await _share_srv.wait_closed()
-        _share_srv = None
-    if not shares():
-        return ""
+    async with _share_lock:
+        st = settings_get()
+        want = (lan_ip() if st.get("share_lan") else "127.0.0.1", int(st.get("share_port") or 47870))
+        if _share_srv and getattr(_share_srv, "_arc_bind", None) == want and shares():
+            return ""
+        if _share_srv:
+            _share_srv.close()
+            with contextlib.suppress(Exception):
+                await _share_srv.wait_closed()
+            _share_srv = None
+        if not shares():
+            return ""
 
-    async def handle(reader, writer):
-        try:
-            line = (await asyncio.wait_for(reader.readline(), 10)).decode("latin-1")
-            while (await asyncio.wait_for(reader.readline(), 10)) not in (b"\r\n", b"\n", b""):
+        async def handle(reader, writer):
+            try:
+                # SEC-26: bounded Slowloris-resistant header reader (10s total deadline, max 64 headers, 8 KB lines)
+                deadline = asyncio.get_running_loop().time() + 10.0
+                raw_line = await asyncio.wait_for(reader.readuntil(b"\n"), max(0.5, deadline - asyncio.get_running_loop().time()))
+                if len(raw_line) > 8192:
+                    return
+                line = raw_line.decode("latin-1")
+                for _ in range(64):
+                    rem = deadline - asyncio.get_running_loop().time()
+                    if rem <= 0:
+                        return
+                    hdr = await asyncio.wait_for(reader.readuntil(b"\n"), rem)
+                    if len(hdr) > 8192:
+                        return
+                    if hdr in (b"\r\n", b"\n", b""):
+                        break
+                m = re.match(r"GET /s/([A-Za-z0-9_-]{16,40}) HTTP/1\.[01]", line)
+                f = DATA / "shares" / f"{m.group(1)}.html" if m else None
+                nonce = secrets.token_urlsafe(16)
+                if f and f.is_file() and m.group(1) in shares():
+                    body = f.read_text(encoding="utf-8").replace("__ARC_NONCE__", nonce).encode("utf-8")
+                    status = "200 OK"
+                else:
+                    body, status = b"Not found", "404 Not Found"
+                csp = f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src data:"
+                writer.write((f"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {len(body)}\r\n"
+                              f"Content-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+                              f"Referrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").encode() + body)
+                await writer.drain()
+            except Exception:
                 pass
-            m = re.match(r"GET /s/([A-Za-z0-9_-]{16,40}) HTTP/1\.[01]", line)
-            f = DATA / "shares" / f"{m.group(1)}.html" if m else None
-            if f and f.is_file() and m.group(1) in shares():
-                body, status = f.read_bytes(), "200 OK"
-            else:
-                body, status = b"Not found", "404 Not Found"
-            csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:"
-            writer.write((f"HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {len(body)}\r\n"
-                          f"Content-Security-Policy: {csp}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
-                          "Cache-Control: no-store\r\nConnection: close\r\n\r\n").encode() + body)
-            await writer.drain()
-        except Exception:
-            pass
-        finally:
-            writer.close()
+            finally:
+                writer.close()
 
-    try:                                 # 2026-11-28 audit: a failed bind is reported, not hidden (bug in code)
-        _share_srv = await asyncio.start_server(handle, want[0], want[1])
-        _share_srv._arc_bind = want
-    except OSError as e:
-        print(f"harness_bridge: share server {want[0]}:{want[1]}: {e}", file=sys.stderr, flush=True)
-        return f"port {want[1]} on {want[0]} is not available ({e.strerror or e})."
-    return ""
+        try:
+            _share_srv = await asyncio.start_server(handle, want[0], want[1])
+            _share_srv._arc_bind = want
+        except OSError as e:
+            print(f"harness_bridge: share server {want[0]}:{want[1]}: {e}", file=sys.stderr, flush=True)
+            return f"port {want[1]} on {want[0]} is not available ({e.strerror or e})."
+        return ""
 
 
 # ------------------------------------------------------------------ dictation: local whisper.cpp (owner OK 2026-11-28)
 
 WHISPER = HERE.parent / "tools" / "whisper"
+_whisper_sem = asyncio.Semaphore(1)  # BR-07: serialize CPU-heavy whisper subprocesses
 
 
 @app.post("/api/transcribe")
@@ -3215,29 +3718,34 @@ async def transcribe(req: Request):
     model = WHISPER / "ggml-base.bin"
     if not exe.is_file() or not model.is_file():
         return err(503, "NO_SPEECH_MODEL", "Dictation needs the local speech model (tools/whisper), which is not installed.")
-    data = await req.body()
-    if len(data) < 1000 or len(data) > 20 * 1024 * 1024 or data[:4] != b"RIFF":
+    data = await read_body_capped(req, 20 * 1024 * 1024)  # SEC-25
+    if data is None:
+        return err(413, "TOO_LARGE", "Audio recordings can be up to 20 MB.")
+    if len(data) < 1000 or data[:4] != b"RIFF":
         return err(400, "BAD_REQUEST", "Send a WAV recording.")
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-        wav = Path(d) / "take.wav"
-        wav.write_bytes(data)
-        proc = await asyncio.create_subprocess_exec(
-            # -sns: whisper.cpp's own switch to suppress non-speech tokens (fewer words made up from noise)
-            str(exe), "-m", str(model), "-f", str(wav), "-l", "auto", "-nt", "-np", "-sns", "-t", str(max(2, (os.cpu_count() or 4) // 2)),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0))
-        try:
-            out, errb = await asyncio.wait_for(proc.communicate(), 180)
-        except asyncio.TimeoutError:
-            proc.kill()
-            return err(504, "TIMEOUT", "Turning the speech into text took too long.")
+    async with _whisper_sem:
+        with tempfile.TemporaryDirectory() as d:
+            wav = Path(d) / "take.wav"
+            wav.write_bytes(data)
+            proc = await asyncio.create_subprocess_exec(
+                str(exe), "-m", str(model), "-f", str(wav), "-l", "auto", "-nt", "-np", "-sns", "-t", str(max(2, (os.cpu_count() or 4) // 2)),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0))
+            _ACTIVE_PROCS.add(proc)
+            try:
+                out, errb = await asyncio.wait_for(proc.communicate(), 180)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()  # BR-07: reap zombie whisper process before TemporaryDirectory cleanup
+                return err(504, "TIMEOUT", "Turning the speech into text took too long.")
+            finally:
+                _ACTIVE_PROCS.discard(proc)
     if proc.returncode != 0:
         return err(500, "SPEECH_FAILED", (errb.decode("utf-8", "replace").strip().splitlines() or ["whisper failed"])[-1][:200])
     text = re.sub(r"\[(?:BLANK_AUDIO|MUSIC|Music|SOUND|silence)\]|\((?:music|silence)\)", "", out.decode("utf-8", "replace"))
     text = re.sub(r"\s+", " ", text).strip()
-    # Whisper's well-known output for near silence: a lone "you" / "Thank you." is dropped (the UI already refuses a
-    # take with no sound; this catches very quiet ones)
     if re.fullmatch(r"(?i)\W*(you|thank you|thanks for watching)\W*", text):
         text = ""
     return {"text": text}
@@ -3274,17 +3782,29 @@ async def artifact_api(tid: str, req: Request):
         return err(404, "NOT_FOUND", "This chat does not exist.")
     body = await req.json()
     path, op = str(body.get("path") or ""), str(body.get("op") or "")
-    if not path or not ws_file(tid, path):
+    art_f = ws_file(tid, path) if path else None
+    if not art_f or not art_f.is_file():  # BR-03: require existing regular file & canonical path
         return err(400, "BAD_REQUEST", "Unknown artifact.")
+    canon_path = art_f.relative_to(workspace(tid).resolve()).as_posix()
     if op == "complete":
         prompt = str(body.get("prompt") or "")[:20000]
         if not prompt.strip():
             return err(400, "BAD_REQUEST", "Empty prompt.")
-        key = f"{tid}|{path}"
-        calls = [x for x in _art_calls.get(key, []) if x > now() - 60]
+        t_now = now()
+        key = f"{tid}|{canon_path}"
+        calls = [x for x in _art_calls.get(key, []) if x > t_now - 60]
         if len(calls) >= 20:
             return err(429, "RATE_LIMITED", "This page asked the model too often; wait a minute.")
-        _art_calls[key] = calls + [now()]
+        # BR-03: global per-thread cap (60/min) and prune stale keys
+        t_key = f"thread:{tid}"
+        t_calls = [x for x in _art_calls.get(t_key, []) if x > t_now - 60]
+        if len(t_calls) >= 60:
+            return err(429, "RATE_LIMITED", "Too many artifact model requests in this chat; wait a minute.")
+        _art_calls[key] = calls + [t_now]
+        _art_calls[t_key] = t_calls + [t_now]
+        if len(_art_calls) > 2000:
+            for k_old in [k for k, vs in list(_art_calls.items()) if not vs or vs[-1] <= t_now - 60]:
+                _art_calls.pop(k_old, None)
         decision = screen_input(prompt)
         blocks = decision.blocks_model() if callable(decision.blocks_model) else decision.blocks_model
         if blocks:
@@ -3296,10 +3816,14 @@ async def artifact_api(tid: str, req: Request):
                     "messages": [{"role": "user", "content": prompt}]})
             if r.status_code != 200:
                 return err(502, "MODEL_DOWN", f"The model did not answer (HTTP {r.status_code}).", True)
-            return {"text": r.json().get("content") or ""}
+            out_txt = r.json().get("content") or ""
+            od = screen_output(out_txt)
+            if not od.ok:
+                return err(400, "BLOCKED", reply_text(od))
+            return {"text": out_txt}
         except Exception as e:
             return err(502, "MODEL_DOWN", f"The model did not answer ({type(e).__name__}).", True)
-    store = art_store_load(tid, path)
+    store = art_store_load(tid, canon_path)
     shared = "shared" if body.get("shared") else "personal"
     space = store.setdefault(shared, {})
     k = str(body.get("key") or "")[:200]
@@ -3321,9 +3845,7 @@ async def artifact_api(tid: str, req: Request):
         data = json.dumps(store, ensure_ascii=False)
         if len(data.encode("utf-8")) > ART_STORE_MAX:
             return err(413, "TOO_LARGE", "This artifact's storage is full (20 MB).")
-        f = art_store_file(tid, path)
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(data, encoding="utf-8")
+        atomic_write_text(art_store_file(tid, canon_path), data)
         return {"ok": True}
     return err(400, "BAD_REQUEST", "Unknown operation.")
 
@@ -3332,15 +3854,12 @@ async def artifact_api(tid: str, req: Request):
 # can use a design system, so new work picks up your colors, fonts, and components")
 
 def ds_load() -> dict:
-    with contextlib.suppress(Exception):
-        return json.loads((DATA / "design_systems.json").read_text(encoding="utf-8"))
-    return {}
+    d = load_json_safe(DATA / "design_systems.json", {})
+    return d if isinstance(d, dict) else {}
 
 
 def ds_save(d: dict) -> None:
-    p = DATA / "design_systems.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    atomic_write_text(DATA / "design_systems.json", json.dumps(d, ensure_ascii=False, indent=1))
 
 
 def ds_note(ds: dict) -> str:
@@ -3437,16 +3956,22 @@ async def render_pdf(src: Path) -> Path | None:
                    "--outdir", str(work), str(inp)]
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                     creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0))
+        _ACTIVE_PROCS.add(proc)
         try:
-            await asyncio.wait_for(proc.communicate(), 120)
-        except asyncio.TimeoutError:
-            proc.kill()
-            return None
-        made = work / "doc.pdf"
-        if made.is_file():
-            made.replace(pdf)
-        import shutil
-        shutil.rmtree(work, ignore_errors=True)
+            try:
+                await asyncio.wait_for(proc.communicate(), 120)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+                return None
+            made = work / "doc.pdf"
+            if made.is_file():
+                made.replace(pdf)
+        finally:
+            _ACTIVE_PROCS.discard(proc)
+            shutil.rmtree(work, ignore_errors=True)
     return pdf if pdf.is_file() else None
 
 
@@ -3489,14 +4014,20 @@ async def render_slides(pdf: Path) -> int:
         cmd = [str(exe) if exe.is_file() else "pdftoppm", "-png", "-r", "110", str(pdf), str(d / "p")]
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                     creationflags=getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0))
+        _ACTIVE_PROCS.add(proc)
         try:
             await asyncio.wait_for(proc.communicate(), 120)
         except asyncio.TimeoutError:
-            proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
             return 0
+        finally:
+            _ACTIVE_PROCS.discard(proc)
         n = len(_slide_pngs(d))
         if proc.returncode == 0 and n:
-            (d / "done").write_text(str(n))
+            atomic_write_text(d / "done", str(n))
         return n
 
 

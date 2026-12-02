@@ -1,7 +1,7 @@
 // One conversation turn on screen. UserTurn = the bubble (copy, edit). RunView = the assistant side of a run:
 // activity timeline (thinking, plan, steps, files read, notices), approval card, sources strip, the answer, files made,
 // end notes and message actions. It renders from the run view-model (reducer.js) once per animation frame.
-import { el, iconBtn, fmtDuration, fmtClock, fmtBytes, fmtTokens, fileTile, fileKind, copyText, toast, prefersReducedMotion, spinner, menu, attCard, uploadUrl, isImageAtt, lightbox } from './util.js';
+import { el, iconBtn, fmtDuration, fmtClock, fmtBytes, fmtTokens, fileTile, fileKind, copyText, toast, prefersReducedMotion, spinner, menu, attCard, uploadUrl, isImageAtt, lightbox, safeHttpUrl } from './util.js';
 import { icon, aiMark } from './icons.js';
 import { AnswerView } from './answer.js';
 import { renderTextInto } from '../../js/markdown.js';
@@ -419,18 +419,35 @@ export class RunView {
     // generate pani vechuka"): four dots, and no shape is tied to a kind of work: 15 generated 3D patterns (PAT4) play
     // in a random order, a new one every 2.6 s and on every change of work, the dots flying between them.
     this.nextPattern();
-    if (!this.sixT && this.run.status === 'running') this.sixT = setInterval(() => this.sixFrame(), 33);
+    this.startSixLoop();
     this.glyphEl.dataset.kind = k;
+  }
+
+  startSixLoop() {
+    if (this.sixRaf || this.run.status !== 'running' || prefersReducedMotion()) return;
+    let last = 0;
+    const step = (now) => {
+      this.sixRaf = 0;
+      if (this.run.status !== 'running' || prefersReducedMotion()) return;
+      if (!document.hidden && now - last >= 33) {
+        last = now;
+        this.sixFrame();
+      }
+      this.sixRaf = requestAnimationFrame(step);
+    };
+    this.sixRaf = requestAnimationFrame(step);
   }
 
   /** The live mark's core beats when new words stream in (at most ~6 a second, so it reads as a pulse, not a buzz). */
   beat(chars) {
-    if (chars === this.lastChars) return;
+    if (chars === this.lastChars || prefersReducedMotion()) return;
     this.lastChars = chars;
     const now = performance.now();
     if (now - (this.beatAt || 0) < 160) return;
     this.beatAt = now;
-    this.glyphEl.classList.remove('beat'); void this.glyphEl.offsetWidth; this.glyphEl.classList.add('beat');
+    if (this.glyphEl.animate) {
+      this.glyphEl.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.16)' }, { transform: 'scale(1)' }], { duration: 180, easing: 'ease-out' });
+    }
   }
 
   /** The running step's own elapsed time, once a second (Claude Code: the spinner line carries the elapsed time of the
@@ -458,7 +475,15 @@ export class RunView {
   setConn(state) { this.conn = state; this.update(); }
 
   destroy() {
-    clearInterval(this.timer); clearInterval(this.sixT); cancelAnimationFrame(this.raf); this.mark.destroy();
+    clearInterval(this.timer);
+    if (this.sixRaf) { cancelAnimationFrame(this.sixRaf); this.sixRaf = 0; }
+    cancelAnimationFrame(this.raf);
+    this.mark.destroy();
+    if (this.todoEl && this.todoEl.parentNode) {
+      const shell = this.todoEl.closest('.shell');
+      if (shell) shell.classList.remove('has-plan');
+      this.todoEl.remove();
+    }
     // 2026-11-28 audit: each connector app is torn down with its answer (MCP Apps spec ui/resource-teardown; MDN
     // MutationObserver.disconnect)
     for (const d of this.appDisposers || []) { try { d(); } catch { /* gone */ } }
@@ -503,7 +528,7 @@ export class RunView {
   }
 
   sixFrame() {
-    if (this.run.status !== 'running') { clearInterval(this.sixT); this.sixT = 0; return; }
+    if (this.run.status !== 'running') { if (this.sixRaf) { cancelAnimationFrame(this.sixRaf); this.sixRaf = 0; } return; }
     const g = this.glyphEl;
     if (!g.isConnected || !g.offsetParent) return;
     const now = performance.now();
@@ -713,7 +738,7 @@ export class RunView {
     const cur = running && last ? sg.items.map((it) => it.type === 'step' && r.steps[it.key]).find((s) => s && s.status === 'running') : null;
     // 2026-11-18 (owner: "rendu thinking varuthu"): the thinking row stays "Thinking" only until the thinking ends or
     // the answer starts, and it never spins: the status line above already shows the live state (Claude shows one)
-    const thinkingLive = running && last && r.phase !== 'answering' && !(r.answer && r.answer.length);
+    const thinkingLive = running && last && r.phase !== 'answering' && (r.lastEvent === 'thinking.delta' || !(r.answer && r.answer.length));
     const label = cur ? cur.title : groupLabel(r, sg.items, thinkingLive);
     const live = !!cur;
     // the step running now is told by the live line under the steps (picture + time); its own row would say it twice
@@ -982,7 +1007,9 @@ export class RunView {
     // buttons ignore clicks and keys for the first ~500 ms
     const shownAt = Date.now();
     const armed = () => Date.now() - shownAt >= APPROVAL_ARM_MS;
-    card.addEventListener('keydown', (e) => { if (!armed() && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); e.stopPropagation(); } }, true);
+    card.classList.add('is-arming');
+    setTimeout(() => { card.classList.remove('is-arming'); }, APPROVAL_ARM_MS);
+    card.addEventListener('keydown', (e) => { if (e.isComposing) return; if (!armed() && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); e.stopPropagation(); } }, true);
     const send = (payload, btn) => {
       if (!armed()) return;
       bar.querySelectorAll('button, input').forEach((b) => { b.disabled = true; });
@@ -990,6 +1017,8 @@ export class RunView {
       if (btn) btn.classList.add('busy');
       this.ctx.onApprove(this, a, payload).catch(() => {
         card.querySelectorAll('button, input').forEach((b) => { b.disabled = false; });
+      }).finally(() => {
+        if (btn) btn.classList.remove('busy');
       });
     };
     const optBtn = (o) => {
@@ -1102,7 +1131,7 @@ export class RunView {
     if (srcs.length > max) {
       const more = el('button', 'src-card src-more'); more.type = 'button';
       const stack = el('span', 'src-stack');
-      srcs.slice(max - 1, max + 2).forEach((s) => { const d = el('span', 'src-badge', String(s.kind === 'web' ? s.n - 100 : s.n)); stack.appendChild(d); });
+      srcs.slice(max - 1, max + 2).forEach((s) => { const d = el('span', 'src-badge', String(s.kind === 'web' && s.n > 100 ? s.n - 100 : s.n)); stack.appendChild(d); });
       more.append(stack, el('span', 'src-more-text', `+${srcs.length - (max - 1)} more`));
       more.addEventListener('click', () => this.ctx.openSource(null, this));
       row.appendChild(more);
@@ -1113,13 +1142,14 @@ export class RunView {
   sourceCard(s) {
     // 2026-11-25 (audit B4): a web_search hit is a source too (bridge web_sources): title, site, opens the page
     if (s.kind === 'web') {
+      const wn = s.n > 100 ? s.n - 100 : s.n;
       const c = el('button', 'src-card src-card--web'); c.type = 'button';
-      c.setAttribute('aria-label', `Web source ${s.n - 100}: ${s.doc}, ${s.docId}`);
+      c.setAttribute('aria-label', `Web source ${wn}: ${s.doc}, ${s.docId}`);
       const foot = el('span', 'src-foot');
       const badge = el('span', 'src-kind src-kind-web'); badge.appendChild(icon('globe', { size: 11 }));
-      foot.append(badge, el('span', 'src-doc', s.docId || ''), el('span', 'src-n', String(s.n - 100)));
+      foot.append(badge, el('span', 'src-doc', s.docId || ''), el('span', 'src-n', String(wn)));
       c.append(el('span', 'src-title', s.doc), foot);
-      c.addEventListener('click', () => { if (s.url) window.open(s.url, '_blank', 'noopener'); });
+      c.addEventListener('click', () => { const u = safeHttpUrl(s.url); if (u) window.open(u, '_blank', 'noopener,noreferrer'); });
       return c;
     }
     const c = el('button', 'src-card'); c.type = 'button';
@@ -1155,8 +1185,10 @@ export class RunView {
       this.imgDrawn = r.images.length;
       this.imgEl.textContent = '';
       for (const im of r.images) {
-        const a = el('a', 'img-card'); a.href = im.page || im.src; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = im.title || '';
-        const img = el('img'); img.loading = 'lazy'; img.referrerPolicy = 'no-referrer'; img.alt = im.title || ''; img.src = im.src;
+        const href = safeHttpUrl(im.page || im.src), src = safeHttpUrl(im.src);
+        if (!href || !src) continue;
+        const a = el('a', 'img-card'); a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.title = im.title || '';
+        const img = el('img'); img.loading = 'lazy'; img.referrerPolicy = 'no-referrer'; img.alt = im.title || ''; img.src = src;
         img.onerror = () => a.remove();
         a.appendChild(img);
         this.imgEl.appendChild(a);
@@ -1172,6 +1204,7 @@ export class RunView {
     }
     const target = r.answer;
     const streaming = r.status === 'running';
+    if (this.shown > target.length) this.shown = target.length;
     if (prefersReducedMotion() || !this.live) this.shown = target.length;
     else if (this.shown < target.length) {
       const backlog = target.length - this.shown;
@@ -1458,7 +1491,8 @@ export class RunView {
     // Read aloud uses the system's own voices (speechSynthesis), nothing leaves the machine.
     if (shownText && 'speechSynthesis' in window) {
       const say = iconBtn('volume', 'Read aloud', { size: 15 });
-      say.addEventListener('click', () => readAloud(shownText));
+      say.setAttribute('aria-pressed', String(speechSynthesis.speaking && reading === shownText));
+      say.addEventListener('click', () => readAloud(shownText, say));
       this.actionsEl.appendChild(say);
     }
     if (r.status !== 'blocked') {
@@ -1571,22 +1605,47 @@ function thinkText(r, key) {
  *  voice follows the text (Tamil script -> a Tamil voice when Windows has one). */
 // 2026-11-28 audit: the text being read, so a click on another answer stops this one and starts that one (bug in code;
 // MDN SpeechSynthesis.cancel/speak)
-let reading = null;
-function readAloud(md) {
+let reading = null, readingBtn = null;
+function setReadingBtn(btn, on) {
+  if (!btn) return;
+  btn.classList.toggle('is-reading', on);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.dataset.tip = on ? 'Stop reading' : 'Read aloud';
+  btn.setAttribute('aria-label', on ? 'Stop reading' : 'Read aloud');
+}
+function readAloud(md, btn = null) {
   const same = speechSynthesis.speaking && reading === md;
   speechSynthesis.cancel();
+  if (readingBtn) { setReadingBtn(readingBtn, false); readingBtn = null; }
   reading = null;
   if (same) return;
   reading = md;
+  readingBtn = btn;
+  setReadingBtn(btn, true);
   const text = md.replace(/```[\s\S]*?```/g, ' ').replace(/`([^`]*)`/g, '$1').replace(/!\[[^\]]*\]\([^)]*\)/g, '')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/\[\d+\]/g, '').replace(/[#*_>|~-]{1,3}/g, ' ').replace(/\s+/g, ' ').trim();
   const tamil = /[஀-௿]/.test(text);
-  const voices = speechSynthesis.getVoices();
-  const voice = voices.find((v) => (tamil ? /^ta/i : /^en-(IN|GB|US)/i).test(v.lang));
-  for (const part of text.match(/[^.!?।]+[.!?।]?/g) || [text]) {
-    const u = new SpeechSynthesisUtterance(part.trim());
-    if (voice) { u.voice = voice; u.lang = voice.lang; } else if (tamil) u.lang = 'ta-IN';
-    speechSynthesis.speak(u);
+  const speakNow = () => {
+    if (reading !== md) return;
+    const voices = speechSynthesis.getVoices();
+    const voice = voices.find((v) => (tamil ? /^ta/i : /^en-(IN|GB|US)/i).test(v.lang));
+    const parts = text.match(/[^.!?।]+[.!?।]?/g) || [text];
+    parts.forEach((part, idx) => {
+      const u = new SpeechSynthesisUtterance(part.trim());
+      if (voice) { u.voice = voice; u.lang = voice.lang; } else if (tamil) u.lang = 'ta-IN';
+      if (idx === parts.length - 1) {
+        const done = () => { if (reading === md) { reading = null; if (readingBtn) { setReadingBtn(readingBtn, false); readingBtn = null; } } };
+        u.onend = done; u.onerror = done;
+      }
+      speechSynthesis.speak(u);
+    });
+  };
+  if (speechSynthesis.getVoices().length) speakNow();
+  else {
+    let ran = false;
+    const go = () => { if (ran) return; ran = true; speakNow(); };
+    speechSynthesis.addEventListener('voiceschanged', go, { once: true });
+    setTimeout(go, 250);
   }
 }
 

@@ -22,6 +22,7 @@ const ask = (text) => window.dispatchEvent(new CustomEvent('arcnave:ask', { deta
 window.addEventListener('message', (e) => {
   const d = e.data;
   if (!d || typeof d !== 'object') return;
+  for (const [win, entry] of frames) { if (!entry.frame.isConnected) frames.delete(win); }
   let f = frames.get(e.source);
   if (!f) {                                    // first word from a frame: find which picture's frame it is
     for (const fr of document.querySelectorAll('iframe.pic-frame')) if (fr.contentWindow === e.source && fr.arcPicture) { f = { frame: fr, ...fr.arcPicture }; frames.set(e.source, f); }
@@ -42,7 +43,13 @@ window.addEventListener('message', (e) => {
     const msg = d.arcnaveError.replace(/[\u0000-\u001f]+/g, ' ').slice(0, 300);
     f.frame.after(h('div', { class: 'ans-note bad' }, f.L.broken + ' ', h('button', { class: 'btn line', type: 'button', onclick: () => ask(f.L.fixAsk + ' ' + msg) }, f.L.fix)));
   }
-  if (typeof d.arcnaveAsk === 'string') { const t = d.arcnaveAsk.replace(/[\u0000-\u001f]+/g, ' ').trim().slice(0, 200); if (t) ask(t); }
+  if (typeof d.arcnaveAsk === 'string') {
+    const ua = navigator.userActivation;
+    const activated = !!(ua && ua.isActive) && document.activeElement === f.frame;
+    if (!activated) return;
+    const t = d.arcnaveAsk.replace(/[\u0000-\u001f]+/g, ' ').trim().slice(0, 200);
+    if (t) ask(t);
+  }
 });
 
 /** The app's colours, handed to the kit so a picture's buttons, sliders and colour classes match the page. */

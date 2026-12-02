@@ -340,6 +340,8 @@ impl EffortProfile {
 
 pub fn default_efforts() -> BTreeMap<String, EffortProfile> {
     let mut m = BTreeMap::new();
+    // Economy/fast preset: disables reasoning tokens across templates for low-cost routine tasks and Q&A.
+    m.insert("fast".into(), EffortProfile::new("none", 0, 8192, 40, 0, false));
     m.insert("light".into(), EffortProfile::new("low", 2048, 8192, 40, 0, false));
     m.insert("standard".into(), EffortProfile::new("medium", 6000, 32768, 40, 2, true));
     m.insert("high".into(), EffortProfile::new("medium", 12000, 32768, 60, 4, true));
@@ -1248,8 +1250,9 @@ mod tests {
         mine["llm"].as_object_mut().unwrap().remove("fallback_models");
         mine["llm"].as_object_mut().unwrap().remove("max_effort");
         mine["budget"].as_object_mut().unwrap().remove("token_countdown");
-        // Rust-only effort of 2026-11-28 R1 (Claude's Extra high, ha-8664678.txt:19)
+        // Rust-only efforts: xhigh (Claude Extra high) and fast (zero-thinking economy profile).
         mine["efforts"].as_object_mut().unwrap().remove("xhigh");
+        mine["efforts"].as_object_mut().unwrap().remove("fast");
         assert_eq!(mine, golden["default_settings"]);
     }
 

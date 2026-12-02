@@ -93,7 +93,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 } else {
                     vmState = vmState.copy(note = "VM: ${st.lowercase()}…")
-                    if (st == "TERMINATED" || st == "STOPPED") { vmState = vmState.copy(action = "", note = "VM is off"); return@launch }
+                    if (st == "TERMINATED" || st == "STOPPED") {
+                        vmState = vmState.copy(action = "", note = "VM is off")
+                        // AND-04: return to Gate instead of leaving a dead WebView
+                        if (screen == Screen.Web) screen = Screen.Gate
+                        return@launch
+                    }
                 }
             }
             vmState = vmState.copy(action = "")
@@ -118,9 +123,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun saveSettings(server: String, switchUrl: String, switchKey: String) {
-        val changed = server.trimEnd('/') != prefs.serverUrl
-        prefs.serverUrl = server; prefs.switchUrl = switchUrl
-        if (switchKey.isNotBlank()) prefs.switchKey = switchKey
+        val cleanServer = server.trim().trimEnd('/')
+        val cleanSwitch = switchUrl.trim()
+        val serverValid = cleanServer.startsWith("https://") && runCatching { android.net.Uri.parse(cleanServer).host }.getOrNull()?.isNotBlank() == true
+        val switchValid = cleanSwitch.isEmpty() || (cleanSwitch.startsWith("https://") && runCatching { android.net.Uri.parse(cleanSwitch).host }.getOrNull()?.isNotBlank() == true)
+        if (!serverValid) {
+            vmState = vmState.copy(note = "Server URL must be a valid https:// address.")
+            return
+        }
+        if (!switchValid) {
+            vmState = vmState.copy(note = "VM switch URL must be a valid https:// address.")
+            return
+        }
+        val changed = cleanServer != prefs.serverUrl
+        prefs.serverUrl = cleanServer; prefs.switchUrl = cleanSwitch
+        if (switchKey.isNotBlank()) prefs.switchKey = switchKey.trim()
         switchConfigured = switch.configured
         if (changed) { webGeneration++; screen = Screen.Checking; check() } else refreshAsync()
     }

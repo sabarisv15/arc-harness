@@ -14,8 +14,6 @@
 
 .main.is-page:not(.is-landing) .topbar { border-bottom: 0; }
 
-.pg-in { padding-top: var(--space-8, 40px); }
-html.is-desktop:not(.os-darwin) .pg-in { padding-top: var(--space-6, 24px); }
 .pg-head { margin-bottom: var(--space-5, 20px); }
 
 /* project cards: the star on the name's line */
@@ -28,10 +26,6 @@ html.is-desktop:not(.os-darwin) .main.is-landing .tb-ghost {
   top: 7px;
   right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px)) + 8px);
   -webkit-app-region: no-drag; app-region: no-drag;
-}
-
-@media (max-width: 720px) {
-  .pg-in { padding-top: var(--space-5, 20px); }
 }
 
 /* ---- project cards (owner 2026-11-29: "project vanthu romba light ah iruku, TB ewaste elam konjam highlighted ah

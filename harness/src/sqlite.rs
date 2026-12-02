@@ -133,8 +133,10 @@ const SQLITE_DONE: c_int = 101;
 const SQLITE_TRANSIENT: isize = -1;
 const OPEN_FLAGS: c_int = 0x02 | 0x04 | 0x00010000; // READWRITE | CREATE | FULLMUTEX
 
+type SymLoader = Box<dyn Fn(&str) -> Option<*const c_void>>;
+
 #[cfg(windows)]
-fn load(name: &str) -> Option<Box<dyn Fn(&str) -> Option<*const c_void>>> {
+fn load(name: &str) -> Option<SymLoader> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let h = unsafe { LoadLibraryW(w.as_ptr()) };
@@ -150,7 +152,7 @@ fn load(name: &str) -> Option<Box<dyn Fn(&str) -> Option<*const c_void>>> {
 }
 
 #[cfg(unix)]
-fn load(name: &str) -> Option<Box<dyn Fn(&str) -> Option<*const c_void>>> {
+fn load(name: &str) -> Option<SymLoader> {
     let c = CString::new(name).ok()?;
     let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW) };
     if h.is_null() {
@@ -180,6 +182,7 @@ fn candidates() -> Vec<String> {
     v
 }
 
+#[allow(clippy::missing_transmute_annotations)]
 fn api() -> Result<&'static Api, String> {
     static A: OnceLock<Result<Api, String>> = OnceLock::new();
     A.get_or_init(|| {
@@ -352,8 +355,14 @@ impl Stmt<'_> {
                     Val::Null => (a.bind_null)(self.h, i),
                     Val::Int(v) => (a.bind_int64)(self.h, i, *v),
                     Val::Real(v) => (a.bind_double)(self.h, i, *v),
-                    Val::Text(s) => (a.bind_text)(self.h, i, s.as_ptr() as *const c_void, s.len() as c_int, SQLITE_TRANSIENT),
-                    Val::Blob(b) => (a.bind_blob)(self.h, i, b.as_ptr() as *const c_void, b.len() as c_int, SQLITE_TRANSIENT),
+                    Val::Text(s) => {
+                        let len = c_int::try_from(s.len()).map_err(|_| "sqlite3.DataError: text parameter too large".to_string())?;
+                        (a.bind_text)(self.h, i, s.as_ptr() as *const c_void, len, SQLITE_TRANSIENT)
+                    }
+                    Val::Blob(b) => {
+                        let len = c_int::try_from(b.len()).map_err(|_| "sqlite3.DataError: blob parameter too large".to_string())?;
+                        (a.bind_blob)(self.h, i, b.as_ptr() as *const c_void, len, SQLITE_TRANSIENT)
+                    }
                 }
             };
             if rc != 0 {

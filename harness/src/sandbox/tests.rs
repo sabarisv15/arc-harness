@@ -136,6 +136,7 @@ fn prepare_refuses_after_a_failed_test_and_bwrap_shape() {
     assert!(sb.prepare("ls", &[]).unwrap_err().0.contains("proxy"));
 }
 
+#[cfg(windows)]
 #[test]
 fn wsl_prepare_writes_command_and_settings() {
     let d = tmpdir("wsl");
@@ -190,6 +191,7 @@ fn in_workspaces_is_true_only_under_the_workspaces_folder() {
 /// Chat t_befcdb109e (2026-11-17): `cat > /tmp/fed.py` failed in the WSL sandbox ("Read-only file system"). With
 /// sandbox.wsl_private_tmp the command gets the chat's own /tmp: a wrapper mounts it before srt, and srt lets /tmp
 /// be written.
+#[cfg(windows)]
 #[test]
 fn wsl_private_tmp_mounts_the_chats_own_tmp_before_srt() {
     let d = tmpdir("wsltmp");

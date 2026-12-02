@@ -27,7 +27,8 @@ pub fn urlsplit(url: &str) -> Split {
         }
     }
     if let Some(r) = rest.strip_prefix("//") {
-        let end = r.find(['/', '?', '#']).unwrap_or(r.len());
+        // P3-07/P3-08: treat backslash as authority terminator too to prevent URL authority confusion
+        let end = r.find(['/', '\\', '?', '#']).unwrap_or(r.len());
         s.netloc = r[..end].to_string();
         rest = &r[end..];
     }

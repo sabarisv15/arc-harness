@@ -49,15 +49,39 @@ pub fn set_enabled(s: &Settings, name: &str, enabled: bool) -> Result<(), String
     std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
 }
 
-/// A skill name an upload may use: letters, digits, '-', '_', '.', at most 64, not starting with '.'.
+/// Windows reserved device stems (case-insensitive) that must not be used as skill names or archive parts.
+fn is_win_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let u = stem.to_ascii_uppercase();
+    matches!(
+        u.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+/// A skill name an upload may use: letters, digits, '-', '_', '.', at most 64, not starting/ending with '.', not a Windows device name.
 pub fn name_ok(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 64 && !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    !n.is_empty()
+        && n.len() <= 64
+        && !n.starts_with('.')
+        && !n.ends_with('.')
+        && !is_win_reserved(n)
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
 /// One part of an archive path that is safe to write (no `..`, no drive, no device trick).
 fn part_ok(p: &str) -> bool {
-    !p.is_empty() && p != "." && p != ".." && !p.contains(':') && !p.contains('\\') && !p.chars().any(|c| c.is_control())
-        && !p.ends_with(' ') && !p.ends_with('.')
+    !p.is_empty()
+        && p != "."
+        && p != ".."
+        && !p.contains(':')
+        && !p.contains('\\')
+        && !p.chars().any(|c| c.is_control())
+        && !p.ends_with(' ')
+        && !p.ends_with('.')
+        && !is_win_reserved(p)
 }
 
 #[derive(Debug, PartialEq)]
@@ -90,7 +114,7 @@ pub fn install_zip(s: &Settings, bytes: &[u8], taken: &[String]) -> Result<Strin
         if z.is_symlink(&name) {
             return Err(bad(format!("the ZIP holds a symbolic link ({name}); skills may contain only plain files")));
         }
-        total += z.size_of(&name).unwrap_or(0);
+        total = total.saturating_add(z.size_of(&name).unwrap_or(0));
         if total > MAX_UNPACKED {
             return Err(InstallError(413, format!("the ZIP unpacks to more than {} MB", MAX_UNPACKED >> 20)));
         }
@@ -127,13 +151,15 @@ pub fn install_zip(s: &Settings, bytes: &[u8], taken: &[String]) -> Result<Strin
     if fm.get("description").is_none_or(|d| d.trim().is_empty()) {
         return Err(bad("SKILL.md needs a description in its frontmatter (Claude uses it to decide when to load the skill)".into()));
     }
-    if taken.iter().any(|t| t == &name) {
+    if taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
         return Err(InstallError(409, format!("a built-in skill is already called {name}; rename the skill in its SKILL.md")));
     }
     let root = user_dir(s);
     std::fs::create_dir_all(&root).map_err(|e| InstallError(500, e.to_string()))?;
     let tmp = root.join(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
-    let write = || -> Result<(), String> {
+    let write = || -> Result<(), InstallError> {
+        // P3-16: enforce MAX_UNPACKED against actual inflated bytes, not spoofable central-directory sizes
+        let mut actual_total: u64 = 0;
         for (zname, parts) in &files {
             let rel: Vec<&String> = if prefix.is_some() { parts[1..].iter().collect() } else { parts.iter().collect() };
             let mut dst = tmp.clone();
@@ -141,19 +167,23 @@ pub fn install_zip(s: &Settings, bytes: &[u8], taken: &[String]) -> Result<Strin
                 dst.push(p);
             }
             if !dst.starts_with(&tmp) {
-                return Err(format!("unsafe path in the ZIP: {zname}"));
+                return Err(bad(format!("unsafe path in the ZIP: {zname}")));
             }
             if let Some(d) = dst.parent() {
-                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(d).map_err(|e| bad(e.to_string()))?;
             }
-            let data = z.read(zname)?;
-            std::fs::write(&dst, data).map_err(|e| e.to_string())?;
+            let data = z.read(zname).map_err(bad)?;
+            actual_total = actual_total.saturating_add(data.len() as u64);
+            if actual_total > MAX_UNPACKED {
+                return Err(InstallError(413, format!("the ZIP unpacks to more than {} MB", MAX_UNPACKED >> 20)));
+            }
+            std::fs::write(&dst, data).map_err(|e| bad(e.to_string()))?;
         }
         Ok(())
     };
     if let Err(e) = write() {
         let _ = std::fs::remove_dir_all(&tmp);
-        return Err(bad(e));
+        return Err(e);
     }
     let dst = root.join(&name);
     if dst.exists() {

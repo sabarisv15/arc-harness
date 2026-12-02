@@ -55,8 +55,13 @@ MEASURE = """() => {
 
 with sync_playwright() as p:
     b = p.chromium.launch()
-    pg = b.new_page(viewport={"width": 760, "height": 900})
-    pg.route("**/*", lambda r: r.abort())
+    # PY-02: enforce context-level offline isolation, block service workers, WebSockets, and popups
+    ctx = b.new_context(viewport={"width": 760, "height": 900}, offline=True, service_workers="block")
+    ctx.route("**/*", lambda r: r.abort())
+    if hasattr(ctx, "route_web_socket"):
+        ctx.route_web_socket("**/*", lambda ws: ws.close())
+    pg = ctx.new_page()
+    ctx.on("page", lambda popup: popup.close() if popup is not pg else None)
     pg.on("pageerror", lambda e: add(f"script error: {str(e)[:300]}"))
     pg.on("console", lambda m: add(f"script error: {m.text[:300]}") if m.type == "error" else None)
     pg.set_content(head + body, wait_until="load")
@@ -110,15 +115,22 @@ with sync_playwright() as p:
     # script moved out count: a road, wave or coverage circle drawn past the edge on purpose (inside nothing in the
     # drawing without its script) is not a fault (a sweep of 40 past pictures flagged 7 such designs otherwise).
     drawn_inside = set()
-    pg2 = b.new_page(viewport={"width": 760, "height": 900})
-    pg2.route("**/*", lambda r: r.abort())
-    pg2.set_content(head + re.sub(r"<script[^>]*>.*?</script>", "", body, flags=re.S | re.I), wait_until="load")
+    # PY-04: use java_script_enabled=False + offline=True context instead of fragile <script> regex stripping
+    ctx2 = b.new_context(
+        viewport={"width": 760, "height": 900},
+        offline=True,
+        service_workers="block",
+        java_script_enabled=False,
+    )
+    ctx2.route("**/*", lambda r: r.abort())
+    pg2 = ctx2.new_page()
+    pg2.set_content(head + body, wait_until="load")
     m0 = pg2.evaluate(MEASURE)
     if m0 and not m0.get("noViewBox"):
         for q in m0["parts"]:
             if q["id"] and q["x0"] >= -6 and q["y0"] >= -6 and q["x1"] <= m0["w"] + 6 and q["y1"] <= m0["h"] + 6:
                 drawn_inside.add(f"#{q['id']}")
-    pg2.close()
+    ctx2.close()
     ends = []
     if has_film and total:
         durs = pg.evaluate("() => [...document.querySelectorAll('.ak-seg')].map(d => parseFloat(d.style.flexGrow) || 0)")

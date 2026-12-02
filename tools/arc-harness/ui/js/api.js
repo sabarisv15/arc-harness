@@ -50,10 +50,25 @@ export async function startRun(body, { onRunError } = {}) {
 }
 
 /** Follow a session's events. Reconnects by itself from the last event seen. Returns {close()}. */
+const MAX_SSE_BUF = 1024 * 1024;
 export function follow(sid, onEvent, { after = 0, onState } = {}) {
   let closed = false, last = after, ctl = null, tries = 0;
+  const emitBlock = (block) => {
+    const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, '')).join('\n');
+    if (!data) return;
+    let ev; try { ev = JSON.parse(data); } catch (e) { return; }
+    if (typeof ev.seq === 'number') last = Math.max(last, ev.seq);
+    onEvent(ev);
+  };
+  const waitVisible = () => new Promise((resolve) => {
+    if (!document.hidden || closed) { resolve(); return; }
+    const onVis = () => { if (!document.hidden || closed) { document.removeEventListener('visibilitychange', onVis); resolve(); } };
+    document.addEventListener('visibilitychange', onVis);
+  });
   const run = async () => {
     while (!closed) {
+      if (document.hidden) await waitVisible();
+      if (closed) return;
       ctl = new AbortController();
       try {
         const r = await fetch('/events/' + encodeURIComponent(sid), { headers: { 'last-event-id': String(last) }, signal: ctl.signal });
@@ -63,25 +78,30 @@ export function follow(sid, onEvent, { after = 0, onState } = {}) {
         let buf = '';
         for (;;) {
           const { done, value } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
+          if (done) {
+            buf += dec.decode().replace(/\r\n/g, '\n');
+            if (buf.trim()) emitBlock(buf);
+            break;
+          }
+          buf += dec.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          if (buf.length > MAX_SSE_BUF) { buf = ''; throw new Error('Event stream buffer overflow'); }
           let i;
           while ((i = buf.indexOf('\n\n')) >= 0) {
             const block = buf.slice(0, i); buf = buf.slice(i + 2);
-            const data = block.split('\n').filter((l) => l.startsWith('data: ')).map((l) => l.slice(6)).join('\n');
-            if (!data) continue;
-            let ev; try { ev = JSON.parse(data); } catch (e) { continue; }
-            if (typeof ev.seq === 'number') last = Math.max(last, ev.seq);
-            onEvent(ev);
+            emitBlock(block);
           }
         }
       } catch (e) {
         if (closed) return;
-        if (e.status === 403 || e.status === 400) { onState && onState('refused'); return; }
+        if (e.status === 400 || e.status === 401 || e.status === 403 || e.status === 404 || e.status === 410) {
+          onState && onState('refused'); return;
+        }
       }
       if (closed) return;
       onState && onState('retry');
-      await new Promise((r) => setTimeout(r, Math.min(4000, 400 * 2 ** tries++)));
+      const base = Math.min(30000, 400 * 2 ** Math.min(tries++, 7));
+      const delay = Math.round(base * (0.75 + Math.random() * 0.5));
+      await new Promise((r) => setTimeout(r, delay));
     }
   };
   run();

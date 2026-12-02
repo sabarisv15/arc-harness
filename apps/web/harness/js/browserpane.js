@@ -33,6 +33,8 @@ let state = null;
 let raf = 0;
 let editing = false;    // the address bar keeps what the user is typing
 let sent = '';          // the last rect sent (show is called only when it changes)
+let dialogMo = null;
+let savingRec = false;
 
 const SVG = {
   back: '<path d="M15 18l-6-6 6-6"/>',
@@ -74,12 +76,12 @@ export function mountBrowserPane(container) {
   const bar = h('div', { class: 'bp-bar' });
   btn.back = h('button', { class: 'bp-icon', type: 'button', title: 'Back', 'aria-label': 'Back', onclick: () => api() && api().back() }, ico('back'));
   btn.fwd = h('button', { class: 'bp-icon', type: 'button', title: 'Forward', 'aria-label': 'Forward', onclick: () => api() && api().forward() }, ico('fwd'));
-  btn.reload = h('button', { class: 'bp-icon', type: 'button', title: 'Reload', 'aria-label': 'Reload', onclick: () => api() && api().reload() }, ico('reload'));
+  btn.reload = h('button', { class: 'bp-icon', type: 'button', title: 'Reload', 'aria-label': 'Reload', onclick: () => { const b = api(); if (!b) return; if (state && state.loading && b.stop) b.stop(); else b.reload(); } }, ico('reload'));
   const form = h('form', { class: 'bp-addr', onsubmit: (e) => { e.preventDefault(); const v = addr.value.trim(); if (v && api()) { api().navigate(v); editing = false; addr.blur(); } } });
   addr = h('input', { type: 'text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Address', placeholder: 'Search or type a web address' });
   addr.addEventListener('focus', () => { editing = true; addr.select(); });
   addr.addEventListener('blur', () => { editing = false; render(); });
-  addr.addEventListener('keydown', (e) => { if (e.key === 'Escape') { editing = false; addr.blur(); } });
+  addr.addEventListener('keydown', (e) => { if (!e.isComposing && e.key === 'Escape') { editing = false; addr.blur(); } });
   form.append(h('span', { class: 'bp-addr-ico' }, ico('globe', 14)), addr);
   btn.rec = h('button', { class: 'bp-icon bp-rec-btn', type: 'button', title: 'Record a workflow', 'aria-label': 'Record a workflow', 'aria-pressed': 'false', onclick: () => recordClick() }, ico('rec'));
   bar.append(btn.back, btn.fwd, btn.reload, form, btn.rec);
@@ -106,7 +108,7 @@ export function mountBrowserPane(container) {
   new ResizeObserver(sync).observe(view);
   window.addEventListener('resize', sync);
   // a native view is drawn above the page: while a dialog is open the view steps aside, or it would cover the dialog
-  new MutationObserver(sync).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['open'] });
+  dialogMo = new MutationObserver(sync);
   return root;
 }
 
@@ -189,17 +191,22 @@ function defaultName() {
 
 async function recordSave() {
   const b = api();
-  if (!b) return;
-  const name = (recName && recName.value.trim()) || defaultName();
-  const r = await b.recordSave(name);
-  if (r && r.ok) {
-    savedMsg = `Saved "${r.workflow.name}" (${r.workflow.steps.length} steps). Ask Arcnave to run it any time.`;
-    document.dispatchEvent(new CustomEvent('arcnave:workflow-saved', { detail: { workflow: r.workflow } }));
-  } else savedMsg = (r && r.error) || 'The workflow could not be saved.';
-  clearTimeout(savedTimer);
-  savedTimer = setTimeout(() => { savedMsg = ''; renderRec(); }, 4000);
-  recName = null;
-  renderRec();
+  if (!b || savingRec) return;
+  savingRec = true;
+  try {
+    const name = (recName && recName.value.trim()) || defaultName();
+    const r = await b.recordSave(name);
+    if (r && r.ok) {
+      savedMsg = `Saved "${r.workflow.name}" (${r.workflow.steps.length} steps). Ask Arcnave to run it any time.`;
+      document.dispatchEvent(new CustomEvent('arcnave:workflow-saved', { detail: { workflow: r.workflow } }));
+    } else savedMsg = (r && r.error) || 'The workflow could not be saved.';
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => { savedMsg = ''; renderRec(); }, 4000);
+    recName = null;
+    renderRec();
+  } finally {
+    savingRec = false;
+  }
 }
 
 function renderRec() {
@@ -253,9 +260,14 @@ export function toggleBrowserPane(force) {
   const b = api();
   if (b) {
     if (open) {
+      if (dialogMo) dialogMo.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['open'] });
       sync();
       b.state().then((s) => { if (s && !(s.tabs || []).length) b.newTab('').then(() => addr && addr.focus()); });
-    } else { sent = ''; b.hide(); }
+    } else {
+      if (dialogMo) dialogMo.disconnect();
+      sent = '';
+      b.hide();
+    }
   }
   return open;
 }

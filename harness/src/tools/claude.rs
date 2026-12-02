@@ -16,6 +16,7 @@
 //!   approval and exits plan mode". In plan mode write, edit and NotebookEdit are refused.
 //! - ReportFindings: "Reports code-review findings as a structured list, with a file, summary, and failure scenario
 //!   per finding".
+//!
 //! NotebookEdit lives in fs.rs (it shares edit's checks); ListAgents and SendMessage in subagents.rs.
 
 use super::{arg_i64, arg_str, Tool, ToolContext, ToolFuture};
@@ -29,7 +30,9 @@ pub const CLAUDE_AGENT_TOOLS: [&str; 27] = ["tool_search", "bash", "read", "writ
 
 /// Left out of the first request until tool_search names them (Claude Code defers its rarely used built-in tools the
 /// same way).
-pub const CLAUDE_DEFERRED: [(&str, &str); 13] = [
+pub const CLAUDE_DEFERRED: [(&str, &str); 15] = [
+    ("TaskCreate", "create a task item for multi-phase work (3+ distinct steps)"),
+    ("TaskUpdate", "update a task item's status or details"),
     ("TaskList", "list every task of this chat with its status"),
     ("TaskGet", "show one task in full"),
     ("TaskStop", "stop a background job or a monitor by its id"),
@@ -43,6 +46,26 @@ pub const CLAUDE_DEFERRED: [(&str, &str); 13] = [
     ("ReportFindings", "report code-review findings as a structured list"),
     ("EnterWorktree", "work in an isolated git worktree of the folder, on its own branch"),
     ("ExitWorktree", "leave the worktree and return to the original folder"),
+];
+
+/// Same as `CLAUDE_DEFERRED`, plus `make_picture` when `fixes.picture_job && fixes.prompt_visual_explain` is enabled.
+pub const CLAUDE_DEFERRED_WITH_PICTURE: [(&str, &str); 16] = [
+    ("TaskCreate", "create a task item for multi-phase work (3+ distinct steps)"),
+    ("TaskUpdate", "update a task item's status or details"),
+    ("TaskList", "list every task of this chat with its status"),
+    ("TaskGet", "show one task in full"),
+    ("TaskStop", "stop a background job or a monitor by its id"),
+    ("Monitor", "watch a command's output in the background: a log, a build, a server, a polling script"),
+    ("NotebookEdit", "change, add or delete one cell of a Jupyter notebook (.ipynb)"),
+    ("PowerShell", "run a Windows PowerShell command on the user's computer, outside the sandbox (asks the user)"),
+    ("EnterPlanMode", "plan mode: explore and design the approach before changing any file"),
+    ("ExitPlanMode", "show the plan to the user for approval and leave plan mode"),
+    ("ListAgents", "list the subagents of this chat that can be continued"),
+    ("SendMessage", "send a follow-up message to a subagent and get its answer"),
+    ("ReportFindings", "report code-review findings as a structured list"),
+    ("EnterWorktree", "work in an isolated git worktree of the folder, on its own branch"),
+    ("ExitWorktree", "leave the worktree and return to the original folder"),
+    ("make_picture", "draw an interactive inline SVG/HTML explainer picture"),
 ];
 
 pub const TASK_TOOLS: [&str; 4] = ["TaskCreate", "TaskUpdate", "TaskList", "TaskGet"];
@@ -247,7 +270,11 @@ fn run_powershell<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture
         let secs = arg_i64(&a, "timeout").map(|ms| ms as f64 / 1000.0).unwrap_or(120.0).clamp(1.0, 600.0);
         let argv: Vec<String> = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"].iter().map(|s| s.to_string())
             .chain([cmd]).collect();
-        let r = crate::sandbox::run_program(argv, Some(ctx.workdir.clone()), std::time::Duration::from_secs_f64(secs)).await
+        let active_wd = {
+            let wd = ctx.sandbox.read().await.workdir.clone();
+            if wd.is_empty() { ctx.workdir.clone() } else { wd }
+        };
+        let r = crate::sandbox::run_program(argv, Some(active_wd), std::time::Duration::from_secs_f64(secs)).await
             .map_err(|e| format!("could not start PowerShell: {e}"))?;
         let mut parts = vec![];
         if !crate::pystr::strip(&r.stdout).is_empty() {
@@ -418,18 +445,35 @@ fn run_enter_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFu
                 return Ok(format!("[error] {} is a symbolic link, so no worktree is made there. Remove the link first.", l.display()));
             }
         }
+        let valid_wt_name = |n: &str| {
+            !n.is_empty()
+                && n != "."
+                && n != ".."
+                && !n.starts_with('-')
+                && !n.starts_with('.')
+                && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        };
         let (wt, made) = if !given.is_empty() {
             let name = given.replace('\\', "/");
             let name = name.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
             let p = base.join(&name);
-            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || !p.is_dir() {
+            let under_base = std::fs::canonicalize(&base)
+                .ok()
+                .zip(std::fs::canonicalize(&p).ok())
+                .is_some_and(|(bc, pc)| pc.starts_with(&bc) && pc != bc);
+            if !valid_wt_name(&name) || !p.is_dir() || !under_base {
                 return Ok(format!("[error] {given} is not an existing worktree under .claude/worktrees/ of this folder. Leave path out to create a new one."));
             }
             (p, String::new())
         } else {
             let raw = text_arg(&a, &["name"]);
-            let mut name: String = raw.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(40).collect();
-            if name.is_empty() {
+            let mut name: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
+                .skip_while(|c| *c == '-' || *c == '.')
+                .take(40)
+                .collect();
+            if !valid_wt_name(&name) {
                 name = format!("wt-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
             }
             let p = base.join(&name);
@@ -438,7 +482,7 @@ fn run_enter_worktree<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFu
             }
             let _ = std::fs::create_dir_all(&base);
             let branch = format!("worktree-{name}");
-            if let Err(e) = git(ctx, &format!("worktree add .claude/worktrees/{name} -b {branch}")).await {
+            if let Err(e) = git(ctx, &format!("worktree add -b {branch} -- .claude/worktrees/{name}")).await {
                 return Ok(format!("[error] git worktree add failed: {e}"));
             }
             (p, format!(" on the new branch {branch}"))

@@ -70,6 +70,7 @@ fn py_repr(v: Option<&Value>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check(ctx: &ToolContext, root: &Path, p: &Path, path: &str, note: &str, question: &str, wait_ms: i64,
                actions: &[Value]) -> String {
     let cfg = ctx.settings.browser.clone();
@@ -114,7 +115,7 @@ async fn check(ctx: &ToolContext, root: &Path, p: &Path, path: &str, note: &str,
     for sh in rj.get("shots").and_then(Value::as_array).cloned().unwrap_or_default() {
         let f = PathBuf::from(sh.get("path").and_then(Value::as_str).unwrap_or(""));
         let Ok(b) = std::fs::read(&f) else { continue };
-        let d = ask_vlm(ctx, &[b.clone()], &format!("{}{question}", py("browser.LOOK")), "image/png", 4096).await;
+        let d = ask_vlm(ctx, std::slice::from_ref(&b), &format!("{}{question}", py("browser.LOOK")), "image/png", 4096).await;
         let t = if attach {
             attach_image(ctx, b, "image/png", &format!("Screenshot of {path}: {} (after {})", py_str(sh.get("label")), py_str(sh.get("after"))))
         } else { 0 };
@@ -250,7 +251,7 @@ fn run_animation<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<
         let (mut look, mut shot_tokens) = ("(no frames)".to_string(), 0);
         if let Some(fr) = r.get("frames").and_then(|f| f.as_str()).filter(|f| Path::new(f).exists()) {
             let data = std::fs::read(fr).unwrap_or_default();
-            look = ask_vlm(ctx, &[data.clone()], py("animation.LOOK"), "image/png", 4096).await;
+            look = ask_vlm(ctx, std::slice::from_ref(&data), py("animation.LOOK"), "image/png", 4096).await;
             if ctx.settings.ingest.scan_route == "image" {
                 shot_tokens = attach_image(ctx, data, "image/png", &format!("Three frames of {name}.mp4 (15 %, 50 %, 85 %)"));
             }
@@ -722,7 +723,7 @@ pub fn tools() -> Vec<Tool> {
                    "actions": {"type": "array", "description": "optional steps run in order after the first screenshot, each an object with one key: {\"click\": selector}, {\"fill\": selector, \"value\": text} (also sets a range slider), {\"press\": key}, {\"wait_ms\": n}, {\"shot\": label} = take a screenshot now. Selectors are Playwright selectors: #id, CSS, text=Play. At most 12 steps and 4 shots.",
                                "items": {"type": "object"}, "default": []}}, "required": ["path"]}),
                run: run_check, read_only: true, schema_fn: None, available: Some(browser_on) },
-        Tool { name: "transcribe_pages", description: format!("Transcribe pages of a scanned PDF one page per call: each page is read on its own by the vision model (thinking off) and written to /work/rows/<pdf name>/page_NNN.md (one folder per PDF; the result names the exact folder), tables as pipe tables with every row. Use it for a table or statement that runs over several scanned pages (bank statements, mark lists, registers) instead of reading the rows into your own reply or thinking. Then parse that folder's page_*.md files with one Python script, and check each page's first balance or serial number against the previous page's last one. It does not answer questions; for a question about a page, look at the page itself."),
+        Tool { name: "transcribe_pages", description: "Transcribe pages of a scanned PDF one page per call: each page is read on its own by the vision model (thinking off) and written to /work/rows/<pdf name>/page_NNN.md (one folder per PDF; the result names the exact folder), tables as pipe tables with every row. Use it for a table or statement that runs over several scanned pages (bank statements, mark lists, registers) instead of reading the rows into your own reply or thinking. Then parse that folder's page_*.md files with one Python script, and check each page's first balance or serial number against the previous page's last one. It does not answer questions; for a question about a page, look at the page itself.".to_string(),
                parameters: json!({"type": "object", "properties": {
                    "path": {"type": "string", "description": "PDF path under /work"},
                    "pages": {"type": "array", "items": {"type": "integer"}, "description": format!("1-based page numbers, at most {MAX_PAGES_PER_CALL} per call (default: every page)")},

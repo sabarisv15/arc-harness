@@ -41,7 +41,8 @@ impl Orchestrator {
         if !self.ctx.pre_compact_as("manual", instructions).await {
             return Err("compaction blocked by a PreCompact hook".into());
         }
-        let llm = self.llm.clone();
+        self.sync_loaded_deferred();
+        let llm = self.active_llm().clone();
         let n = self.ctx.compactions;
         let r = self.ctx.summarize_span(&llm, lo, hi, keep_users).await;
         self.ctx.summary_extra.clear();

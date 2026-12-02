@@ -64,14 +64,11 @@ If an item is done or the work has moved on, update the list with todo_write now
 accurate, carry on. Do not mention this note to the user.";
 
 /// 2026-11-18 owner ("to do task en load aagala"): DeepSeek V4.1 Flash ran 33 tools on a multi-step PDF task without
-/// ever calling todo_write. Claude Code sends a reminder when the todo list is empty ("your todo list is currently
-/// empty ... if you are working on tasks that would benefit from a todo list please use the TodoWrite tool to create
-/// one", not to be mentioned to the user); same meaning, our words, once per message.
-/// Parity p12 (2026-11-28): sent after 3 calls it arrived when the files were already written, and both DeepSeek and
-/// Claude Sonnet 5.5 skipped the list. Claude Code delivers the todo state as a turn-start notice, before the first
-/// tool call (changelog 2.1.281: "turn-start notices (newly available tools, MCP changes, date, todos)"), so 0.
-const TODO_EMPTY_CALLS: i64 = 0;
+/// ever calling todo_write. Wait until a task has actually grown into genuine multi-step work before nudging, and skip
+/// the nudge when task-list tools are still deferred so we never trigger a mid-task `tool_search` KV-cache bust.
+const TODO_EMPTY_CALLS: i64 = 8;
 const TODO_EMPTY: &str = "[Harness note] Your task list is empty. If this work has several steps, create the list with todo_write now and keep it updated as you go (the user follows it in the app); for a short task, carry on. Do not mention this note to the user.";
+const TODO_EMPTY_TASKS: &str = "[Harness note] Your task list is empty. If this work has several steps, create the list with TaskCreate now and keep it updated with TaskUpdate (the user follows it in the app); for a short task, carry on. Do not mention this note to the user.";
 
 /// P1 system-reminders (W045-13 "After several consecutive tool steps with nothing readable for the user, inject a
 /// turn-scoped reminder to write a progress update"; BUILD-36-32 "after about five silent tool steps ask for a short
@@ -426,10 +423,17 @@ pub struct Orchestrator {
     guard_fired: bool,
     /// A1: budget tokens this orchestrator's own model calls added (a subagent's spend, for the parent's estimate)
     pub own_spent: i64,
-    /// A10: the next step may use up to twice the effort's max_tokens (a length cut dropped a tool call)
+    /// A10: the next step may use up to twice the effort's max_tokens (a length cut dropped a tool call or output)
     len_boost: bool,
-    /// max_tokens of the last step call (A11 tells a window-limit cut from an output-cap cut)
+    /// True once a step hits a server stream cut or proactive reasoning cap, keeping follow-up turns on low effort.
+    stream_cut_downgrade: bool,
+    /// True if the active provider rejected multimodal `role: "tool"` messages with HTTP 400, falling back to `role: "user"`.
+    tool_images_fallback_user: bool,
+    /// max_tokens of the last step call
     last_max_tokens: i64,
+    /// A11: true only when the context window (output_budget) clamped max_tokens below the requested cap,
+    /// separating true context-window pressure from caller/time max_tokens caps (Claude Stop Reasons & Compaction docs)
+    window_clamped: bool,
     task_text: String,
     pending_task: Option<String>,
     scan_checked: bool,
@@ -451,6 +455,10 @@ pub struct Orchestrator {
     pub switches: ChatSwitches,
     /// R12: why the sandbox failed its self-test (the chat then runs without code tools); None = it works
     pub sandbox_down: Option<String>,
+    /// STAB-10: deferred tools loaded via `tool_search` or direct call, persisted across auto-compaction and restarts.
+    loaded_deferred_cache: BTreeSet<String>,
+    /// STAB-13: effort profile name to restore after an `ultrathink` turn finishes, cancels, or crashes.
+    ultra_from: Option<String>,
 }
 
 impl Orchestrator {
@@ -483,8 +491,24 @@ impl Orchestrator {
             && o.tool_allowlist.as_ref().is_none_or(|a| a.iter().any(|x| x == name));
 
         // P3 skills.md:608: a disable-model-invocation skill is left out of the model's listing
-        // CC2-01-176, CC2-24-204: the skills listing gets about 1% of the context window
-        let skills_index = crate::prompts::skills_index_block_within(&skills.model_visible(), crate::prompts::skills_listing_budget(s.llm.max_model_len));
+        // CC2-01-176, CC2-24-204: the skills listing gets about 1% of the context window.
+        // Only include the catalog when `load_skill` is actually offered in this session, and omit
+        // tool-gated skills (`browser-use`, `computer-use`) when their backing tool is not offered.
+        let skills_index = if offered("load_skill") {
+            let budget = crate::prompts::skills_listing_budget(s.llm.max_model_len);
+            let visible: Vec<&crate::skills::Skill> = skills.model_visible().into_iter().filter(|sk| match sk.name.as_str() {
+                "browser-use" => offered("browser"),
+                "computer-use" => offered("computer"),
+                _ => true,
+            }).collect();
+            if s.fixes.system_rewrite {
+                crate::prompts::skills_index_block_compact(&visible, budget)
+            } else {
+                crate::prompts::skills_index_block_within(&visible, budget)
+            }
+        } else {
+            String::new()
+        };
         // 2026-11-28 fixes.system_rewrite: the main chat's prompt rewritten in the GPT-6.2 Astra layout (prompts_rw.rs)
         let rewritten = o.system_prompt.is_none() && s.fixes.system_rewrite;
         let mut system = o.system_prompt.clone().unwrap_or_else(|| if rewritten { crate::prompts_rw::SYSTEM.to_string() }
@@ -500,8 +524,20 @@ impl Orchestrator {
         }
         let b = &s.budget;
         if b.max_tool_calls_per_step > 1 {
-            let rule = if b.parallel_read_only { py("prompts.PARALLEL_TOOLS_RULE") } else { py("prompts.MANY_TOOLS_RULE") };
+            let rule = if rewritten {
+                if b.parallel_read_only {
+                    "Each turn is either tool calls or the final answer. Batch independent calls (`read`, `grep`, `glob`, read-only `bash`, independent `edit` calls) in one turn — read-only tools execute in parallel; put dependent calls in later turns."
+                } else {
+                    "Each turn is either tool calls or the final answer. Batch independent calls in one turn; put dependent calls in later turns."
+                }
+            } else if b.parallel_read_only {
+                py("prompts.PARALLEL_TOOLS_RULE")
+            } else {
+                py("prompts.MANY_TOOLS_RULE")
+            };
             system = system.replace(py("prompts.ONE_TOOL_RULE"), rule);
+        } else if rewritten {
+            system = system.replace(py("prompts.ONE_TOOL_RULE"), "Each turn is either one tool call or the final answer.");
         }
         if offered("web_search") {
             system = system.replace(py("prompts.WEB_LINE"), py("prompts.WEB_SEARCH_LINE"));
@@ -516,8 +552,15 @@ impl Orchestrator {
             }
             if s.fixes.container_env_line && sb.backend == "unsafe" {
                 let real = std::fs::canonicalize(&workdir).map(|p| p.display().to_string()).unwrap_or(workdir.clone());
-                let r = if real != "/work" { format!("(its real path is {real})") } else { String::new() };
-                system = system.replacen(py("prompts.WORKSPACE_LINE"), &pyfmt(py("prompts.CONTAINER_WORKSPACE_LINE"), &[("real", r.into())]), 1);
+                let line = if std::path::Path::new("/work").exists() {
+                    let r = if real != "/work" { format!("(its real path is {real})") } else { String::new() };
+                    pyfmt(py("prompts.CONTAINER_WORKSPACE_LINE"), &[("real", r.into())])
+                } else {
+                    format!(
+                        "- Your workspace directory is {real}. Every bash command starts in this directory — use relative paths (or {real}/...) in bash; /work does not exist in bash on this host. File tools accept relative paths, {real}/..., or /work/...."
+                    )
+                };
+                system = system.replacen(py("prompts.WORKSPACE_LINE"), &line, 1);
                 let net = if sb.network { py("prompts.CONTAINER_NET_LINE") } else { py("prompts.CONTAINER_NONET_LINE") };
                 system = system.replacen(py("prompts.WEB_SEARCH_LINE"), net, 1).replacen(py("prompts.WEB_TOOLS_LINE"), net, 1)
                     .replacen(py("prompts.WEB_LINE"), net, 1);
@@ -550,18 +593,22 @@ impl Orchestrator {
             let bl = py("prompts.BRACKETS_LINE");
             system = system.replacen(bl, &format!("{}\n{bl}", py("prompts.IMAGES_LINE")), 1);
         }
-        system = crate::prompts::with_round_lines(&system, &s.fixes, effort.max_tokens);
+        let mut round_fixes = s.fixes.clone();
+        if round_fixes.prompt_visual_explain && !offered("make_picture") {
+            round_fixes.prompt_visual_explain = false;
+        }
+        system = crate::prompts::with_round_lines(&system, &round_fixes, effort.max_tokens);
         if !rewritten {
             system = crate::prompts_p0b::apply(&system); // 2026-11-27 P0-B wording (prompts_p0b.rs); in prompts_rw already
         }
         let mut env_tail = String::new();
-        if sandbox.read().await.backend == "native" {
-            // 2026-11-15: the per-chat <environment> block goes after the static rules (prompt-cache prefix)
-            if let Some(a) = system.find("<environment>") {
-                if let Some(bb) = system[a..].find("</environment>").map(|x| x + a + "</environment>".len()) {
-                    env_tail = system[a..bb].to_string();
-                    system = strip(&format!("{}\n\n{}", system[..a].trim_end(), system[bb..].trim_start())).to_string();
-                }
+        // Move the per-session <environment> block out of the static system prompt into env_tail for ALL sandbox
+        // backends (native, container, unsafe) so the system prompt + tool schema prefix stays byte-identical across
+        // sessions and workdirs for maximum KV-cache reuse.
+        if let Some(a) = system.find("<environment>") {
+            if let Some(bb) = system[a..].find("</environment>").map(|x| x + a + "</environment>".len()) {
+                env_tail = system[a..bb].to_string();
+                system = strip(&format!("{}\n\n{}", system[..a].trim_end(), system[bb..].trim_start())).to_string();
             }
         }
         let ctx = Context::new(s.clone(), &system, &skills_index, &o.memory_text, &env_tail, &o.instructions_text);
@@ -617,10 +664,11 @@ impl Orchestrator {
             todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
             control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0, auto_row: 0, auto_total: 0, auto_paused: false,
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
-            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, last_max_tokens: 0, task_text: String::new(),
+            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
             switches: ChatSwitches::default(), sandbox_down,
+            loaded_deferred_cache: BTreeSet::new(), ultra_from: None,
         };
         me.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline = me.wall_deadline();
         bus().emit(&session_id, "session_start", data!("effort" => effort_name, "workdir" => workdir, "sandbox" => backend));
@@ -646,6 +694,14 @@ impl Orchestrator {
 
     fn schemas(&self) -> Vec<Value> {
         let mut all = self.base_schemas();
+        let offered_set: std::collections::HashSet<String> = all.iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(String::from))
+            .collect();
+        if self.settings.fixes.system_rewrite {
+            for sc in &mut all {
+                crate::tools::compact_schema(sc, &self.settings, &offered_set);
+            }
+        }
         if self.settings.fixes.claude_tools_only {
             // descriptions that name a removed tool (read: "use view_pages") are reworded like every other harness text
             fn walk(v: &mut Value) {
@@ -678,7 +734,7 @@ impl Orchestrator {
     }
 
     fn loaded_deferred(&self) -> std::collections::HashSet<String> {
-        let mut out = std::collections::HashSet::new();
+        let mut out: std::collections::HashSet<String> = self.loaded_deferred_cache.iter().cloned().collect();
         for m in &self.ctx.messages {
             for tc in m.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten() {
                 let f = &tc["function"];
@@ -699,6 +755,13 @@ impl Orchestrator {
         out
     }
 
+    /// STAB-10: Snapshot any newly loaded deferred tools from `ctx.messages` into `loaded_deferred_cache`
+    /// so auto-compaction can never wipe them.
+    fn sync_loaded_deferred(&mut self) {
+        let now = self.loaded_deferred();
+        self.loaded_deferred_cache.extend(now);
+    }
+
     fn emit(&self, kind: &str, d: Map<String, Value>) {
         bus().emit(&self.session_id, kind, d);
     }
@@ -715,6 +778,7 @@ impl Orchestrator {
     /// Write the chat state next to the trajectory (temp file, then rename). A failed write is recorded and sent as
     /// state_save_failed; the next good write sends state_saved.
     pub fn save_state(&mut self) {
+        self.sync_loaded_deferred();
         let mut data = {
             let st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let scan: Map<String, Value> = st.scan_pages.iter().map(|(f, r)| (f.clone(), json!({
@@ -727,6 +791,7 @@ impl Orchestrator {
                    "files_ranged": st.files_ranged, "files_partial": st.files_partial, "read_stamps": stamps, "todos": st.todos,
                    "tasks": st.tasks, "task_n": st.task_n, "plan_mode": st.plan_mode,
                    "scan_pages": scan, "subagent_handles": st.subagent_handles, "subagent_n": st.subagent_n,
+                   "loaded_deferred": self.loaded_deferred_cache,
                    "user_texts": texts[texts.len().saturating_sub(200)..], "recent_files": self.recent_files[self.recent_files.len().saturating_sub(50)..]})
         };
         if self.goal.is_some() || self.goal_last.is_some() {
@@ -812,6 +877,7 @@ impl Orchestrator {
             st.plan_mode = d.get("plan_mode").and_then(Value::as_bool).unwrap_or(false);
             st.subagent_handles = d.get("subagent_handles").and_then(Value::as_object).map(|m| m.clone().into_iter().collect()).unwrap_or_default();
             st.subagent_n = d.get("subagent_n").and_then(Value::as_i64).unwrap_or(0);
+            self.loaded_deferred_cache = strs("loaded_deferred");
             st.user_texts = Some(d.get("user_texts").and_then(Value::as_array).map(|a| a.iter()
                 .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).unwrap_or_default());
             st.scan_pages = d.get("scan_pages").and_then(Value::as_object).map(|m| m.iter().filter_map(|(f, r)| {
@@ -934,6 +1000,7 @@ impl Orchestrator {
             self.emit("notice", data!("text" => format!("Removed {removed} invisible character(s) (zero-width, bidirectional or tag characters) from your message before sending it.")));
         }
         self.run_t0 = now_s();
+        self.stream_cut_downgrade = false;
         self.traj.record("task", json!({"text": task}));
         self.emit("task", data!("text" => task));
         let iv = self.hooks.on_user_message(task, self.had_answer);
@@ -957,6 +1024,7 @@ impl Orchestrator {
             st.scan_run.clear();
         }
         self.stop_blocks = 0;
+        self.denials_row = 0;
         self.hook_stop = None;
         self.sync_hook_mode();
         self.scan_checked = false;
@@ -971,7 +1039,8 @@ impl Orchestrator {
         // the effort profile whose reasoning effort is xhigh ("can raise it to xhigh"), put back after the turn. With no
         // xhigh profile, or one at xhigh or above already, nothing changes.
         let xhigh = self.settings.efforts.iter().find(|(_, e)| e.reasoning_effort == "xhigh").map(|(n, _)| n.clone());
-        let ultra_from = match xhigh {
+        // STAB-13: store on self so on_cancelled() / on_crashed() also restore the original effort level.
+        self.ultra_from = match xhigh {
             Some(x) if has_ultrathink(task) && self.effort_name != x
                 && !matches!(self.effort.reasoning_effort.as_str(), "xhigh" | "max") => {
                 let old = self.effort_name.clone();
@@ -980,7 +1049,7 @@ impl Orchestrator {
             _ => None,
         };
         let r = self.run_inner(task, iv).await;
-        if let Some(old) = ultra_from {
+        if let Some(old) = self.ultra_from.take() {
             self.set_effort(Some(&old));
         }
         self.kill_jobs().await;
@@ -1018,6 +1087,9 @@ impl Orchestrator {
     /// The caller dropped a running run() (the user's Stop): close it as Python's CancelledError path did.
     pub async fn on_cancelled(&mut self) {
         self.cmd_hooks.interrupt(); // W023-25: a running hook's process tree goes with the stop
+        if let Some(old) = self.ultra_from.take() {
+            self.set_effort(Some(&old));
+        }
         if let Some(t) = self.pending_task.take() {
             self.ctx.add_user(&t);
         }
@@ -1033,6 +1105,9 @@ impl Orchestrator {
     /// RunErr::Other in run(), plus on_cancelled's cleanup of hooks, jobs and picture tasks.
     pub async fn on_crashed(&mut self, err: &str) {
         self.cmd_hooks.interrupt();
+        if let Some(old) = self.ultra_from.take() {
+            self.set_effort(Some(&old));
+        }
         if let Some(t) = self.pending_task.take() {
             self.ctx.add_user(&t);
         }
@@ -1047,7 +1122,11 @@ impl Orchestrator {
 
     async fn run_inner(&mut self, task: &str, iv: Option<Intervention>) -> Result<RunResult, RunErr> {
         let fx = self.settings.fixes.clone();
-        let mut files = if self.settings.workspace_files { crate::workspace::files_note(Path::new(&self.workdir)) } else { String::new() };
+        let mut files = if self.settings.workspace_files {
+            crate::workspace::files_note_excluding(Path::new(&self.workdir), Some(Path::new(&self.settings.paths.data_dir)))
+        } else {
+            String::new()
+        };
         let (backend, scratch_set) = {
             let sb = self.tctx.sandbox.read().await;
             (sb.backend.clone(), sb.scratch.is_some())
@@ -1173,14 +1252,20 @@ impl Orchestrator {
         self.save_state();
     }
 
-    // ------------------------------------------------------------------ native backend checks
+    // ------------------------------------------------------------------ native / host backend checks
     async fn native_no_work(&self, tc: &ToolCall) -> Option<String> {
         let sb = self.tctx.sandbox.read().await;
-        if sb.backend != "native" || tc.name != "bash" || !names_work(&cmd_of(&tc.arguments)) {
+        if tc.name != "bash" || !names_work(&cmd_of(&tc.arguments)) {
             return None;
         }
-        Some(format!("[error] not run: bash on this computer has no /work. Every command starts in the user's folder ({}), so use \
-                      paths relative to it (for example rows/p1.txt instead of /work/rows/p1.txt).", sb.bash_path(None)))
+        let no_work_mount = sb.backend == "native"
+            || (sb.backend == "unsafe" && !std::path::Path::new("/work").exists());
+        if !no_work_mount {
+            return None;
+        }
+        let cwd = if sb.backend == "native" { sb.bash_path(None) } else { sb.workdir.clone() };
+        Some(format!("[error] not run: bash on this host has no /work mount. Every command starts in your workspace folder ({cwd}), so use \
+                      relative paths (for example solution.py instead of /work/solution.py) or {cwd}/..."))
     }
 
     async fn native_no_web(&self, tc: &ToolCall) -> Option<String> {
@@ -1238,6 +1323,23 @@ impl Orchestrator {
 
     fn read_only(&self, name: &str) -> bool {
         self.tools.is_read_only(name)
+    }
+
+    fn parallel_read_only_call(&self, tc: &ToolCall, roots: &[String]) -> bool {
+        if self.read_only(&tc.name) {
+            return true;
+        }
+        if tc.name == "bash" {
+            let is_bg_or_ctl = !crate::llm::is_falsy(tc.arguments.get("run_in_background"))
+                || !crate::llm::is_falsy(tc.arguments.get("poll"))
+                || !crate::llm::is_falsy(tc.arguments.get("kill"));
+            if !is_bg_or_ctl {
+                if let Some(cmd) = tc.arguments.get("cmd").and_then(Value::as_str) {
+                    return crate::readonly::parallel_safe_bash(cmd, roots);
+                }
+            }
+        }
+        false
     }
 
     // ------------------------------------------------------------------ permission rules (P1, permrules.rs)
@@ -1927,7 +2029,7 @@ impl Orchestrator {
             // first the same request as a step with tools refused, so the prompt cache holds the conversation; this
             // server can answer "" under tool_choice "none" (A3), so the second try sends no tools at all
             let tools = if attempt == 0 { self.schemas() } else { vec![] };
-            let msgs = self.ctx.build(&[question.clone()]);
+            let msgs = self.ctx.build(std::slice::from_ref(&question));
             let res = self.llm_call(msgs, tools, None, "goal_check", Some("none")).await?;
             raw = res.content.clone();
             verdict = crate::goal::parse_verdict(&res.content);
@@ -2189,6 +2291,17 @@ impl Orchestrator {
         self.emit("images_attached", data!("tool" => tool_name, "labels" => json!(labels)));
     }
 
+    fn add_tool_result_with_images(&mut self, call_id: &str, tool_name: &str, shown: &str, imgs: Vec<docs::AttachedImage>) {
+        let labels: Vec<String> = imgs.iter().map(|i| i.label.clone()).collect();
+        let tokens: i64 = imgs.iter().map(|i| i.tokens).sum();
+        let ims: Vec<Image> = imgs.into_iter().map(|i| Image { mime: i.mime, data: i.data, label: i.label, tokens: i.tokens }).collect();
+        self.ctx.add_tool_result_with_images(call_id, tool_name, shown, &ims);
+        let (keep, low) = (self.settings.ingest.agent_images_keep_last, self.settings.ingest.agent_images_keep_low);
+        let saved = if keep > 0 { self.ctx.mask_old_images(keep, Some(low)) } else { 0 };
+        self.traj.record("images_attached", json!({"tool": tool_name, "labels": labels, "tokens": tokens, "stubbed_tokens": saved, "in_tool_role": true}));
+        self.emit("images_attached", data!("tool" => tool_name, "labels" => json!(labels)));
+    }
+
     // ------------------------------------------------------------------ fixes-v1 helpers
     /// L: one probe at task start, given to the model as a harness note.
     async fn probe(&mut self) {
@@ -2306,6 +2419,7 @@ impl Orchestrator {
         self.len_rounds = 0;
         let (mut empty_nudges, mut announce_retries, mut open_todo_rounds) = (0i64, 0i64, 0i64);
         let mut final_no_tools = false;
+        let mut force_final_refusals = 0usize;
         let bcf = fx.budget_context_fixes;
         loop {
             self.guard_fired = false;
@@ -2323,12 +2437,19 @@ impl Orchestrator {
                 self.traj.record("max_turns", json!({"turns": self.hooks.s.steps, "max_turns": self.max_turns}));
                 break;
             }
+            let mut step_budget_emitted = false;
             if let Some(iv) = self.hooks.before_step() {
+                step_budget_emitted = iv.name.starts_with("budget_");
                 self.log_hook(&iv);
                 if bcf && iv.name == "budget_stop" && (force_final || !final_by.is_empty()) {
                     // bug from logs (t_9a4bc496bd): after the one write/edit step the stop note still said "only write
                     // and edit remain ... save it now", so the model kept calling write in a step that had no tools
                     pending.push(note(&iv.name, py("prompts.BUDGET_FINAL_NOTE")));
+                } else if self.hooks.s.soft && iv.name == "budget_stop" {
+                    pending.push(note(
+                        &iv.name,
+                        "[Harness note] The budget is nearly up. You have one last tool step to save or verify your deliverable (write, edit, or a quick bash check), then give the final answer from what you already have.",
+                    ));
                 } else {
                     pending.push(note(&iv.name, &iv.note));
                 }
@@ -2344,7 +2465,7 @@ impl Orchestrator {
                     }
                 }
             }
-            if self.hooks.s.soft {
+            if self.hooks.s.soft && !step_budget_emitted {
                 for siv in self.hooks.soft_notes() {
                     self.log_hook(&siv);
                     if siv.name == "time_90" {
@@ -2440,8 +2561,14 @@ impl Orchestrator {
                 }
                 let made = (self.log.events.len() - self.log.base.min(self.log.events.len())) as i64;
                 if lt < 0 && !self.is_sub && made >= TODO_EMPTY_CALLS && self.todo_reminded_at != -2 {
-                    self.todo_reminded_at = -2;
-                    pending.push(stored(TODO_EMPTY));
+                    let task_tool = if self.settings.fixes.claude_tools_only { "TaskCreate" } else { "todo_write" };
+                    let is_deferred = self.settings.fixes.defer_tools
+                        && crate::tools::misc::deferred_for(&self.settings).iter().any(|(d, _)| *d == task_tool)
+                        && !self.loaded_deferred().contains(task_tool);
+                    if !is_deferred {
+                        self.todo_reminded_at = -2;
+                        pending.push(stored(if self.settings.fixes.claude_tools_only { TODO_EMPTY_TASKS } else { TODO_EMPTY }));
+                    }
                 }
             }
             let (offers, deferred) = self.arb.take();
@@ -2457,7 +2584,8 @@ impl Orchestrator {
                 self.traj.record("hook_deferred", json!({"names": deferred, "by": offers.iter().map(|o| &o.name).collect::<Vec<_>>()}));
             }
             // context policy
-            let llm = self.llm.clone();
+            self.sync_loaded_deferred();
+            let llm = self.active_llm().clone();
             if bcf {
                 self.ctx.out_reserve = self.effort.max_tokens + self.settings.budget.context_margin_tokens;
             }
@@ -2521,12 +2649,14 @@ impl Orchestrator {
                     self.ctx.add_assistant(&res.content, None, "");
                 }
                 if bcf {
-                    if self.last_max_tokens < self.effort.max_tokens {
-                        // A11 (context windows, overflow behaviour): the cut came from the window, not the output cap,
-                        // so the context is compacted before the step is resumed
+                    if self.window_clamped {
+                        // A11 (Claude Context Windows / Compaction): the cut came from the context window
+                        // leaving insufficient output headroom, so compact before resuming.
                         self.ctx.force_compact = true;
-                    } else if !res.tool_calls.is_empty() {
-                        // A10 (Stop reasons: max_tokens with an incomplete tool_use -> retry with a higher max_tokens)
+                    } else if !res.tool_calls.is_empty() || strip(&res.content).is_empty() {
+                        // A10 (Claude Stop Reasons & Troubleshooting Thinking): finish_reason == "length"
+                        // with an incomplete tool_use or empty content (thinking exhausted max_tokens) ->
+                        // retry with a higher max_tokens (bypassing time_cap), never force compaction.
                         self.len_boost = true;
                     }
                 }
@@ -2696,10 +2826,17 @@ impl Orchestrator {
                         self.ctx.add_tool_result(&tc.id, &tc.name, &skip);
                         continue;
                     }
-                    if force_final || (write_only && tc.name != "write" && tc.name != "edit") {
+                    let allow_wrapup_tool = tc.name == "write" || tc.name == "edit" || (self.hooks.s.soft && tc.name == "bash");
+                    if force_final || (write_only && !allow_wrapup_tool) {
                         let why = if final_by.is_empty() { "budget" } else { &final_by };
                         self.ctx.add_tool_result(&tc.id, &tc.name, &format!("[harness] tool execution refused ({why}). Give the final answer now."));
                         pending.push(Note { text: "[Harness note] Final answer required now. No more tools.".into(), transient: true });
+                        if force_final {
+                            force_final_refusals += 1;
+                            if force_final_refusals >= 2 {
+                                final_no_tools = true;
+                            }
+                        }
                         force_final = true;
                         write_only = false;
                         skip = "[harness] not executed: the run is finishing. Give the final answer now.".into();
@@ -2835,8 +2972,8 @@ impl Orchestrator {
                     if why.is_none() && !auto_ok && self.tctx.sandbox.read().await.backend == "native" {
                         (why, akey) = self.native_approval(&tc).await;
                     }
-                    // protected paths: an allow rule or acceptEdits does not pre-approve the write (permission-modes.md:774)
-                    if why.is_none() && auto_ok {
+                    // SEC-5: protected paths apply in ALL modes (including default/ask), not only when auto_ok is true.
+                    if why.is_none() {
                         if let Some(p) = self.protected_target(&tc) {
                             why = Some(format!("write to a protected path: {}", head(&p, 160)));
                         }
@@ -2903,14 +3040,33 @@ impl Orchestrator {
                             user_note = a.comment;
                         }
                     }
-                    // read-only calls (Read / Glob / Grep) run in parallel; subagent calls with their own output files too
+                    // read-only calls (Read / Glob / Grep / read-only Bash) run in parallel; subagent calls with their own output files too
                     let mut group = vec![k];
-                    if parallel && !last_write && self.read_only(&tc.name) {
-                        for g in k + 1..calls.len() {
-                            if !self.read_only(&calls[g].name) || self.approvals.needs_approval(&calls[g].name, &calls[g].arguments).is_some() {
+                    let offered_set = self.offered_names();
+                    let par_roots = if parallel && !last_write {
+                        let sb = self.tctx.sandbox.read().await;
+                        self.work_roots(&sb)
+                    } else {
+                        vec![]
+                    };
+                    if parallel && !last_write && self.parallel_read_only_call(&tc, &par_roots) {
+                        for (g, c) in calls.iter().enumerate().skip(k + 1) {
+                            // STAB-01: never pull a call into a parallel group if it is unoffered, fails precheck,
+                            // has invalid JSON args, hits native_no_work/web, targets a protected path, or needs approval.
+                            if !self.parallel_read_only_call(c, &par_roots)
+                                || !offered_set.contains(&c.name)
+                                || self.tools.precheck(&c.name, &c.arguments, &self.settings, Some(&self.skills)).1.is_some()
+                                || invalid_json_args(&c.arguments)
+                                || self.native_no_work(c).await.is_some()
+                                || self.native_no_web(c).await.is_some()
+                                || self.protected_target(c).is_some()
+                                || crate::mcp::must_ask(&self.tools, &c.name, &c.arguments).is_some()
+                                || crate::mcp::needs_approval(&self.tools, &c.name, &c.arguments).is_some()
+                                || self.approvals.needs_approval(&c.name, &c.arguments).is_some()
+                            {
                                 break;
                             }
-                            let ghit = self.perm_hit(&calls[g]).await;
+                            let ghit = self.perm_hit(c).await;
                             if ghit.as_ref().is_some_and(|h| h.kind != Kind::Allow) {
                                 break;
                             }
@@ -2918,8 +3074,8 @@ impl Orchestrator {
                             // raw.githubusercontent.com were refused, each the second web_fetch of one turn): the allow
                             // rule stood in for web_fetch's own prompt only for the first call of a parallel group.
                             // permissions.md:556-562: a WebFetch allow rule covers every call it matches.
-                            if ghit.is_some() && mode != Mode::BypassPermissions && calls[g].name == "web_fetch" {
-                                if let Some(h) = calls[g].arguments.get("url").and_then(Value::as_str).and_then(permrules::host_of) {
+                            if ghit.is_some() && mode != Mode::BypassPermissions && c.name == "web_fetch" {
+                                if let Some(h) = c.arguments.get("url").and_then(Value::as_str).and_then(permrules::host_of) {
                                     self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web_hosts_allowed.insert(h);
                                 }
                             }
@@ -2927,11 +3083,18 @@ impl Orchestrator {
                         }
                     } else if parallel && tc.name == "run_subagent" {
                         let mut outs = BTreeSet::from([subagent_out(&tc.arguments)]);
-                        for g in k + 1..calls.len() {
-                            let c = &calls[g];
-                            if c.name != "run_subagent" || outs.contains(&subagent_out(&c.arguments))
+                        for (g, c) in calls.iter().enumerate().skip(k + 1) {
+                            if c.name != "run_subagent"
+                                || !offered_set.contains(&c.name)
+                                || outs.contains(&subagent_out(&c.arguments))
+                                || self.tools.precheck(&c.name, &c.arguments, &self.settings, Some(&self.skills)).1.is_some()
+                                || invalid_json_args(&c.arguments)
+                                || self.native_no_work(c).await.is_some()
+                                || self.native_no_web(c).await.is_some()
+                                || self.protected_target(c).is_some()
                                 || self.approvals.needs_approval(&c.name, &c.arguments).is_some()
-                                || self.perm_hit(c).await.is_some_and(|h| h.kind != Kind::Allow) {
+                                || self.perm_hit(c).await.is_some_and(|h| h.kind != Kind::Allow)
+                            {
                                 break;
                             }
                             outs.insert(subagent_out(&c.arguments));
@@ -2956,9 +3119,14 @@ impl Orchestrator {
                     None => self.exec_tool(&tc).await,
                 };
                 self.note_files(&tc, &before);
-                if !imgs.is_empty() {
-                    images_after.push((tc.name.clone(), imgs));
-                }
+                let tool_imgs = if !imgs.is_empty() && !self.tool_images_fallback_user {
+                    imgs
+                } else {
+                    if !imgs.is_empty() {
+                        images_after.push((tc.name.clone(), imgs));
+                    }
+                    vec![]
+                };
                 tool_calls_n += 1;
                 self.tool_calls_n = tool_calls_n;
                 let files: Vec<String> = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).files_touched.iter().cloned().collect();
@@ -2970,7 +3138,11 @@ impl Orchestrator {
                 if let Some(n) = &user_note {
                     shown = format!("{}\n\n[user note] {n}", shown.trim_end());
                 }
-                self.ctx.add_tool_result(&tc.id, &tc.name, &shown);
+                if !tool_imgs.is_empty() {
+                    self.add_tool_result_with_images(&tc.id, &tc.name, &shown, tool_imgs);
+                } else {
+                    self.ctx.add_tool_result(&tc.id, &tc.name, &shown);
+                }
                 self.log.add(self.hooks.s.steps, &tc.name, &tc.arguments, &obs);
                 self.save_state();
                 if tc.name == "confirm_action" {
@@ -3043,11 +3215,23 @@ impl Orchestrator {
     }
 
     /// Consecutive read-only calls (or subagent calls with their own output files) run concurrently; calls[group[0]]
-    /// passed its checks, the others get their PreToolUse hooks here. Results go into prerun by index.
+    /// passed its checks, the others get full preflight + PreToolUse hooks (and re-validation after updatedInput) here.
+    /// Results go into prerun by index.
     async fn run_group(&mut self, calls: &mut [ToolCall], group: &[usize], prerun: &mut BTreeMap<usize, (String, f64, Vec<docs::AttachedImage>, bool)>,
                        pending: &mut Vec<Note>) {
         let mut todo = vec![group[0]];
+        let offered = self.offered_names();
         for &g in &group[1..] {
+            if !offered.contains(&calls[g].name) {
+                prerun.insert(g, (format!("Error: tool '{}' is not available in this session.", calls[g].name), 0.0, vec![], false));
+                continue;
+            }
+            if let Some(iv) = self.hooks.before_tool(&calls[g].name) {
+                let note = iv.note.clone();
+                self.push_iv(iv);
+                prerun.insert(g, (note, 0.0, vec![], false));
+                continue;
+            }
             let ph = self.pre_tool_hook(&calls[g], pending).await;
             match ph.blocked {
                 Some(b) => {
@@ -3056,6 +3240,37 @@ impl Orchestrator {
                 None => {
                     if let Some(u) = ph.input {
                         calls[g].arguments = u;
+                        // STAB-01: re-validate after PreToolUse updatedInput so a hook rewrite cannot bypass checks.
+                        if invalid_json_args(&calls[g].arguments) {
+                            prerun.insert(g, ("Error: invalid JSON tool arguments.".into(), 0.0, vec![], false));
+                            continue;
+                        }
+                        if let (_, Some(e)) = self.tools.precheck(&calls[g].name, &calls[g].arguments, &self.settings, Some(&self.skills)) {
+                            prerun.insert(g, (e, 0.0, vec![], false));
+                            continue;
+                        }
+                        if let Some(e) = self.native_no_work(&calls[g]).await {
+                            prerun.insert(g, (e, 0.0, vec![], false));
+                            continue;
+                        }
+                        if let Some(e) = self.native_no_web(&calls[g]).await {
+                            prerun.insert(g, (e, 0.0, vec![], false));
+                            continue;
+                        }
+                        if let Some(p) = self.protected_target(&calls[g]) {
+                            prerun.insert(g, (format!("Blocked: write to a protected path: {}", head(&p, 160)), 0.0, vec![], false));
+                            continue;
+                        }
+                        if let Some(w) = crate::mcp::must_ask(&self.tools, &calls[g].name, &calls[g].arguments) {
+                            prerun.insert(g, (format!("Blocked: {w}"), 0.0, vec![], false));
+                            continue;
+                        }
+                        if let Some(h) = self.perm_hit(&calls[g]).await {
+                            if h.kind != Kind::Allow {
+                                prerun.insert(g, (format!("Blocked by permission rule {}", h.rule), 0.0, vec![], false));
+                                continue;
+                            }
+                        }
                     }
                     todo.push(g);
                 }
@@ -3070,8 +3285,21 @@ impl Orchestrator {
         self.traj.record("parallel_tools", json!({"names": todo.iter().map(|&g| &calls[g].name).collect::<Vec<_>>()}));
     }
 
+    fn active_llm(&self) -> &LlmClient {
+        match &self.fallback {
+            Some((_, c, _)) => c,
+            None => &self.llm,
+        }
+    }
+
     fn run_usage(&self) -> Usage {
-        Usage { prompt: self.usage.prompt - self.usage0.prompt, completion: self.usage.completion - self.usage0.completion,
+        // M-06: roll up subagent token spend recorded during this turn into the parent's reported prompt usage.
+        let sub: i64 = if self.is_sub {
+            0
+        } else {
+            self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).subagent_spends.iter().sum()
+        };
+        Usage { prompt: (self.usage.prompt - self.usage0.prompt) + sub, completion: self.usage.completion - self.usage0.completion,
                 reasoning: self.usage.reasoning - self.usage0.reasoning, cached: self.usage.cached - self.usage0.cached }
     }
 
@@ -3121,35 +3349,70 @@ impl Orchestrator {
         if fx.medium_effort && self.effort_name == "standard" && effort_override.is_none() {
             o.reasoning_effort = Some("medium".into());
         }
+        // Once a turn hits a server stream cut or reasoning-budget cap, stay on low reasoning effort
+        // for the remainder of the run so subsequent turns do not repeatedly hit upstream streaming timeouts.
+        if self.stream_cut_downgrade && effort_override.is_none() && !thinking_locked(&eff.reasoning_effort) {
+            o.reasoning_effort = Some("low".into());
+        }
         // R1 body `thinking: false` (ha-8664678.txt:23-34): the template's own off switch (llm.rs build_request:
         // enable_thinking false / Inkling "none" / Hy4 "no_think"). The help article says thinking cannot be disabled at
         // xhigh or max effort (:27), so at those levels it stays on.
-        if self.switches.thinking_off && !thinking_locked(&eff.reasoning_effort) {
+        if (self.switches.thinking_off || eff.reasoning_effort == "none") && !thinking_locked(&eff.reasoning_effort) {
             o.enable_thinking = Some(false);
         }
         let base = self.ctx.system_messages().len() + self.ctx.messages.len();
         let extra: Vec<Value> = msgs.get(base..).map(|x| x.to_vec()).unwrap_or_default();
         let mut recoveries = vec!["mask", "summarize", "minimal"];
         let (mut images_dropped, mut stream_retries, mut content_seen) = (false, 0, false);
+        let mut reasoning_cap_retries = 0u32;
         let mut image_timeout_retries = 0u64;
         // W005-18: the largest max_tokens the server said it takes, once it refused the request's value
         let mut max_cap: Option<i64> = None;
         // keep_partial_stream: text kept from cut streams, how many continues were asked, and whether it stayed cut
         let (mut cut_prefix, mut cut_continues, mut cut_incomplete) = (String::new(), 0u32, false);
+        let mut partial_reasoning_added = false;
+        // Proactive streaming reasoning guard: providers such as DashScope/DeepSeek ignore server-side
+        // thinking_budget and hard-cut streams around ~100s. Bound single-turn runaway thinking client-side
+        // (by char budget and stream wall clock) before upstream drops the connection, then continue from
+        // the preserved reasoning tail.
+        let max_reasoning_chars: usize = if stage == "step" && !thinking_locked(&eff.reasoning_effort) && eff.thinking_budget > 0 {
+            (eff.thinking_budget as usize).max(4000).saturating_mul(6)
+        } else {
+            usize::MAX
+        };
         let (mut res, mut stall_cut, mut stall_trigger, mut reasoning_len, mut n_ctx, mut cached);
         loop {
             n_ctx = self.ctx.messages.len();
             cached = self.ctx.anchor_tokens();
-            let want = if stage == "step" && std::mem::take(&mut self.len_boost) { eff.max_tokens * 2 } else { eff.max_tokens };
-            o.max_tokens = Some(self.time_cap(self.output_budget(want, &extra, &tools).await));
+            let boosted = stage == "step" && std::mem::take(&mut self.len_boost);
+            let want = if boosted { eff.max_tokens * 2 } else { eff.max_tokens };
+            let budget = self.output_budget(want, &extra, &tools).await;
+            let clamped_by_window = budget < want;
+            // On a length-recovery retry (boosted), do not let time_cap re-choke max_tokens.
+            o.max_tokens = Some(if boosted { budget } else { self.time_cap(budget) });
             if let Some(c) = max_cap {
                 o.max_tokens = o.max_tokens.map(|m| m.min(c));
             }
             if stage == "step" {
                 self.last_max_tokens = o.max_tokens.unwrap_or(0);
+                self.window_clamped = clamped_by_window;
             }
             stall_cut = false;
             stall_trigger = String::new();
+            let mut reasoning_cap_cut = false;
+            let mut reasoning_cap_reason = "";
+            let mut tool_call_seen = false;
+            let max_reasoning_wall_s: f64 = if stage == "step" && !thinking_locked(&eff.reasoning_effort) {
+                let rem = if self.hooks.s.max_wall_s > 0.0 {
+                    (self.hooks.s.max_wall_s - self.hooks.s.t0.elapsed().as_secs_f64()).max(0.0)
+                } else {
+                    1e9
+                };
+                68.0f64.min((rem * 0.45).max(25.0))
+            } else {
+                f64::INFINITY
+            };
+            let stream_started = std::time::Instant::now();
             self.hooks.new_stream();
             let stall = AtomicBool::new(false);
             let control = self.control.clone();
@@ -3178,6 +3441,16 @@ impl Orchestrator {
                         stall_cut = true;
                         stall.store(true, Ordering::SeqCst);
                         stall_trigger = hit.into();
+                    } else if !stall_cut && !reasoning_cap_cut && !content_seen && !tool_call_seen && reasoning_cap_retries < 2 {
+                        if bl >= max_reasoning_chars {
+                            reasoning_cap_cut = true;
+                            reasoning_cap_reason = "char_budget";
+                            stall.store(true, Ordering::SeqCst);
+                        } else if bl > 1500 && stream_started.elapsed().as_secs_f64() >= max_reasoning_wall_s {
+                            reasoning_cap_cut = true;
+                            reasoning_cap_reason = "wall_cap";
+                            stall.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
                 StreamEvent::Content(t) => {
@@ -3188,17 +3461,92 @@ impl Orchestrator {
                         bus().emit(&sid, "content", data!("text" => t));
                     }
                 }
-                StreamEvent::ToolCall { .. } => {}
+                StreamEvent::ToolCall { .. } => {
+                    tool_call_seen = true;
+                }
             };
             let r = llm.stream(&msgs, &o, &should_stop, &mut on_event).await;
             reasoning_len = reasoning_buf.chars().count();
             match r {
-                Ok(x) => res = x,
+                Ok(x) => {
+                    if reasoning_cap_cut && !content_seen && x.tool_calls.is_empty() && reasoning_cap_retries < 2 {
+                        reasoning_cap_retries += 1;
+                        self.stream_cut_downgrade = true;
+                        let tail: String = reasoning_buf.chars().skip(reasoning_len.saturating_sub(6000)).collect();
+                        let cue = json!({
+                            "role": "user",
+                            "synthetic": true,
+                            "content": format!(
+                                "[Harness note] Your reasoning reached the single-turn limit ({reasoning_len} chars, trigger: {reasoning_cap_reason}) before emitting a tool call or final answer. Here is the end of your analysis so you can continue immediately without re-deriving it:\n\n<partial_reasoning>\n{tail}\n</partial_reasoning>\n\nAct on this analysis right now: emit your next tool call or final answer concisely."
+                            )
+                        });
+                        if partial_reasoning_added {
+                            if let Some(last) = msgs.last_mut() {
+                                *last = cue;
+                            }
+                        } else {
+                            msgs.push(cue);
+                            partial_reasoning_added = true;
+                        }
+                        // If the model already hit the wall-clock reasoning cap under an active deadline (or failed
+                        // a second reasoning-cap attempt), disable thinking on the retry so it acts immediately on
+                        // <partial_reasoning> instead of re-entering a long thinking spiral that burns the deadline.
+                        if (reasoning_cap_retries >= 2 || reasoning_cap_reason == "wall_cap")
+                            && !thinking_locked(&eff.reasoning_effort)
+                        {
+                            o.enable_thinking = Some(false);
+                        } else {
+                            o.reasoning_effort = Some("low".into());
+                        }
+                        self.traj.record("reasoning_cap_retry", json!({
+                            "reason": reasoning_cap_reason,
+                            "reasoning_chars": reasoning_len,
+                            "elapsed_s": ((stream_started.elapsed().as_secs_f64()) * 10.0).round() / 10.0,
+                            "attempt": reasoning_cap_retries,
+                            "thinking_disabled": o.enable_thinking == Some(false),
+                        }));
+                        self.emit("hook", data!("name" => "reasoning_cap_retry"));
+                        continue;
+                    }
+                    res = x;
+                }
                 Err(e) => {
                     let es = e.0.clone();
                     if fx.stream_retry && stream_retries < 2 && es.contains(STREAM_CUT) && !content_seen {
                         stream_retries += 1;
-                        self.traj.record("stream_retry", json!({"error": head(&es, 300), "reasoning_chars": reasoning_len, "attempt": stream_retries}));
+                        self.stream_cut_downgrade = true;
+                        // If the stream cut mid-reasoning before any output arrived, preserve the tail of the
+                        // streamed reasoning as transient continuation context so the model does not re-derive
+                        // everything from zero into another upstream HTTP stream timeout.
+                        if reasoning_len > 1500 {
+                            let tail: String = reasoning_buf.chars().skip(reasoning_len.saturating_sub(6000)).collect();
+                            let cue = json!({
+                                "role": "user",
+                                "synthetic": true,
+                                "content": format!(
+                                    "[Harness note] The previous response stream was interrupted by the server after {reasoning_len} characters of reasoning before emitting output. Here is the end of your analysis so you can continue without starting over:\n\n<partial_reasoning>\n{tail}\n</partial_reasoning>\n\nContinue directly from this analysis and emit your next tool call or final answer concisely."
+                                )
+                            });
+                            if partial_reasoning_added {
+                                if let Some(last) = msgs.last_mut() {
+                                    *last = cue;
+                                }
+                            } else {
+                                msgs.push(cue);
+                                partial_reasoning_added = true;
+                            }
+                            if stream_retries >= 2 && !thinking_locked(&eff.reasoning_effort) {
+                                o.enable_thinking = Some(false);
+                            } else {
+                                let cur = o.reasoning_effort.clone().unwrap_or_else(|| eff.reasoning_effort.clone());
+                                if let Some(lower) = crate::llm::lower_effort(&cur) {
+                                    o.reasoning_effort = Some(lower.into());
+                                } else if o.thinking_budget.is_none() && eff.thinking_budget > 0 {
+                                    o.thinking_budget = Some(eff.thinking_budget.min(6000));
+                                }
+                            }
+                        }
+                        self.traj.record("stream_retry", json!({"error": head(&es, 300), "reasoning_chars": reasoning_len, "attempt": stream_retries, "preserved_reasoning": reasoning_len > 1500}));
                         self.emit("hook", data!("name" => "stream_retry"));
                         continue;
                     }
@@ -3213,6 +3561,17 @@ impl Orchestrator {
                         self.traj.record("image_timeout_retry", json!({"error": head(&es, 300), "attempt": image_timeout_retries}));
                         self.emit("hook", data!("name" => "image_timeout_retry"));
                         tokio::time::sleep(std::time::Duration::from_secs(2 * image_timeout_retries)).await;
+                        continue;
+                    }
+                    // If an upstream provider rejects multimodal `role: "tool"` content with HTTP 400, gracefully fall
+                    // back to separate `role: "user"` image messages once before ever dropping images.
+                    if !content_seen && !self.tool_images_fallback_user && es.to_lowercase().contains("http 400") && self.ctx.has_tool_images() {
+                        let moved = self.ctx.move_tool_images_to_user();
+                        self.tool_images_fallback_user = true;
+                        self.traj.record("tool_images_user_fallback", json!({"error": head(&es, 300), "moved": moved}));
+                        self.emit("hook", data!("name" => "tool_images_user_fallback"));
+                        msgs = self.ctx.build(&[]);
+                        msgs.extend(extra.iter().cloned());
                         continue;
                     }
                     if !images_dropped && !content_seen && is_image_refusal(&es) && self.ctx.drop_images(py("orchestrator.IMAGE_REFUSED_FMT")) > 0 {
@@ -3272,12 +3631,16 @@ impl Orchestrator {
                             if !self.ctx.pre_compact().await {
                                 return Err(format!("RuntimeError: {es} (compaction blocked by a PreCompact hook)"));
                             }
-                            let l = self.llm.clone();
-                            if self.ctx.summarize(&l, 4).await.is_err() {
+                            self.sync_loaded_deferred();
+                            // STAB-05: summarize with the active (possibly fallback) LLM client.
+                            if self.ctx.summarize(&llm, 4).await.is_err() {
                                 self.ctx.mask_old_observations(1, 0);
                             }
                         }
-                        _ => self.ctx.minimal(),
+                        _ => {
+                            self.sync_loaded_deferred();
+                            self.ctx.minimal();
+                        }
                     }
                     self.traj.record("overflow_recovery", json!({"how": how, "error": head(&es, 300), "tokens_before": before,
                                                                   "tokens_after": self.ctx.total_tokens()}));
@@ -3296,19 +3659,23 @@ impl Orchestrator {
                 continue;
             }
             // LOG-01-442, CC1-21-11, BUILD-21-06, BUILD-34-22: a reply cut mid-stream keeps its text; the model gets
-            // it back with "your previous response was interrupted and ended with ...; continue", at most 3 times
-            if res.finish_reason == "stream_cut" {
+            // it back with "your previous response was interrupted and ended with ...; continue", at most 3 times.
+            // STAB-12: do not inject an empty assistant turn on a zero-content cut, and stop immediately if cancelled.
+            if res.finish_reason == "stream_cut" && !self.control.wants_now() && res.tool_calls.is_empty() {
                 let err = res.raw.get("stream_error").and_then(Value::as_str).unwrap_or("").to_string();
                 self.traj.record("stream_cut_kept", json!({"chars": res.content.chars().count(), "error": head(&err, 300), "attempt": cut_continues + 1}));
-                cut_prefix.push_str(&res.content);
                 if cut_continues < 3 {
                     cut_continues += 1;
                     self.emit("hook", data!("name" => "stream_cut_continue"));
-                    let tail: String = { let c: Vec<char> = cut_prefix.chars().collect(); c[c.len().saturating_sub(300)..].iter().collect() };
-                    msgs.push(json!({"role": "assistant", "content": res.content}));
-                    msgs.push(json!({"role": "user", "content": format!("[Harness note] Your previous response was interrupted and ended with: \"{tail}\". Continue from exactly where it left off, without repeating it.")}));
+                    if !res.content.is_empty() {
+                        cut_prefix.push_str(&res.content);
+                        let tail: String = { let c: Vec<char> = cut_prefix.chars().collect(); c[c.len().saturating_sub(300)..].iter().collect() };
+                        msgs.push(json!({"role": "assistant", "content": res.content}));
+                        msgs.push(json!({"role": "user", "content": format!("[Harness note] Your previous response was interrupted and ended with: \"{tail}\". Continue from exactly where it left off, without repeating it.")}));
+                    }
                     continue;
                 }
+                cut_prefix.push_str(&res.content);
                 res.content = String::new();
                 res.finish_reason = "stop".into();
                 cut_incomplete = true;
@@ -3344,9 +3711,19 @@ impl Orchestrator {
             self.guard_fired = true;
         }
         if stall_cut && (res.aborted || (res.tool_calls.is_empty() && strip(&res.content).is_empty())) {
-            // thinking in circles: ask for a direct answer with thinking off, with the step's own tool_choice
+            // STAB-04: record tokens spent on the stalled first attempt before replacing `res` with the re-ask.
+            let c1 = res.cached_tokens.map(|c| c.max(0).min(res.prompt_tokens)).unwrap_or(0);
+            self.usage.prompt += res.prompt_tokens;
+            self.usage.completion += res.completion_tokens;
+            self.usage.reasoning += res.reasoning_tokens;
+            self.usage.cached += c1;
+            let add1 = self.hooks.add_usage(res.prompt_tokens, res.completion_tokens, c1);
+            self.spent.fetch_add(add1, Ordering::SeqCst);
+            self.own_spent += add1;
+            // thinking in circles: ask for a direct answer, injecting STALL_REASK_NOTE as a synthetic user message
+            // (not role:"system", which DashScope and strict APIs reject mid-conversation).
             let mut m2 = msgs.clone();
-            m2.push(json!({"role": "system", "content": STALL_REASK_NOTE}));
+            m2.push(json!({"role": "user", "content": STALL_REASK_NOTE, "synthetic": true}));
             // A9 (extended thinking with tool use: thinking cannot be toggled inside one tool loop): the re-ask keeps
             // thinking on. It keeps the step's own effort too (2026-11-17, chat t_0947cf4a85): the Qwen template writes
             // a non-default effort ("Reasoning effort is set to low...") at the start of the system prompt, so "low"
@@ -3360,7 +3737,28 @@ impl Orchestrator {
                 RequestOpts { tools: o.tools.clone(), enable_thinking: Some(false), max_tokens: o.max_tokens,
                               tool_choice: o.tool_choice.clone(), ..Default::default() }
             };
-            res = llm.chat(&m2, &o2).await.map_err(|e| format!("RuntimeError: {}", e.0))?;
+            // STAB-04: stream with cancellation check instead of blocking `llm.chat(...)`, and handle context overflow.
+            let ctrl2 = self.control.clone();
+            let sid2 = self.session_id.clone();
+            let stream_content2 = self.stream_content;
+            let reask = llm.stream(&m2, &o2, &|| ctrl2.wants_now(), &mut |ev| {
+                if let StreamEvent::Content(tok) = ev {
+                    if stream_content2 {
+                        bus().emit(&sid2, "token", data!("text" => tok));
+                    }
+                }
+            }).await;
+            res = match reask {
+                Ok(r) => r,
+                Err(e) if is_context_overflow(&e.0) => {
+                    self.ctx.mask_old_observations(2, 0);
+                    let mut m3 = self.ctx.build(&[]);
+                    m3.extend(extra.iter().cloned());
+                    m3.push(json!({"role": "user", "content": STALL_REASK_NOTE, "synthetic": true}));
+                    llm.chat(&m3, &o2).await.map_err(|e2| format!("RuntimeError: {}", e2.0))?
+                }
+                Err(e) => return Err(format!("RuntimeError: {}", e.0)),
+            };
         }
         let cached_est = cached.min(res.prompt_tokens);
         let cached_used = match res.cached_tokens { None => cached_est, Some(c) => c.max(0).min(res.prompt_tokens) };
@@ -3389,13 +3787,14 @@ impl Orchestrator {
         }
         // 2026-11-26 bench5: nothing in a trajectory said which model served the run (the picker can change it between
         // messages). The Agent SDK's init message and every assistant message carry the model (SDK-07-03).
-        rec["model"] = json!(self.llm.model);
+        // STAB-05: record and check against the active (possibly fallback) `llm` client, not `self.llm`.
+        rec["model"] = json!(llm.model);
         if !res.served_model.is_empty() {
             rec["served_model"] = json!(res.served_model);
-            if crate::llm::served_model_mismatch(&self.llm.model, &res.served_model) {
+            if crate::llm::served_model_mismatch(&llm.model, &res.served_model) {
                 // GH1-20-254 / GH1-20-335: fail loudly in the record and on stderr, so a run on the wrong model is seen
                 rec["served_model_mismatch"] = json!(true);
-                eprintln!("[arc-harness] served model {} is not the requested {}", res.served_model, self.llm.model);
+                eprintln!("[arc-harness] served model {} is not the requested {}", res.served_model, llm.model);
             }
         }
         // P0-C cache-diagnostics (W038-13, GH1-20-171): where this request left the previous one's prefix
@@ -3404,11 +3803,11 @@ impl Orchestrator {
         }
         self.traj.record("llm", rec);
         // the served window, for the app's context meter (Claude Code /context: used of the window); cached per process
-        let window = self.llm.context_window().await;
+        let window = llm.context_window().await;
         if window > 0 {
             self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).context_room = Some(window - res.prompt_tokens - res.completion_tokens);
         }
-        self.emit("llm", data!("stage" => stage, "model" => self.llm.model.clone(), "prompt_tokens" => res.prompt_tokens, "completion_tokens" => res.completion_tokens, "context_window" => window,
+        self.emit("llm", data!("stage" => stage, "model" => llm.model.clone(), "prompt_tokens" => res.prompt_tokens, "completion_tokens" => res.completion_tokens, "context_window" => window,
             "cached_tokens" => cached_used, "input_tokens" => (res.prompt_tokens - cached_used).max(0),
             "cached_source" => if res.cached_tokens.is_some() { "server" } else { "estimate" }, "reasoning_tokens" => res.reasoning_tokens,
             "latency_s" => (res.latency_s * 100.0).round() / 100.0, "ttft_s" => (res.ttft_s * 100.0).round() / 100.0));
@@ -3426,7 +3825,14 @@ impl Orchestrator {
         let end = if now < h.max_wall_s { h.max_wall_s } else { h.max_wall_s.max(dl - 10.0) };
         let (tokens, secs) = self.decode;
         let rate = if secs >= 5.0 { tokens as f64 / secs } else { DEFAULT_DECODE_TOK_S };
-        1024i64.max(mt.min(((end - now).max(0.0) * rate) as i64))
+        // Claude Thinking & Effort docs: thinking tokens count toward max_tokens; never choke
+        // a reasoning-enabled call below its thinking budget + output headroom.
+        let floor = if self.effort.thinking_budget > 0 {
+            (self.effort.thinking_budget + 2048).min(mt).max(1024i64.min(mt))
+        } else {
+            1024i64.min(mt)
+        };
+        floor.max(mt.min(((end - now).max(0.0) * rate) as i64))
     }
 
     /// max_tokens that fits the server window (window - prompt - margin), at least 1024.
@@ -3435,7 +3841,7 @@ impl Orchestrator {
         if !tools.is_empty() && !self.ctx.anchored() {
             prompt += estimate_tokens(&py_dumps(&Value::Array(tools.to_vec())));
         }
-        let room = self.llm.context_window().await - prompt - self.settings.budget.context_margin_tokens;
+        let room = self.active_llm().context_window().await - prompt - self.settings.budget.context_margin_tokens;
         1024i64.max(want.min(room))
     }
 
@@ -3495,8 +3901,8 @@ impl Orchestrator {
         self.denials_row += 1;
         self.denials_total += 1;
         self.denied_what.push(why.into());
-        if self.denials_row == DENIALS_ROW || self.denials_total == DENIALS_TOTAL {
-            let n = if self.denials_row == DENIALS_ROW { self.denials_row } else { self.denials_total };
+        if self.denials_row >= DENIALS_ROW || self.denials_total >= DENIALS_TOTAL {
+            let n = if self.denials_row >= DENIALS_ROW { self.denials_row } else { self.denials_total };
             let last: Vec<String> = self.denied_what.iter().rev().take(3).rev().cloned().collect();
             let mut iv = Intervention::new("denials", &pyfmt(py("prompts.DENIALS_NOTE"), &[("n", n.into()), ("why", last.join("; ").into())]), "continue");
             iv.meta.insert("row".into(), json!(self.denials_row));

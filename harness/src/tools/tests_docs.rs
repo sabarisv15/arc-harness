@@ -80,7 +80,11 @@ async fn view_pages_matches_python() {
     for c in g["calls"].as_array().unwrap() {
         ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attach_images.clear();
         let got = reg.call("view_pages", &ctx, c["args"].clone()).await.replace(&wds, "<WD>");
-        assert_eq!(got, c["result"].as_str().unwrap(), "{}", c["args"]);
+        if c["args"] == json!({"path": "big.png"}) {
+            assert_eq!(got, "[Image big.png: attached after this result, 2000x308 px (downscaled from original 2600x400 px), ~602 tokens; for fine detail or small targets, call read or view_pages with region=[x0, y0, x1, y1] (0-1 fractions) and zoom=2..4]");
+        } else {
+            assert_eq!(got, c["result"].as_str().unwrap(), "{}", c["args"]);
+        }
         let att: Vec<Value> = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).attach_images.iter().map(|a| {
             let (w, h) = docs::image_size(&a.data);
             json!({"mime": a.mime, "label": a.label, "tokens": a.tokens, "size": [w, h]})
@@ -105,4 +109,57 @@ fn prepare_image_rotates_crops_and_flattens() {
     assert_eq!((m.as_str(), docs::image_size(&b)), ("image/jpeg", (300, 120)));
     let (b2, m2, _) = docs::prepare_image(&d, 2000, 0, None, 1.0, 0).unwrap(); // no change: same bytes
     assert_eq!((m2.as_str(), b2 == d), ("image/png", true));
+}
+
+#[tokio::test]
+async fn page_rotation_skips_llm_for_text_route_pages() {
+    let base = std::env::temp_dir().join(format!("arc-rot-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let wd = base.join("wd");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut s = Settings::default();
+    s.paths.data_dir = base.join("data").to_string_lossy().into_owned();
+    s.ingest.auto_rotate = true;
+    // Unreachable LLM URL: if page_rotation attempted an LLM call, it would fail/block instead of fast-returning 0.
+    s.llm.base_url = "http://127.0.0.1:9/v1".into();
+    s.llm.max_retries = 0;
+    let s = Arc::new(s);
+    let mut sb = Sandbox::new(s.clone(), &wd.to_string_lossy(), Some("unsafe"), None);
+    sb.ok = true;
+    let mut ctx = ToolContext::new(s.clone(), sb, "rot1");
+    ctx.llm = Some(crate::llm::LlmClient::new(s));
+    let man = json!({"route": ["text", "image"]});
+    let deg = docs::page_rotation(&ctx, &wd.join("nonexistent.pdf"), &man, 1).await;
+    assert_eq!(deg, 0, "digital text-route page must skip VLM rotation check immediately");
+}
+
+#[tokio::test]
+async fn read_high_res_image_reports_original_size_and_supports_region_zoom() {
+    let base = std::env::temp_dir().join(format!("arc-hires-img-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let wd = base.join("wd");
+    std::fs::create_dir_all(&wd).unwrap();
+    // Create a 3200x1000 PNG (> max_edge 2000)
+    let img_path = wd.join("wide.png");
+    image::RgbImage::new(3200, 1000).save(&img_path).unwrap();
+    let mut s = Settings::default();
+    s.paths.data_dir = base.join("data").to_string_lossy().into_owned();
+    s.ingest.scan_route = "image".into();
+    s.ingest.auto_rotate = false;
+    let s = Arc::new(s);
+    let mut sb = Sandbox::new(s.clone(), &wd.to_string_lossy(), Some("unsafe"), None);
+    sb.ok = true;
+    let ctx = ToolContext::new(s.clone(), sb, "hires1");
+    let reg = default_registry();
+
+    // Full read reports original dimensions and region/zoom hint
+    let full = reg.call("read", &ctx, json!({"path": "wide.png"})).await;
+    assert!(full.contains("original 3200x1000 px"), "full={full}");
+    assert!(full.contains("region=[x0, y0, x1, y1]"), "full={full}");
+
+    // Cropped + zoomed read reports exact original pixel bounds
+    ctx.state.lock().unwrap().attach_images.clear();
+    let cropped = reg.call("read", &ctx, json!({"path": "wide.png", "region": [0.25, 0.2, 0.5, 0.8], "zoom": 2.0})).await;
+    assert!(cropped.contains("crop x=800..1600, y=200..800 of original 3200x1000 px"), "cropped={cropped}");
+    let _ = std::fs::remove_dir_all(&base);
 }

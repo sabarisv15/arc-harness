@@ -3,7 +3,18 @@
 //   cd apps\desktop; node_modules\.bin\electron test\browser.test.cjs <scratch folder>
 // Prints one JSON line per check and "RESULT pass/fail".
 'use strict';
-const { app, BrowserWindow, session, clipboard, screen, ClipboardItem, nativeImage } = require('electron');
+let electronMod = null;
+try {
+  electronMod = require('electron');
+} catch {
+  // Running under plain `node --test` without Electron runtime
+}
+if (!electronMod || !electronMod.app) {
+  const { test } = require('node:test');
+  test('browser.test.cjs (Electron integration — requires Electron runtime)', { skip: 'Run with: electron test/browser.test.cjs' }, () => {});
+  return;
+}
+const { app, BrowserWindow, session, clipboard, screen, ClipboardItem, nativeImage } = electronMod;
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');

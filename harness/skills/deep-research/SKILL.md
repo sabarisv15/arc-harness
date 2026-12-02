@@ -54,7 +54,7 @@ means. Long research can be compacted; the plan file survives that.
 ## 4. Brief the subagents, all in one turn
 
 Call `run_subagent` with `kind: research` once per sub-question, **all in the same turn** so they run in parallel
-(use `wide_research` instead when the same question is asked of each item in a list). Each subagent knows only its
+(for breadth-first lists of items, launch parallel `run_subagent` calls — one per item or small group of items). Each subagent knows only its
 brief, so every brief states:
 
 1. **Objective**: one core question, with the background it needs ("part of a report on X; your part is Y").

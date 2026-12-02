@@ -263,6 +263,7 @@ pub fn full_script(body: &str) -> String {
              Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'\n{CS}\n'@; [ArcDesk]::Init(); $s=[ArcDesk]::Scale(); {body}")
 }
 
+#[allow(dead_code)]
 async fn run_ps(script: &str) -> Result<String, String> {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     let enc = base64::engine::general_purpose::STANDARD.encode(utf16);
@@ -281,10 +282,339 @@ async fn run_ps(script: &str) -> Result<String, String> {
 const ACTIONS: [&str; 17] = ["screenshot", "zoom", "left_click", "right_click", "middle_click", "double_click", "triple_click",
     "left_click_drag", "mouse_move", "left_mouse_down", "left_mouse_up", "cursor_position", "scroll", "type", "key", "wait", "hold_key"];
 
+/// Pure-Rust screenshot scaling & optional region zoom shared by Unix desktop backends (Linux X11 / macOS).
+/// Returns `(png_bytes, out_w, out_h, orig_w, orig_h)` where full screenshots are capped at `MAX_SHOT_W`.
+pub fn scale_shot_png(raw: &[u8], region_shot_px: Option<[f64; 4]>) -> Result<(Vec<u8>, u32, u32, u32, u32), String> {
+    let im = image::load_from_memory(raw).map_err(|e| format!("failed to decode screenshot: {e}"))?;
+    let (orig_w, orig_h) = (im.width().max(1), im.height().max(1));
+    let scale = (MAX_SHOT_W as f64 / orig_w as f64).min(1.0);
+    let view = if let Some([rx0, ry0, rx1, ry1]) = region_shot_px {
+        if !(rx0.is_finite() && ry0.is_finite() && rx1.is_finite() && ry1.is_finite()) || rx0 < 0.0 || ry0 < 0.0 || rx1 <= rx0 || ry1 <= ry0 {
+            return Err("zoom needs region: [x0, y0, x1, y1] with x1 > x0 and y1 > y0, in screenshot pixels".into());
+        }
+        let x0 = ((rx0 / scale).floor().max(0.0) as u32).min(orig_w.saturating_sub(1));
+        let y0 = ((ry0 / scale).floor().max(0.0) as u32).min(orig_h.saturating_sub(1));
+        let x1 = ((rx1 / scale).ceil() as u32).clamp(x0 + 1, orig_w);
+        let y1 = ((ry1 / scale).ceil() as u32).clamp(y0 + 1, orig_h);
+        let cropped = im.crop_imm(x0, y0, x1 - x0, y1 - y0);
+        if cropped.width() > MAX_SHOT_W as u32 {
+            let s = MAX_SHOT_W as f64 / cropped.width() as f64;
+            let nh = ((cropped.height() as f64 * s).round() as u32).max(1);
+            cropped.resize_exact(MAX_SHOT_W as u32, nh, image::imageops::FilterType::Lanczos3)
+        } else {
+            cropped
+        }
+    } else if orig_w > MAX_SHOT_W as u32 {
+        let nh = ((orig_h as f64 * scale).round() as u32).max(1);
+        im.resize_exact(MAX_SHOT_W as u32, nh, image::imageops::FilterType::Lanczos3)
+    } else {
+        im
+    };
+    let (out_w, out_h) = (view.width(), view.height());
+    let mut buf = std::io::Cursor::new(vec![]);
+    view.write_to(&mut buf, image::ImageFormat::Png).map_err(|e| format!("failed to encode PNG: {e}"))?;
+    Ok((buf.into_inner(), out_w, out_h, orig_w, orig_h))
+}
+
+/// Normalize xdotool-style key combinations (e.g. "ctrl+s", "Return", "alt+Tab") for Linux `xdotool key`.
+pub fn xdotool_key(combo: &str) -> Result<String, String> {
+    let parts: Vec<&str> = combo.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("key needs text, e.g. \"Return\" or \"ctrl+s\"".into());
+    }
+    let mut mapped = Vec::with_capacity(parts.len());
+    for p in parts {
+        let n = p.to_lowercase();
+        let sym = match n.as_str() {
+            "ctrl" | "control" | "control_l" | "control_r" => "ctrl".to_string(),
+            "shift" | "shift_l" | "shift_r" => "shift".to_string(),
+            "alt" | "alt_l" | "alt_r" | "option" => "alt".to_string(),
+            "super" | "win" | "windows" | "cmd" | "command" | "meta" | "super_l" => "Super_L".to_string(),
+            "return" | "enter" | "kp_enter" => "Return".to_string(),
+            "tab" => "Tab".to_string(),
+            "escape" | "esc" => "Escape".to_string(),
+            "backspace" | "back_space" => "BackSpace".to_string(),
+            "delete" | "del" => "Delete".to_string(),
+            "insert" => "Insert".to_string(),
+            "space" => "space".to_string(),
+            "up" => "Up".to_string(),
+            "down" => "Down".to_string(),
+            "left" => "Left".to_string(),
+            "right" => "Right".to_string(),
+            "home" => "Home".to_string(),
+            "end" => "End".to_string(),
+            "pageup" | "page_up" | "prior" => "Prior".to_string(),
+            "pagedown" | "page_down" | "next" => "Next".to_string(),
+            "capslock" | "caps_lock" => "Caps_Lock".to_string(),
+            "printscreen" | "print" => "Print".to_string(),
+            "menu" | "apps" => "Menu".to_string(),
+            _ => {
+                if let Some(f) = n.strip_prefix('f').and_then(|x| x.parse::<u16>().ok()).filter(|k| (1..=24).contains(k)) {
+                    format!("F{f}")
+                } else if p.chars().count() == 1 && !p.chars().next().unwrap().is_control() {
+                    p.to_string()
+                } else {
+                    return Err(format!("unknown key {p:?}"));
+                }
+            }
+        };
+        mapped.push(sym);
+    }
+    Ok(mapped.join("+"))
+}
+
+/// Returns true when the current OS has the native desktop backend available for the `computer` tool.
+pub fn desktop_available(_: &crate::config::Settings) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    if cfg!(target_os = "linux") {
+        let has_display = std::env::var("DISPLAY").map(|d| !d.trim().is_empty()).unwrap_or(false);
+        let has_xdotool = crate::sandbox::which("xdotool").is_some();
+        let has_shot = crate::sandbox::which("scrot").is_some() || crate::sandbox::which("import").is_some();
+        return has_display && has_xdotool && has_shot;
+    }
+    if cfg!(target_os = "macos") {
+        return crate::sandbox::which("screencapture").is_some() && crate::sandbox::which("cliclick").is_some();
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+async fn run_cmd_ok(argv: Vec<String>) -> Result<String, String> {
+    let r = crate::sandbox::run_program(argv, None, PS_TIMEOUT).await?;
+    if r.timed_out {
+        return Err("the action did not finish in 30 s".into());
+    }
+    if r.exit_code != 0 {
+        return Err(format!("exit {}: {}", r.exit_code, r.stderr.chars().take(400).collect::<String>()));
+    }
+    Ok(r.stdout.trim().to_string())
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_screen_scale() -> Result<f64, String> {
+    let out = run_cmd_ok(vec!["xdotool".into(), "getdisplaygeometry".into()]).await?;
+    let w: f64 = out.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(MAX_SHOT_W as f64);
+    Ok((MAX_SHOT_W as f64 / w.max(1.0)).min(1.0))
+}
+
+#[cfg(target_os = "linux")]
+async fn run_computer_linux(ctx: &ToolContext, action: &str, title: &str, a: &Map<String, Value>) -> Result<String, String> {
+    if action == "screenshot" || action == "zoom" {
+        let region = if action == "zoom" {
+            let r: Vec<f64> = a.get("region").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+            if r.len() != 4 || r[2] <= r[0] || r[3] <= r[1] || r.iter().any(|x| !x.is_finite() || *x < 0.0) {
+                return Ok("[error] zoom needs region: [x0, y0, x1, y1] with x1 > x0 and y1 > y0, in screenshot pixels".into());
+            }
+            Some([r[0], r[1], r[2], r[3]])
+        } else {
+            None
+        };
+        let tmp = std::env::temp_dir().join(format!("arc-desk-{}.png", uuid::Uuid::new_v4().simple()));
+        let tmp_s = tmp.to_string_lossy().into_owned();
+        let cap = if crate::sandbox::which("scrot").is_some() {
+            run_cmd_ok(vec!["scrot".into(), "-z".into(), tmp_s.clone()]).await
+        } else {
+            run_cmd_ok(vec!["import".into(), "-window".into(), "root".into(), tmp_s.clone()]).await
+        };
+        let raw = match cap.and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string())) {
+            Ok(b) => { let _ = std::fs::remove_file(&tmp); b }
+            Err(e) => { let _ = std::fs::remove_file(&tmp); return Ok(format!("[error] {title} failed: {e}")); }
+        };
+        let (png, w, h, _, _) = match scale_shot_png(&raw, region) {
+            Ok(v) => v,
+            Err(e) => return Ok(format!("[error] {e}")),
+        };
+        super::docs::attach_image(ctx, png, "image/png", &format!("{title} ({w}x{h}; coordinates are pixels of the full screenshot)"));
+        return Ok(format!("{title}: the image is attached ({w}x{h} pixels)."));
+    }
+    let scale = match linux_screen_scale().await {
+        Ok(s) => s,
+        Err(e) => return Ok(format!("[error] {title} failed: {e}")),
+    };
+    let to_native = |k: &str| -> Result<(i64, i64), String> {
+        let (x, y) = coord(a, k).ok_or_else(|| format!("{action} needs {k}: [x, y] in screenshot pixels"))?;
+        if !(x.is_finite() && y.is_finite()) || x < 0.0 || y < 0.0 {
+            return Err(format!("{k} must be two non-negative numbers"));
+        }
+        Ok(((x / scale).round() as i64, (y / scale).round() as i64))
+    };
+    let run = match action {
+        "cursor_position" => {
+            match run_cmd_ok(vec!["xdotool".into(), "getmouselocation".into(), "--shell".into()]).await {
+                Ok(out) => {
+                    let mut x = 0.0;
+                    let mut y = 0.0;
+                    for line in out.lines() {
+                        if let Some(v) = line.strip_prefix("X=") { x = v.trim().parse().unwrap_or(0.0); }
+                        if let Some(v) = line.strip_prefix("Y=") { y = v.trim().parse().unwrap_or(0.0); }
+                    }
+                    return Ok(format!("Cursor at ({},{}) in screenshot pixels.", (x * scale).round() as i64, (y * scale).round() as i64));
+                }
+                Err(e) => return Ok(format!("[error] {title} failed: {e}")),
+            }
+        }
+        "mouse_move" => {
+            let (nx, ny) = match to_native("coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+            run_cmd_ok(vec!["xdotool".into(), "mousemove".into(), "--sync".into(), nx.to_string(), ny.to_string()]).await
+        }
+        "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
+            if a.contains_key("coordinate") {
+                let (nx, ny) = match to_native("coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+                if let Err(e) = run_cmd_ok(vec!["xdotool".into(), "mousemove".into(), "--sync".into(), nx.to_string(), ny.to_string()]).await {
+                    return Ok(format!("[error] {title} failed: {e}"));
+                }
+            }
+            let (btn, rep) = match action {
+                "right_click" => ("3", "1"), "middle_click" => ("2", "1"),
+                "double_click" => ("1", "2"), "triple_click" => ("1", "3"), _ => ("1", "1"),
+            };
+            run_cmd_ok(vec!["xdotool".into(), "click".into(), "--repeat".into(), rep.into(), "--delay".into(), "40".into(), btn.into()]).await
+        }
+        "left_click_drag" => {
+            let (sx, sy) = match to_native("start_coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+            let (ex, ey) = match to_native("coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+            run_cmd_ok(vec![
+                "xdotool".into(), "mousemove".into(), "--sync".into(), sx.to_string(), sy.to_string(),
+                "mousedown".into(), "1".into(),
+                "mousemove".into(), "--sync".into(), ex.to_string(), ey.to_string(),
+                "mouseup".into(), "1".into(),
+            ]).await
+        }
+        "left_mouse_down" => run_cmd_ok(vec!["xdotool".into(), "mousedown".into(), "1".into()]).await,
+        "left_mouse_up" => run_cmd_ok(vec!["xdotool".into(), "mouseup".into(), "1".into()]).await,
+        "scroll" => {
+            if a.contains_key("coordinate") {
+                let (nx, ny) = match to_native("coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+                if let Err(e) = run_cmd_ok(vec!["xdotool".into(), "mousemove".into(), "--sync".into(), nx.to_string(), ny.to_string()]).await {
+                    return Ok(format!("[error] {title} failed: {e}"));
+                }
+            }
+            let dir = a.get("scroll_direction").and_then(Value::as_str).unwrap_or("down");
+            let n = a.get("scroll_amount").and_then(Value::as_i64).unwrap_or(3).clamp(1, 50);
+            let btn = match dir {
+                "up" => "4", "down" => "5", "left" => "6", "right" => "7",
+                d => return Ok(format!("[error] scroll_direction must be up, down, left or right, not {d:?}")),
+            };
+            run_cmd_ok(vec!["xdotool".into(), "click".into(), "--repeat".into(), n.to_string(), btn.into()]).await
+        }
+        "type" => {
+            let t = a.get("text").and_then(Value::as_str).unwrap_or("");
+            if t.is_empty() { return Ok("[error] type needs text".into()); }
+            if t.chars().count() > 5000 { return Ok("[error] type takes at most 5000 characters at a time".into()); }
+            run_cmd_ok(vec!["xdotool".into(), "type".into(), "--clearmodifiers".into(), "--delay".into(), "12".into(), "--".into(), t.into()]).await
+        }
+        "key" => {
+            let t = a.get("text").and_then(Value::as_str).unwrap_or("");
+            let rep = a.get("repeat").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
+            let k = match xdotool_key(t) { Ok(k) => k, Err(e) => return Ok(format!("[error] {e}")) };
+            let mut argv = vec!["xdotool".into(), "key".into(), "--clearmodifiers".into(), "--delay".into(), "30".into()];
+            for _ in 0..rep { argv.push(k.clone()); }
+            run_cmd_ok(argv).await
+        }
+        other => return Ok(format!("[error] unknown action {other:?}")),
+    };
+    match run {
+        Ok(_) => Ok(format!("OK: {title}")),
+        Err(e) => Ok(format!("[error] {title} failed: {e}")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn run_computer_macos(ctx: &ToolContext, action: &str, title: &str, a: &Map<String, Value>) -> Result<String, String> {
+    let run_ok = |argv: Vec<String>| async move {
+        let r = crate::sandbox::run_program(argv, None, PS_TIMEOUT).await?;
+        if r.timed_out { return Err("the action did not finish in 30 s".into()); }
+        if r.exit_code != 0 { return Err(format!("exit {}: {}", r.exit_code, r.stderr.chars().take(400).collect::<String>())); }
+        Ok(r.stdout.trim().to_string())
+    };
+    let tmp = std::env::temp_dir().join(format!("arc-desk-{}.png", uuid::Uuid::new_v4().simple()));
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    if action == "screenshot" || action == "zoom" {
+        let region = if action == "zoom" {
+            let r: Vec<f64> = a.get("region").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+            if r.len() != 4 || r[2] <= r[0] || r[3] <= r[1] || r.iter().any(|x| !x.is_finite() || *x < 0.0) {
+                return Ok("[error] zoom needs region: [x0, y0, x1, y1] with x1 > x0 and y1 > y0, in screenshot pixels".into());
+            }
+            Some([r[0], r[1], r[2], r[3]])
+        } else { None };
+        let cap = run_ok(vec!["screencapture".into(), "-x".into(), tmp_s.clone()]).await;
+        let raw = match cap.and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string())) {
+            Ok(b) => { let _ = std::fs::remove_file(&tmp); b }
+            Err(e) => { let _ = std::fs::remove_file(&tmp); return Ok(format!("[error] {title} failed: {e}")); }
+        };
+        let (png, w, h, _, _) = match scale_shot_png(&raw, region) {
+            Ok(v) => v,
+            Err(e) => return Ok(format!("[error] {e}")),
+        };
+        super::docs::attach_image(ctx, png, "image/png", &format!("{title} ({w}x{h}; coordinates are pixels of the full screenshot)"));
+        return Ok(format!("{title}: the image is attached ({w}x{h} pixels)."));
+    }
+    // Determine display scale from screencapture size vs MAX_SHOT_W
+    let scale = match run_ok(vec!["screencapture".into(), "-x".into(), tmp_s.clone()]).await
+        .and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()))
+    {
+        Ok(b) => {
+            let _ = std::fs::remove_file(&tmp);
+            let (ow, _) = super::docs::image_size(&b);
+            (MAX_SHOT_W as f64 / ow.max(1) as f64).min(1.0)
+        }
+        Err(_) => { let _ = std::fs::remove_file(&tmp); 1.0 }
+    };
+    let pt = |k: &str| -> Result<(i64, i64), String> {
+        let (x, y) = coord(a, k).ok_or_else(|| format!("{action} needs {k}: [x, y] in screenshot pixels"))?;
+        if !(x.is_finite() && y.is_finite()) || x < 0.0 || y < 0.0 { return Err(format!("{k} must be two non-negative numbers")); }
+        Ok(((x / scale).round() as i64, (y / scale).round() as i64))
+    };
+    let res = match action {
+        "cursor_position" => match run_ok(vec!["cliclick".into(), "p:.".into()]).await {
+            Ok(s) => return Ok(format!("Cursor at ({s}) in screen pixels.")),
+            Err(e) => return Ok(format!("[error] {title} failed: {e}")),
+        },
+        "mouse_move" => {
+            let (x, y) = match pt("coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+            run_ok(vec!["cliclick".into(), format!("m:{x},{y}")]).await
+        }
+        "left_click" | "right_click" | "double_click" | "triple_click" => {
+            let op = match action { "right_click" => "rc", "double_click" => "dc", "triple_click" => "tc", _ => "c" };
+            let target = if a.contains_key("coordinate") {
+                let (x, y) = match pt("coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+                format!("{op}:{x},{y}")
+            } else { format!("{op}:.") };
+            run_ok(vec!["cliclick".into(), target]).await
+        }
+        "left_click_drag" => {
+            let (sx, sy) = match pt("start_coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+            let (ex, ey) = match pt("coordinate") { Ok(p) => p, Err(e) => return Ok(format!("[error] {e}")) };
+            run_ok(vec!["cliclick".into(), format!("dd:{sx},{sy}"), format!("du:{ex},{ey}")]).await
+        }
+        "type" => {
+            let t = a.get("text").and_then(Value::as_str).unwrap_or("");
+            if t.is_empty() { return Ok("[error] type needs text".into()); }
+            if t.chars().count() > 5000 { return Ok("[error] type takes at most 5000 characters at a time".into()); }
+            run_ok(vec!["cliclick".into(), format!("t:{t}")]).await
+        }
+        "key" => {
+            let t = a.get("text").and_then(Value::as_str).unwrap_or("");
+            let rep = a.get("repeat").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
+            let k = match xdotool_key(t) { Ok(k) => k, Err(e) => return Ok(format!("[error] {e}")) };
+            let mut argv = vec!["cliclick".into()];
+            for _ in 0..rep { argv.push(format!("kp:{}", k.to_lowercase())); }
+            run_ok(argv).await
+        }
+        _ => return Ok(format!("[error] action {action:?} is not supported on macOS cliclick backend")),
+    };
+    match res {
+        Ok(_) => Ok(format!("OK: {title}")),
+        Err(e) => Ok(format!("[error] {title} failed: {e}")),
+    }
+}
+
 fn run_computer<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        if !cfg!(windows) {
-            return Ok("[error] computer use works only in the Windows desktop app.".into());
+        if !desktop_available(&ctx.settings) {
+            return Ok("[error] computer use requires Windows, Linux X11 (DISPLAY + xdotool + scrot/import), or macOS (screencapture + cliclick).".into());
         }
         if !ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).computer_use {
             return Ok("[error] Computer use is off for this message; the user turns it on in the message box.".into());
@@ -317,29 +647,44 @@ fn run_computer<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'
             tokio::time::sleep(Duration::from_secs_f64(d)).await;
             return Ok(format!("OK (waited {d} s)"));
         }
-        let body = match action_script(&action, &a) {
-            Ok(b) => b,
-            Err(e) => return Ok(format!("[error] {e}")),
-        };
-        let out = match run_ps(&full_script(&body)).await {
-            Ok(o) => o,
-            Err(e) => return Ok(format!("[error] {title} failed: {e}")),
-        };
-        let last = out.lines().last().unwrap_or("").trim().to_string();
-        if let Some(b64) = last.strip_prefix("IMG:") {
-            let png = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| e.to_string())?;
-            let (w, h) = super::docs::image_size(&png);
-            super::docs::attach_image(ctx, png, "image/png", &format!("{title} ({w}x{h}; coordinates are pixels of the full screenshot)"));
-            return Ok(format!("{title}: the image is attached ({w}x{h} pixels)."));
+        #[cfg(target_os = "linux")]
+        {
+            return run_computer_linux(ctx, &action, &title, &a).await;
         }
-        if let Some(p) = last.strip_prefix("POS:") {
-            return Ok(format!("Cursor at ({p}) in screenshot pixels."));
+        #[cfg(target_os = "macos")]
+        {
+            return run_computer_macos(ctx, &action, &title, &a).await;
         }
-        if last == "PASSWORD" {
-            return Ok("[refused] The focused field is a password field. Never type passwords: ask the user to type it themselves, \
-                       then continue.".into());
+        #[cfg(windows)]
+        {
+            let body = match action_script(&action, &a) {
+                Ok(b) => b,
+                Err(e) => return Ok(format!("[error] {e}")),
+            };
+            let out = match run_ps(&full_script(&body)).await {
+                Ok(o) => o,
+                Err(e) => return Ok(format!("[error] {title} failed: {e}")),
+            };
+            let last = out.lines().last().unwrap_or("").trim().to_string();
+            if let Some(b64) = last.strip_prefix("IMG:") {
+                let png = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| e.to_string())?;
+                let (w, h) = super::docs::image_size(&png);
+                super::docs::attach_image(ctx, png, "image/png", &format!("{title} ({w}x{h}; coordinates are pixels of the full screenshot)"));
+                return Ok(format!("{title}: the image is attached ({w}x{h} pixels)."));
+            }
+            if let Some(p) = last.strip_prefix("POS:") {
+                return Ok(format!("Cursor at ({p}) in screenshot pixels."));
+            }
+            if last == "PASSWORD" {
+                return Ok("[refused] The focused field is a password field. Never type passwords: ask the user to type it themselves, \
+                           then continue.".into());
+            }
+            return Ok(format!("OK: {title}"));
         }
-        Ok(format!("OK: {title}"))
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            Ok("[error] computer use is not supported on this platform.".into())
+        }
     })
 }
 
@@ -366,12 +711,65 @@ pub fn broker_of(s: &crate::config::Settings) -> Option<(u16, String)> {
 const NOT_OPEN: &str = "[error] The Arcnave browser is not open (the desktop app's browser broker is not running), so \
                         nothing was done. Ask the user to open the app's browser, or use web_fetch for a page's text.";
 
+/// Validate a URL requested by `browser(action="navigate" | "tab_new")` before forwarding to the broker:
+/// - Only http/https (or about:blank) schemes are allowed.
+/// - Cloud metadata and link-local hosts (169.254.0.0/16, fe80::/10, fd00:ec2::254, metadata.google.internal) are always blocked.
+/// - Loopback and private/internal addresses (localhost, 127.x, ::1, RFC1918, etc.) are allowed only when explicitly
+///   named by the user in this conversation (matching `web_fetch`'s user_named model, preventing prompt-injected SSRF).
+pub fn check_browser_url(raw_url: &str, user_texts: Option<&[String]>) -> Result<(), String> {
+    let s = raw_url.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let has_scheme = s.split_once(':').is_some_and(|(sch, rest)| {
+        !sch.is_empty()
+            && sch.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            && !(rest.chars().next().is_some_and(|c| c.is_ascii_digit()) && !rest.starts_with("//"))
+    });
+    let norm = if has_scheme { s.to_string() } else { format!("https://{s}") };
+    let sp = crate::pyurl::urlsplit(&norm);
+    let scheme = sp.scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("[not allowed] browser: only http and https URLs are allowed (got scheme '{scheme}')."));
+    }
+    let host = sp.hostname().unwrap_or_default().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("[error] browser: URL is missing a hostname.".into());
+    }
+    let lk = crate::netguard::local_kind(&host);
+    let is_metadata = matches!(host.as_str(), "metadata.google.internal" | "metadata.goog" | "169.254.169.254" | "fd00:ec2::254")
+        || lk.contains("cloud metadata")
+        || lk.contains("link-local");
+    if is_metadata {
+        return Err(format!("[not allowed] browser: {host} is a link-local or cloud metadata address and is blocked."));
+    }
+    let is_local_or_private = matches!(host.as_str(), "localhost" | "ip6-localhost" | "ip6-loopback")
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || crate::netguard::private_or_local(&host);
+    if is_local_or_private {
+        let user_ok = user_texts.is_some_and(|texts| super::web::user_named(texts, &host));
+        if !user_ok {
+            return Err(format!(
+                "[not allowed] browser: {host} is a local or private address and was not requested by the user. \
+                 Ask the user to explicitly provide the local URL if they want you to open it."
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_browser<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(async move {
-        let Some(target) = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).browser_target.clone() else {
+        let (target_opt, web_on, plan_mode, user_texts) = {
+            let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (st.browser_target.clone(), st.web, st.plan_mode, st.user_texts.clone())
+        };
+        let Some(target) = target_opt else {
             return Ok("[error] The browser is off for this message.".into());
         };
-        if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web != Some(true) {
+        if web_on != Some(true) {
             return Ok("[error] Web is off for this message, so the browser cannot load pages (the app stays offline). Ask the \
                        user to turn Web on.".into());
         }
@@ -380,9 +778,16 @@ fn run_browser<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a
             return Ok(format!("[error] action must be one of: {}", BROWSER_ACTIONS.join(", ")));
         }
         // plan mode changes nothing (permission-modes.md:293): reading and looking only
-        if ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).plan_mode
+        if plan_mode
             && !["screenshot", "read_page", "find", "get_text", "tabs_list", "navigate", "back", "forward", "reload", "scroll"].contains(&action.as_str()) {
             return Ok(super::claude::PLAN_MODE_REFUSED.into());
+        }
+        if matches!(action.as_str(), "navigate" | "tab_new") {
+            if let Some(u) = a.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if let Err(msg) = check_browser_url(u, user_texts.as_deref()) {
+                    return Ok(msg);
+                }
+            }
         }
         let Some((port, token)) = broker_of(&ctx.settings) else { return Ok(NOT_OPEN.into()) };
         let mut body = a.clone();
@@ -420,13 +825,9 @@ fn run_browser<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a
     })
 }
 
-fn on_windows(_: &crate::config::Settings) -> bool {
-    cfg!(windows)
-}
-
 pub fn tools() -> Vec<Tool> {
     vec![
-        Tool { name: "computer", description: "See and control this Windows computer's screen with the mouse and keyboard, for \
+        Tool { name: "computer", description: "See and control this computer's screen with the mouse and keyboard, for \
             work in desktop apps that no other tool can do. Start with action screenshot; coordinates are pixels of the \
             last full screenshot. Use zoom on a region to read small text. After an action, take a screenshot to check \
             what happened. Never type passwords or payment details: ask the user to do that. The first action asks the \
@@ -442,7 +843,7 @@ pub fn tools() -> Vec<Tool> {
                 "scroll_amount": {"type": "integer", "description": "scroll: wheel clicks"},
                 "duration": {"type": "number", "description": "wait: seconds, at most 30"}},
                 "required": ["action"]}),
-            run: run_computer, read_only: false, schema_fn: None, available: Some(on_windows) },
+            run: run_computer, read_only: false, schema_fn: None, available: Some(desktop_available) },
         Tool { name: "browser", description: "Use the Arcnave app's browser (the built-in browser pane, or the user's Chrome \
             through the Arcnave extension) to open pages, read them and click, type or scroll like a person. Start with \
             navigate or read_page; read_page returns the page text and its interactive elements with ref ids for click \
@@ -493,6 +894,29 @@ mod tests {
         assert_eq!(action_title("key", &m(json!({"text": "ctrl+s"}))), "Press ctrl+s");
         let s = action_script("scroll", &m(json!({"scroll_direction": "down", "scroll_amount": 2, "text": "shift"}))).unwrap();
         assert!(s.contains("Wheel(-2, $false)") && s.contains("$m=@(16)"), "{s}");
+    }
+
+    #[test]
+    fn unix_keys_and_screenshot_scaling() {
+        assert_eq!(xdotool_key("Return").unwrap(), "Return");
+        assert_eq!(xdotool_key("ctrl+s").unwrap(), "ctrl+s");
+        assert_eq!(xdotool_key("alt+Tab").unwrap(), "alt+Tab");
+        assert_eq!(xdotool_key("super+F4").unwrap(), "Super_L+F4");
+        assert!(xdotool_key("").is_err());
+        assert!(xdotool_key("ctrl+boguskey").is_err());
+
+        // 2560x1440 screenshot downscales to 1280x720, and zoom maps screenshot coords back to native pixels.
+        let mut raw = std::io::Cursor::new(vec![]);
+        image::RgbImage::new(2560, 1440).write_to(&mut raw, image::ImageFormat::Png).unwrap();
+        let raw = raw.into_inner();
+        let (png, w, h, ow, oh) = scale_shot_png(&raw, None).unwrap();
+        assert_eq!((w, h, ow, oh), (1280, 720, 2560, 1440));
+        assert_eq!(crate::tools::docs::image_size(&png), (1280, 720));
+
+        let (_zpng, zw, zh, _, _) = scale_shot_png(&raw, Some([100.0, 50.0, 300.0, 200.0])).unwrap();
+        // 200x150 in screenshot coords = 400x300 in native 2560x1440 pixels
+        assert_eq!((zw, zh), (400, 300));
+        assert!(scale_shot_png(&raw, Some([300.0, 50.0, 100.0, 200.0])).is_err());
     }
 
     /// Runs PowerShell on this desktop: cursor position and a screenshot only (no click, no key). `--ignored` to run.

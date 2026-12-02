@@ -19,7 +19,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { Vm, ping, waitFor } = require('./vm.cjs');
 const { serve } = require('./serve.cjs');
-const { Local } = require('./local.cjs');
+const { Local, defaultRoot } = require('./local.cjs');
 const { Pane, Broker, Settings } = require('./browser.cjs');
 const { Workflows } = require('./workflows.cjs');
 const { captureRect, copyImage } = require('./capture.cjs');
@@ -127,7 +127,8 @@ function backend() {
 async function startBackend(b) {
   if (await ping(b.url)) return true;                 // already running: attach
   if (!b.start || !b.start.length) return false;
-  child = spawn(b.start[0], b.start.slice(1), { cwd: b.cwd, shell: process.platform === 'win32', windowsHide: true, stdio: 'ignore' });
+  // SEC-15: never invoke shell: true when spawning backend processes
+  child = spawn(String(b.start[0]), b.start.slice(1).map(String), { cwd: b.cwd, shell: false, windowsHide: true, stdio: 'ignore' });
   child.on('exit', () => { child = null; });
   return waitFor(b.url, 60000);
 }
@@ -148,7 +149,16 @@ const picked = new Set();
 // of-all-ipc-messages): "You should be validating the sender of all IPC messages by default". Same check as auth:local,
 // quickask:set and app:busy below: only the main window's own webContents (a child window opened with "Open in a new
 // tab" may hold agent-written HTML).
-const fromMain = (e) => !!win && !win.isDestroyed() && !!e && e.sender === win.webContents;
+const START_FILE_URL = require('node:url').pathToFileURL(START_PAGE).href;
+const fromMain = (e) => {
+  if (!win || win.isDestroyed() || !e || e.sender !== win.webContents) return false;
+  const f = e.senderFrame, m = win.webContents.mainFrame;
+  if (f && m && (f.routingId !== m.routingId || f.processId !== m.processId)) return false;
+  const u = (f && f.url) || (e.sender.getURL && e.sender.getURL()) || '';
+  if (!u) return false;
+  if (u === START_FILE_URL || u.startsWith(START_FILE_URL + '?')) return true;
+  try { return !!local && new URL(u).origin === local; } catch { return false; }
+};
 
 ipcMain.handle('folder:pick', async (e) => {
   if (!fromMain(e)) return null;
@@ -204,9 +214,9 @@ ipcMain.handle('auth:local', (e) => {
   // ARCNAVE 2026-11-25 (security audit SA-E1): only the main window gets the password. A page opened in a child
   // window (an agent-written .html from "Open in a new tab") has the same URL prefix. Electron security checklist,
   // item 17 "Validate the sender of all IPC messages".
-  if (!win || e.sender !== win.webContents) return null;
+  if (!fromMain(e)) return null;
   const u = (e.sender && e.sender.getURL && e.sender.getURL()) || '';
-  if (!local || !u.startsWith(local)) return null;
+  try { if (!local || new URL(u).origin !== local) return null; } catch { return null; }
   return { login: 'owner', password: localHarness.password };
 });
 
@@ -438,6 +448,7 @@ ipcMain.handle('browser:navigate', mainOnly((u) => pane.navigate(u)));
 ipcMain.handle('browser:back', mainOnly(() => pane.back()));
 ipcMain.handle('browser:forward', mainOnly(() => pane.forward()));
 ipcMain.handle('browser:reload', mainOnly(() => pane.reload()));
+ipcMain.handle('browser:stop', mainOnly(() => pane.stop()));
 ipcMain.handle('browser:state', mainOnly(() => pane.state()));
 ipcMain.handle('browser:new-tab', mainOnly((u) => pane.openTab(u)));
 ipcMain.handle('browser:select-tab', mainOnly((id) => pane.userSelect(Number(id))));
@@ -721,8 +732,11 @@ async function createWindow() {
   });
   win.on('session-end', () => { quitting = true; });          // Windows sign-out / shutdown: never hold it
 
-  // `local` is read when a navigation happens, not now: the new app moves it to the harness's origin (useNewApp)
-  const allowed = (url) => url.startsWith('file:') || url.startsWith('data:') || new URL(url).origin === local;
+  // SEC-29: restrict main-window navigation strictly to the local app origin or bundled start.html
+  const allowed = (url) => {
+    if (url === START_FILE_URL || url.startsWith(START_FILE_URL + '?')) return true;
+    try { return !!local && new URL(url).origin === local; } catch { return false; }
+  };
   // stay on the backend's origin; http(s) links the user clicks open in the system browser
   win.webContents.on('will-navigate', (e, url) => {
     if (allowed(url)) return;
@@ -753,7 +767,9 @@ async function createWindow() {
     e.preventDefault();
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/.test(url) && new URL(url).origin === local) return { action: 'allow' };   // file previews from the backend
+    try {
+      if (/^https?:/.test(url) && new URL(url).origin === local) return { action: 'allow' };   // file previews from the backend
+    } catch { return { action: 'deny' }; }
     if (/^https?:/.test(url)) openLink(url);                     // E5: pane or system browser
     return { action: 'deny' };
   });
@@ -787,22 +803,24 @@ async function createWindow() {
  *  https, answer the matching paths, pass everything else on with net.fetch(bypassCustomProtocolHandlers). */
 function vendorThree() {
   const l = config().local || {};
-  const dir = path.join(l.root || 'D:/arcnave', 'tools', 'vendor', 'three');
+  const dir = path.join(l.root || defaultRoot(), 'tools', 'vendor', 'three');
   if (!fs.existsSync(dir)) return;
   const PRE = { 'cdn.jsdelivr.net': '/npm/three@', 'unpkg.com': '/three@' };
   const TYPES = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.wasm': 'application/wasm',
     '.png': 'image/png', '.jpg': 'image/jpeg', '.hdr': 'application/octet-stream', '.glb': 'model/gltf-binary', '.ttf': 'font/ttf' };
   protocol.handle('https', async (req) => {
-    const u = new URL(req.url);
-    const pre = PRE[u.hostname];
-    if (pre && u.pathname.startsWith(pre)) {
-      const rest = decodeURIComponent(u.pathname.slice(pre.length)).split('/').slice(1).join('/') || 'build/three.module.js';
-      const f = path.resolve(dir, rest);
-      if (f.startsWith(dir + path.sep) && fs.existsSync(f) && fs.statSync(f).isFile()) {
-        return new Response(fs.readFileSync(f), { headers: { 'content-type': TYPES[path.extname(f).toLowerCase()] || 'application/octet-stream',
-          'access-control-allow-origin': '*', 'cache-control': 'max-age=86400' } });
+    try {
+      const u = new URL(req.url);
+      const pre = PRE[u.hostname];
+      if (pre && u.pathname.startsWith(pre)) {
+        const rest = decodeURIComponent(u.pathname.slice(pre.length)).split('/').slice(1).join('/') || 'build/three.module.js';
+        const f = path.resolve(dir, rest);
+        if (f.startsWith(dir + path.sep) && fs.existsSync(f) && fs.statSync(f).isFile()) {
+          return new Response(fs.readFileSync(f), { headers: { 'content-type': TYPES[path.extname(f).toLowerCase()] || 'application/octet-stream',
+            'access-control-allow-origin': '*', 'cache-control': 'max-age=86400' } });
+        }
       }
-    }
+    } catch { /* malformed URL: fall through */ }
     return net.fetch(req, { bypassCustomProtocolHandlers: true });
   });
 }

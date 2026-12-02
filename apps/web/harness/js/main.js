@@ -1,7 +1,7 @@
 // Arcnave harness UI: sign-in, app shell, routing (#/ and #/c/<id>), chat controller (send, stream, stop, edit,
 // regenerate, retry, feedback), citations hover card, health banner, keyboard shortcuts, drag and drop.
 import { api, streamRun, setCsrf, onSignedOut, TERMINAL } from './api.js';
-import { newRun, reduce, runFromEvents } from './reducer.js';
+import { newRun, reduce, runFromEvents, pendingApprovals } from './reducer.js';
 import { UserTurn, RunView } from './runview.js';
 import { Composer } from './composer.js';
 import { Sidebar } from './sidebar.js';
@@ -153,16 +153,30 @@ async function signOut() {
   signOutLocal();
 }
 
+let appAbort = null;
+const appTimers = [];
+function addAppInterval(fn, ms) { const id = setInterval(fn, ms); appTimers.push(id); return id; }
+
 function signOutLocal() {
+  if (appAbort) { appAbort.abort(); appAbort = null; }
+  while (appTimers.length) clearInterval(appTimers.pop());
   if (S.live) { computerUseOff(S.live); S.live.abort.abort(); S.live = null; }
   S.turns.forEach((t) => t.view.destroy && t.view.destroy());
   S.turns = []; S.tid = null;
+  lastAiView = null;
+  if (follow.raf) { cancelAnimationFrame(follow.raf); follow.raf = 0; follow.v = 0; }
+  if (findUi) { try { findUi.close(); } catch { /* gone */ } findUi = null; }
+  ui = null;
   history.replaceState(null, '', '#/');
   showLogin();
 }
 
 /* ================================================================== shell */
 function startApp(me) {
+  if (appAbort) appAbort.abort();
+  while (appTimers.length) clearInterval(appTimers.pop());
+  appAbort = new AbortController();
+  const { signal } = appAbort;
   S.user = me;
   $root.textContent = '';
   const shell = el('div', 'shell');
@@ -326,11 +340,12 @@ function startApp(me) {
     jump.classList.toggle('has-text', !!t);
     jump.setAttribute('aria-label', t ? `${t}. Jump to the latest` : 'Jump to the latest');
   };
-  setInterval(jumpLabel, 600);
+  addAppInterval(jumpLabel, 600);
   const dock = el('div', 'dock');
   const composer = new Composer({
     onSubmit: (m) => send(m), onStop: () => stop(),
     onFolder: (p) => { S.folder = p; ui.sidebar.setActive(null, p); if (!S.tid) ui.landing.querySelector('.hero-title').textContent = heroText(); },
+    signal,
   });
   // the running task list, docked on the composer (RunView.renderTodos moves its card here while the turn works)
   const planDock = el('div', 'plan-dock');
@@ -414,7 +429,7 @@ function startApp(me) {
   }, { passive: true });
   scroller.addEventListener('keydown', (e) => { if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) letGo(); });
   scroller.addEventListener('pointerdown', (e) => { if (e.target === scroller) S.dragging = true; });   // the scrollbar
-  addEventListener('pointerup', () => { S.dragging = false; });
+  addEventListener('pointerup', () => { S.dragging = false; }, { signal });
   scroller.addEventListener('scroll', () => {
     const top = scroller.scrollTop;
     const gap = scroller.scrollHeight - top - scroller.clientHeight;
@@ -442,18 +457,18 @@ function startApp(me) {
 
   // "Save as artifact" under a visual: the file goes into this chat's files (ha-13979539:20)
   addEventListener('arcnave:save-visual', async (e) => {
-    if (!S.tid) { toast('Send a message first.'); return; }
+    if (!ui || !S.tid) { toast('Send a message first.'); return; }
     try { const r = await api(`/api/threads/${S.tid}/save`, { method: 'POST', body: e.detail }); toast(`Saved as ${r.path}`); refreshPanel(); openFile(r.path); }
     catch (er) { toast('Could not save: ' + er.message); }
-  });
+  }, { signal });
   setupDrop(main);
-  setupKeys();
-  setupHealth();
+  setupKeys(signal);
+  setupHealth(signal);
   buildLanding();
   refreshThreads();
-  addEventListener('hashchange', route);
+  addEventListener('hashchange', route, { signal });
   // the box's "Web off" chip opens Settings at Capabilities, where the Web switch lives (composer.js renderChips)
-  addEventListener('arcnave:settings', (e) => openSettings({ onChange: () => {}, section: (e.detail && e.detail.section) || 'general' }));
+  addEventListener('arcnave:settings', (e) => { if (!ui) return; openSettings({ onChange: () => {}, section: (e.detail && e.detail.section) || 'general' }); }, { signal });
   route();
 }
 
@@ -603,7 +618,10 @@ function updateTopTools() {
 
 /** An artifact card opens the artifact itself in the right bar (Claude's Artifacts page, ha-17153992:63). */
 async function openArtifact(a) {
-  if (S.tid !== a.thread_id) { location.hash = '#/c/' + a.thread_id; await new Promise((r) => setTimeout(r, 400)); }
+  if (S.tid !== a.thread_id) {
+    history.replaceState(null, '', '#/c/' + a.thread_id);
+    await openThread(a.thread_id);
+  }
   await openFile(a.path);
 }
 
@@ -695,6 +713,7 @@ function setSidebar(open) {
 function togglePanel(force) {
   const open = force ?? !ui.panel.isOpen;
   if (open && isBrowserPaneOpen()) toggleBrowserPane(false);      // one side panel at a time (see arcnave:browserpane)
+  if (open && innerWidth < 1500 && innerWidth >= 900 && ui.shell.dataset.sb === 'open') setSidebar(false);
   if (open) ui.panel.show({}); else ui.panel.hide();
   ui.shell.classList.toggle('panel-open', open);
   litPanelBtns();
@@ -703,6 +722,7 @@ function togglePanel(force) {
 
 function openPanelWith(opts) {
   if (isBrowserPaneOpen()) toggleBrowserPane(false);              // one side panel at a time (see arcnave:browserpane)
+  if (innerWidth < 1500 && innerWidth >= 900 && ui.shell.dataset.sb === 'open') setSidebar(false);
   ui.panel.show(opts);
   ui.shell.classList.add('panel-open');
   litPanelBtns();
@@ -854,7 +874,7 @@ function renameInTopbar() {
     const v = inp.value.trim();
     if (save && v && v !== S.title) renameThread(S.tid, v);
   };
-  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); fin(true); } if (e.key === 'Escape') { e.preventDefault(); fin(false); } });
+  inp.addEventListener('keydown', (e) => { if (e.isComposing) return; if (e.key === 'Enter') { e.preventDefault(); fin(true); } if (e.key === 'Escape') { e.preventDefault(); fin(false); } });
   inp.addEventListener('blur', () => fin(true));
 }
 
@@ -997,6 +1017,9 @@ function detach() {
   if (S.live) { computerUseOff(S.live); S.live.abort.abort(); S.live = null; }
   S.turns.forEach((t) => t.view.destroy && t.view.destroy());
   S.turns = [];
+  lastAiView = null;
+  if (follow.raf) { cancelAnimationFrame(follow.raf); follow.raf = 0; follow.v = 0; }
+  if (findUi) { try { findUi.close(); } catch { /* gone */ } findUi = null; }
   // 2026-11-28 audit: reading aloud stops with the chat it belongs to (MDN SpeechSynthesis.cancel)
   if ('speechSynthesis' in window) speechSynthesis.cancel();
   ui.thread.textContent = '';
@@ -1016,6 +1039,7 @@ function restoreDraft(key) {
 
 function openNew(folder = null, project = null, { incognito = false } = {}) {
   leavePage();
+  if (S.incognito && S.tid) dropIncognito(S.tid);
   S.incognito = !!incognito && !project;
   ui.main.classList.toggle('is-incognito', S.incognito);
   ui.composer.incognito = S.incognito;
@@ -1365,7 +1389,11 @@ function steer({ text, mode, attachments, web }, uv = null) {
     .then((r) => { uv.msg.id = r && r.user_msg_id; uv.msg.pending = uv.msg.pending && 'next'; uv.render(); return true; })
     .catch((e) => {
       dropPending(item, true);
-      ui.composer.setText(text);
+      const cur = ui.composer.takeDraft();
+      ui.composer.putDraft({
+        text: [text, cur.text].filter((s) => s && s.trim()).join('\n\n'),
+        atts: [...(attachments || []), ...(cur.atts || [])],
+      });
       toast(e.message || 'Could not send.');
       return false;
     });
@@ -1435,7 +1463,7 @@ function afterAnswer(tid) {
 
 function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
   const abort = new AbortController();
-  const live = { view, run, abort, tid: S.tid };
+  const live = { view, run, abort, tid: S.tid, cancelRequested: false };
   S.live = live;
   try { window.arcnaveDesktop && window.arcnaveDesktop.setBusy && window.arcnaveDesktop.setBusy(true); } catch { /* older app */ }
   ui.composer.setBusy(true);
@@ -1445,11 +1473,15 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
   const tidAtStart = S.tid;
   streamRun({
     path, body, runId, lastSeq, signal: abort.signal,
-    onReconnect: () => view.setConn('reconnecting'),
-    onConnected: () => view.setConn(null),
+    onReconnect: () => { if (S.live === live) view.setConn('reconnecting'); },
+    onConnected: () => { if (S.live === live) view.setConn(null); },
     onEvent: (ev) => {
+      if (S.live !== live) return 'stop';
       reduce(run, ev);
       if (ev.event === 'run.started') {
+        if (live.cancelRequested && ev.run_id) {
+          api(`/api/runs/${ev.run_id}/cancel`, { method: 'POST' }).catch(() => {});
+        }
         if (userTurn && ev.user_msg_id) { userTurn.msg.id = ev.user_msg_id; userTurn.render(); }
         if (!S.tid || first) {
           S.tid = ev.thread_id; live.tid = ev.thread_id;
@@ -1462,7 +1494,7 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
       }
       if (ev.event === 'thread.title') { ui.sidebar.upsert({ id: live.tid, title: ev.title }); if (live.tid === S.tid) setTitle(ev.title); }
       if (ev.event === 'approval.requested') approvalWaiting(live.tid, ev);
-      if (ev.event === 'approval.resolved' || TERMINAL.has(ev.event)) approvalCleared(live.tid);
+      if ((ev.event === 'approval.resolved' && pendingApprovals(run).length === 0) || TERMINAL.has(ev.event)) approvalCleared(live.tid);
       if (ev.event === 'message.delivered') delivered(live.tid);
       if (ev.event === 'computer.action') computerUseOn(live, ev);
       // the harness left plan mode after the user approved the plan: the permission chip follows (permission-modes.md)
@@ -1506,11 +1538,16 @@ function attach(view, run, { path, body, runId, lastSeq, userTurn, first }) {
       toast('This chat is still answering in another tab.');
     }
     if (!run.id && userTurn && e.status && e.status < 500 && e.code !== 'NETWORK') {
-      // rejected before the run started: put the text back in the box
+      // rejected before the run started: put the text and attachments back in the box without overwriting any new draft
       const i = S.turns.findIndex((t) => t.view === userTurn);
       if (i >= 0) removeTurnsFrom(i);
-      ui.composer.setText(userTurn.msg.text);
+      const cur = ui.composer.takeDraft();
+      ui.composer.putDraft({
+        text: [userTurn.msg.text || '', cur.text].filter((s) => s && s.trim()).join('\n\n'),
+        atts: [...(userTurn.msg.attachments || []), ...(cur.atts || [])],
+      });
       if (e.code !== 'THREAD_BUSY') toast(e.message || 'Could not send.');
+      try { window.arcnaveDesktop && window.arcnaveDesktop.setBusy && window.arcnaveDesktop.setBusy(false); } catch { /* older app */ }
       S.live = null; ui.composer.setBusy(false);
       // sent from a project's page: back to that page, the text in its box (detach keeps it, mountProjectComposer puts it back)
       if (!S.turns.length && !tidAtStart && S.project && location.hash === '#/p/' + S.project) { route(); return; }
@@ -1585,7 +1622,9 @@ function finishLive(live, term) {
       term.event === 'error' ? String(term.message || S.title || 'The answer stopped with an error.').slice(0, 120)
         : (S.title || 'Your message was not answered; open the chat to see why.'));
   }
-  if (live.tid === S.tid) ui.composer.focus();
+  if (live.tid === S.tid && !document.querySelector('dialog[open]') && (!document.activeElement || document.activeElement === document.body || ui.thread.contains(document.activeElement))) {
+    ui.composer.focus();
+  }
   afterAnswer(live.tid);
 }
 
@@ -1630,12 +1669,14 @@ function approvalCleared(tid) {
    waiting (the bridge's thread row carries `needs_input`). */
 function setupRunWatch() {
   const seen = new Set();
-  setInterval(async () => {
+  addAppInterval(async () => {
+    if (!ui) return;
     // the sidebar's list is the live one (attach/finishLive upsert `running` there; S.threads is the last server read)
     const away = (ui.sidebar.threads || S.threads).some((t) => (t.running || t.needs_input) && t.id !== S.tid);
     if (!away) return;
     try {
       const d = await api('/api/threads');
+      if (!ui) return;
       S.threads = d.threads;
       ui.sidebar.setThreads(S.threads);
       ui.sidebar.setActive(S.tid);
@@ -1650,11 +1691,12 @@ function setupRunWatch() {
 async function stop() {
   const live = S.live;
   if (!live) return;
+  live.cancelRequested = true;
   if (!live.run.id) { live.abort.abort(); reduce(live.run, { event: 'run.cancelled', ts: Date.now() / 1000 }); finishLive(live, null); return; }
   ui.composer.stop.disabled = true;
   try { await api(`/api/runs/${live.run.id}/cancel`, { method: 'POST' }); }
   catch (e) { toast('Could not stop: ' + e.message); }
-  finally { ui.composer.stop.disabled = false; }
+  finally { if (ui) ui.composer.stop.disabled = false; }
 }
 
 async function approve(view, a, payload) {
@@ -1701,6 +1743,7 @@ function editFrom(userTurn, text, mode) {
 
 async function feedback(view, rating, btn) {
   const id = view.run.answerMsgId;
+  const prev = view.rating;
   view.rating = rating; view.update();
   if (!id) return;
   try {
@@ -1718,7 +1761,10 @@ async function feedback(view, rating, btn) {
         } },
       ], { cls: 'menu-reasons' });
     }   /* 2026-11-29 owner ("ethukellam antha black card varuthunu paaru stop panu"): no toast; the screen already shows it (Material 3 snackbars) */
-  } catch (e) { toast('Could not save feedback: ' + e.message); }
+  } catch (e) {
+    view.rating = prev; view.update();
+    toast('Could not save feedback: ' + e.message);
+  }
 }
 
 async function reason(id, r, comment = '') {
@@ -2318,7 +2364,15 @@ function chatMarkdown(onlyRun) {
       // 2026-11-28 audit: the version shown with < k/N > is the one saved (bug in code: always the newest)
       out.push((onlyRun ? '' : '**Arcnave:**\n\n') + ((t.view.shownText ? t.view.shownText() : t.view.run.answer) || '').trim(), '');
       const src = t.view.run.sources || [];
-      if (src.length) { out.push('Sources:'); src.forEach((s, i) => out.push(`${i + 1}. ${s.title || s.url || s.path || ''}${s.url ? ' — ' + s.url : ''}`)); out.push(''); }
+      if (src.length) {
+        out.push('Sources:');
+        src.forEach((s, i) => {
+          const label = s.doc || s.title || s.path || s.url || '';
+          const page = s.page ? ` (p. ${s.page})` : '';
+          out.push(`${i + 1}. ${label}${page}${s.url && s.url !== label ? ' — ' + s.url : ''}`);
+        });
+        out.push('');
+      }
     }
   }
   return out.join('\n');
@@ -2343,10 +2397,10 @@ function exportChat(kind, onlyRun) {
 }
 
 /* ================================================================== keyboard */
-function setupKeys() {
+function setupKeys(signal) {
   setupQuote();
   document.addEventListener('keydown', (e) => {
-    if (!ui) return;
+    if (!ui || e.isComposing) return;
     const mod = e.ctrlKey || e.metaKey;
     const k = e.key.toLowerCase();
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
@@ -2363,25 +2417,32 @@ function setupKeys() {
     else if (mod && e.shiftKey && k === 'o') { e.preventDefault(); newChat(S.folder); }
     // listed in Settings > Keyboard shortcuts since 2026-11-16 but had no handler (found 2026-11-25)
     else if (mod && e.shiftKey && k === 'c' && !(getSelection() && String(getSelection()))) {
-      const ai = S.turns.filter((t) => t.kind === 'ai' && t.view.run && t.view.run.answer);
-      if (ai.length) { e.preventDefault(); navigator.clipboard.writeText(ai[ai.length - 1].view.run.answer).then(() => toast('Copied the last answer'), () => toast('Could not copy')); }
+      const ai = S.turns.filter((t) => t.kind === 'ai' && t.view.run && (t.view.shownText ? t.view.shownText() : t.view.run.answer));
+      if (ai.length) {
+        const last = ai[ai.length - 1].view;
+        const txt = last.shownText ? last.shownText() : last.run.answer;
+        e.preventDefault();
+        navigator.clipboard.writeText(txt).then(() => toast('Copied the last answer'), () => toast('Could not copy'));
+      }
     }
     else if (mod && !e.shiftKey && k === 'k') { e.preventDefault(); openPalette(pageCtx); }
     else if (mod && !e.shiftKey && e.key === ',') { e.preventDefault(); openSettings({ onChange: () => {} }); }
-    // 2026-11-25: Ctrl+M opens the model and effort picker; Ctrl+1..4 pick the effort (Low, Medium, High, Max)
+    // 2026-11-25: Ctrl+M opens the model and effort picker; Ctrl+1..5 pick the effort (Low, Medium, High, Very high, Max)
     else if (mod && !e.shiftKey && k === 'm') { e.preventDefault(); ui.composer.togglePicker(); }
-    else if (mod && !e.shiftKey && /^[1-4]$/.test(e.key)) { e.preventDefault(); ui.composer.setMode(['quick', 'think', 'deep', 'max'][+e.key - 1]); ui.composer.focus(); }
+    else if (mod && !e.shiftKey && /^[1-5]$/.test(e.key)) { e.preventDefault(); ui.composer.setMode(['quick', 'think', 'deep', 'xhigh', 'max'][+e.key - 1]); ui.composer.focus(); }
     else if (mod && e.shiftKey && k === 's') { e.preventDefault(); setSidebar(ui.shell.dataset.sb !== 'open'); }
     else if (mod && e.shiftKey && k === 'f') { e.preventDefault(); if (S.tid) togglePanel(); }
     else if (mod && k === '/') { e.preventDefault(); openShortcuts(); }
     else if (e.key === 'Escape') {
       if (document.querySelector('.menu')) return;
+      if (findUi) { e.preventDefault(); findUi.close(); return; }
       if (citeFor) { hideCite(); return; }
+      if (isBrowserPaneOpen()) { e.preventDefault(); toggleBrowserPane(false); return; }
+      if (ui.panel.isOpen && innerWidth < 1200) { e.preventDefault(); togglePanel(false); return; }
+      if (ui.shell.dataset.sb === 'open' && innerWidth < 900) { e.preventDefault(); setSidebar(false); return; }
       if (S.live && !typing) { e.preventDefault(); stop(); }
-      else if (ui.panel.isOpen && innerWidth < 1200) togglePanel(false);
-      else if (ui.shell.dataset.sb === 'open' && innerWidth < 900) setSidebar(false);
     } else if (e.key === '/' && !typing && !mod) { e.preventDefault(); ui.composer.focus(); }
-  });
+  }, { signal });
   // crossing the 900 px line: phones close the drawer; back on a wide screen the saved choice returns
   let small = innerWidth < 900;
   addEventListener('resize', () => {
@@ -2390,20 +2451,34 @@ function setupKeys() {
     small = innerWidth < 900;
     ui.shell.dataset.sb = small ? 'closed' : store.get('sidebar', 'open');
     ui.sidebar.setRail(!small && ui.shell.dataset.sb === 'closed');
-  });
+  }, { signal });
   // quick ask from the system-wide shortcut (desktop.js): a new chat with the box focused, unless one is being typed
   document.addEventListener('arcnave:quickask', () => {
-    if (!S.user) return;
+    if (!ui || !S.user) return;
     if (!ui.composer.input.value.trim()) newChat(S.folder);
-    setTimeout(() => ui.composer.focus(), 60);
-  });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.tid) document.title = (S.title || 'New chat') + ' · Arcnave'; });
+    setTimeout(() => ui && ui.composer.focus(), 60);
+  }, { signal });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.tid) document.title = (S.title || 'New chat') + ' · Arcnave'; }, { signal });
 }
 
+// Android BackHandler / hardware back bridge: closes the topmost overlay cleanly and returns true if handled.
+window.__arcnaveBack = () => {
+  const openDialogs = [...document.querySelectorAll('dialog[open]')];
+  if (openDialogs.length) { openDialogs[openDialogs.length - 1].close(); return true; }
+  if (document.querySelector('.menu')) { closeMenu(); return true; }
+  if (findUi) { findUi.close(); return true; }
+  if (citeFor) { hideCite(); return true; }
+  if (isBrowserPaneOpen()) { toggleBrowserPane(false); return true; }
+  if (ui && ui.panel && ui.panel.isOpen && innerWidth < 1200) { togglePanel(false); return true; }
+  if (ui && ui.shell && ui.shell.dataset.sb === 'open' && innerWidth < 900) { setSidebar(false); return true; }
+  return false;
+};
+
 /* ================================================================== health */
-function setupHealth() {
+function setupHealth(signal) {
   let state = 'ok';
   const show = (kind, text, retry) => {
+    if (!ui) return;
     ui.banner.textContent = '';
     if (!kind) return;
     const b = el('div', 'banner banner-' + kind);
@@ -2416,6 +2491,7 @@ function setupHealth() {
   // (seen 2026-11-01 in the desktop app mid-run), so the banner needs two failures in a row, and none while answering
   let misses = 0;
   const check = async () => {
+    if (!ui) return;
     // 2026-11-29 audit X3: no network no longer stops the check: the bridge is on this computer and its health call
     // says whether the chosen model answers (MDN navigator.onLine: false only means no network connection)
     const offline = !navigator.onLine;
@@ -2425,11 +2501,13 @@ function setupHealth() {
       // default VM row that was down); the banner names it and says what can be done
       const id = ui.composer.model || '';
       const h = await api('/api/health' + (id ? '?model=' + encodeURIComponent(id) : ''));
+      if (!ui) return;
       const row = id && ui.composer.modelRow ? ui.composer.modelRow(id) : null;
       if (h.model !== 'up') bad = ['warn', row && row.label
         ? `${row.label} is not answering. Pick another model, or try again when it is back.`
         : 'The model server is not answering. New messages will fail until it is back.'];
     } catch (e) { bad = ['warn', 'Cannot reach the harness right now.']; }
+    if (!ui) return;
     if (!bad && offline) { misses = 0; state = 'offline'; show('offline', 'No network connection. Models on this computer still answer; web search and hosted models need the network.'); return; }
     if (!bad) { misses = 0; state = 'ok';   /* the offline banner going away says it (no toast, 2026-11-29 owner) */ show(null); return; }
     misses++;
@@ -2437,12 +2515,12 @@ function setupHealth() {
     state = 'down'; show(bad[0], bad[1], true);
   };
   check();
-  setInterval(() => { if (!document.hidden) check(); }, 30000);
+  addAppInterval(() => { if (!document.hidden) check(); }, 30000);
   // another model picked: check that one now instead of waiting for the next round
-  document.addEventListener('arcnave:model', () => { misses = 1; check(); });
-  addEventListener('online', check);
-  addEventListener('offline', check);
-  addEventListener('focus', () => { if (state !== 'ok') check(); });
+  document.addEventListener('arcnave:model', () => { misses = 1; check(); }, { signal });
+  addEventListener('online', check, { signal });
+  addEventListener('offline', check, { signal });
+  addEventListener('focus', () => { if (state !== 'ok') check(); }, { signal });
   setupRunWatch();
 }
 

@@ -11,7 +11,31 @@ document.addEventListener('pointerdown', (e) => {
   if (open.some((m) => m.el.contains(e.target) || (m.anchor && m.anchor.contains(e.target)))) return;
   closeFrom(0);
 }, true);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && open.length) { e.stopPropagation(); e.preventDefault(); closeFrom(open.length - 1); } }, true);
+document.addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
+  if (e.key === 'Escape' && open.length) {
+    e.stopPropagation(); e.preventDefault();
+    const top = open[open.length - 1];
+    closeFrom(open.length - 1);
+    if (top && top.anchor && top.anchor.isConnected) top.anchor.focus();
+    return;
+  }
+  if (!open.length) return;
+  const top = open[open.length - 1];
+  const btns = [...top.el.querySelectorAll('button.menu-item:not(:disabled)')];
+  if (!btns.length) return;
+  const idx = btns.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown') { e.preventDefault(); btns[(idx + 1) % btns.length].focus(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); btns[(idx - 1 + btns.length) % btns.length].focus(); }
+  else if (e.key === 'Home') { e.preventDefault(); btns[0].focus(); }
+  else if (e.key === 'End') { e.preventDefault(); btns[btns.length - 1].focus(); }
+  else if (e.key === 'ArrowLeft' && open.length > 1) {
+    e.preventDefault();
+    const prev = open[open.length - 1];
+    closeFrom(open.length - 1);
+    if (prev && prev.anchor && prev.anchor.isConnected) prev.anchor.focus();
+  }
+}, true);
 addEventListener('blur', () => closeFrom(0));
 addEventListener('resize', () => closeFrom(0));
 
@@ -100,18 +124,43 @@ export function select(value, options, onchange) {
 }
 
 /** A dialog in the middle of the window. Returns {el, body, close}. */
+const dialogStack = [];
+document.addEventListener('keydown', (e) => {
+  if (e.isComposing || !dialogStack.length) return;
+  const top = dialogStack[dialogStack.length - 1];
+  if (e.key === 'Escape' && !open.length) {
+    e.stopPropagation(); e.preventDefault(); top.close(); return;
+  }
+  if (e.key === 'Tab') {
+    const focusables = [...top.card.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])')].filter((el) => el.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !top.card.contains(document.activeElement))) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && (document.activeElement === last || !top.card.contains(document.activeElement))) { e.preventDefault(); first.focus(); }
+  }
+}, true);
+
 export function dialog({ title, body, cls = '', onClose, foot } = {}) {
-  const close = () => { box.remove(); document.removeEventListener('keydown', onKey, true); onClose && onClose(); };
-  const onKey = (e) => { if (e.key === 'Escape' && !open.length) { e.stopPropagation(); close(); } };
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    const i = dialogStack.findIndex((x) => x.box === box);
+    if (i >= 0) dialogStack.splice(i, 1);
+    box.remove();
+    if (opener && opener.isConnected) opener.focus();
+    onClose && onClose();
+  };
   const bodyEl = h('div', { class: 'dlg-body' }, body);
-  const card = h('div', { class: 'dlg-card ' + cls, role: 'dialog', 'aria-modal': 'true', 'aria-label': title || 'Dialog' },
+  const card = h('div', { class: 'dlg-card ' + cls, role: 'dialog', 'aria-modal': 'true', 'aria-label': title || 'Dialog', tabindex: '-1' },
     title ? h('div', { class: 'dlg-head' }, h('h2', { text: title }), h('button', { class: 'ib round', type: 'button', 'aria-label': 'Close', onclick: close }, icon('x', 16))) : null,
     bodyEl, foot ? h('div', { class: 'dlg-foot' }, foot) : null);
   const box = h('div', { class: 'dlg', onpointerdown: (e) => { if (e.target === box) close(); } }, card);
-  document.addEventListener('keydown', onKey, true);
+  dialogStack.push({ box, card, close });
   document.body.append(box);
-  const first = card.querySelector('input, textarea');
-  if (first) setTimeout(() => first.focus(), 30);
+  const first = card.querySelector('input, textarea, button') || card;
+  setTimeout(() => { if (!closed) first.focus(); }, 30);
   return { el: card, body: bodyEl, close };
 }
 
@@ -123,7 +172,7 @@ export function promptText({ title, label, value = '', placeholder = '', ok = 'S
     const finish = (v) => { if (done) return; done = true; d.close(); res(v); };
     const d = dialog({ title, body: [label ? h('label', { class: 'field-label', text: label }) : null, input], cls: 'small', onClose: () => { if (!done) { done = true; res(null); } },
       foot: [h('button', { class: 'btn ghost', type: 'button', onclick: () => finish(null) }, 'Cancel'), h('button', { class: 'btn dark', type: 'button', onclick: () => finish(input.value.trim() || null) }, ok)] });
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(input.value.trim() || null); });
+    input.addEventListener('keydown', (e) => { if (!e.isComposing && e.key === 'Enter') finish(input.value.trim() || null); });
     input.select();
   });
 }
