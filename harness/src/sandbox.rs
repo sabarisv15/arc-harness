@@ -226,6 +226,119 @@ pub fn pass_env(names: &str, get: impl Fn(&str) -> Option<String>) -> Vec<(Strin
         .collect()
 }
 
+/// Detect pre-installed, non-secret shared runtime cache directories (Playwright browser binaries and
+/// Node global/user module paths) so commands whose `HOME` is redirected to an isolated workspace
+/// (`/work` or per-task folder) still find pre-installed browsers and Node packages without re-downloading.
+pub fn detect_host_tool_caches(
+    get: impl Fn(&str) -> Option<String>,
+    dir_exists: impl Fn(&Path) -> bool,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let host_home = get("HOME").or_else(|| get("USERPROFILE")).unwrap_or_default();
+
+    // 1. PLAYWRIGHT_BROWSERS_PATH: explicit env -> shared /opt/arcnave/ms-playwright -> host ~/.cache/ms-playwright
+    let mut pw_candidates: Vec<String> = Vec::new();
+    if let Some(p) = get("PLAYWRIGHT_BROWSERS_PATH").filter(|s| !s.trim().is_empty()) {
+        pw_candidates.push(p);
+    }
+    pw_candidates.push("/opt/arcnave/ms-playwright".into());
+    if !host_home.is_empty() {
+        pw_candidates.push(Path::new(&host_home).join(".cache/ms-playwright").to_string_lossy().into_owned());
+    }
+    if let Some(found) = pw_candidates.into_iter().find(|p| dir_exists(Path::new(p))) {
+        out.push(("PLAYWRIGHT_BROWSERS_PATH".into(), found));
+    }
+
+    // 2. NODE_PATH: merge existing dirs from host NODE_PATH, /usr/local/lib/node_modules, and host ~/node_modules
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut node_dirs: Vec<String> = Vec::new();
+    if let Some(np) = get("NODE_PATH") {
+        for part in np.split(sep).map(str::trim).filter(|s| !s.is_empty()) {
+            if dir_exists(Path::new(part)) && !node_dirs.iter().any(|x| x == part) {
+                node_dirs.push(part.to_string());
+            }
+        }
+    }
+    for cand in [
+        Some("/usr/local/lib/node_modules".to_string()),
+        (!host_home.is_empty()).then(|| Path::new(&host_home).join("node_modules").to_string_lossy().into_owned()),
+    ].into_iter().flatten() {
+        if dir_exists(Path::new(&cand)) && !node_dirs.iter().any(|x| x == &cand) {
+            node_dirs.push(cand);
+        }
+    }
+    if !node_dirs.is_empty() {
+        out.push(("NODE_PATH".into(), node_dirs.join(&sep.to_string())));
+    }
+    out
+}
+
+/// Detect public system TLS CA bundle environment variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
+/// `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`) so networked commands (curl,
+/// python requests, Node.js, pip) work cleanly behind corporate/sandbox TLS certificates without
+/// exposing any private host files or secrets.
+pub fn detect_system_ca_env(
+    get: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<(String, String)> {
+    const KEYS: &[&str] = &[
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ];
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "/etc/ssl",
+        "/etc/pki",
+        "/etc/ca-certificates",
+        "/usr/share/ca-certificates",
+        "/usr/local/share/ca-certificates",
+    ];
+    let mut out = Vec::new();
+    for &k in KEYS {
+        if let Some(v) = get(k) {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            if ALLOWED_PREFIXES.iter().any(|root| p.starts_with(root)) && exists(p) {
+                out.push((k.to_string(), trimmed.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Extract read-only bind mounts required by `PLAYWRIGHT_BROWSERS_PATH` and `NODE_PATH` in `env`
+/// that are not already covered by standard read-only mounts (`/usr`, `/usr/local`, `/opt`, `ro_binds`).
+pub fn shared_cache_ro_binds(env: &[(String, String)], existing_ro_binds: &[String]) -> Vec<String> {
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let mut binds: Vec<String> = Vec::new();
+    let covered = |p: &str, already: &[String]| -> bool {
+        let path = Path::new(p);
+        ["/usr", "/usr/local", "/opt"].iter().any(|root| path.starts_with(root))
+            || existing_ro_binds.iter().any(|root| path.starts_with(root))
+            || already.iter().any(|root| root == p)
+    };
+    for (k, v) in env {
+        if k == "PLAYWRIGHT_BROWSERS_PATH" {
+            let p = v.trim();
+            if !p.is_empty() && Path::new(p).is_dir() && !covered(p, &binds) {
+                binds.push(p.to_string());
+            }
+        } else if k == "NODE_PATH" {
+            for part in v.split(sep).map(str::trim).filter(|s| !s.is_empty()) {
+                if Path::new(part).is_dir() && !covered(part, &binds) {
+                    binds.push(part.to_string());
+                }
+            }
+        }
+    }
+    binds
+}
+
 /// W005-35, CC2-24-208: the subprocess scrub for programs the harness starts outside the sandbox (stdio MCP servers,
 /// command hooks): the harness's own ARCNAVE_* and BRIDGE_* variables (its settings, sign-in token and model key) and
 /// the sandbox.credentials `deny` variables (`deny`) are removed from the child's environment, as for a sandboxed
@@ -1123,6 +1236,12 @@ impl Sandbox {
                 a.extend(["--ro-bind".into(), p.into(), p.into()]);
             }
         }
+        // Expose only the specific pre-installed shared browser / Node module caches named in env
+        // (never the whole host $HOME) as read-only binds so sandboxed commands reuse existing
+        // Playwright browsers and global node_modules instead of re-downloading them into /work.
+        for cache_dir in shared_cache_ro_binds(env, &self.ro_binds) {
+            a.extend(["--ro-bind".into(), cache_dir.clone(), cache_dir]);
+        }
         for (k, v) in env {
             a.extend(["--setenv".into(), k.clone(), v.clone()]);
         }
@@ -1163,6 +1282,18 @@ impl Sandbox {
             ("PYTHONDONTWRITEBYTECODE", "1"), ("MPLBACKEND", "Agg"), ("TMPDIR", "/tmp"), ("MPLCONFIGDIR", "/tmp"),
             ("OPENBLAS_NUM_THREADS", "1"), ("OMP_NUM_THREADS", "1"), AGENT_ENV /* W017-49 */].iter()
             .map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        for (k, v) in detect_host_tool_caches(|k| std::env::var(k).ok(), |p| p.is_dir()) {
+            if !base.iter().any(|(a, _)| a == &k) {
+                base.push((k, v));
+            }
+        }
+        if self.network {
+            for (k, v) in detect_system_ca_env(|k| std::env::var(k).ok(), |p| p.exists()) {
+                if !base.iter().any(|(a, _)| a == &k) {
+                    base.push((k, v));
+                }
+            }
+        }
         for (k, v) in extra_env {
             if let Some(s) = base.iter_mut().find(|(a, _)| a == k) {
                 s.1 = v.clone();
@@ -1470,7 +1601,9 @@ pub fn lo_program(settings: &Settings) -> Option<PathBuf> {
 #[derive(Clone, Copy)]
 #[cfg_attr(windows, allow(dead_code))] // rlimits apply on Linux only
 struct Limits {
+    #[allow(dead_code)] // kept for config/struct parity; RLIMIT_AS is intentionally not applied (breaks V8/Chromium/JVM/Go)
     memory_mb: i64,
+    #[allow(dead_code)] // kept for config/struct parity; RLIMIT_CPU sums thread CPU time and kills multi-threaded tools
     cpu_seconds: i64,
     max_file_mb: i64,
 }
@@ -1495,17 +1628,25 @@ fn command(p: &Prepared, limits: Option<Limits>) -> Command {
     {
         use std::os::unix::process::CommandExt;
         if let Some(l) = limits {
+            // Read env before fork so pre_exec only calls async-signal-safe libc functions.
+            let nproc = std::env::var("ARCNAVE_SANDBOX_NPROC")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(NPROC_LIMIT);
+            let fsize = (l.max_file_mb.max(1) as u64).saturating_mul(1024 * 1024);
             unsafe {
                 c.pre_exec(move || {
                     let set = |r, v: u64| {
                         let lim = libc::rlimit { rlim_cur: v as libc::rlim_t, rlim_max: v as libc::rlim_t };
                         libc::setrlimit(r, &lim);
                     };
-                    set(libc::RLIMIT_AS, (l.memory_mb * 1024 * 1024) as u64);
-                    set(libc::RLIMIT_CPU, l.cpu_seconds as u64);
-                    set(libc::RLIMIT_FSIZE, (l.max_file_mb * 1024 * 1024) as u64);
-                    let n = std::env::var("ARCNAVE_SANDBOX_NPROC").ok().and_then(|v| v.parse().ok()).unwrap_or(NPROC_LIMIT);
-                    set(libc::RLIMIT_NPROC, n);
+                    // Parity with WSL branch (lines 1072-1086): do not set RLIMIT_AS or RLIMIT_CPU.
+                    // RLIMIT_AS caps virtual address space (not RSS), causing Chromium/V8/PartitionAlloc
+                    // (SIGTRAP exit 133), JVM, Go, and threaded tools to abort far below real memory use.
+                    // RLIMIT_CPU sums across all threads and kills multi-threaded builds/rendering early;
+                    // wall-clock timeouts and process-group termination bound execution time instead.
+                    set(libc::RLIMIT_FSIZE, fsize);
+                    set(libc::RLIMIT_NPROC, nproc);
                     libc::setsid();
                     Ok(())
                 });

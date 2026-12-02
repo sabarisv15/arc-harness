@@ -3349,10 +3349,26 @@ impl Orchestrator {
         if fx.medium_effort && self.effort_name == "standard" && effort_override.is_none() {
             o.reasoning_effort = Some("medium".into());
         }
+        // Honor configured effort.thinking_budget on providers that support server-side thinking_budget
+        // (e.g. DashScope/Model Studio) when use_thinking_budget is enabled and thinking is not locked.
+        if stage == "step" && self.settings.llm.use_thinking_budget && effort_override.is_none()
+            && !thinking_locked(&eff.reasoning_effort) && eff.thinking_budget > 0 && o.thinking_budget.is_none() {
+            let cap = if o.reasoning_effort.as_deref() == Some("low") {
+                (eff.thinking_budget / 2).clamp(1024, 2048)
+            } else {
+                eff.thinking_budget
+            };
+            o.thinking_budget = Some(cap);
+        }
         // Once a turn hits a server stream cut or reasoning-budget cap, stay on low reasoning effort
-        // for the remainder of the run so subsequent turns do not repeatedly hit upstream streaming timeouts.
+        // AND apply a tight server-side thinking_budget ceiling for the remainder of the run so
+        // subsequent turns do not repeatedly hit runaway thinking or upstream streaming timeouts.
         if self.stream_cut_downgrade && effort_override.is_none() && !thinking_locked(&eff.reasoning_effort) {
             o.reasoning_effort = Some("low".into());
+            if eff.thinking_budget > 0 {
+                let tight = eff.thinking_budget.clamp(1024, 2048);
+                o.thinking_budget = Some(o.thinking_budget.map(|b| b.min(tight)).unwrap_or(tight));
+            }
         }
         // R1 body `thinking: false` (ha-8664678.txt:23-34): the template's own off switch (llm.rs build_request:
         // enable_thinking false / Inkling "none" / Hy4 "no_think"). The help article says thinking cannot be disabled at
@@ -3371,15 +3387,6 @@ impl Orchestrator {
         // keep_partial_stream: text kept from cut streams, how many continues were asked, and whether it stayed cut
         let (mut cut_prefix, mut cut_continues, mut cut_incomplete) = (String::new(), 0u32, false);
         let mut partial_reasoning_added = false;
-        // Proactive streaming reasoning guard: providers such as DashScope/DeepSeek ignore server-side
-        // thinking_budget and hard-cut streams around ~100s. Bound single-turn runaway thinking client-side
-        // (by char budget and stream wall clock) before upstream drops the connection, then continue from
-        // the preserved reasoning tail.
-        let max_reasoning_chars: usize = if stage == "step" && !thinking_locked(&eff.reasoning_effort) && eff.thinking_budget > 0 {
-            (eff.thinking_budget as usize).max(4000).saturating_mul(6)
-        } else {
-            usize::MAX
-        };
         let (mut res, mut stall_cut, mut stall_trigger, mut reasoning_len, mut n_ctx, mut cached);
         loop {
             n_ctx = self.ctx.messages.len();
@@ -3402,16 +3409,20 @@ impl Orchestrator {
             let mut reasoning_cap_cut = false;
             let mut reasoning_cap_reason = "";
             let mut tool_call_seen = false;
-            let max_reasoning_wall_s: f64 = if stage == "step" && !thinking_locked(&eff.reasoning_effort) {
-                let rem = if self.hooks.s.max_wall_s > 0.0 {
-                    (self.hooks.s.max_wall_s - self.hooks.s.t0.elapsed().as_secs_f64()).max(0.0)
-                } else {
-                    1e9
-                };
-                68.0f64.min((rem * 0.45).max(25.0))
+            // Proactive streaming reasoning guard: providers that ignore server-side thinking_budget
+            // or hard-cut streams around ~90-100s are bounded per attempt (by active thinking_budget
+            // char cap and wall clock) before upstream drops the connection.
+            let rem_wall_s = if self.hooks.s.max_wall_s > 0.0 {
+                Some((self.hooks.s.max_wall_s - self.hooks.s.t0.elapsed().as_secs_f64()).max(0.0))
             } else {
-                f64::INFINITY
+                None
             };
+            let (max_reasoning_chars, max_reasoning_wall_s) = reasoning_caps_for_attempt(
+                stage,
+                &eff.reasoning_effort,
+                o.thinking_budget.unwrap_or(eff.thinking_budget),
+                rem_wall_s,
+            );
             let stream_started = std::time::Instant::now();
             self.hooks.new_stream();
             let stall = AtomicBool::new(false);
@@ -3470,6 +3481,7 @@ impl Orchestrator {
             match r {
                 Ok(x) => {
                     if reasoning_cap_cut && !content_seen && x.tool_calls.is_empty() && reasoning_cap_retries < 2 {
+                        let already_downgraded = self.stream_cut_downgrade;
                         reasoning_cap_retries += 1;
                         self.stream_cut_downgrade = true;
                         let tail: String = reasoning_buf.chars().skip(reasoning_len.saturating_sub(6000)).collect();
@@ -3488,15 +3500,24 @@ impl Orchestrator {
                             msgs.push(cue);
                             partial_reasoning_added = true;
                         }
-                        // If the model already hit the wall-clock reasoning cap under an active deadline (or failed
-                        // a second reasoning-cap attempt), disable thinking on the retry so it acts immediately on
-                        // <partial_reasoning> instead of re-entering a long thinking spiral that burns the deadline.
-                        if (reasoning_cap_retries >= 2 || reasoning_cap_reason == "wall_cap")
-                            && !thinking_locked(&eff.reasoning_effort)
-                        {
+                        // Never repeat the exact same failing effort/budget level: if the attempt was already
+                        // running at low effort, hit wall_cap, already retried once, or this session already
+                        // downgraded earlier, disable thinking immediately so the model acts on
+                        // <partial_reasoning> instead of burning another reasoning-cap loop.
+                        if should_disable_thinking_on_cap(
+                            reasoning_cap_retries,
+                            reasoning_cap_reason,
+                            o.reasoning_effort.as_deref(),
+                            already_downgraded,
+                            &eff.reasoning_effort,
+                        ) {
                             o.enable_thinking = Some(false);
+                            o.thinking_budget = None;
                         } else {
                             o.reasoning_effort = Some("low".into());
+                            // Clear thinking_budget so providers that mutually exclude thinking_budget and
+                            // reasoning_effort (e.g. DashScope) honor the stepped-down `reasoning_effort: "low"`.
+                            o.thinking_budget = None;
                         }
                         self.traj.record("reasoning_cap_retry", json!({
                             "reason": reasoning_cap_reason,
@@ -3663,11 +3684,20 @@ impl Orchestrator {
             // STAB-12: do not inject an empty assistant turn on a zero-content cut, and stop immediately if cancelled.
             if res.finish_reason == "stream_cut" && !self.control.wants_now() && res.tool_calls.is_empty() {
                 let err = res.raw.get("stream_error").and_then(Value::as_str).unwrap_or("").to_string();
-                self.traj.record("stream_cut_kept", json!({"chars": res.content.chars().count(), "error": head(&err, 300), "attempt": cut_continues + 1}));
+                self.traj.record("stream_cut_kept", json!({"chars": res.content.chars().count(), "tool_call_interrupted": tool_call_seen, "error": head(&err, 300), "attempt": cut_continues + 1}));
                 if cut_continues < 3 {
                     cut_continues += 1;
+                    self.stream_cut_downgrade = true;
                     self.emit("hook", data!("name" => "stream_cut_continue"));
-                    if !res.content.is_empty() {
+                    if tool_call_seen {
+                        // A tool call payload was streaming when the upstream connection timed out / dropped,
+                        // so its JSON arguments were discarded. Instruct the model to split large writes into
+                        // smaller incremental tool calls instead of repeating the same oversized payload.
+                        if !res.content.is_empty() {
+                            msgs.push(json!({"role": "assistant", "content": res.content}));
+                        }
+                        msgs.push(json!({"role": "user", "synthetic": true, "content": "[Harness note] Your previous response stream was interrupted mid-tool-call before the tool arguments finished transmitting. Retry with a smaller, concise tool call (for large files, write a compact initial structure and expand incrementally via edit or shell scripts instead of one oversized single-turn write)."}));
+                    } else if !res.content.is_empty() {
                         cut_prefix.push_str(&res.content);
                         let tail: String = { let c: Vec<char> = cut_prefix.chars().collect(); c[c.len().saturating_sub(300)..].iter().collect() };
                         msgs.push(json!({"role": "assistant", "content": res.content}));
@@ -4196,3 +4226,93 @@ pub fn output_style_text(s: &Settings) -> Option<String> {
     };
     Some(body.trim().to_string()).filter(|b| !b.is_empty())
 }
+
+/// Compute per-attempt client-side reasoning bounds `(max_reasoning_chars, max_reasoning_wall_s)`
+/// so turns with smaller `thinking_budget` (e.g. light/standard/downgraded follow-ups) recover quickly
+/// instead of burning 45-70s in silent reasoning before an upstream streaming timeout drops the connection.
+fn reasoning_caps_for_attempt(
+    stage: &str,
+    effort_reasoning: &str,
+    active_thinking_budget: i64,
+    rem_wall_s: Option<f64>,
+) -> (usize, f64) {
+    if stage != "step" || thinking_locked(effort_reasoning) {
+        return (usize::MAX, f64::INFINITY);
+    }
+    let max_chars = if active_thinking_budget > 0 {
+        (active_thinking_budget as usize).max(2048).saturating_mul(5)
+    } else {
+        usize::MAX
+    };
+    let base_wall: f64 = if active_thinking_budget > 0 && active_thinking_budget <= 4000 {
+        45.0
+    } else {
+        68.0
+    };
+    let max_wall = match rem_wall_s {
+        Some(rem) => base_wall.min((rem * 0.45).max(20.0)),
+        None => base_wall,
+    };
+    (max_chars, max_wall)
+}
+
+/// Decide whether a `reasoning_cap_retry` should immediately disable thinking (`enable_thinking: false`)
+/// rather than retrying with `reasoning_effort: "low"`. Prevents no-op retry loops when the failed
+/// attempt was already at low effort, hit `wall_cap`, or occurred after an earlier stream-cut/cap
+/// downgrade in the same session.
+fn should_disable_thinking_on_cap(
+    retries: u32,
+    reason: &str,
+    req_effort: Option<&str>,
+    already_downgraded: bool,
+    base_effort: &str,
+) -> bool {
+    if thinking_locked(base_effort) {
+        return false;
+    }
+    retries >= 2
+        || reason == "wall_cap"
+        || req_effort == Some("low")
+        || already_downgraded
+}
+
+#[cfg(test)]
+mod tests_reasoning_cap {
+    use super::*;
+
+    #[test]
+    fn reasoning_cap_retry_never_repeats_low_or_downgraded_attempt() {
+        // First char_budget hit on medium effort steps down to low instead of disabling thinking.
+        assert!(!should_disable_thinking_on_cap(1, "char_budget", Some("medium"), false, "medium"));
+        // Already at low effort -> disable thinking immediately (no no-op retry).
+        assert!(should_disable_thinking_on_cap(1, "char_budget", Some("low"), false, "medium"));
+        // Session already downgraded on an earlier turn -> disable thinking immediately.
+        assert!(should_disable_thinking_on_cap(1, "char_budget", Some("medium"), true, "medium"));
+        // Wall cap always disables thinking when not locked.
+        assert!(should_disable_thinking_on_cap(1, "wall_cap", Some("medium"), false, "medium"));
+        // Second retry always disables thinking when not locked.
+        assert!(should_disable_thinking_on_cap(2, "char_budget", Some("medium"), false, "medium"));
+        // Locked efforts (xhigh/max) never disable thinking.
+        assert!(!should_disable_thinking_on_cap(2, "wall_cap", Some("low"), true, "xhigh"));
+    }
+
+    #[test]
+    fn reasoning_caps_scale_with_active_thinking_budget() {
+        let (c_std, w_std) = reasoning_caps_for_attempt("step", "medium", 4000, Some(240.0));
+        assert_eq!(c_std, 20000);
+        assert!((w_std - 45.0).abs() < 1e-6);
+
+        let (c_low, w_low) = reasoning_caps_for_attempt("step", "medium", 2048, Some(240.0));
+        assert_eq!(c_low, 10240);
+        assert!((w_low - 45.0).abs() < 1e-6);
+
+        let (c_hi, w_hi) = reasoning_caps_for_attempt("step", "high", 8000, Some(240.0));
+        assert_eq!(c_hi, 40000);
+        assert!((w_hi - 68.0).abs() < 1e-6);
+
+        let (c_lock, w_lock) = reasoning_caps_for_attempt("step", "xhigh", 16000, Some(240.0));
+        assert_eq!(c_lock, usize::MAX);
+        assert!(w_lock.is_infinite());
+    }
+}
+
