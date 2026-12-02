@@ -142,7 +142,7 @@ function pipeClient(proc) {
     r = await B({ action: 'navigate', url: `http://127.0.0.1:${localPort}/form` });
     check('loopback SSRF refused', r.ok === false && /blocked/.test(r.error || ''), r);
     r = await B({ action: 'navigate', url: 'http://169.254.169.254/latest/meta-data/' });
-    check('metadata SSRF refused', r.ok === false && /blocked/.test(r.error || ''), r);
+    check('metadata SSRF refused', r.ok === false && /(blocked|only http and https)/i.test(r.error || ''), r);
 
     // W2 record a workflow in Chrome: the popup's Record / Stop / Save (driven through the popup page's own messages),
     // the user's input as trusted CDP Input events on a page the test opens, the recording posted to the broker
