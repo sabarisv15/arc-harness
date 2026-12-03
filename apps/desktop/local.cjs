@@ -192,9 +192,10 @@ class Local {
     this.ui = 'old';
     this.token = token;
     if (!fs.existsSync(exe)) { this.note('harness.log', `no harness at ${exe}`); return false; }
-    // Prefer native Rust `arc-harness bridge` (no Python runtime required); fall back to Python bridge only if requested.
     if (!newUi) {
-      const usePyBridge = this.c.bridge === 'python' && hasPy && fs.existsSync(path.join(r, 'bridge', 'harness_bridge.py'));
+      // The classic UI signs in through /api/auth/login and loads saved chats through
+      // /api/threads. Keep its Python bridge by default when that bridge is available.
+      const usePyBridge = (this.c.bridge ?? 'python') === 'python' && hasPy && fs.existsSync(path.join(r, 'bridge', 'harness_bridge.py'));
       if (usePyBridge) {
         const bo = { cwd: path.join(r, 'bridge'), windowsHide: true, stdio: ['ignore', log('bridge.log'), log('bridge.log')],
           env: this.env({ BRIDGE_HARNESS_URL: `http://127.0.0.1:${this.c.harnessPort}`, BRIDGE_HARNESS_TOKEN: token,

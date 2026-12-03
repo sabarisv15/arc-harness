@@ -1108,6 +1108,15 @@ async function openThread(id, { force = false } = {}) {
     if (m.role === 'user') addUser(m);
     else {
       const run = m.run ? runFromEvents(m.run.events, { mode: m.run.mode }) : legacyRun(m);
+      // 2026-12-03 (chats t_70961a02c4, t_151b5a6822): a run the bridge saved as lost after a restart (status "lost",
+      // message error RUN_LOST) has no terminal event, so it was rebuilt as running and showed "Working 1324m" with the
+      // clock still counting. A saved answer is never live: close it at its last event with the saved error.
+      if (run.status === 'running') {
+        const evs = (m.run && m.run.events) || [];
+        const ts = (evs.length && evs[evs.length - 1].ts) || m.created_at || Date.now() / 1000;
+        reduce(run, { event: 'error', ts, code: m.error || 'RUN_LOST', retryable: true,
+          message: 'This answer was lost: the server restarted while it was running. Send the message again.' });
+      }
       run.answerMsgId = m.id;
       const v = addAi(run, { live: false, showThinking });
       if (m.rating) v.rating = m.rating;

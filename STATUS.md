@@ -13,6 +13,11 @@
 One page, rewritten (not appended) when things change. Everything before 2026-11-29 morning, word for word:
 `apps\docs\status-history-to-20261129.md` (1,724 lines). Older history: `apps\docs`.
 
+## 2026-12-03: Saved lost-chat UI verification
+
+- Built and installed the Windows desktop app. Reopened the original Three.js Computer Assembly and Greeting chats, both saved with `RUN_LOST`. Both showed “The harness restarted during this answer” and the Try again action. Neither showed a Working timer.
+- Verified the classic desktop UI signed in and loaded saved chats using its Python bridge. The installed UI matched the verified build. The local model YAML and desktop preferences kept their original SHA-256 hashes.
+
 ## Where things stand
 - **Git:** branch `security-audit-20261125`; the 2026-11-29 evening fixes are committed on top of 73b25e4 (the 11-29
   morning and afternoon work) and pushed to github.com/sabarisv15/arc-harness. Not in git: `.claude\` (launch.json,
