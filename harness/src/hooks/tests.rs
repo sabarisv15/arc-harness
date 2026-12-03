@@ -198,28 +198,29 @@ fn fixes_pieces_match_python() {
 async fn command_hooks_match_python() {
     let g = golden();
     let mut cfg: BTreeMap<String, Vec<Value>> = serde_json::from_value(g["command_hooks"]["config"].clone()).unwrap();
-    // The golden fixture was recorded on Windows (cmd.exe unquoted JSON, `&`, Windows python.exe).
-    // Translate those commands to POSIX sh on non-Windows so every assertion still exercises the full hook engine.
+    // The golden fixture was recorded on one Windows workstation (cmd.exe unquoted JSON, `&`, D:/arcnave/.venv python).
+    // Translate commands to portable equivalents where needed so every assertion exercises the full hook engine on any OS/CI.
     let mut cmd_map: Vec<(String, String)> = vec![];
-    if !cfg!(windows) {
-        for entries in cfg.values_mut() {
-            for entry in entries.iter_mut() {
-                if let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
-                    for h in hooks.iter_mut() {
-                        if let Some(orig) = h.get("command").and_then(Value::as_str).map(String::from) {
-                            let posix = if orig.starts_with("echo {") {
-                                format!("echo '{}'", &orig[5..])
-                            } else if orig.contains("1>&2 & exit") {
-                                orig.replace("1>&2 & exit", "1>&2; exit")
-                            } else if orig.contains("D:/arcnave/.venv/Scripts/python.exe") {
-                                orig.replace("\"D:/arcnave/.venv/Scripts/python.exe\"", "python3")
-                            } else {
-                                orig.clone()
-                            };
-                            if posix != orig {
-                                cmd_map.push((posix.clone(), orig));
-                                h["command"] = json!(posix);
-                            }
+    for entries in cfg.values_mut() {
+        for entry in entries.iter_mut() {
+            if let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                for h in hooks.iter_mut() {
+                    if let Some(orig) = h.get("command").and_then(Value::as_str).map(String::from) {
+                        let mapped = if !cfg!(windows) && orig.starts_with("echo {") {
+                            format!("echo '{}'", &orig[5..])
+                        } else if !cfg!(windows) && orig.contains("1>&2 & exit") {
+                            orig.replace("1>&2 & exit", "1>&2; exit")
+                        } else if orig.contains("D:/arcnave/.venv/Scripts/python.exe")
+                            && (!cfg!(windows) || !std::path::Path::new("D:/arcnave/.venv/Scripts/python.exe").is_file())
+                        {
+                            let py = if cfg!(windows) { "python" } else { "python3" };
+                            orig.replace("\"D:/arcnave/.venv/Scripts/python.exe\"", py)
+                        } else {
+                            orig.clone()
+                        };
+                        if mapped != orig {
+                            cmd_map.push((mapped.clone(), orig));
+                            h["command"] = json!(mapped);
                         }
                     }
                 }
@@ -240,7 +241,7 @@ async fn command_hooks_match_python() {
         assert_eq!(json!(r.ask), want["ask"], "{key}");
         assert_eq!(json!(r.ask_reason), want["ask_reason"], "{key}");
         let mut runs = json!(r.runs);
-        if !cfg!(windows) {
+        if !cmd_map.is_empty() {
             if let Some(arr) = runs.as_array_mut() {
                 for rec in arr.iter_mut() {
                     if let Some(c) = rec.get("command").and_then(Value::as_str).map(String::from) {

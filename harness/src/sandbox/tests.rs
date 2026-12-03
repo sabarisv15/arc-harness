@@ -442,12 +442,12 @@ fn host_tool_caches_preserve_playwright_and_node_paths_without_secrets() {
         _ => None,
     };
     let exists = |p: &Path| {
-        let s = p.to_string_lossy();
+        let s = p.to_string_lossy().replace('\\', "/");
         s == "/fakehome/.cache/ms-playwright" || s == "/fakehome/node_modules"
     };
     let got = detect_host_tool_caches(get, exists);
-    assert!(got.iter().any(|(k, v)| k == "PLAYWRIGHT_BROWSERS_PATH" && v == "/fakehome/.cache/ms-playwright"), "{got:?}");
-    assert!(got.iter().any(|(k, v)| k == "NODE_PATH" && v == "/fakehome/node_modules"), "{got:?}");
+    assert!(got.iter().any(|(k, v)| k == "PLAYWRIGHT_BROWSERS_PATH" && v.replace('\\', "/") == "/fakehome/.cache/ms-playwright"), "{got:?}");
+    assert!(got.iter().any(|(k, v)| k == "NODE_PATH" && v.replace('\\', "/") == "/fakehome/node_modules"), "{got:?}");
     assert!(!got.iter().any(|(k, _)| k.starts_with("ARCNAVE_")), "{got:?}");
 }
 
@@ -530,9 +530,9 @@ fn runtime_capabilities_reports_node_playwright_and_chromium_path() {
         "HOME" => Some("/home/tester".to_string()),
         _ => None,
     };
-    let dir_exists = |p: &Path| p.to_string_lossy() == "/home/tester/node_modules";
+    let dir_exists = |p: &Path| p.to_string_lossy().replace('\\', "/") == "/home/tester/node_modules";
     let file_exists = |p: &Path| {
-        let s = p.to_string_lossy();
+        let s = p.to_string_lossy().replace('\\', "/");
         s == "/home/tester/node_modules/playwright/index.js" || s == "/opt/pplx-chromium/chrome"
     };
     let line = detect_runtime_capabilities(get, file_exists, dir_exists).expect("expected capability line");

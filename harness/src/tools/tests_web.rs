@@ -444,7 +444,8 @@ async fn bash_enforces_offline_guard_when_web_is_false_on_unsafe_backend() {
     ).await;
     assert!(blocked.starts_with("[not allowed] bash: Web is off"), "expected offline block, got: {blocked}");
 
-    let allowed = reg.call("bash", &ctx, json!({"command": "python3 -c \"print(21 * 2)\""})).await;
-    assert!(allowed.contains("42"), "local offline python must still work, got: {allowed}");
+    let local_cmd = if cfg!(windows) { "echo $((21 * 2))" } else { "python3 -c \"print(21 * 2)\"" };
+    let allowed = reg.call("bash", &ctx, json!({"command": local_cmd})).await;
+    assert!(allowed.contains("42"), "local offline command must still work, got: {allowed}");
 }
 
