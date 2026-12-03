@@ -91,6 +91,8 @@ pub struct HookState {
     pub pushback_active: bool,
     pub last_reasoning_windows: VecDeque<HashSet<String>>,
     pub budget_warned: bool,
+    pub early_deliverable_pacing_issued: bool,
+    pub deadline_pacing_issued: bool,
     pub next_reminder: f64,
     pub soft: bool,
     pub time: TimeNotes,
@@ -121,7 +123,8 @@ impl HookState {
                stuck_window: b.stuck_window.max(0) as usize, stuck_count: 0, verifications: 0, solve_active: false,
                solve_runs: 0, root: true, last_error: None, same_error: 0, steps: 0, tokens: 0, t0: Instant::now(),
                effort_name: effort_name.into(), interventions: vec![], pushback_active: false,
-               last_reasoning_windows: VecDeque::new(), budget_warned: false, next_reminder: b.budget_reminder_interval,
+               last_reasoning_windows: VecDeque::new(), budget_warned: false, early_deliverable_pacing_issued: false, deadline_pacing_issued: false,
+               next_reminder: b.budget_reminder_interval,
                soft: false, time: TimeNotes::new(), rep: None, seen_tokens: 0 }
     }
 
@@ -222,6 +225,63 @@ impl Hooks {
             .with_meta(json!({"frac": frac, "wall": (wall * 10.0).round() / 10.0}));
         s.interventions.push(iv.clone());
         vec![iv]
+    }
+
+    /// One-shot non-blocking pacing cue when a finite task deadline (`deadline_s > 0`) is active,
+    /// `budget_notes` is disabled, 40% of `max_wall_s` has elapsed, and no deliverable file has
+    /// been written or edited yet (`files_written == 0`). Helps prevent time-boxed runs from
+    /// spending most of the budget in exploration or scratch prototypes before writing the real output.
+    pub fn early_deliverable_pacing_note(&mut self, files_written: usize) -> Option<Intervention> {
+        if self.settings.budget.budget_notes || self.s.early_deliverable_pacing_issued || files_written > 0 {
+            return None;
+        }
+        if self.s.deadline_s <= 0.0 || self.s.max_wall_s <= 0.0 {
+            return None;
+        }
+        let wall = self.wall();
+        if wall < self.s.max_wall_s * 0.40 || wall >= self.s.max_wall_s * 0.65 {
+            return None;
+        }
+        self.s.early_deliverable_pacing_issued = true;
+        let rem = (self.s.deadline_s - wall).max(1.0).round() as i64;
+        let iv = Intervention::new(
+            "early_deliverable_pacing",
+            &format!(
+                "[Harness note] About {rem}s remain before the task deadline and no deliverable file has been written yet. Move from exploration/scratch work to writing the main deliverable file directly now so you leave enough time to verify and fix any issues."
+            ),
+            "continue",
+        )
+        .with_meta(json!({"wall": (wall * 10.0).round() / 10.0, "deadline_s": self.s.deadline_s, "files_written": files_written}));
+        self.s.interventions.push(iv.clone());
+        Some(iv)
+    }
+
+    /// One-shot non-blocking pacing cue when a finite task deadline (`deadline_s > 0`) is active
+    /// and `budget_notes` is disabled (so `TimeNotes` does not fire). Triggers once at 65% of
+    /// `max_wall_s` so time-boxed runs assemble and verify their main deliverable before wrap-up.
+    pub fn deadline_pacing_note(&mut self) -> Option<Intervention> {
+        if self.settings.budget.budget_notes || self.s.deadline_pacing_issued {
+            return None;
+        }
+        if self.s.deadline_s <= 0.0 || self.s.max_wall_s <= 0.0 {
+            return None;
+        }
+        let wall = self.wall();
+        if wall < self.s.max_wall_s * 0.65 || wall >= self.s.max_wall_s {
+            return None;
+        }
+        self.s.deadline_pacing_issued = true;
+        let rem = (self.s.deadline_s - wall).max(1.0).round() as i64;
+        let iv = Intervention::new(
+            "deadline_pacing",
+            &format!(
+                "[Harness note] About {rem}s remain before the task deadline. If the main deliverable is not written and verified yet, finish a complete working version now, run a fast syntax/runtime check (and visually inspect rendered screenshots for visual/UI outputs), and fix any defects before polishing."
+            ),
+            "continue",
+        )
+        .with_meta(json!({"wall": (wall * 10.0).round() / 10.0, "deadline_s": self.s.deadline_s}));
+        self.s.interventions.push(iv.clone());
+        Some(iv)
     }
 
     /// The dispute rule covers the message that disputes, not the rest of the chat.
@@ -1710,5 +1770,64 @@ mod audit_tests {
         h.insert("timeout".into(), json!(1e30));
         let t3 = handler_timeout("PreToolUse", &h);
         assert_eq!(t3, 3600.0);
+    }
+
+    #[test]
+    fn deadline_pacing_note_fires_once_at_65pct_only_with_finite_deadline() {
+        let mut s = Settings::default();
+        s.budget.budget_notes = false;
+        let s = Arc::new(s);
+
+        // No finite deadline -> never fires.
+        let mut h_unbounded = Hooks::new(s.clone(), HookState::new(&s, "standard", None));
+        h_unbounded.s.t0 = Instant::now() - Duration::from_secs(500);
+        assert!(h_unbounded.deadline_pacing_note().is_none());
+
+        // Finite deadline (240s, max_wall_s=210s): silent before 65% (<136.5s), fires once at 70%.
+        let mut h = Hooks::new(s.clone(), HookState::new(&s, "standard", Some(240.0)));
+        h.s.t0 = Instant::now() - Duration::from_secs(100);
+        assert!(h.deadline_pacing_note().is_none());
+
+        h.s.t0 = Instant::now() - Duration::from_secs(150);
+        let iv = h.deadline_pacing_note().expect("should fire once at 65%+");
+        assert_eq!(iv.name, "deadline_pacing");
+        assert_eq!(iv.control, "continue");
+        assert!(iv.note.contains("verify") || iv.note.contains("verified"), "{}", iv.note);
+        // One-shot: second call returns None.
+        assert!(h.deadline_pacing_note().is_none());
+    }
+
+    #[test]
+    fn early_deliverable_pacing_fires_once_at_40pct_only_when_no_files_written() {
+        let mut s = Settings::default();
+        s.budget.budget_notes = false;
+        let s = Arc::new(s);
+
+        // No finite deadline -> never fires.
+        let mut h_unbounded = Hooks::new(s.clone(), HookState::new(&s, "standard", None));
+        h_unbounded.s.t0 = Instant::now() - Duration::from_secs(500);
+        assert!(h_unbounded.early_deliverable_pacing_note(0).is_none());
+
+        // Finite deadline (240s, max_wall_s=210s): silent before 40% (<84s).
+        let mut h = Hooks::new(s.clone(), HookState::new(&s, "standard", Some(240.0)));
+        h.s.t0 = Instant::now() - Duration::from_secs(60);
+        assert!(h.early_deliverable_pacing_note(0).is_none());
+
+        // At 45% (95s), stays silent when a file has already been written.
+        h.s.t0 = Instant::now() - Duration::from_secs(95);
+        assert!(h.early_deliverable_pacing_note(1).is_none());
+
+        // At 45% with 0 files written -> fires once.
+        let iv = h.early_deliverable_pacing_note(0).expect("should fire once at 40%+ with 0 files written");
+        assert_eq!(iv.name, "early_deliverable_pacing");
+        assert_eq!(iv.control, "continue");
+        assert!(iv.note.contains("no deliverable file"), "{}", iv.note);
+        // One-shot: second call returns None.
+        assert!(h.early_deliverable_pacing_note(0).is_none());
+
+        // Past 65% window -> stays silent (deadline_pacing_note handles >=65%).
+        let mut h_late = Hooks::new(s.clone(), HookState::new(&s, "standard", Some(240.0)));
+        h_late.s.t0 = Instant::now() - Duration::from_secs(150);
+        assert!(h_late.early_deliverable_pacing_note(0).is_none());
     }
 }

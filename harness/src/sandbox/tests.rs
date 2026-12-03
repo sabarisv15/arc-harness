@@ -433,3 +433,147 @@ fn h9_huge_output_is_bounded() {
     assert!(r.stdout.len() < 1200, "{}", r.stdout.len());
     assert!(r.stdout.contains("...[truncated 19999004 chars]...") && r.stdout.trim_end().ends_with("END"), "{}", r.stdout);
 }
+
+#[test]
+fn host_tool_caches_preserve_playwright_and_node_paths_without_secrets() {
+    let get = |k: &str| match k {
+        "HOME" => Some("/fakehome".to_string()),
+        "ARCNAVE_LLM_API_KEY" => Some("secret".to_string()),
+        _ => None,
+    };
+    let exists = |p: &Path| {
+        let s = p.to_string_lossy();
+        s == "/fakehome/.cache/ms-playwright" || s == "/fakehome/node_modules"
+    };
+    let got = detect_host_tool_caches(get, exists);
+    assert!(got.iter().any(|(k, v)| k == "PLAYWRIGHT_BROWSERS_PATH" && v == "/fakehome/.cache/ms-playwright"), "{got:?}");
+    assert!(got.iter().any(|(k, v)| k == "NODE_PATH" && v == "/fakehome/node_modules"), "{got:?}");
+    assert!(!got.iter().any(|(k, _)| k.starts_with("ARCNAVE_")), "{got:?}");
+}
+
+#[test]
+fn shared_cache_ro_binds_adds_non_system_dirs_only() {
+    let d = tmpdir("cache_binds");
+    let pw = d.join("ms-playwright");
+    let nm = d.join("node_modules");
+    std::fs::create_dir_all(&pw).unwrap();
+    std::fs::create_dir_all(&nm).unwrap();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let env = vec![
+        ("PLAYWRIGHT_BROWSERS_PATH".to_string(), pw.to_string_lossy().into_owned()),
+        ("NODE_PATH".to_string(), format!("/usr/local/lib/node_modules{sep}{}", nm.to_string_lossy())),
+    ];
+    let binds = shared_cache_ro_binds(&env, &[]);
+    assert!(binds.contains(&pw.to_string_lossy().into_owned()), "{binds:?}");
+    assert!(binds.contains(&nm.to_string_lossy().into_owned()), "{binds:?}");
+    assert!(!binds.iter().any(|b| b.starts_with("/usr/local")), "{binds:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_limits_omit_rlimit_as_and_cpu_while_keeping_fsize() {
+    let sh = "echo AS=$(ulimit -v) CPU=$(ulimit -t) FSIZE=$(ulimit -f)".to_string();
+    let p = Prepared { argv: vec!["sh".into(), "-c".into(), sh], cwd: None, env: None, cleanup: None };
+    let lim = Limits { memory_mb: 512, cpu_seconds: 10, max_file_mb: 64 };
+    let mut c = command(&p, Some(lim));
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let r = run_blocking_c(c, &p.argv, Duration::from_secs(10), None, None).unwrap();
+    assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+    // RLIMIT_AS must not be capped to 512 MB (524288 KB), and RLIMIT_CPU must not be capped to 10s.
+    assert!(!r.stdout.contains("AS=524288"), "RLIMIT_AS should not be capped: {}", r.stdout);
+    assert!(!r.stdout.contains("CPU=10 "), "RLIMIT_CPU should not be capped: {}", r.stdout);
+    // RLIMIT_FSIZE in 512-byte blocks (POSIX sh ulimit -f) or 1024-byte blocks (bash) must be finite.
+    assert!(!r.stdout.contains("FSIZE=unlimited"), "RLIMIT_FSIZE should still be enforced: {}", r.stdout);
+}
+
+#[test]
+fn system_ca_env_allows_only_public_system_cert_paths() {
+    let get = |k: &str| match k {
+        "SSL_CERT_FILE" => Some("/etc/ssl/certs/ca-certificates.crt".to_string()),
+        "NODE_EXTRA_CA_CERTS" => Some("/home/user/.pki/private.pem".to_string()),
+        "CURL_CA_BUNDLE" => Some("/etc/ssl/certs/missing.crt".to_string()),
+        _ => None,
+    };
+    let exists = |p: &Path| {
+        let s = p.to_string_lossy();
+        s == "/etc/ssl/certs/ca-certificates.crt" || s == "/home/user/.pki/private.pem"
+    };
+    let got = detect_system_ca_env(get, exists);
+    assert_eq!(got, vec![("SSL_CERT_FILE".to_string(), "/etc/ssl/certs/ca-certificates.crt".to_string())]);
+}
+
+#[test]
+fn stage_public_nssdb_copies_only_public_trust_files_without_key4() {
+    let d = tmpdir("nssdb_stage");
+    let host_home = d.join("host_home");
+    let src_nss = host_home.join(".pki").join("nssdb");
+    let dst_nss = d.join("staged_nss");
+    std::fs::create_dir_all(&src_nss).unwrap();
+    std::fs::write(src_nss.join("cert9.db"), b"public-ca-db").unwrap();
+    std::fs::write(src_nss.join("pkcs11.txt"), b"library=\n").unwrap();
+    std::fs::write(src_nss.join("key4.db"), b"private-client-keys").unwrap();
+
+    let found = detect_host_public_nssdb(
+        |k| (k == "HOME").then(|| host_home.to_string_lossy().into_owned()),
+        |p| p.is_file(),
+    );
+    assert_eq!(found.as_deref(), Some(src_nss.as_path()));
+    assert!(stage_public_nssdb(&src_nss, &dst_nss));
+    assert!(dst_nss.join("cert9.db").is_file());
+    assert!(dst_nss.join("pkcs11.txt").is_file());
+    assert!(!dst_nss.join("key4.db").exists(), "private key4.db must never be copied into sandbox");
+}
+
+#[test]
+fn runtime_capabilities_reports_node_playwright_and_chromium_path() {
+    let get = |k: &str| match k {
+        "HOME" => Some("/home/tester".to_string()),
+        _ => None,
+    };
+    let dir_exists = |p: &Path| p.to_string_lossy() == "/home/tester/node_modules";
+    let file_exists = |p: &Path| {
+        let s = p.to_string_lossy();
+        s == "/home/tester/node_modules/playwright/index.js" || s == "/opt/pplx-chromium/chrome"
+    };
+    let line = detect_runtime_capabilities(get, file_exists, dir_exists).expect("expected capability line");
+    assert!(line.contains("Node.js Playwright"), "{line}");
+    assert!(line.contains("/opt/pplx-chromium/chrome"), "{line}");
+    assert!(line.contains("http.createServer"), "{line}");
+
+    // With built-in page_probe.js present, advertises the 1-command fast verifier.
+    let probe = PathBuf::from("/opt/arcnave/tools/page_probe.js");
+    let file_exists_with_probe = |p: &Path| file_exists(p) || p == probe.as_path();
+    let probe_line = detect_runtime_capabilities_with_probe(get, file_exists_with_probe, dir_exists, Some(&probe))
+        .expect("expected probe capability line");
+    assert!(probe_line.contains("page_probe.js"), "{probe_line}");
+    assert!(probe_line.contains("--out shot.png"), "{probe_line}");
+    assert!(probe_line.contains("--eval"), "{probe_line}");
+    assert!(probe_line.contains("blank_viewport"), "{probe_line}");
+    assert!(probe_line.contains("Do not write custom Playwright"), "{probe_line}");
+
+    // ensure_page_probe_js returns an existing file.
+    let resolved = ensure_page_probe_js().expect("page_probe.js should materialize");
+    assert!(resolved.is_file(), "expected file at {}", resolved.display());
+
+    // No browser or Playwright installed -> None.
+    assert!(detect_runtime_capabilities(|_| None, |_| false, |_| false).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn run_blocking_preserves_stdout_and_returns_quickly_with_detached_pipe_holder() {
+    // Spawn a short-lived shell that prints stdout, forks a detached sleeper inheriting FD 1/2,
+    // and exits immediately. Must NOT stall 10-20s or lose the printed stdout.
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", "echo captured-before-bg; (sleep 5 &)"]);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let argv = vec!["/bin/sh".into(), "-c".into(), "echo captured-before-bg; (sleep 5 &)".into()];
+    let t0 = Instant::now();
+    let res = run_blocking(c, &argv, Duration::from_secs(10)).expect("run_blocking ok");
+    let elapsed = t0.elapsed();
+    assert_eq!(res.exit_code, 0);
+    assert!(res.stdout.contains("captured-before-bg"), "stdout lost: {:?}", res.stdout);
+    assert!(elapsed < Duration::from_secs(2), "pipe drain stalled too long: {elapsed:?}");
+}
+
+
