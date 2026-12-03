@@ -255,6 +255,7 @@ async fn main() {
                             }
                         }
                         Err(e) => {
+                            eprintln!("[arc-harness] run error: {e}");
                             rec["stopped_by"] = json!("error");
                             rec["error"] = json!(e.chars().take(2000).collect::<String>());
                         }
@@ -262,6 +263,7 @@ async fn main() {
                     orch.close();
                 }
                 Err(e) => {
+                    eprintln!("[arc-harness] sandbox error: {e}");
                     rec["stopped_by"] = json!("error");
                     rec["error"] = json!(format!("SandboxUnavailable: {e}"));
                 }

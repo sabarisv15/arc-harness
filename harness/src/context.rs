@@ -682,6 +682,66 @@ impl Context {
         saved
     }
 
+    /// Progressive long-run pruning for large-window models (e.g., 200K-1M): once live context grows
+    /// bulky (e.g., >=120K tokens), stub only older *large* tool outputs (>= `min_item_tokens`) outside
+    /// the recent `keep_last_turns` window when doing so frees at least `min_total_gain` tokens.
+    /// Keeps short reads/outputs and protected tools intact, avoiding frequent KV-cache invalidation
+    /// while capping cumulative prompt bloat and attention drift on long sessions.
+    pub fn prune_stale_large_outputs(&mut self, keep_last_turns: i64, min_item_tokens: i64, min_total_gain: i64) -> i64 {
+        let f = self.settings.fixes.clone();
+        let tool_idx: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| role(m) == "tool")
+            .map(|(i, _)| i)
+            .collect();
+        let cut = if keep_last_turns > 0 {
+            &tool_idx[..tool_idx.len().saturating_sub(keep_last_turns as usize)]
+        } else {
+            &tool_idx[..]
+        };
+        let mut todo: Vec<(usize, i64)> = vec![];
+        for &i in cut {
+            let m = &self.messages[i];
+            let Some(c) = m.get("content").and_then(Value::as_str) else { continue };
+            let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+            if c.starts_with("[tool output masked")
+                || c.starts_with("[tool result cleared")
+                || f.clear_exclude_tools.iter().any(|x| x == name)
+                || PROTECTED_TOOLS.contains(&name)
+            {
+                continue;
+            }
+            let t = estimate_tokens(c);
+            if t >= min_item_tokens {
+                todo.push((i, t));
+            }
+        }
+        let gain: i64 = todo.iter().map(|x| x.1).sum();
+        if todo.is_empty() || gain < min_total_gain.max(1) {
+            return 0;
+        }
+        self.invalidate_from(todo[0].0);
+        let mut saved = 0;
+        for (i, t) in todo {
+            let m = &mut self.messages[i];
+            let c = text_of(m).to_string();
+            let s = strip(&c);
+            let head: String = if s.is_empty() {
+                String::new()
+            } else {
+                splitlines(s)[0].chars().take(120).collect()
+            };
+            let name = m.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+            let stub = format!("[tool output masked: {name}, ~{t} tokens. first line: {head}]");
+            saved += (t - estimate_tokens(&stub)).max(0);
+            m["content"] = json!(stub);
+            self.masked += 1;
+        }
+        saved
+    }
+
     /// messages[i] is about to change: keep the server-counted size of the unchanged prefix before it.
     fn invalidate_from(&mut self, i: usize) {
         if !self.anchored() {
@@ -994,7 +1054,20 @@ impl Context {
         let trigger = (win / 2).max(win - reserve);
         info.insert("trigger".into(), json!(trigger));
         let tb = info["tokens_before"].as_i64().unwrap_or(0);
-        let before = self.auto_clear(&mut info, tb, trigger);
+        let mut before = self.auto_clear(&mut info, tb, trigger);
+        // On large-window models (>=200K) where clear_trigger is far above 120K, progressively prune
+        // only bulky stale tool outputs (>=1.5K tokens each, >=15K total gain) once live context
+        // reaches 120K tokens so long runs do not suffer attention drift or unbounded prompt burn.
+        const STALE_PRUNE_THRESHOLD: i64 = 120_000;
+        if before >= STALE_PRUNE_THRESHOLD && before < self.clear_trigger(trigger) {
+            let keep = self.settings.budget.keep_last_turns_unmasked.max(4);
+            let pruned = self.prune_stale_large_outputs(keep, 1_500, 15_000);
+            if pruned > 0 {
+                info.insert("stale_pruned".into(), json!(pruned));
+                before = self.total_tokens();
+                info.insert("tokens_before".into(), json!(before));
+            }
+        }
         self.clear_warning(&mut info, before, trigger);
         let forced = fx && std::mem::take(&mut self.force_compact);
         if forced {
@@ -1126,15 +1199,27 @@ impl Context {
         if b.auto_compact {
             return self.enforce_auto(llm, info).await;
         }
-        if info["tokens_before"].as_i64().unwrap_or(0) > b.mask_observations_after_tokens {
-            let m = self.mask_old_observations(b.keep_last_turns_unmasked, b.mask_observations_after_tokens.div_euclid(20));
+        // Scale static non-auto thresholds proportionally on large-window (>128K) models only when left at
+        // legacy 60K/85K/100K defaults so explicit user/test caps are respected verbatim.
+        let win = self.window(llm).await;
+        let is_legacy_defaults = b.mask_observations_after_tokens == 60_000
+            && b.summarize_after_tokens == 85_000
+            && b.hard_context_limit_tokens == 100_000;
+        let (mask_after, summarize_after, hard_limit) = if win > 128_000 && is_legacy_defaults {
+            let hard = (win - self.settings.budget.auto_compact_reserve_tokens.max(self.out_reserve)).max(b.hard_context_limit_tokens);
+            ((hard * 6) / 10, (hard * 85) / 100, hard)
+        } else {
+            (b.mask_observations_after_tokens, b.summarize_after_tokens, b.hard_context_limit_tokens)
+        };
+        if info["tokens_before"].as_i64().unwrap_or(0) > mask_after {
+            let m = self.mask_old_observations(b.keep_last_turns_unmasked, mask_after.div_euclid(20));
             info.insert("masked".into(), json!(m));
         }
-        if self.total_tokens() > b.summarize_after_tokens && self.settings.fixes.clear_tool_results {
+        if self.total_tokens() > summarize_after && self.settings.fixes.clear_tool_results {
             let c = self.clear_old_tool_results();
             info.insert("cleared".into(), json!(c));
         }
-        let over = self.total_tokens() > b.summarize_after_tokens;
+        let over = self.total_tokens() > summarize_after;
         let gated = match llm.filter(|_| over) {
             Some(_) if !self.pre_compact().await => {
                 info.insert("compact_blocked".into(), json!(true));
@@ -1156,7 +1241,7 @@ impl Context {
         let mut hard_dropped = 0usize;
         // hard limit: drop the oldest steps (an assistant turn with its results and images) until under the cliff;
         // summaries and the user's own messages are kept
-        while self.total_tokens() > b.hard_context_limit_tokens && self.messages.len() > 3 {
+        while self.total_tokens() > hard_limit && self.messages.len() > 3 {
             let len = self.messages.len();
             let mut i = 1;
             while i < len - 2 && (is_summary(&self.messages[i]) || is_typed_user(&self.messages[i])) {
@@ -1289,5 +1374,27 @@ mod audit_tests {
         // First tool message image was stubbed; second still has its image_url.
         assert!(!ctx.messages[0]["content"].as_array().unwrap().iter().any(is_image_part));
         assert!(ctx.messages[1]["content"].as_array().unwrap().iter().any(is_image_part));
+    }
+
+    #[test]
+    fn prune_stale_large_outputs_only_stubs_bulky_older_outputs() {
+        let mut ctx = Context::new(Arc::new(Settings::default()), "sys", "", "", "", "");
+        let bulky = format!("build log header\n{}", "x".repeat(12_000)); // ~3,000 tokens
+        ctx.add_tool_result("c1", "bash", &bulky);
+        ctx.add_tool_result("c2", "read", "short file contents");
+        ctx.add_tool_result("c3", "bash", &bulky);
+        ctx.add_tool_result("c4", "bash", &bulky); // recent (protected by keep_last_turns=2)
+        ctx.add_tool_result("c5", "bash", &bulky); // recent (protected by keep_last_turns=2)
+
+        // Gain threshold too high -> no-op
+        assert_eq!(ctx.prune_stale_large_outputs(2, 1_500, 100_000), 0);
+        // Realistic threshold -> stubs c1 & c3, preserves short c2 and recent c4/c5
+        let saved = ctx.prune_stale_large_outputs(2, 1_500, 3_000);
+        assert!(saved > 3_000, "expected bulky stale logs to be pruned, saved={saved}");
+        assert!(text_of(&ctx.messages[0]).starts_with("[tool output masked: bash,"));
+        assert_eq!(text_of(&ctx.messages[1]), "short file contents");
+        assert!(text_of(&ctx.messages[2]).starts_with("[tool output masked: bash,"));
+        assert_eq!(text_of(&ctx.messages[3]), bulky);
+        assert_eq!(text_of(&ctx.messages[4]), bulky);
     }
 }

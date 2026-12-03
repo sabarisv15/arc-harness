@@ -275,7 +275,7 @@ impl Hooks {
         let iv = Intervention::new(
             "deadline_pacing",
             &format!(
-                "[Harness note] About {rem}s remain before the task deadline. If the main deliverable is not written and verified yet, finish a complete working version now, run a fast syntax/runtime check (and visually inspect rendered screenshots for visual/UI outputs), and fix any defects before polishing."
+                "[Harness note] About {rem}s remain before the task deadline. Assemble, build, and verify a complete working deliverable now (run the real build command, tests, or `check_page` for visual/UI outputs), fix any defects, and remove temporary scratch/install artifacts before finishing."
             ),
             "continue",
         )
