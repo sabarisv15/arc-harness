@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# GIO's memory backend keeps settings inside the headless process, without dconf's session service.
+# https://gnome.pages.gitlab.gnome.org/gtk/gio/overview.html
+export GSETTINGS_BACKEND=memory
+exec "/usr/bin/${0##*/}" "$@"

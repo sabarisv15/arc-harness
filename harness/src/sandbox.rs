@@ -1249,10 +1249,14 @@ impl Sandbox {
         prune(&root, Duration::from_secs(86400));
         let d = root.join(uuid::Uuid::new_v4().simple().to_string());
         std::fs::create_dir(&d).map_err(|e| e.to_string())?;
-        let tmp_host = match &self.scratch { Some(s) => s.join(".tmp"), None => d.join("tmp") };
-        std::fs::create_dir_all(&tmp_host).map_err(|e| e.to_string())?;
-        let tmp = if self.scratch.is_some() { self.bash_path(Some(&tmp_host.to_string_lossy())) }
-                  else { wsl_path(&tmp_host.to_string_lossy()).unwrap_or_default() };
+        // The private mount is writable. The command staging directory is read-only inside WSL.
+        let tmp = if cfg.wsl_private_tmp {
+            "/tmp".to_string()
+        } else {
+            let tmp_host = match &self.scratch { Some(s) => s.join(".tmp"), None => d.join("tmp") };
+            std::fs::create_dir_all(&tmp_host).map_err(|e| e.to_string())?;
+            wsl_path(&tmp_host.to_string_lossy()).ok_or("temporary directory is not on a drive letter")?
+        };
         let lin: Vec<(&str, String)> = vec![
             ("PATH", "/opt/arcnave/bin:/opt/arcnave/venv/bin:/usr/local/bin:/usr/bin:/bin".into()), ("HOME", tmp.clone()),
             ("LANG", "C.UTF-8".into()), ("TMPDIR", tmp.clone()), ("MPLCONFIGDIR", format!("{tmp}/mpl")),
@@ -1296,7 +1300,8 @@ impl Sandbox {
         for k in extra.unset_env.iter().filter(|k| var_ok.is_match(k)) {
             script.push_str(&format!("unset {k}\n")); // sandboxing.md:407 credentials.env_vars deny
         }
-        script.push_str(&format!("cd {} || exit 1\n{cmd}\n", sh_quote(&self.bash_path(None))));
+        let wsl_workdir = wsl_path(&self.workdir).ok_or("folder is not on a drive letter")?;
+        script.push_str(&format!("cd {} || exit 1\n{cmd}\n", sh_quote(&wsl_workdir)));
         std::fs::write(d.join("cmd.sh"), script.as_bytes()).map_err(|e| e.to_string())?;
         let folder = wsl_path(&self.workdir).ok_or("folder is not on a drive letter")?;
         let dw = wsl_path(&d.to_string_lossy()).unwrap_or_default();
@@ -1308,8 +1313,8 @@ impl Sandbox {
             writes.push("/tmp".to_string());
             std::fs::write(d.join("tmpwrap.sh"), WSL_TMP_WRAP.as_bytes()).map_err(|e| e.to_string())?;
         }
-        if self.scratch.is_none() {
-            writes.push(wsl_path(&tmp_host.to_string_lossy()).unwrap_or_default());
+        if !cfg.wsl_private_tmp && self.scratch.is_none() {
+            writes.push(tmp.clone());
         }
         if let Some(sc) = self.scratch.as_ref().and_then(|s| wsl_path(&s.to_string_lossy())) {
             reads.push(sc.clone());

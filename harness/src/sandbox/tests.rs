@@ -203,6 +203,9 @@ fn wsl_private_tmp_mounts_the_chats_own_tmp_before_srt() {
     let dir = p.cleanup.clone().unwrap();
     let conf: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
     assert!(conf["filesystem"]["allowWrite"].as_array().unwrap().contains(&json!("/tmp")));
+    let script = std::fs::read_to_string(dir.join("cmd.sh")).unwrap();
+    assert!(script.contains("export HOME=/tmp\n") && script.contains("export TMPDIR=/tmp\n"), "{script}");
+    assert!(!dir.join("tmp").exists());
     assert_eq!(conf["filesystem"]["denyRead"], json!(["/mnt", "/home", "/root"]));
     let wrap = std::fs::read_to_string(dir.join("tmpwrap.sh")).unwrap();
     assert!(wrap.starts_with("#!/bin/sh\n") && !wrap.contains('\r'));

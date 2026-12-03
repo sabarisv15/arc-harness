@@ -1,4 +1,13 @@
-# Arcnave — current status (2026-11-29)
+# Arcnave — current status (2026-12-03)
+
+## Verified Windows WSL sandbox setup
+
+- The installed desktop app uses `D:\arc-harness`. Its dedicated Ubuntu-24.04 WSL2 distro is stored under `tools/wsl/Ubuntu-24.04` and runs tools as the non-root `arcnave` user through sandbox-runtime 0.0.82.
+- Fixed WSL command path conversion and routed tool home and temporary files to the private writable `/tmp` mount. The release build and three targeted WSL tests passed.
+- The dedicated distro now uses WSL init. A cold start passed without the systemd user-session warning. Ubuntu `ure-java` and headless OpenJDK supply LibreOffice's Java helper, and the headless commands use GIO memory settings.
+- A fresh Arcnave desktop chat ran three Bash checks with exit code 0 and empty stderr. Private temp and read-only tool paths, ImageMagick 7.1.2-36 image resizing, offline Rust/Cargo 1.100.1 compilation and execution, Playwright Core 1.65.2 with Chromium 159.0.8154.6 WebGL, and PyMuPDF 1.28.2 text extraction and rendering all passed.
+- The same chat converted DOCX, XLSX, and PPTX to PDF and verified PDF text extraction, Poppler rendering, and English Tesseract OCR. The LibreOffice call explicitly checked that stderr was empty.
+
 
 One page, rewritten (not appended) when things change. Everything before 2026-11-29 morning, word for word:
 `apps\docs\status-history-to-20261129.md` (1,724 lines). Older history: `apps\docs`.

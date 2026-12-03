@@ -7,6 +7,8 @@ __pycache__/
 *.pyc
 tools/dl/
 tools/libreoffice/
+# Local WSL distro. Keep the setup scripts beside it available to git.
+tools/wsl/Ubuntu-24.04/
 # tools/poppler/ is tracked since 2026-11-24 (the app's PDF page tools need it; no download on a new PC)
 
 # local backups
