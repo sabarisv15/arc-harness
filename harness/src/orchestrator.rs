@@ -427,6 +427,8 @@ pub struct Orchestrator {
     len_boost: bool,
     /// True once a step hits a server stream cut or proactive reasoning cap, keeping follow-up turns on low effort.
     stream_cut_downgrade: bool,
+    reasoning_cap_hits: u32,
+    runaway_thinking_latched: bool,
     /// True if the active provider rejected multimodal `role: "tool"` messages with HTTP 400, falling back to `role: "user"`.
     tool_images_fallback_user: bool,
     /// max_tokens of the last step call
@@ -611,6 +613,20 @@ impl Orchestrator {
                 system = strip(&format!("{}\n\n{}", system[..a].trim_end(), system[bb..].trim_start())).to_string();
             }
         }
+        // Inject pre-installed headless browser / Playwright runtime capabilities into per-session
+        // env_tail (never the static system prompt) when check_page is not offered, so the model
+        // uses the exact pre-installed runtime instead of running `pip install playwright` or
+        // hanging on background `http.server`.
+        if !offered("check_page") && (s.fixes.claude_tools_only || s.fixes.container_env_line) {
+            if let Some(cap) = crate::sandbox::host_runtime_capabilities() {
+                if let Some(pos) = env_tail.rfind("</environment>") {
+                    env_tail.insert_str(pos, &format!("{cap}\n"));
+                } else if !env_tail.is_empty() {
+                    env_tail.push('\n');
+                    env_tail.push_str(&cap);
+                }
+            }
+        }
         let ctx = Context::new(s.clone(), &system, &skills_index, &o.memory_text, &env_tail, &o.instructions_text);
         let traj = Trajectory::new(&session_id, &o.user, None, &s).map_err(|e| SandboxUnavailable(format!("trajectory: {e}")))?;
         let mut hstate = HookState::new(&s, &effort_name, o.deadline_s);
@@ -664,7 +680,7 @@ impl Orchestrator {
             todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
             control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0, auto_row: 0, auto_total: 0, auto_paused: false,
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
-            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
+            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, reasoning_cap_hits: 0, runaway_thinking_latched: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
             switches: ChatSwitches::default(), sandbox_down,
@@ -1001,6 +1017,10 @@ impl Orchestrator {
         }
         self.run_t0 = now_s();
         self.stream_cut_downgrade = false;
+        self.reasoning_cap_hits = 0;
+        self.runaway_thinking_latched = false;
+        self.hooks.s.early_deliverable_pacing_issued = false;
+        self.hooks.s.deadline_pacing_issued = false;
         self.traj.record("task", json!({"text": task}));
         self.emit("task", data!("text" => task));
         let iv = self.hooks.on_user_message(task, self.had_answer);
@@ -1220,7 +1240,17 @@ impl Orchestrator {
 
     fn wall_deadline(&self) -> Option<f64> {
         let h = &self.hooks.s;
-        (h.max_wall_s != 0.0).then(|| now_s() - h.t0.elapsed().as_secs_f64() + h.max_wall_s)
+        if h.max_wall_s == 0.0 {
+            return None;
+        }
+        // When a hard deadline exceeds the soft max_wall_s (margin window for wrap-up verification),
+        // let shell commands use up to (deadline_s - 3s) instead of clamping immediately to 1s.
+        let hard = if h.deadline_s > h.max_wall_s {
+            (h.deadline_s - 3.0).max(h.max_wall_s)
+        } else {
+            h.max_wall_s
+        };
+        Some(now_s() - h.t0.elapsed().as_secs_f64() + hard)
     }
 
     fn end_interrupted(&mut self, stopped_by: &str, header: &str, error: &str) {
@@ -2475,6 +2505,23 @@ impl Orchestrator {
                     }
                 }
             }
+            if !step_budget_emitted {
+                let written_count = self
+                    .tctx
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .written_this_run
+                    .len();
+                if let Some(eiv) = self.hooks.early_deliverable_pacing_note(written_count) {
+                    self.log_hook(&eiv);
+                    pending.push(note(&eiv.name, &eiv.note));
+                }
+                if let Some(div) = self.hooks.deadline_pacing_note() {
+                    self.log_hook(&div);
+                    pending.push(note(&div.name, &div.note));
+                }
+            }
             // Claude Code's task-list reminder: when the list still has open items and many tool calls went by
             // without todo_write, a note asks the model to bring it up to date (the user follows that list; it showed
             // "Load cinematic-visuals skill" in progress for 26 minutes, owner 2026-11-18). Once per todo_write.
@@ -3360,10 +3407,17 @@ impl Orchestrator {
             };
             o.thinking_budget = Some(cap);
         }
-        // Once a turn hits a server stream cut or reasoning-budget cap, stay on low reasoning effort
-        // AND apply a tight server-side thinking_budget ceiling for the remainder of the run so
-        // subsequent turns do not repeatedly hit runaway thinking or upstream streaming timeouts.
-        if self.stream_cut_downgrade && effort_override.is_none() && !thinking_locked(&eff.reasoning_effort) {
+        // Adaptive per-run runaway-reasoning latch: only once repeated (>=2) runaway caps or
+        // mid-reasoning stream cuts prove the upstream endpoint ignores bounded thinking on this
+        // run, disable thinking for the remaining steps of this run (never persists across runs).
+        if (self.runaway_thinking_latched
+            || should_latch_thinking_off_for_run(self.reasoning_cap_hits, &eff.reasoning_effort))
+            && !thinking_locked(&eff.reasoning_effort)
+            && effort_override.is_none()
+        {
+            o.enable_thinking = Some(false);
+            o.thinking_budget = None;
+        } else if self.stream_cut_downgrade && effort_override.is_none() && !thinking_locked(&eff.reasoning_effort) {
             o.reasoning_effort = Some("low".into());
             if eff.thinking_budget > 0 {
                 let tight = eff.thinking_budget.clamp(1024, 2048);
@@ -3417,11 +3471,17 @@ impl Orchestrator {
             } else {
                 None
             };
+            let active_thinking_budget = effective_attempt_thinking_budget(
+                o.thinking_budget,
+                o.reasoning_effort.as_deref(),
+                eff.thinking_budget,
+            );
             let (max_reasoning_chars, max_reasoning_wall_s) = reasoning_caps_for_attempt(
                 stage,
                 &eff.reasoning_effort,
-                o.thinking_budget.unwrap_or(eff.thinking_budget),
+                active_thinking_budget,
                 rem_wall_s,
+                self.stream_cut_downgrade,
             );
             let stream_started = std::time::Instant::now();
             self.hooks.new_stream();
@@ -3484,6 +3544,13 @@ impl Orchestrator {
                         let already_downgraded = self.stream_cut_downgrade;
                         reasoning_cap_retries += 1;
                         self.stream_cut_downgrade = true;
+                        self.reasoning_cap_hits = self.reasoning_cap_hits.saturating_add(1);
+                        if should_latch_thinking_off_for_run(
+                            self.reasoning_cap_hits,
+                            &eff.reasoning_effort,
+                        ) {
+                            self.runaway_thinking_latched = true;
+                        }
                         let tail: String = reasoning_buf.chars().skip(reasoning_len.saturating_sub(6000)).collect();
                         let cue = json!({
                             "role": "user",
@@ -3529,6 +3596,9 @@ impl Orchestrator {
                         self.emit("hook", data!("name" => "reasoning_cap_retry"));
                         continue;
                     }
+                    if reasoning_cap_retries == 0 && stream_retries == 0 {
+                        self.reasoning_cap_hits = 0;
+                    }
                     res = x;
                 }
                 Err(e) => {
@@ -3540,6 +3610,13 @@ impl Orchestrator {
                         // streamed reasoning as transient continuation context so the model does not re-derive
                         // everything from zero into another upstream HTTP stream timeout.
                         if reasoning_len > 1500 {
+                            self.reasoning_cap_hits = self.reasoning_cap_hits.saturating_add(1);
+                            if should_latch_thinking_off_for_run(
+                                self.reasoning_cap_hits,
+                                &eff.reasoning_effort,
+                            ) {
+                                self.runaway_thinking_latched = true;
+                            }
                             let tail: String = reasoning_buf.chars().skip(reasoning_len.saturating_sub(6000)).collect();
                             let cue = json!({
                                 "role": "user",
@@ -4227,33 +4304,57 @@ pub fn output_style_text(s: &Settings) -> Option<String> {
     Some(body.trim().to_string()).filter(|b| !b.is_empty())
 }
 
-/// Compute per-attempt client-side reasoning bounds `(max_reasoning_chars, max_reasoning_wall_s)`
-/// so turns with smaller `thinking_budget` (e.g. light/standard/downgraded follow-ups) recover quickly
-/// instead of burning 45-70s in silent reasoning before an upstream streaming timeout drops the connection.
+/// Resolve the effective thinking budget used for client-side reasoning cap scaling.
+/// When a retry clears `o.thinking_budget` to let `reasoning_effort: "low"` take effect on
+/// providers that mutually exclude both fields, scale down to the low-effort cap instead of
+/// falling back to the un-downgraded base effort's full budget.
+fn effective_attempt_thinking_budget(
+    req_budget: Option<i64>,
+    req_effort: Option<&str>,
+    base_budget: i64,
+) -> i64 {
+    if let Some(b) = req_budget {
+        return b;
+    }
+    if req_effort == Some("low") && base_budget > 0 {
+        return (base_budget / 2).clamp(1024, 2048);
+    }
+    base_budget
+}
+
+/// Compute per-attempt client-side reasoning bounds `(max_reasoning_chars, max_reasoning_wall_s)`.
+/// Gives healthy deep reasoning full single-turn headroom (`budget.max(4000) * 6`, up to `68s`
+/// bounded by remaining wall clock) so complex coding, math, and debugging turns never abort
+/// prematurely, while still catching runaway streams before upstream ~90-100s disconnects.
 fn reasoning_caps_for_attempt(
     stage: &str,
     effort_reasoning: &str,
     active_thinking_budget: i64,
     rem_wall_s: Option<f64>,
+    _already_downgraded: bool,
 ) -> (usize, f64) {
     if stage != "step" || thinking_locked(effort_reasoning) {
         return (usize::MAX, f64::INFINITY);
     }
     let max_chars = if active_thinking_budget > 0 {
-        (active_thinking_budget as usize).max(2048).saturating_mul(5)
+        (active_thinking_budget as usize).max(4000).saturating_mul(6)
     } else {
         usize::MAX
     };
-    let base_wall: f64 = if active_thinking_budget > 0 && active_thinking_budget <= 4000 {
-        45.0
-    } else {
-        68.0
-    };
+    let base_wall: f64 = 68.0;
     let max_wall = match rem_wall_s {
-        Some(rem) => base_wall.min((rem * 0.45).max(20.0)),
+        Some(rem) => base_wall.min((rem * 0.45).max(25.0)),
         None => base_wall,
     };
     (max_chars, max_wall)
+}
+
+/// Latch `enable_thinking: false` for the rest of the current run on non-locked efforts only after
+/// 3 consecutive runaway reasoning caps or mid-reasoning stream cuts in a row (resetting whenever
+/// any turn finishes cleanly). Never disables thinking after isolated hard turns, and never leaks
+/// across independent runs.
+fn should_latch_thinking_off_for_run(consecutive_hits: u32, base_effort: &str) -> bool {
+    !thinking_locked(base_effort) && consecutive_hits >= 3
 }
 
 /// Decide whether a `reasoning_cap_retry` should immediately disable thinking (`enable_thinking: false`)
@@ -4297,22 +4398,46 @@ mod tests_reasoning_cap {
     }
 
     #[test]
-    fn reasoning_caps_scale_with_active_thinking_budget() {
-        let (c_std, w_std) = reasoning_caps_for_attempt("step", "medium", 4000, Some(240.0));
-        assert_eq!(c_std, 20000);
-        assert!((w_std - 45.0).abs() < 1e-6);
+    fn reasoning_caps_preserve_healthy_deep_reasoning_headroom() {
+        let (c_std, w_std) = reasoning_caps_for_attempt("step", "medium", 4000, Some(240.0), false);
+        assert_eq!(c_std, 24000);
+        assert!((w_std - 68.0).abs() < 1e-6);
 
-        let (c_low, w_low) = reasoning_caps_for_attempt("step", "medium", 2048, Some(240.0));
-        assert_eq!(c_low, 10240);
-        assert!((w_low - 45.0).abs() < 1e-6);
+        let (c_step2_low, w_step2_low) = reasoning_caps_for_attempt("step", "medium", 2000, Some(240.0), true);
+        assert_eq!(c_step2_low, 24000);
+        assert!((w_step2_low - 68.0).abs() < 1e-6);
 
-        let (c_hi, w_hi) = reasoning_caps_for_attempt("step", "high", 8000, Some(240.0));
-        assert_eq!(c_hi, 40000);
+        // Tight remaining wall clock bounds wall cap at max(25s, 45% of remaining).
+        let (_, w_tight) = reasoning_caps_for_attempt("step", "medium", 4000, Some(80.0), false);
+        assert!((w_tight - 36.0).abs() < 1e-6);
+
+        let (c_hi, w_hi) = reasoning_caps_for_attempt("step", "high", 8000, Some(240.0), false);
+        assert_eq!(c_hi, 48000);
         assert!((w_hi - 68.0).abs() < 1e-6);
 
-        let (c_lock, w_lock) = reasoning_caps_for_attempt("step", "xhigh", 16000, Some(240.0));
+        let (c_lock, w_lock) = reasoning_caps_for_attempt("step", "xhigh", 16000, Some(240.0), true);
         assert_eq!(c_lock, usize::MAX);
         assert!(w_lock.is_infinite());
+    }
+
+    #[test]
+    fn runaway_latch_requires_three_consecutive_hits_and_never_triggers_on_locked_efforts() {
+        assert!(!should_latch_thinking_off_for_run(0, "medium"));
+        assert!(!should_latch_thinking_off_for_run(1, "medium"));
+        assert!(!should_latch_thinking_off_for_run(2, "medium"));
+        assert!(should_latch_thinking_off_for_run(3, "medium"));
+        assert!(should_latch_thinking_off_for_run(3, "high"));
+        assert!(!should_latch_thinking_off_for_run(3, "xhigh"));
+        assert!(!should_latch_thinking_off_for_run(3, "max"));
+    }
+
+    #[test]
+    fn low_effort_retry_without_explicit_budget_uses_stepped_down_cap() {
+        assert_eq!(effective_attempt_thinking_budget(None, Some("low"), 4000), 2000);
+        assert_eq!(effective_attempt_thinking_budget(None, Some("low"), 8000), 2048);
+        assert_eq!(effective_attempt_thinking_budget(None, Some("medium"), 4000), 4000);
+        assert_eq!(effective_attempt_thinking_budget(Some(1500), Some("low"), 4000), 1500);
+        assert_eq!(effective_attempt_thinking_budget(None, Some("low"), 0), 0);
     }
 }
 

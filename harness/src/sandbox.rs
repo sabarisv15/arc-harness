@@ -273,6 +273,121 @@ pub fn detect_host_tool_caches(
     out
 }
 
+const EMBEDDED_PAGE_PROBE_JS: &str = include_str!("../tools/page_probe.js");
+
+/// Locate or materialize the universal headless browser verifier script (`page_probe.js`).
+/// Prefers the repository/install copy under `<root>/tools/page_probe.js` and falls back to a
+/// shared copy in the system temp directory so standalone binaries work from any cwd.
+pub fn ensure_page_probe_js() -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    let root = crate::config::install_root();
+    cands.push(root.join("tools").join("page_probe.js"));
+    cands.push(root.join("harness").join("tools").join("page_probe.js"));
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().take(5) {
+            cands.push(anc.join("tools").join("page_probe.js"));
+            cands.push(anc.join("harness").join("tools").join("page_probe.js"));
+        }
+    }
+    if let Some(found) = cands.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let fallback = std::env::temp_dir().join("arcnave_page_probe.js");
+    let up_to_date = std::fs::read_to_string(&fallback)
+        .map(|s| s == EMBEDDED_PAGE_PROBE_JS)
+        .unwrap_or(false);
+    if !up_to_date {
+        let _ = std::fs::write(&fallback, EMBEDDED_PAGE_PROBE_JS);
+    }
+    fallback.is_file().then_some(fallback)
+}
+
+/// Detect pre-installed headless browser / Playwright runtime capabilities so `<environment>`
+/// gives the model accurate local verification tooling paths instead of guessing or running
+/// `pip install playwright` / downloading browsers unnecessarily.
+pub fn detect_runtime_capabilities_with_probe(
+    get: impl Fn(&str) -> Option<String>,
+    file_exists: impl Fn(&Path) -> bool,
+    dir_exists: impl Fn(&Path) -> bool,
+    probe_js: Option<&Path>,
+) -> Option<String> {
+    let caches = detect_host_tool_caches(&get, &dir_exists);
+    let pw_browsers = caches
+        .iter()
+        .find(|(k, _)| k == "PLAYWRIGHT_BROWSERS_PATH")
+        .map(|(_, v)| v.as_str());
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let node_pw_mod = caches
+        .iter()
+        .find(|(k, _)| k == "NODE_PATH")
+        .and_then(|(_, v)| {
+            v.split(sep).find_map(|dir| {
+                let d = Path::new(dir.trim());
+                if file_exists(&d.join("playwright/index.js")) {
+                    Some("playwright")
+                } else if file_exists(&d.join("playwright-core/index.js")) {
+                    Some("playwright-core")
+                } else {
+                    None
+                }
+            })
+        });
+
+    let chrome_candidates = [
+        "/opt/pplx-chromium/chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+    ];
+    let chrome_path = chrome_candidates
+        .iter()
+        .copied()
+        .find(|p| file_exists(Path::new(p)));
+
+    let probe = probe_js
+        .filter(|p| file_exists(p))
+        .map(|p| p.to_string_lossy().into_owned());
+
+    match (node_pw_mod, chrome_path, pw_browsers, probe) {
+        (Some(_), Some(chrome), _, Some(probe_path)) => Some(format!(
+            "- Pre-installed fast headless web/Canvas/WebGL verifier (~6-15s): run `node {probe_path} <file.html> --out shot.png [--wait 2000] [--eval \"<js>\"] [--click \"Label:alt.png\"]` (pre-checks inline JS syntax in <50ms, uses pre-installed Node.js Playwright + Chromium at `{chrome}` with WebGL SwiftShader flags, serves locally on port 0, captures `page_errors`, `console_errors`, `console_warnings`, `console_logs`, `blank_viewport` luma check, optional `--eval` result, and repeatable `--click \"Label:out.png\"` shots to inspect immediately with `read`). Do not write custom Playwright `.js`/`.mjs` scripts, do not `pip install playwright`, and do not start background `http.server`."
+        )),
+        (Some(_), None, Some(_), Some(probe_path)) => Some(format!(
+            "- Pre-installed fast headless web/Canvas/WebGL verifier (~6-15s): run `node {probe_path} <file.html> --out shot.png [--wait 2000] [--eval \"<js>\"] [--click \"Label:alt.png\"]` (pre-checks inline JS syntax in <50ms, uses pre-installed Node.js Playwright, serves locally on port 0, captures `page_errors`, `console_errors`, `console_warnings`, `console_logs`, `blank_viewport` luma check, optional `--eval` result, and repeatable `--click \"Label:out.png\"` shots to inspect immediately with `read`). Do not write custom Playwright `.js`/`.mjs` scripts, do not `pip install playwright`, and do not start background `http.server`."
+        )),
+        (Some(pw_mod), Some(chrome), _, None) => Some(format!(
+            "- Pre-installed browser verification runtime: Node.js Playwright (`require('{pw_mod}')` via NODE_PATH) with Chromium at `{chrome}` (for WebGL/Canvas pass `--no-sandbox --use-gl=angle --use-angle=swiftshader --enable-webgl --ignore-gpu-blocklist`). Do not `pip install playwright` or download browsers; use `file://` or an ephemeral in-process `http.createServer` with `process.exit(0)` instead of background `http.server`."
+        )),
+        (Some(pw_mod), None, Some(_), None) => Some(format!(
+            "- Pre-installed browser verification runtime: Node.js Playwright (`require('{pw_mod}')` via NODE_PATH, `PLAYWRIGHT_BROWSERS_PATH` pre-configured). Do not `pip install playwright` or download browsers; use `file://` or an ephemeral in-process `http.createServer` with `process.exit(0)` instead of background `http.server`."
+        )),
+        (None, Some(chrome), _, _) => Some(format!(
+            "- Pre-installed headless Chromium binary at `{chrome}`. Do not download browsers; pass `--no-sandbox` when launching headless checks."
+        )),
+        _ => None,
+    }
+}
+
+pub fn detect_runtime_capabilities(
+    get: impl Fn(&str) -> Option<String>,
+    file_exists: impl Fn(&Path) -> bool,
+    dir_exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    detect_runtime_capabilities_with_probe(get, file_exists, dir_exists, None)
+}
+
+/// Detect pre-installed browser verification runtime on the host filesystem.
+pub fn host_runtime_capabilities() -> Option<String> {
+    let probe = ensure_page_probe_js();
+    detect_runtime_capabilities_with_probe(
+        |k| std::env::var(k).ok(),
+        |p| p.is_file(),
+        |p| p.is_dir(),
+        probe.as_deref(),
+    )
+}
+
 /// Detect public system TLS CA bundle environment variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
 /// `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`) so networked commands (curl,
 /// python requests, Node.js, pip) work cleanly behind corporate/sandbox TLS certificates without
@@ -311,6 +426,54 @@ pub fn detect_system_ca_env(
     out
 }
 
+/// Detect the host user's NSS certificate trust database (`$HOME/.pki/nssdb`) when it contains the
+/// public trust store files (`cert9.db` and `pkcs11.txt`). Chromium/Firefox/NSS on Linux ignore
+/// `SSL_CERT_FILE` and read `$HOME/.pki/nssdb` instead, so sandboxed commands whose `HOME` is
+/// redirected fail TLS verification behind corporate/proxy/local CAs unless this public trust store
+/// is staged into the sandbox home.
+pub fn detect_host_public_nssdb(
+    get_home: impl Fn(&str) -> Option<String>,
+    file_exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let host_home = get_home("HOME")?;
+    let trimmed = host_home.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dir = Path::new(trimmed).join(".pki").join("nssdb");
+    if file_exists(&dir.join("cert9.db")) && file_exists(&dir.join("pkcs11.txt")) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Stage ONLY the public NSS CA trust files (`cert9.db`, `pkcs11.txt`) into a writable target
+/// directory so Chromium/NSS (`NSS_InitReadWrite`) can trust host-installed CAs without ever
+/// exposing private client keys (`key4.db`) or mutating the host `~/.pki/nssdb`.
+pub fn stage_public_nssdb(host_nssdb: &Path, target_dir: &Path) -> bool {
+    if std::fs::create_dir_all(target_dir).is_err() {
+        return false;
+    }
+    let mut ok = true;
+    for name in ["cert9.db", "pkcs11.txt"] {
+        let src = host_nssdb.join(name);
+        let dst = target_dir.join(name);
+        let need_copy = match (std::fs::metadata(&src), std::fs::metadata(&dst)) {
+            (Ok(sm), Ok(dm)) => sm.len() != dm.len() || sm.modified().ok() != dm.modified().ok(),
+            (Ok(_), Err(_)) => true,
+            _ => {
+                ok = false;
+                false
+            }
+        };
+        if need_copy && std::fs::copy(&src, &dst).is_err() {
+            ok = false;
+        }
+    }
+    ok && target_dir.join("cert9.db").is_file() && target_dir.join("pkcs11.txt").is_file()
+}
+
 /// Extract read-only bind mounts required by `PLAYWRIGHT_BROWSERS_PATH` and `NODE_PATH` in `env`
 /// that are not already covered by standard read-only mounts (`/usr`, `/usr/local`, `/opt`, `ro_binds`).
 pub fn shared_cache_ro_binds(env: &[(String, String)], existing_ro_binds: &[String]) -> Vec<String> {
@@ -333,6 +496,14 @@ pub fn shared_cache_ro_binds(env: &[(String, String)], existing_ro_binds: &[Stri
                 if Path::new(part).is_dir() && !covered(part, &binds) {
                     binds.push(part.to_string());
                 }
+            }
+        }
+    }
+    // Also expose the built-in read-only page_probe.js directory inside bwrap sandboxes.
+    if let Some(probe) = ensure_page_probe_js() {
+        if let Some(parent) = probe.parent().and_then(|p| p.to_str()) {
+            if Path::new(parent).is_dir() && !covered(parent, &binds) {
+                binds.push(parent.to_string());
             }
         }
     }
@@ -1242,6 +1413,16 @@ impl Sandbox {
         for cache_dir in shared_cache_ro_binds(env, &self.ro_binds) {
             a.extend(["--ro-bind".into(), cache_dir.clone(), cache_dir]);
         }
+        // Stage host public NSS CA trust store (`cert9.db` + `pkcs11.txt`, never `key4.db`) into a
+        // writable directory outside /work so Chromium/NSS trusts host CAs when HOME=/work.
+        if self.network {
+            if let Some(host_nss) = detect_host_public_nssdb(|k| std::env::var(k).ok(), |p| p.is_file()) {
+                let staged = Path::new(&self.settings.paths.data_dir).join("sandbox-nssdb");
+                if stage_public_nssdb(&host_nss, &staged) {
+                    a.extend(["--bind".into(), staged.to_string_lossy().into_owned(), "/work/.pki/nssdb".into()]);
+                }
+            }
+        }
         for (k, v) in env {
             a.extend(["--setenv".into(), k.clone(), v.clone()]);
         }
@@ -1381,6 +1562,18 @@ impl Sandbox {
                 if !home_passed {
                     if let Some(h) = env.iter_mut().find(|(k, _)| k == "HOME") {
                         h.1 = self.workdir.clone();
+                    }
+                    // When HOME is redirected to a non-git workdir with network enabled, stage only
+                    // public NSS CA trust files (`cert9.db`, `pkcs11.txt`) so headless Chromium/NSS
+                    // trusts host/proxy CAs without polluting git working trees or copying key4.db.
+                    let wd = Path::new(&self.workdir);
+                    if self.network && !wd.join(".git").exists() {
+                        if let Some(host_nss) = detect_host_public_nssdb(|k| std::env::var(k).ok(), |p| p.is_file()) {
+                            let target = wd.join(".pki").join("nssdb");
+                            if !target.join("cert9.db").is_file() {
+                                let _ = stage_public_nssdb(&host_nss, &target);
+                            }
+                        }
                     }
                 }
                 Ok(Prepared { argv: vec![sh, "-lc".into(), cmd.into()], cwd: Some(self.workdir.clone()), env: Some(env),
@@ -1847,17 +2040,20 @@ impl Capture {
         }
     }
 
-    fn read_from(mut self, mut r: Box<dyn Read + Send>) -> Self {
+    fn read_from_shared(cap: Arc<std::sync::Mutex<Self>>, mut r: Box<dyn Read + Send>) {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match r.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => self.push(&buf[..n]),
+                Ok(n) => {
+                    if let Ok(mut g) = cap.lock() {
+                        g.push(&buf[..n]);
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        self
     }
 
     /// The text and whether it was cut: `truncate(text, limit)` when a limit was set, all of it when not.
@@ -1877,6 +2073,11 @@ impl Capture {
     }
 }
 
+/// Maximum time to keep draining stdout/stderr pipes after the child process itself has already
+/// exited. Bounds detached-grandchild pipe hangs (e.g. a forgotten background server holding FD 1/2
+/// open) while still capturing all bytes already flushed by the exited command.
+const POST_EXIT_PIPE_DRAIN_MS: u64 = 300;
+
 /// Spawn `c`, read both pipes, and kill the whole tree at the timeout (exit code 124).
 fn run_blocking(c: Command, argv: &[String], timeout: Duration) -> Result<ExecResult, String> {
     run_blocking_c(c, argv, timeout, None, None)
@@ -1890,10 +2091,13 @@ fn run_blocking_c(mut c: Command, argv: &[String], timeout: Duration, cancel: Op
         let job = Job::new().filter(|j| j.assign(&child));
         let (keep_out, keep_err) = (keep.map(|k| k.0), keep.map(|k| k.1));
         let read_all = |r: Box<dyn Read + Send>, limit: Option<usize>| {
-            std::thread::spawn(move || Capture::new(limit).read_from(r))
+            let cap = Arc::new(std::sync::Mutex::new(Capture::new(limit)));
+            let cap_t = cap.clone();
+            let h = std::thread::spawn(move || Capture::read_from_shared(cap_t, r));
+            (h, cap)
         };
-        let out_t = read_all(Box::new(child.stdout.take().unwrap()), keep_out);
-        let err_t = read_all(Box::new(child.stderr.take().unwrap()), keep_err);
+        let (out_t, out_cap) = read_all(Box::new(child.stdout.take().unwrap()), keep_out);
+        let (err_t, err_cap) = read_all(Box::new(child.stderr.take().unwrap()), keep_err);
         let mut timed_out = false;
         let code = loop {
             match child.try_wait() {
@@ -1913,17 +2117,25 @@ fn run_blocking_c(mut c: Command, argv: &[String], timeout: Duration, cancel: Op
                 Err(e) => return Err(e.to_string()),
             }
         };
-        // a process that left the tree may still hold a pipe: wait for the readers at most 10 s
-        let join = |t: std::thread::JoinHandle<Capture>, limit: Option<usize>| {
-            let t1 = Instant::now();
-            while !t.is_finished() && t1.elapsed() < Duration::from_secs(10) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let c = if t.is_finished() { t.join().unwrap_or_default() } else { Capture::default() };
-            c.finish(limit)
+        // A detached grandchild may still hold stdout/stderr open after `child` exits. Wait up to one
+        // shared bounded drain window for both reader threads to hit EOF, then snapshot whatever bytes
+        // were already captured instead of stalling 10-20s and discarding all output.
+        let drain_deadline = Instant::now() + Duration::from_millis(POST_EXIT_PIPE_DRAIN_MS);
+        while (!out_t.is_finished() || !err_t.is_finished()) && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if out_t.is_finished() {
+            let _ = out_t.join();
+        }
+        if err_t.is_finished() {
+            let _ = err_t.join();
+        }
+        let take = |cap: Arc<std::sync::Mutex<Capture>>, limit: Option<usize>| {
+            let mut g = cap.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *g).finish(limit)
         };
-        let (out, t1) = join(out_t, keep_out);
-        let (err, t2) = join(err_t, keep_err);
+        let (out, t1) = take(out_cap, keep_out);
+        let (err, t2) = take(err_cap, keep_err);
         Ok(ExecResult { stdout: out, stderr: err, exit_code: code, duration_s: t0.elapsed().as_secs_f64(), timed_out,
                         truncated: t1 || t2 })
     }

@@ -703,7 +703,8 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
     mark_read(ctx, &p, Some(&data), true);
     let msg = format!("{} {path} ({} chars{})", if existed { "replaced" } else { "created" }, content.chars().count(),
                       if enc.is_empty() { String::new() } else { format!("; kept the file's {enc} encoding") });
-    Ok(msg + &security_note(ctx, &path, &content))
+    let syn = syntax_note(ctx, &p, &content).await;
+    Ok(msg + &security_note(ctx, &path, &content) + &syn)
 }
 
 // ------------------------------------------------------------------ security reminder (CC1-26-5, CC1-26-6)
@@ -756,6 +757,238 @@ fn security_note(ctx: &ToolContext, path: &str, added: &str) -> String {
     }
     format!("\nSecurity reminder: {path} now uses {} - code like this can run commands or code taken from its input, or \
              change CI; check that no untrusted text can reach it (or use a safer form).", new.join(", "))
+}
+
+// ------------------------------------------------------------------ automatic post-write/edit syntax check
+
+const SYNTAX_CHECK_MAX_BYTES: usize = 512 * 1024;
+const SYNTAX_CHECK_TIMEOUT_MS: u64 = 2000;
+
+/// Compact multiline compiler/parser stderr into a crisp single-paragraph diagnostic.
+fn compact_syntax_err(stderr: &str) -> String {
+    let kept: Vec<&str> = stderr
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.starts_with("at ")
+                && !t.starts_with("Node.js v")
+                && !t.starts_with("(node:")
+                && !t.starts_with("(Use `node --trace-warnings")
+                && !t.starts_with("Traceback (most recent call last):")
+        })
+        .take(6)
+        .collect();
+    let joined = kept.join(" | ");
+    if joined.chars().count() > 360 {
+        format!("{}...", joined.chars().take(357).collect::<String>())
+    } else {
+        joined
+    }
+}
+
+/// Run a fast bounded external syntax checker (`node --check` or `python3 ast.parse`) with stdin or file arg.
+/// Returns `Ok(())` when valid or when the runtime binary is missing/timed out (never blocks writes).
+async fn run_syntax_cmd(program: &str, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let prog = program.to_string();
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let owned_stdin = stdin_bytes.map(|b| b.to_vec());
+
+    let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut cmd = Command::new(&prog);
+        cmd.args(&owned_args)
+            .stdin(if owned_stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let Ok(mut child) = cmd.spawn() else {
+            return Ok(());
+        };
+        // Drain stderr on a tiny helper thread so writing stdin can never deadlock on a full pipe.
+        let mut stderr_pipe = child.stderr.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut p) = stderr_pipe {
+                let _ = p.take(16 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        if let Some(bytes) = owned_stdin {
+            if let Some(mut sin) = child.stdin.take() {
+                let _ = sin.write_all(&bytes);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(SYNTAX_CHECK_TIMEOUT_MS);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let stderr_bytes = reader.join().unwrap_or_default();
+        let Some(status) = status else {
+            return Ok(());
+        };
+        if status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let msg = compact_syntax_err(&stderr);
+            if msg.is_empty() {
+                Err(format!("{prog} syntax check failed"))
+            } else {
+                Err(msg)
+            }
+        }
+    })
+    .await;
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Ok(()),
+    }
+}
+
+/// Extract inline `<script ...>...</script>` blocks from HTML with 1-based start line, tag attributes, and body.
+fn extract_html_scripts(html: &str) -> Vec<(usize, String, String)> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?is)<script\b([^>]*)>(.*?)</script>").unwrap()
+    });
+    let mut out = Vec::new();
+    for cap in re.captures_iter(html) {
+        let full = cap.get(0).unwrap();
+        let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let body_m = cap.get(2).unwrap();
+        let body = body_m.as_str();
+        if body.trim().is_empty() {
+            continue;
+        }
+        // Skip external scripts (`<script src="...">`).
+        let attrs_lower = attrs.to_ascii_lowercase();
+        if attrs_lower.contains("src=") || attrs_lower.contains("src =") {
+            continue;
+        }
+        let start_line = html[..body_m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
+        let _ = full;
+        out.push((start_line, attrs_lower, body.to_string()));
+    }
+    out
+}
+
+/// Fast universal syntax check for `.json`, `.js`/`.mjs`/`.cjs`, `.html`/`.htm`, and `.py`.
+/// Returns `Some(diagnostic)` only when a real syntax error is found; `None` when valid or unsupported.
+pub async fn check_file_syntax(path: &Path, text: &str) -> Option<String> {
+    if text.len() > SYNTAX_CHECK_MAX_BYTES || text.trim().is_empty() {
+        return None;
+    }
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "json" => serde_json::from_str::<Value>(text)
+            .err()
+            .map(|e| format!("JSON syntax error: {e}")),
+        "mjs" => run_syntax_cmd("node", &["--input-type=module", "--check"], Some(text.as_bytes()))
+            .await
+            .err()
+            .map(|e| format!("JS module syntax error: {e}")),
+        "cjs" => run_syntax_cmd("node", &["--input-type=commonjs", "--check"], Some(text.as_bytes()))
+            .await
+            .err()
+            .map(|e| format!("JS syntax error: {e}")),
+        "js" => match run_syntax_cmd("node", &["--check"], Some(text.as_bytes())).await {
+            Ok(()) => None,
+            Err(e) => {
+                // Retry as ES module when `.js` uses top-level `import`/`export` outside package `"type":"module"`.
+                let el = e.to_ascii_lowercase();
+                if el.contains("cannot use import statement")
+                    || el.contains("unexpected token 'export'")
+                    || el.contains("es module")
+                {
+                    run_syntax_cmd("node", &["--input-type=module", "--check"], Some(text.as_bytes()))
+                        .await
+                        .err()
+                        .map(|e2| format!("JS module syntax error: {e2}"))
+                } else {
+                    Some(format!("JS syntax error: {e}"))
+                }
+            }
+        },
+        "html" | "htm" => {
+            for (start_line, attrs, body) in extract_html_scripts(text) {
+                let type_val = attrs
+                    .split("type")
+                    .nth(1)
+                    .and_then(|rest| rest.trim_start().strip_prefix('='))
+                    .map(|rest| {
+                        let t = rest.trim_start();
+                        if let Some(q) = t.strip_prefix('"') {
+                            q.split('"').next().unwrap_or("")
+                        } else if let Some(q) = t.strip_prefix('\'') {
+                            q.split('\'').next().unwrap_or("")
+                        } else {
+                            t.split_whitespace().next().unwrap_or("")
+                        }
+                    })
+                    .unwrap_or("")
+                    .trim();
+                match type_val {
+                    "importmap" | "application/json" | "application/ld+json" => {
+                        if let Err(e) = serde_json::from_str::<Value>(&body) {
+                            return Some(format!("HTML <script type=\"{type_val}\"> JSON error near line {start_line}: {e}"));
+                        }
+                    }
+                    "" | "text/javascript" | "application/javascript" | "module" => {
+                        let args: &[&str] = if type_val == "module" {
+                            &["--input-type=module", "--check"]
+                        } else {
+                            &["--check"]
+                        };
+                        if let Err(e) = run_syntax_cmd("node", args, Some(body.as_bytes())).await {
+                            return Some(format!("HTML inline <script> JS syntax error (script starts at line {start_line}): {e}"));
+                        }
+                    }
+                    // Skip non-JS script blocks (GLSL shaders like `x-shader/x-vertex`, templates, data blocks).
+                    _ => {}
+                }
+            }
+            None
+        }
+        "py" => {
+            let p_str = path.to_string_lossy();
+            run_syntax_cmd(
+                "python3",
+                &[
+                    "-c",
+                    "import ast,sys; ast.parse(open(sys.argv[1],'rb').read(), sys.argv[1])",
+                    p_str.as_ref(),
+                ],
+                None,
+            )
+            .await
+            .err()
+            .map(|e| format!("Python syntax error: {e}"))
+        }
+        _ => None,
+    }
+}
+
+/// Append a concise `[syntax check]` note after `write` / `edit` ONLY when a real syntax error is detected.
+async fn syntax_note(ctx: &ToolContext, path: &Path, text: &str) -> String {
+    if !(ctx.settings.fixes.claude_tools_only || ctx.settings.fixes.container_env_line) {
+        return String::new();
+    }
+    match check_file_syntax(path, text).await {
+        Some(err) => format!("\n[syntax check] {err} — fix this before running or finishing."),
+        None => String::new(),
+    }
 }
 
 // ------------------------------------------------------------------ edit
@@ -1014,6 +1247,7 @@ async fn edit(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
                 that depend on the surrounding content.";
     }
     msg += &security_note(ctx, &path, &new);
+    msg += &syntax_note(ctx, &p, &out).await;
     Ok(msg)
 }
 
@@ -1805,4 +2039,53 @@ pub fn tools() -> Vec<Tool> {
                    "pattern": {"type": "string", "description": "e.g. **/*.pdf"}}, "required": ["pattern"]}),
                run: run_glob, read_only: true, schema_fn: None, available: None },
     ]
+}
+
+#[cfg(test)]
+mod tests_syntax_check {
+    use super::*;
+
+    #[tokio::test]
+    async fn syntax_check_catches_invalid_json_js_html_and_ignores_valid_or_shaders() {
+        // JSON
+        assert!(check_file_syntax(Path::new("cfg.json"), r#"{"a": 1}"#).await.is_none());
+        let j_err = check_file_syntax(Path::new("cfg.json"), r#"{"a": }"#).await;
+        assert!(j_err.as_deref().unwrap_or("").contains("JSON syntax error"), "{j_err:?}");
+
+        // HTML with valid module script, valid importmap, and GLSL shader script (must NOT false-positive)
+        let good_html = r#"<!doctype html>
+<html><body>
+<script type="importmap">{"imports":{"three":"./three.js"}}</script>
+<script type="x-shader/x-vertex">void main() { gl_Position = vec4(0.0); }</script>
+<script type="module">import * as T from 'three'; const x = 1 + 2; console.log(T, x);</script>
+</body></html>"#;
+        assert!(check_file_syntax(Path::new("scene.html"), good_html).await.is_none());
+
+        // HTML with broken importmap JSON
+        let bad_map = r#"<script type="importmap">{"imports": {bad}}</script>"#;
+        let map_err = check_file_syntax(Path::new("scene.html"), bad_map).await;
+        assert!(map_err.as_deref().unwrap_or("").contains("JSON error"), "{map_err:?}");
+
+        // HTML with broken inline module JS
+        let bad_js = "<html>\n<script type=\"module\">\nconst a = ;\n</script></html>";
+        let js_err = check_file_syntax(Path::new("scene.html"), bad_js).await;
+        assert!(js_err.as_deref().unwrap_or("").contains("JS syntax error"), "{js_err:?}");
+
+        // Plain JS (including ES module syntax in .js)
+        assert!(check_file_syntax(Path::new("app.js"), "import { a } from './b.js'; export const c = a + 1;\n").await.is_none());
+        let plain_err = check_file_syntax(Path::new("app.js"), "function broken( { return 1; }\n").await;
+        assert!(plain_err.as_deref().unwrap_or("").contains("JS syntax error"), "{plain_err:?}");
+
+        // Python
+        let td = std::env::temp_dir().join(format!("arcnave_syn_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&td);
+        let py_good = td.join("ok.py");
+        std::fs::write(&py_good, "def f(x):\n    return x + 1\n").unwrap();
+        assert!(check_file_syntax(&py_good, "def f(x):\n    return x + 1\n").await.is_none());
+        let py_bad = td.join("bad.py");
+        std::fs::write(&py_bad, "def f(:\n    pass\n").unwrap();
+        let py_err = check_file_syntax(&py_bad, "def f(:\n    pass\n").await;
+        assert!(py_err.as_deref().unwrap_or("").contains("Python syntax error"), "{py_err:?}");
+        let _ = std::fs::remove_dir_all(&td);
+    }
 }

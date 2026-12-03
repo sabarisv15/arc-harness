@@ -80,7 +80,14 @@ async fn check(ctx: &ToolContext, root: &Path, p: &Path, path: &str, note: &str,
     let rel: Vec<String> = p.components().skip(root.components().count()).map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let args = json!({"root": root.to_string_lossy(), "rel": rel.join("/"), "allowed": allowed, "wait_ms": wait_ms,
                       "shot": shot.to_string_lossy(), "actions": actions, "shot_dir": td.to_string_lossy()});
-    let argv = vec![cfg.python.clone(), helper("page_probe.py").to_string_lossy().into_owned(), args.to_string()];
+    let argv = if !cfg.python.trim().is_empty() {
+        vec![cfg.python.clone(), helper("page_probe.py").to_string_lossy().into_owned(), args.to_string()]
+    } else if let Some(probe_js) = crate::sandbox::ensure_page_probe_js() {
+        vec!["node".into(), probe_js.to_string_lossy().into_owned(), "--check-page-json".into(), args.to_string()]
+    } else {
+        let _ = std::fs::remove_dir_all(&td);
+        return "[error] browser unavailable: neither browser.python nor Node.js page_probe.js is configured".into();
+    };
     // each step may wait up to 20 s: the time limit grows with the waits asked for (Python: int() of a non-number
     // raised; such a wait counts as 0 here)
     let extra_ms: i64 = actions.iter().filter_map(|a| a.get("wait_ms"))
@@ -99,10 +106,6 @@ async fn check(ctx: &ToolContext, root: &Path, p: &Path, path: &str, note: &str,
         let e: Vec<char> = res.stderr.chars().collect();
         return format!("[error] browser failed: {}", e[e.len().saturating_sub(800)..].iter().collect::<String>());
     };
-    let look = match std::fs::read(&shot) {
-        Ok(b) => ask_vlm(ctx, &[b], &format!("{}{question}", py("browser.LOOK")), "image/png", 4096).await,
-        Err(_) => "(no screenshot)".into(),
-    };
     let mut shot_tokens = 0;
     let attach = ctx.settings.ingest.scan_route == "image";
     if attach {
@@ -110,15 +113,27 @@ async fn check(ctx: &ToolContext, root: &Path, p: &Path, path: &str, note: &str,
             shot_tokens = attach_image(ctx, b, "image/png", &format!("Screenshot of {path} in headless Chromium, {wait_ms} ms after load"));
         }
     }
+    let look = if shot_tokens > 0 {
+        "(see attached screenshot directly)".into()
+    } else {
+        match std::fs::read(&shot) {
+            Ok(b) => ask_vlm(ctx, &[b], &format!("{}{question}", py("browser.LOOK")), "image/png", 4096).await,
+            Err(_) => "(no screenshot)".into(),
+        }
+    };
     // the later screenshots the actions asked for: (label, after, description, attached tokens)
     let mut later = vec![];
     for sh in rj.get("shots").and_then(Value::as_array).cloned().unwrap_or_default() {
         let f = PathBuf::from(sh.get("path").and_then(Value::as_str).unwrap_or(""));
         let Ok(b) = std::fs::read(&f) else { continue };
-        let d = ask_vlm(ctx, std::slice::from_ref(&b), &format!("{}{question}", py("browser.LOOK")), "image/png", 4096).await;
         let t = if attach {
-            attach_image(ctx, b, "image/png", &format!("Screenshot of {path}: {} (after {})", py_str(sh.get("label")), py_str(sh.get("after"))))
+            attach_image(ctx, b.clone(), "image/png", &format!("Screenshot of {path}: {} (after {})", py_str(sh.get("label")), py_str(sh.get("after"))))
         } else { 0 };
+        let d = if t > 0 {
+            "(see attached screenshot directly)".into()
+        } else {
+            ask_vlm(ctx, std::slice::from_ref(&b), &format!("{}{question}", py("browser.LOOK")), "image/png", 4096).await
+        };
         later.push((py_repr(sh.get("label")), py_str(sh.get("after")), d, t));
     }
     let _ = std::fs::remove_dir_all(&td);

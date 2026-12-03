@@ -6,7 +6,38 @@ license: Complete terms in LICENSE.txt
 
 # Web Application Testing
 
-To test local web applications, write native Python Playwright scripts.
+To test local web applications, prefer the pre-installed fast verifier (`page_probe.js` shown in `<environment>` when available) or reuse whichever Playwright runtime (Python or Node.js) and Chromium binary are ALREADY installed before installing anything.
+
+## Fastest Path (1-Command Verification, ~6–15s)
+
+If `<environment>` lists a pre-installed `page_probe.js` verifier, run it directly instead of writing a custom Playwright `.js`/`.mjs` script:
+```bash
+node <page_probe_path> index.html --out shot.png --wait 2000 [--eval "<js>"] [--click "Label:alt.png"]
+```
+- It pre-checks inline `<script>` JS syntax in <50ms before launching Chromium, serves the directory on an ephemeral loopback port (`0`), launches headless Chromium with WebGL SwiftShader flags, reports `page_errors`, `console_errors`, `console_warnings`, `console_logs`, `failed_requests`, and `png.blank_viewport` pixel diagnostics, saves `shot.png` (plus any `--click "Label:out.png"` captures), and exits cleanly.
+- Pass `--eval "<js>"` when debugging runtime state (DOM/WebGL/camera/app state) instead of writing custom Playwright debug scripts.
+- Immediately inspect `shot.png` with `read` to verify layout, contrast, framing, and rendering before fixing defects.
+
+## Quick Environment Check (Fallback When No Pre-Installed Verifier Is Listed)
+
+Avoid wasting time running `pip install playwright` or downloading Chromium if Playwright or a browser binary is already present:
+```bash
+node -e "require('playwright'); console.log('node-pw:ok')" 2>/dev/null || python3 -c "import playwright; print('py-pw:ok')" 2>/dev/null
+which chromium chromium-browser google-chrome 2>/dev/null; find /opt /usr "$HOME/.cache" "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 4 \( -name chrome -o -name chromium \) -type f 2>/dev/null | head -n 5
+```
+- If Node.js `playwright` is installed, prefer a short Node script (`node verify.js`) using an existing Chromium `executablePath` (if found) rather than installing Python Playwright.
+- For pages using Canvas, WebGL, shaders, or animations in headless Linux, launch Chromium with:
+  `["--no-sandbox", "--use-gl=angle", "--use-angle=swiftshader", "--enable-webgl", "--ignore-gpu-blocklist"]`
+- Always capture console errors (`page.on('console', ...)`), uncaught exceptions (`page.on('pageerror', ...)`), failed requests, AND take screenshots to visually inspect with `read` — checking layout, framing, contrast, camera/geometry orientation, and interactive controls.
+
+## Fast-Fail Verification Discipline
+
+Keep browser verification runs fast (~5–15s) so you always have time to inspect screenshots, fix defects, and re-verify:
+- **Syntax-check JS first** (takes <0.2s): before launching Chromium, extract inline `<script>` blocks (or check `.js`/`.mjs` files) with `node --check` to catch syntax errors immediately.
+- **Serve local files over HTTP on an ephemeral port (`0`)**, e.g. `server.listen(0, '127.0.0.1')` and read `server.address().port` — never hardcode a fixed port like `8765` (causes `EADDRINUSE`) and prefer `http://127.0.0.1:<port>/` over `file://` for ES modules/fetch.
+- **Fail fast on errors**: set short timeouts (`10000`–`15000` ms, not `60000` ms) for navigation, readiness, and clicks, and exit immediately if `pageerror` fires instead of waiting out a long `waitForFunction` timeout.
+- **Keep software-rendered screenshots lean**: under headless software WebGL (SwiftShader), use a compact viewport (`960×600` or `800×600`, `deviceScaleFactor: 1`) and capture 1–2 key screenshots with brief settles (`500`–`1000` ms) rather than 6–10 high-res captures that stall CPU rendering.
+- **Inspect with `read` and fix**: open the captured PNG with `read` to catch visual bugs (blank screen, wrong camera angle, overlapping HUD, clipped text), patch the code, and re-run a quick check.
 
 **Helper Scripts Available**:
 - `scripts/with_server.py` - Manages server lifecycle (supports multiple servers)
