@@ -27,6 +27,7 @@
     "extraResources": [
       { "from": "../web", "to": "web", "filter": ["**/*", "!**/*.map", "!**/*.bak*", "!**/*.old*"] },
       { "from": "../../tools/arc-harness", "to": "tools/arc-harness", "filter": ["arc-harness*", "ui/**/*", "!**/*.bak*", "!screen_cli.py"] },
+      { "from": "../../harness/tools/page_probe.js", "to": "tools/page_probe.js" },
       { "from": "../../harness/skills", "to": "harness/skills", "filter": ["**/*", "!**/*.bak*"] },
       { "from": "../../harness/config.desktop.yaml", "to": "harness/config.desktop.yaml" }
     ],

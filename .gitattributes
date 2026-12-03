@@ -1,0 +1,2 @@
+# Preserve exact byte sequences (LF/CRLF/BOM) in golden test fixtures across all OS checkouts.
+harness/tests/fixtures/** -text

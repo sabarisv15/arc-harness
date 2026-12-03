@@ -24,8 +24,10 @@ apps/android/app/local.properties
 apps/android/app/**/build/
 apps/android/**/*.apk
 
-# the Rust harness binary the app runs (built from harness/, copied here; see harness/README.md).
-# Since 2026-11-24 the current exe + ui are tracked so a new PC runs without building; old copies stay local.
+# Built Rust harness binaries stay out of git (prevents shipping stale pre-audit executables;
+# build locally with `cargo build --release` in harness/ or download the CI release artifact).
+tools/arc-harness/arc-harness
+tools/arc-harness/arc-harness.exe
 tools/arc-harness/*.old-*.exe
 
 # 2026-11-29: local backups of edited files (name.ext.bak-YYYYMMDD-tag) stay out of git
