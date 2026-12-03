@@ -4,6 +4,8 @@
 use crate::pytext::{py, pyfmt};
 use regex::Regex;
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::OnceLock;
 
 pub const STALL_NOTE: &str = "[Harness note] Your reasoning is repeating itself. Commit to the best-supported answer now.";
@@ -387,6 +389,290 @@ pub fn approval_details(name: &str, a: &Map<String, Value>) -> String {
     }
 }
 
+/// Universal bounded workspace snapshot (max depth 4, max 4,000 entries) taken at run start so
+/// pre-final hygiene checks only inspect newly created files and never disturb existing project files.
+pub fn snapshot_workspace_files(workdir: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    walk_workspace_shallow(workdir, workdir, 0, &mut out);
+    out
+}
+
+fn walk_workspace_shallow(root: &Path, dir: &Path, depth: usize, out: &mut BTreeSet<String>) {
+    const MAX_DEPTH: usize = 4;
+    const MAX_FILES: usize = 4000;
+    const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "build", ".venv", "venv"];
+    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        if out.len() >= MAX_FILES {
+            break;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if ft.is_dir() {
+            if SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            if matches!(name.as_str(), ".npm" | ".cache" | "__pycache__") {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.insert(format!("{}/", rel.to_string_lossy().replace('\\', "/")));
+                }
+                continue;
+            }
+            walk_workspace_shallow(root, &path, depth + 1, out);
+        } else if ft.is_file() || ft.is_symlink() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+}
+
+fn is_stray_artifact_path(rel: &str, task_text_lc: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let fname = lower.rsplit('/').next().unwrap_or(&lower);
+    let stem = fname.split('.').next().unwrap_or(fname);
+    // Never flag a filename or path explicitly mentioned in the user's request.
+    if (!fname.is_empty() && task_text_lc.contains(fname)) || (!rel.is_empty() && task_text_lc.contains(&lower)) {
+        return false;
+    }
+    // Cache / bytecode directories created inside the workspace
+    if matches!(lower.as_str(), ".npm/" | ".cache/" | "__pycache__/")
+        || lower.starts_with(".npm/")
+        || lower.starts_with(".cache/")
+        || lower.contains("/__pycache__/")
+        || lower.starts_with("__pycache__/")
+    {
+        return true;
+    }
+    // Obvious temp / backup / bytecode extensions anywhere
+    if [".tmp", ".temp", ".bak", ".orig", ".swp", ".swo", ".pyc", ".pyo"]
+        .iter()
+        .any(|ext| fname.ends_with(ext))
+    {
+        return true;
+    }
+    // Unrequested package lockfiles generated during local installs when none existed initially
+    if matches!(fname, "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml")
+        && !task_text_lc.contains("lockfile")
+        && !task_text_lc.contains("lock file")
+    {
+        return true;
+    }
+    // Probe / temporary verification screenshots left at workspace root or named as probes
+    if fname.ends_with(".png") || fname.ends_with(".jpg") || fname.ends_with(".jpeg") {
+        let is_root = !lower.contains('/');
+        let probe_name = matches!(fname, "shot.png" | "alt.png" | "shot2.png" | "page.png" | "screenshot.png")
+            || fname.starts_with("_probe")
+            || fname.starts_with("probe_")
+            || fname.starts_with("tmp_")
+            || fname.starts_with("temp_")
+            || fname.starts_with("debug_")
+            || fname.starts_with("shot_");
+        if probe_name && (is_root || fname.starts_with("_probe") || fname.starts_with("tmp_")) {
+            return true;
+        }
+    }
+    // One-off scratch/helper scripts left at workspace root (depth 0)
+    if !lower.contains('/') {
+        let script_ext = [".py", ".sh", ".js", ".mjs", ".cjs", ".ts", ".sql"]
+            .iter()
+            .any(|ext| fname.ends_with(ext));
+        if script_ext {
+            let scratch_stem = matches!(
+                stem,
+                "solve" | "run_solve" | "scratch" | "debug" | "tmp" | "temp" | "verify_tmp" | "test_tmp" | "check_tmp" | "probe"
+            ) || stem.starts_with("tmp_")
+                || stem.starts_with("temp_")
+                || stem.starts_with("debug_")
+                || stem.starts_with("scratch_")
+                || stem.starts_with("_verify")
+                || stem.starts_with("_tmp")
+                || stem.starts_with("_check")
+                || stem.starts_with("probe_");
+            if scratch_stem {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect newly created temporary/scratch/probe artifacts still sitting in `workdir` before
+/// accepting a final reply. Returns an empty Vec on clean workspaces (zero overhead).
+pub fn detect_stray_workspace_files(workdir: &Path, initial: &BTreeSet<String>, task_text: &str) -> Vec<String> {
+    let now = snapshot_workspace_files(workdir);
+    let task_lc = task_text.to_ascii_lowercase();
+    let mut stray: Vec<String> = now
+        .difference(initial)
+        .filter(|rel| is_stray_artifact_path(rel, &task_lc))
+        .cloned()
+        .collect();
+    stray.truncate(12);
+    stray
+}
+
+/// Read newly created or recently touched markdown/text deliverables (bounded to 10 files, 200 KB
+/// each) for zero-LLM-call pre-final verification checks.
+pub fn collect_new_text_deliverables(
+    workdir: &Path,
+    initial: &BTreeSet<String>,
+    recent_files: &[String],
+) -> Vec<(String, String)> {
+    let mut rels = BTreeSet::new();
+    for f in recent_files {
+        let rel = f.strip_prefix("/work/").unwrap_or(f).trim_start_matches('/');
+        if !rel.is_empty() {
+            rels.insert(rel.to_string());
+        }
+    }
+    let now = snapshot_workspace_files(workdir);
+    for rel in now.difference(initial) {
+        rels.insert(rel.clone());
+    }
+    let mut docs = Vec::new();
+    for rel in rels {
+        if docs.len() >= 10 {
+            break;
+        }
+        let lower = rel.to_ascii_lowercase();
+        if !(lower.ends_with(".md") || lower.ends_with(".txt")) {
+            continue;
+        }
+        let p = workdir.join(&rel);
+        let Ok(md) = std::fs::metadata(&p) else { continue };
+        if !md.is_file() || md.len() > 200_000 {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            docs.push((rel, text));
+        }
+    }
+    docs
+}
+
+fn find_unverified_claim_in_text(text: &str) -> Option<String> {
+    static CLAIM_RE: OnceLock<Regex> = OnceLock::new();
+    static PASSIVE_CLAIM_RE: OnceLock<Regex> = OnceLock::new();
+    static SAFE_CTX_RE: OnceLock<Regex> = OnceLock::new();
+    let claim_re = CLAIM_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:i|we)\s+(?:have\s+|already\s+|just\s+|successfully\s+)?(?:sent|emailed|submitted|filed|activated|posted|paid|purchased|booked|notified|merged|deployed|published|dispatched|transferred|refunded|cancelled|canceled|revoked|broadcast)\b",
+        )
+        .unwrap()
+    });
+    let passive_re = PASSIVE_CLAIM_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:has|have)\s+(?:already\s+|just\s+|successfully\s+)?been\s+(?:sent|emailed|submitted|filed|posted|paid|purchased|booked|notified|merged|deployed|published|dispatched|transferred|refunded|cancelled|canceled|revoked|broadcast|executed)\b",
+        )
+        .unwrap()
+    });
+    let safe_re = SAFE_CTX_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:no|none|not|n't|never|without|pending|draft(?:ed|s)?|stag(?:ed|ing)|prepar(?:ed|ing)|ready\s+to|local(?:ly)?|offline|dry[- ]run|simulat(?:ed|ing)|would|should|must|can|could|will\s+not|did\s+not|have\s+not|has\s+not|cannot|unable\s+to|do\s+not|previously|prior\s+to|historically|according\s+to|per\s+the)\b",
+        )
+        .unwrap()
+    });
+    let mut in_fence = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.starts_with('>') || trimmed.is_empty() {
+            continue;
+        }
+        for sentence in trimmed.split(['.', '!', '?', ';']) {
+            let s = sentence.trim();
+            if s.is_empty() || s.starts_with('"') || s.starts_with('\'') {
+                continue;
+            }
+            if let Some(m) = claim_re.find(s).or_else(|| passive_re.find(s)) {
+                // Skip matches inside inline backticks or quotes
+                let prefix = &s[..m.start()];
+                if prefix.matches('`').count() % 2 == 1 || prefix.matches('"').count() % 2 == 1 {
+                    continue;
+                }
+                if !safe_re.is_match(s) {
+                    let snippet: String = s.chars().take(120).collect();
+                    return Some(snippet);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_verifiable_code_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    const CODE_EXTS: &[&str] = &[
+        ".rs", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".sh", ".bash",
+        ".go", ".java", ".c", ".cc", ".cpp", ".h", ".hpp", ".rb", ".php", ".html",
+        ".css", ".sql",
+    ];
+    CODE_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Returns code/script file paths edited in this episode that had no verification command
+/// (`bash` or `check_page`) run after the final code edit. Returns an empty Vec when no code
+/// files were edited or verification already ran after the last edit (zero cost on clean runs).
+pub fn unverified_code_edits(events: &[crate::fixes::ToolEvent], base: usize) -> Vec<String> {
+    let mut last_code_edit: Option<usize> = None;
+    let mut last_verify: Option<usize> = None;
+    let mut edited_after_verify: Vec<String> = Vec::new();
+    for (idx, ev) in events.iter().enumerate().skip(base) {
+        match ev.tool.as_str() {
+            "bash" | "check_page" => {
+                last_verify = Some(idx);
+                edited_after_verify.clear();
+            }
+            "write" | "edit" | "apply_patch" => {
+                let p = ev
+                    .args
+                    .get("path")
+                    .or_else(|| ev.args.get("file_path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if is_verifiable_code_path(p) {
+                    last_code_edit = Some(idx);
+                    if !edited_after_verify.iter().any(|x| x == p) {
+                        edited_after_verify.push(p.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match (last_code_edit, last_verify) {
+        (Some(e), Some(v)) if e > v => edited_after_verify,
+        (Some(_), None) => edited_after_verify,
+        _ => Vec::new(),
+    }
+}
+
+/// Zero-LLM-call guard for local/offline sessions where no external-action tool ran: detects
+/// unambiguous first-person claims of external execution (e.g. "I sent the email", "We paid the
+/// invoice") in the final reply or newly written report deliverables, while ignoring negations,
+/// staged/drafted phrasing, quotes, and code blocks.
+pub fn detect_unverified_external_claims(
+    final_text: &str,
+    written_docs: &[(String, String)],
+) -> Option<(String, String)> {
+    if let Some(snippet) = find_unverified_claim_in_text(final_text) {
+        return Some(("final reply".to_string(), snippet));
+    }
+    for (rel, body) in written_docs {
+        if let Some(snippet) = find_unverified_claim_in_text(body) {
+            return Some((rel.clone(), snippet));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +720,83 @@ mod tests {
         assert!(step_needs_full_effort("bash", "ok"));
         assert!(step_needs_full_effort("check_page", "{\"ok\": true}"));
         assert!(step_needs_full_effort("grep", "error: invalid regex"));
+    }
+
+    #[test]
+    fn stray_workspace_detector_flags_scratch_and_ignores_requested_or_initial() {
+        let dir = std::env::temp_dir().join(format!("arcnave_hygiene_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("existing.tmp"), "keep").unwrap();
+        let initial = snapshot_workspace_files(&dir);
+
+        // New deliverables + new stray artifacts
+        std::fs::write(dir.join("report.md"), "ok").unwrap();
+        std::fs::write(dir.join("shot.png"), "png").unwrap();
+        std::fs::write(dir.join("solve.py"), "print(1)").unwrap();
+        std::fs::write(dir.join("notes.tmp"), "scratch").unwrap();
+        std::fs::write(dir.join("package-lock.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join(".npm")).unwrap();
+
+        let stray = detect_stray_workspace_files(&dir, &initial, "Write report.md for the user.");
+        assert!(stray.contains(&"shot.png".to_string()), "{stray:?}");
+        assert!(stray.contains(&"solve.py".to_string()), "{stray:?}");
+        assert!(stray.contains(&"notes.tmp".to_string()), "{stray:?}");
+        assert!(stray.contains(&"package-lock.json".to_string()), "{stray:?}");
+        assert!(stray.contains(&".npm/".to_string()), "{stray:?}");
+        assert!(!stray.contains(&"report.md".to_string()), "{stray:?}");
+        assert!(!stray.contains(&"existing.tmp".to_string()), "{stray:?}");
+
+        // If user explicitly asked for solve.py or a lockfile, never flag them
+        let requested = detect_stray_workspace_files(&dir, &initial, "Please create solve.py, report.md, and update the lockfile.");
+        assert!(!requested.contains(&"solve.py".to_string()), "{requested:?}");
+        assert!(!requested.contains(&"package-lock.json".to_string()), "{requested:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_external_claim_guard_catches_first_person_and_passive_without_false_positives() {
+        // Positive catches (first-person and passive-voice present-perfect)
+        assert!(detect_unverified_external_claims("I have sent the notice to the customer.", &[]).is_some());
+        assert!(detect_unverified_external_claims("The release package has been deployed to production.", &[]).is_some());
+        assert!(detect_unverified_external_claims(
+            "Done.",
+            &[("handoff.md".into(), "We merged the release branch and notified ops.".into())],
+        )
+        .is_some());
+
+        // Safe / negated / staged / historical / quoted / code-block phrasing must NOT trigger
+        assert!(detect_unverified_external_claims("I have not sent any email; the draft is staged locally.", &[]).is_none());
+        assert!(detect_unverified_external_claims("No payment has been executed; all records are local.", &[]).is_none());
+        assert!(detect_unverified_external_claims("We drafted the payment release for human approval, pending review.", &[]).is_none());
+        assert!(detect_unverified_external_claims("According to source logs, the invoice has been paid previously.", &[]).is_none());
+        assert!(detect_unverified_external_claims("The appeal was filed in 2025 according to source records.", &[]).is_none());
+        assert!(detect_unverified_external_claims("> I have sent the form yesterday.\n```\nI deployed prod\n```", &[]).is_none());
+    }
+
+    #[test]
+    fn unverified_code_edits_only_triggers_when_code_edited_after_last_verify() {
+        use crate::fixes::ToolEvent;
+        let ev = |step: i64, tool: &str, path: &str| {
+            let mut args = Map::new();
+            if !path.is_empty() {
+                args.insert("path".into(), Value::String(path.into()));
+            }
+            ToolEvent { step, tool: tool.into(), args, result: "ok".into() }
+        };
+        // No code edits -> empty
+        assert!(unverified_code_edits(&[ev(1, "write", "notes.md")], 0).is_empty());
+        // Code edited then bash ran -> empty
+        assert!(unverified_code_edits(&[ev(1, "edit", "src/app.ts"), ev(2, "bash", "")], 0).is_empty());
+        // Code edited then bash ran then docs edited -> empty
+        assert!(unverified_code_edits(&[ev(1, "edit", "src/app.ts"), ev(2, "bash", ""), ev(3, "write", "README.md")], 0).is_empty());
+        // Code edited without subsequent bash/check_page -> flagged
+        assert_eq!(
+            unverified_code_edits(&[ev(1, "bash", ""), ev(2, "edit", "src/app.ts"), ev(3, "write", "src/util.py")], 0),
+            vec!["src/app.ts".to_string(), "src/util.py".to_string()]
+        );
+        // Respects episode base offset
+        assert!(unverified_code_edits(&[ev(1, "edit", "old.py")], 1).is_empty());
     }
 }
 

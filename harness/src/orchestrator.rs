@@ -485,6 +485,8 @@ pub struct Orchestrator {
     loaded_deferred_cache: BTreeSet<String>,
     /// STAB-13: effort profile name to restore after an `ultrathink` turn finishes, cancels, or crashes.
     ultra_from: Option<String>,
+    /// Bounded snapshot of workspace paths at session start for zero-cost pre-final hygiene detection.
+    initial_workspace_files: BTreeSet<String>,
 }
 
 impl Orchestrator {
@@ -651,6 +653,15 @@ impl Orchestrator {
                 }
             }
         }
+        if (s.offline_mode || !s.sandbox.network) && (s.fixes.claude_tools_only || s.fixes.container_env_line) {
+            let offline_line = "- Network is disabled for this session: keep generated HTML/CSS/JS or app deliverables completely self-contained using local assets only (no remote https:// CDN URLs, external fonts/scripts, or external fetch/XHR calls).";
+            if let Some(pos) = env_tail.rfind("</environment>") {
+                env_tail.insert_str(pos, &format!("{offline_line}\n"));
+            } else if !env_tail.is_empty() {
+                env_tail.push('\n');
+                env_tail.push_str(offline_line);
+            }
+        }
         let ctx = Context::new(s.clone(), &system, &skills_index, &o.memory_text, &env_tail, &o.instructions_text);
         let traj = Trajectory::new(&session_id, &o.user, None, &s).map_err(|e| SandboxUnavailable(format!("trajectory: {e}")))?;
         let mut hstate = HookState::new(&s, &effort_name, o.deadline_s);
@@ -709,6 +720,7 @@ impl Orchestrator {
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
             switches: ChatSwitches::default(), sandbox_down,
             loaded_deferred_cache: BTreeSet::new(), ultra_from: None,
+            initial_workspace_files: if o.budget.is_none() { snapshot_workspace_files(Path::new(&workdir)) } else { BTreeSet::new() },
         };
         me.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline = me.wall_deadline();
         bus().emit(&session_id, "session_start", data!("effort" => effort_name, "workdir" => workdir, "sandbox" => backend));
@@ -1050,6 +1062,9 @@ impl Orchestrator {
         let iv = self.hooks.on_user_message(task, self.had_answer);
         let fx = self.settings.fixes.clone();
         self.task_text = task.into();
+        if !self.is_sub {
+            self.initial_workspace_files = snapshot_workspace_files(Path::new(&self.workdir));
+        }
         {
             let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             st.user_task = task.into();
@@ -2474,6 +2489,7 @@ impl Orchestrator {
         let fx = self.settings.fixes.clone();
         self.len_rounds = 0;
         let (mut empty_nudges, mut announce_retries, mut tool_leak_retries, mut open_todo_rounds) = (0i64, 0i64, 0i64, 0i64);
+        let (mut hygiene_retries, mut claim_retries, mut post_edit_verify_retries) = (0i64, 0i64, 0i64);
         let mut final_no_tools = false;
         let mut force_final_refusals = 0usize;
         let bcf = fx.budget_context_fixes;
@@ -2498,18 +2514,42 @@ impl Orchestrator {
                 step_budget_emitted = iv.name.starts_with("budget_");
                 self.log_hook(&iv);
                 if bcf && iv.name == "budget_stop" && write_only && wrapup_steps_left > 0 {
+                    let stray_hint = if !self.is_sub {
+                        let stray = detect_stray_workspace_files(Path::new(&self.workdir), &self.initial_workspace_files, &self.task_text);
+                        if stray.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Also delete stray artifacts still in workspace: {}.", stray.join(", "))
+                        }
+                    } else {
+                        String::new()
+                    };
                     pending.push(note(
                         &iv.name,
-                        "[Harness note] Final wrap-up tool step remaining: finish verification or remove temporary artifacts, then deliver the final answer.",
+                        &format!(
+                            "[Harness note] Final wrap-up tool step remaining: finish verification or remove temporary artifacts, then deliver the final answer.{stray_hint}"
+                        ),
                     ));
                 } else if bcf && iv.name == "budget_stop" && (force_final || !final_by.is_empty()) {
                     // bug from logs (t_9a4bc496bd): after the wrap-up steps the stop note still said "only write
                     // and edit remain ... save it now", so the model kept calling write in a step that had no tools
                     pending.push(note(&iv.name, py("prompts.BUDGET_FINAL_NOTE")));
                 } else if self.hooks.s.soft && iv.name == "budget_stop" {
+                    let stray_hint = if !self.is_sub {
+                        let stray = detect_stray_workspace_files(Path::new(&self.workdir), &self.initial_workspace_files, &self.task_text);
+                        if stray.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Stray workspace artifacts detected: {} — remove any that are not requested deliverables.", stray.join(", "))
+                        }
+                    } else {
+                        String::new()
+                    };
                     pending.push(note(
                         &iv.name,
-                        "[Harness note] The budget is nearly up. You have up to two final tool steps to build, save, or run a quick bash check and clean up temporary artifacts (write, edit, bash, or check_page), then give the final answer from what you already have.",
+                        &format!(
+                            "[Harness note] The budget is nearly up. You have up to two final tool steps to build, save, or run a quick bash check and clean up temporary artifacts (write, edit, bash, or check_page), then give the final answer from what you already have.{stray_hint}"
+                        ),
                     ));
                 } else {
                     pending.push(note(&iv.name, &iv.note));
@@ -2808,6 +2848,61 @@ impl Orchestrator {
                         let mut iv = Intervention::new("tool_call_leak_retry", &msg, "continue");
                         iv.meta.insert("round".into(), json!(tool_leak_retries));
                         iv.meta.insert("tool".into(), json!(leaked));
+                        self.push_iv(iv);
+                        pending.push(stored(msg));
+                        self.last_step_needs_full_effort = true;
+                        self.hooks.s.last_reasoning_windows.clear();
+                        continue;
+                    }
+                }
+                if !self.is_sub && final_by.is_empty() && !force_final && !write_only && post_edit_verify_retries < 1 {
+                    let unverified = unverified_code_edits(&self.log.events, self.log.base);
+                    if !unverified.is_empty() {
+                        post_edit_verify_retries += 1;
+                        let files_s = unverified.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+                        let msg = format!(
+                            "[Harness note] You edited code or script files ({files_s}) after your last verification command. Run a quick test, build, or re-run/idempotence check to verify your final changes before answering."
+                        );
+                        let mut iv = Intervention::new("post_edit_verify_retry", &msg, "continue");
+                        iv.meta.insert("files".into(), json!(unverified));
+                        self.push_iv(iv);
+                        pending.push(stored(msg));
+                        self.last_step_needs_full_effort = true;
+                        self.hooks.s.last_reasoning_windows.clear();
+                        continue;
+                    }
+                }
+                if !self.is_sub && final_by.is_empty() && !force_final && !write_only && hygiene_retries < 1
+                    && self.log.last_index(&["write", "edit", "bash", "apply_patch"]) >= self.log.base as i64
+                {
+                    let stray = detect_stray_workspace_files(Path::new(&self.workdir), &self.initial_workspace_files, &self.task_text);
+                    if !stray.is_empty() {
+                        hygiene_retries += 1;
+                        let listed = stray.join(", ");
+                        let msg = format!(
+                            "[Harness note] Before finishing, these temporary/scratch artifacts created during this run are still in the workspace: {listed}. Delete any temporary scripts, probe screenshots, caches, or scratch files that are not requested deliverables, then give your final answer."
+                        );
+                        let mut iv = Intervention::new("workspace_hygiene_retry", &msg, "continue");
+                        iv.meta.insert("files".into(), json!(stray));
+                        self.push_iv(iv);
+                        pending.push(stored(msg));
+                        self.last_step_needs_full_effort = true;
+                        self.hooks.s.last_reasoning_windows.clear();
+                        continue;
+                    }
+                }
+                if !self.is_sub && final_by.is_empty() && !force_final && !write_only && claim_retries < 1
+                    && self.log.last_index(&["web_fetch", "web_search", "confirm_action"]) < self.log.base as i64
+                    && !self.log.events.iter().skip(self.log.base).any(|e| e.tool.starts_with("mcp__"))
+                {
+                    let docs = collect_new_text_deliverables(Path::new(&self.workdir), &self.initial_workspace_files, &self.recent_files);
+                    if let Some((source, snippet)) = detect_unverified_external_claims(&final_text, &docs) {
+                        claim_retries += 1;
+                        let msg = format!(
+                            "[Harness note] Before finishing, {source} contains an unverified claim of an external action (\"{snippet}\"), but no external action tool was executed in this session. Revise it to state accurately what was prepared or staged locally versus what remains pending external/human execution."
+                        );
+                        let mut iv = Intervention::new("external_claim_retry", &msg, "continue");
+                        iv.meta.insert("source".into(), json!(source));
                         self.push_iv(iv);
                         pending.push(stored(msg));
                         self.last_step_needs_full_effort = true;

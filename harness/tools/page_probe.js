@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const http = require('http');
+const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
 const { spawnSync } = require('child_process');
@@ -473,7 +474,7 @@ async function inspectPageState(page) {
 
 async function runCli(argv) {
   let file = null;
-  let out = 'shot.png';
+  let out = path.join(os.tmpdir(), 'arcnave_page_probe.png');
   let alt = null;
   let evalExpr = null;
   let checkAnim = false;
