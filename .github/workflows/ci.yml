@@ -49,8 +49,16 @@ jobs:
           workspaces: harness -> target
       - name: Build release binary on Windows
         run: cargo build --release
+      - name: Run cargo test on Windows
+        run: cargo test --all-targets
       - name: Run cargo check on all targets
         run: cargo check --all-targets
+      - name: Upload fresh Windows release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: arc-harness-windows-x64
+          path: harness/target/release/arc-harness.exe
+          retention-days: 14
 
   python-checks:
     name: Python (bridge, safety, vm-switch)
@@ -80,9 +88,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Syntax check desktop & extension JS/CJS files
+      - name: Syntax check desktop, extension, and probe JS/CJS files
         run: |
-          for f in apps/desktop/*.cjs apps/desktop/test/*.cjs apps/chrome-extension/*.js; do
+          for f in apps/desktop/*.cjs apps/desktop/test/*.cjs apps/chrome-extension/*.js harness/tools/page_probe.js; do
             node --check "$f"
           done
       - name: Run desktop unit tests

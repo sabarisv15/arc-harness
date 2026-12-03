@@ -275,9 +275,98 @@ pub fn detect_host_tool_caches(
 
 const EMBEDDED_PAGE_PROBE_JS: &str = include_str!("../tools/page_probe.js");
 
+/// Return a per-user private directory for materializing embedded helper scripts (CWE-377).
+/// Never writes directly into shared world-writable `/tmp/arcnave_page_probe.js`.
+fn private_probe_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("arcnave");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".cache").join("arcnave");
+        }
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("arcnave-probe-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("Arcnave").join("cache");
+        }
+        std::env::temp_dir().join("arcnave-probe")
+    }
+}
+
+/// Safely materialize `EMBEDDED_PAGE_PROBE_JS` inside a caller-chosen private directory.
+/// On Unix, verifies the directory is not a symlink, is owned by the current user, and enforces `0o700`
+/// permissions; rejects a symlinked target file and writes atomically via a unique sibling temp file.
+pub(crate) fn materialize_page_probe_in_dir(dir: &Path) -> Option<PathBuf> {
+    if let Ok(md) = std::fs::symlink_metadata(dir) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return None;
+        }
+    } else if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let md = std::fs::symlink_metadata(dir).ok()?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return None;
+        }
+        let uid = unsafe { libc::geteuid() };
+        if md.uid() != uid {
+            return None;
+        }
+        if (md.mode() & 0o077) != 0 && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return None;
+        }
+        let md2 = std::fs::symlink_metadata(dir).ok()?;
+        if md2.file_type().is_symlink() || !md2.is_dir() || md2.uid() != uid || (md2.mode() & 0o022) != 0 {
+            return None;
+        }
+    }
+
+    let target = dir.join("page_probe.js");
+    if let Ok(md) = std::fs::symlink_metadata(&target) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return None;
+        }
+        if std::fs::read_to_string(&target).map(|s| s == EMBEDDED_PAGE_PROBE_JS).unwrap_or(false) {
+            return Some(target);
+        }
+    }
+
+    let tmp_name = format!("page_probe.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple());
+    let tmp = dir.join(tmp_name);
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).ok()?;
+        if f.write_all(EMBEDDED_PAGE_PROBE_JS.as_bytes()).is_err() || f.sync_all().is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    Some(target)
+}
+
 /// Locate or materialize the universal headless browser verifier script (`page_probe.js`).
-/// Prefers the repository/install copy under `<root>/tools/page_probe.js` and falls back to a
-/// shared copy in the system temp directory so standalone binaries work from any cwd.
+/// Prefers the repository/install copy under `<root>/tools/page_probe.js` and falls back to an
+/// atomic copy in a private per-user `0700` cache directory so standalone binaries work safely.
 pub fn ensure_page_probe_js() -> Option<PathBuf> {
     let mut cands = Vec::new();
     let root = crate::config::install_root();
@@ -289,17 +378,12 @@ pub fn ensure_page_probe_js() -> Option<PathBuf> {
             cands.push(anc.join("harness").join("tools").join("page_probe.js"));
         }
     }
-    if let Some(found) = cands.into_iter().find(|p| p.is_file()) {
+    if let Some(found) = cands.into_iter().find(|p| {
+        std::fs::symlink_metadata(p).is_ok_and(|md| !md.file_type().is_symlink() && md.is_file())
+    }) {
         return Some(found);
     }
-    let fallback = std::env::temp_dir().join("arcnave_page_probe.js");
-    let up_to_date = std::fs::read_to_string(&fallback)
-        .map(|s| s == EMBEDDED_PAGE_PROBE_JS)
-        .unwrap_or(false);
-    if !up_to_date {
-        let _ = std::fs::write(&fallback, EMBEDDED_PAGE_PROBE_JS);
-    }
-    fallback.is_file().then_some(fallback)
+    materialize_page_probe_in_dir(&private_probe_dir())
 }
 
 /// Detect pre-installed headless browser / Playwright runtime capabilities so `<environment>`
@@ -1413,6 +1497,17 @@ impl Sandbox {
         for cache_dir in shared_cache_ro_binds(env, &self.ro_binds) {
             a.extend(["--ro-bind".into(), cache_dir.clone(), cache_dir]);
         }
+        // Expose the universal headless verifier script (`page_probe.js`) read-only inside bwrap
+        // when it lives outside already-mounted system trees so full-sandbox verification works.
+        if let Some(probe_path) = ensure_page_probe_js() {
+            let covered = ["/usr", "/usr/local", "/opt"].iter().any(|r| probe_path.starts_with(r))
+                || self.ro_binds.iter().any(|r| probe_path.starts_with(r))
+                || probe_path.starts_with(&self.workdir);
+            if !covered {
+                let s = probe_path.to_string_lossy().into_owned();
+                a.extend(["--ro-bind".into(), s.clone(), s]);
+            }
+        }
         // Stage host public NSS CA trust store (`cert9.db` + `pkcs11.txt`, never `key4.db`) into a
         // writable directory outside /work so Chromium/NSS trusts host CAs when HOME=/work.
         if self.network {
@@ -2251,5 +2346,90 @@ mod audit_tests {
         assert!(sb.requested_is_link("/work/ldir/subfile"), "must catch symlink ancestor component");
         assert!(!sb.requested_is_link("/work/plain.txt"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_page_probe_private_dir_and_rejects_symlinks_cwe377() {
+        let base = std::env::temp_dir().join(format!("arc-probe-cwe377-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Fresh private directory succeeds and creates non-empty page_probe.js
+        let priv_dir = base.join("priv");
+        let got = materialize_page_probe_in_dir(&priv_dir).expect("must materialize in clean private dir");
+        assert_eq!(got, priv_dir.join("page_probe.js"));
+        assert_eq!(std::fs::read_to_string(&got).unwrap(), EMBEDDED_PAGE_PROBE_JS);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dmode = std::fs::symlink_metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode & 0o077, 0, "private probe dir must be 0700, got {:o}", dmode);
+
+            // 2. Rejects symlinked target directory
+            let real_other = base.join("real_other");
+            std::fs::create_dir_all(&real_other).unwrap();
+            let sym_dir = base.join("sym_dir");
+            std::os::unix::fs::symlink(&real_other, &sym_dir).unwrap();
+            assert!(materialize_page_probe_in_dir(&sym_dir).is_none(), "must reject symlinked probe dir");
+
+            // 3. Rejects symlinked target page_probe.js
+            let poisoned_dir = base.join("poisoned");
+            std::fs::create_dir_all(&poisoned_dir).unwrap();
+            std::fs::set_permissions(&poisoned_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let victim = base.join("victim.txt");
+            std::fs::write(&victim, "untouched").unwrap();
+            std::os::unix::fs::symlink(&victim, poisoned_dir.join("page_probe.js")).unwrap();
+            assert!(materialize_page_probe_in_dir(&poisoned_dir).is_none(), "must reject symlinked page_probe.js");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn full_bwrap_sandbox_enforces_isolation_and_exposes_page_probe() {
+        if which("bwrap").is_none() {
+            return;
+        }
+        // Skip only if host kernel forbids unprivileged user namespaces.
+        let ns_ok = Command::new("bwrap")
+            .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ns_ok {
+            return;
+        }
+
+        let ws = std::env::temp_dir().join(format!("arc-bwrap-full-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::write(ws.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+
+        let mut cfg = Settings::default();
+        cfg.sandbox.backend = "bwrap".into();
+        cfg.sandbox.web_domains.clear();
+        cfg.sandbox.proxy_domains.clear();
+        let mut sb = Sandbox::new(Arc::new(cfg), &ws.to_string_lossy(), Some("bwrap"), Some(false));
+        assert!(sb.self_test().await, "bwrap self_test failed: {}", sb.reason);
+
+        let probe = ensure_page_probe_js().expect("page_probe.js must exist");
+        let cmd = format!(
+            "touch /work/ok.txt && echo W=OK; \
+             (echo x >> /work/.git/hooks/pre-commit 2>/dev/null && echo H=FAIL) || echo H=RO; \
+             (test -r {} && echo P=OK) || echo P=MISS",
+            sh_quote(&probe.to_string_lossy())
+        );
+        let res = sb.run(&cmd, Some(20), &[]).await.expect("bwrap run must succeed");
+        assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+        assert!(res.stdout.contains("W=OK"), "stdout={}", res.stdout);
+        assert!(res.stdout.contains("H=RO"), "protected hook must stay read-only: stdout={}", res.stdout);
+        assert!(res.stdout.contains("P=OK"), "page_probe.js must be readable in bwrap: stdout={}", res.stdout);
+        assert!(ws.join("ok.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

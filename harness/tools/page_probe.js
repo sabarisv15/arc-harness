@@ -126,10 +126,136 @@ function precheckHtmlSyntax(absFile) {
   return null;
 }
 
+function parseIpv4(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const octets = m.slice(1).map((n) => Number(n));
+  if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return null;
+  return octets;
+}
+
+function isBlockedIpv4(o) {
+  const [a, b] = o;
+  if (a === 0 || a === 10 || a === 127) return true; // unspecified, RFC1918 10/8, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata IMDS
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16/12
+  if (a === 192 && b === 168) return true; // RFC1918 192.168/16
+  if (a === 192 && b === 0 && (o[2] === 0 || o[2] === 2)) return true; // IETF / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function isBlockedNetworkHost(rawHost) {
+  if (!rawHost) return true;
+  let h = String(rawHost).trim().toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  if (h.endsWith('.')) h = h.slice(0, -1);
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h === 'metadata.google.internal' ||
+    h === 'metadata.goog'
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4(h);
+  if (v4) return isBlockedIpv4(v4);
+  if (h.includes(':')) {
+    // Strip IPv6 zone identifier if present.
+    const v6 = h.split('%')[0];
+    if (v6 === '::' || v6 === '::1' || v6 === '0:0:0:0:0:0:0:0' || v6 === '0:0:0:0:0:0:0:1') return true;
+    // IPv4-mapped IPv6 in dotted form (::ffff:127.0.0.1) or hex form (::ffff:7f00:1 / ::ffff:a9fe:a9fe).
+    const mappedDot = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(v6);
+    if (mappedDot) {
+      const mv4 = parseIpv4(mappedDot[1]);
+      return !mv4 || isBlockedIpv4(mv4);
+    }
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v6);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isBlockedIpv4([(hi >> 8) & 255, hi & 255, (lo >> 8) & 255, lo & 255]);
+    }
+    const firstHextet = parseInt(v6.split(':')[0] || '0', 16);
+    if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  }
+  return false;
+}
+
+function isHostAllowed(hostname, allowed) {
+  if (isBlockedNetworkHost(hostname)) return false;
+  if (!Array.isArray(allowed) || allowed.length === 0) return false;
+  let host = String(hostname).trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  for (const rawRule of allowed) {
+    let rule = String(rawRule || '').trim().toLowerCase();
+    if (!rule) continue;
+    if (rule === '*') return true;
+    if (rule.startsWith('*.')) rule = rule.slice(2);
+    else if (rule.startsWith('.')) rule = rule.slice(1);
+    if (rule.endsWith('.')) rule = rule.slice(0, -1);
+    if (!rule) continue;
+    if (host === rule || host.endsWith('.' + rule)) return true;
+  }
+  return false;
+}
+
+function isRequestAllowed(rawUrl, probePort, allowed) {
+  const s = String(rawUrl || '');
+  if (s.startsWith('data:') || s.startsWith('blob:')) return true;
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch (_) {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (
+    parsed.protocol === 'http:' &&
+    parsed.hostname === '127.0.0.1' &&
+    String(parsed.port) === String(probePort)
+  ) {
+    return true;
+  }
+  return isHostAllowed(parsed.hostname, allowed);
+}
+
+async function installNetworkGuard(page, probePort, allowed, blocked) {
+  await page.route('**/*', (route) => {
+    const u = route.request().url();
+    if (isRequestAllowed(u, probePort, allowed)) {
+      route.continue();
+    } else {
+      if (Array.isArray(blocked)) blocked.push(u);
+      route.abort('blockedbyclient');
+    }
+  });
+}
+
 function startServer(rootDir) {
   const absRoot = path.resolve(rootDir);
+  const realRoot = fs.realpathSync(absRoot);
   const srv = http.createServer((req, res) => {
-    const cleanUrl = decodeURIComponent((req.url || '/').split('?')[0]);
+    let cleanUrl;
+    try {
+      cleanUrl = decodeURIComponent((req.url || '/').split('?')[0]);
+    } catch (_) {
+      res.writeHead(400);
+      res.end('bad request');
+      return;
+    }
+    if (cleanUrl.includes('\0')) {
+      res.writeHead(400);
+      res.end('bad request');
+      return;
+    }
     if (cleanUrl === '/favicon.ico') {
       res.writeHead(204);
       res.end();
@@ -142,15 +268,27 @@ function startServer(rootDir) {
       res.end('forbidden');
       return;
     }
-    fs.stat(full, (err, st) => {
-      if (err || !st.isFile()) {
-        res.writeHead(404);
-        res.end('not found');
+    fs.realpath(full, (rpErr, realFull) => {
+      if (rpErr) {
+        res.writeHead(rpErr.code === 'ENOENT' ? 404 : 403);
+        res.end(rpErr.code === 'ENOENT' ? 'not found' : 'forbidden');
         return;
       }
-      const ext = path.extname(full).toLowerCase();
-      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-      fs.createReadStream(full).pipe(res);
+      if (!realFull.startsWith(realRoot + path.sep) && realFull !== realRoot) {
+        res.writeHead(403);
+        res.end('forbidden');
+        return;
+      }
+      fs.stat(realFull, (err, st) => {
+        if (err || !st.isFile()) {
+          res.writeHead(404);
+          res.end('not found');
+          return;
+        }
+        const ext = path.extname(realFull).toLowerCase();
+        res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+        fs.createReadStream(realFull).pipe(res);
+      });
     });
   });
   return new Promise((resolve, reject) => {
@@ -343,6 +481,7 @@ async function runCli(argv) {
   let waitMs = 2000;
   let width = 1024;
   let height = 640;
+  let cliAllowed = ['*'];
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -351,6 +490,10 @@ async function runCli(argv) {
     else if (a === '--click' && argv[i + 1]) clicks.push(argv[++i]);
     else if (a === '--eval' && argv[i + 1]) evalExpr = argv[++i];
     else if (a === '--anim') checkAnim = true;
+    else if (a === '--offline') cliAllowed = [];
+    else if (a === '--allow-domains' && argv[i + 1]) {
+      cliAllowed = String(argv[++i]).split(',').map((s) => s.trim()).filter(Boolean);
+    }
     else if (a === '--wait' && argv[i + 1]) waitMs = Math.max(200, Math.min(12000, parseInt(argv[++i], 10) || 2000));
     else if (a === '--width' && argv[i + 1]) width = Math.max(320, Math.min(1920, parseInt(argv[++i], 10) || 1024));
     else if (a === '--height' && argv[i + 1]) height = Math.max(240, Math.min(1200, parseInt(argv[++i], 10) || 640));
@@ -385,6 +528,7 @@ async function runCli(argv) {
   const consoleWarnings = [];
   const consoleLogs = [];
   const failedRequests = [];
+  const blockedRequests = [];
 
   // Hard internal watchdog so a broken/heavy page can never hang the probe indefinitely.
   const watchdogMs = Math.max(28000, waitMs + clicks.length * 7000 + 22000);
@@ -398,6 +542,7 @@ async function runCli(argv) {
       console_warnings: consoleWarnings.slice(0, 20),
       console_logs: consoleLogs.slice(0, 20),
       failed_requests: failedRequests.slice(0, 20),
+      blocked_requests: blockedRequests.slice(0, 20),
     }));
     await browser.close().catch(() => {});
     srv.close();
@@ -406,8 +551,14 @@ async function runCli(argv) {
   watchdog.unref();
 
   try {
-    const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, ignoreHTTPSErrors: shouldIgnoreHttpsErrors() });
+    const ctx = await browser.newContext({
+      viewport: { width, height },
+      deviceScaleFactor: 1,
+      serviceWorkers: 'block',
+      ignoreHTTPSErrors: shouldIgnoreHttpsErrors(),
+    });
     const page = await ctx.newPage();
+    await installNetworkGuard(page, port, cliAllowed, blockedRequests);
     page.on('pageerror', (e) => pageErrors.push(String(e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : (e && e.message ? e.message : e)).slice(0, 500)));
     page.on('console', (m) => {
       const t = m.type();
@@ -417,7 +568,8 @@ async function runCli(argv) {
       else if (t === 'log' || t === 'info') consoleLogs.push(txt.slice(0, 300));
     });
     page.on('requestfailed', (req) => {
-      failedRequests.push(`${req.url()} (${req.failure()?.errorText || 'failed'})`);
+      const u = req.url();
+      if (!blockedRequests.includes(u)) failedRequests.push(`${u} (${req.failure()?.errorText || 'failed'})`);
     });
     page.on('response', (res) => {
       if (res.status() >= 400) failedRequests.push(`${res.url()} (HTTP ${res.status()})`);
@@ -532,19 +684,14 @@ async function runCheckPageJson(raw) {
   const shots = [];
 
   try {
-    const ctx = await browser.newContext({ viewport: { width: 1024, height: 640 }, deviceScaleFactor: 1, ignoreHTTPSErrors: shouldIgnoreHttpsErrors() });
+    const ctx = await browser.newContext({
+      viewport: { width: 1024, height: 640 },
+      deviceScaleFactor: 1,
+      serviceWorkers: 'block',
+      ignoreHTTPSErrors: shouldIgnoreHttpsErrors(),
+    });
     const page = await ctx.newPage();
-    if (allowed.length === 0) {
-      await page.route('**/*', (route) => {
-        const u = route.request().url();
-        if (u.startsWith(`http://127.0.0.1:${port}/`) || u.startsWith('data:') || u.startsWith('blob:')) {
-          route.continue();
-        } else {
-          blocked.push(u);
-          route.abort();
-        }
-      });
-    }
+    await installNetworkGuard(page, port, allowed, blocked);
     page.on('pageerror', (e) => pageErrors.push(String(e && e.message ? e.message : e)));
     page.on('console', (m) => {
       if (m.type() === 'error' || m.type() === 'warning') {
@@ -607,14 +754,25 @@ async function runCheckPageJson(raw) {
   process.exit(0);
 }
 
-(async () => {
-  const argv = process.argv.slice(2);
-  if (argv[0] === '--check-page-json' && argv[1]) {
-    await runCheckPageJson(argv[1]);
-  } else {
-    await runCli(argv);
-  }
-})().catch((e) => {
-  console.error(String(e && e.stack ? e.stack : e));
-  process.exit(1);
-});
+if (require.main === module) {
+  (async () => {
+    const argv = process.argv.slice(2);
+    if (argv[0] === '--check-page-json' && argv[1]) {
+      await runCheckPageJson(argv[1]);
+    } else {
+      await runCli(argv);
+    }
+  })().catch((e) => {
+    console.error(String(e && e.stack ? e.stack : e));
+    process.exit(1);
+  });
+} else {
+  module.exports = {
+    startServer,
+    isBlockedNetworkHost,
+    isHostAllowed,
+    isRequestAllowed,
+    shouldIgnoreHttpsErrors,
+    precheckHtmlSyntax,
+  };
+}
