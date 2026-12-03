@@ -41,7 +41,28 @@ pub const STOP_HOOK_MAX_BLOCKS: i64 = 8;
 pub const FILE_TOOLS: [&str; 3] = ["read", "write", "edit"];
 pub const EMPTY_NUDGE_MAX: i64 = 3;
 pub const ANNOUNCE_RETRY_MAX: i64 = 2;
+pub const TOOL_LEAK_RETRY_MAX: i64 = 2;
 pub const OPEN_TODO_MAX: i64 = 2;
+
+/// Universal adaptive-effort classifier: returns `true` when the next reasoning step follows a
+/// mutating/execution/verification tool or any tool error/failure (so code edits, debugging, and
+/// contract checks keep full configured thinking budget), and `false` after clean read-only exploration.
+pub fn step_needs_full_effort(tool_name: &str, obs: &str) -> bool {
+    if matches!(
+        tool_name,
+        "write" | "edit" | "bash" | "check_page" | "apply_patch" | "notebook_edit" | "subagent" | "Agent"
+    ) {
+        return true;
+    }
+    let lower = obs.to_ascii_lowercase();
+    obs.contains("[exit ")
+        || obs.contains("[syntax check")
+        || obs.contains("[tool error")
+        || obs.contains("[denied")
+        || obs.contains("[harness]")
+        || lower.contains("traceback (most recent call last)")
+        || lower.contains("error:")
+}
 pub const DEFAULT_DECODE_TOK_S: f64 = 40.0;
 /// notes sent with one request only (they restate counters that reset each message, or end the run)
 pub const TRANSIENT_NOTES: [&str; 7] = ["budget_note", "budget_warn", "budget_stop", "time_note", "time_90", "verify_cap", "loop_stop"];
@@ -427,6 +448,9 @@ pub struct Orchestrator {
     len_boost: bool,
     /// True once a step hits a server stream cut or proactive reasoning cap, keeping follow-up turns on low effort.
     stream_cut_downgrade: bool,
+    /// Adaptive effort signal: true on step 1 or after any mutating/execution/verification/error step so complex
+    /// coding, debugging, and verification turns retain full configured effort while routine read-only turns stay fast.
+    last_step_needs_full_effort: bool,
     reasoning_cap_hits: u32,
     runaway_thinking_latched: bool,
     /// True if the active provider rejected multimodal `role: "tool"` messages with HTTP 400, falling back to `role: "user"`.
@@ -680,7 +704,7 @@ impl Orchestrator {
             todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
             control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0, auto_row: 0, auto_total: 0, auto_paused: false,
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
-            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, reasoning_cap_hits: 0, runaway_thinking_latched: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
+            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, last_step_needs_full_effort: true, reasoning_cap_hits: 0, runaway_thinking_latched: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
             switches: ChatSwitches::default(), sandbox_down,
@@ -1052,6 +1076,7 @@ impl Orchestrator {
         self.log.write_notes = fx.progress_draft;
         self.gate = fx.completion_gate.then(CompletionGate::new);
         self.tool_calls_n = 0;
+        self.last_step_needs_full_effort = true;
         self.arb = NoteArbiter::new();
         self.usage0 = self.usage;
         // P0-A thinking-config (CC1-17-26, CC2-01-129): "ultrathink" anywhere in the message asks for deeper reasoning
@@ -2445,9 +2470,10 @@ impl Orchestrator {
         let mut tool_calls_n = 0i64;
         let mut force_final = false;
         let mut write_only = false;
+        let mut wrapup_steps_left: usize = 0;
         let fx = self.settings.fixes.clone();
         self.len_rounds = 0;
-        let (mut empty_nudges, mut announce_retries, mut open_todo_rounds) = (0i64, 0i64, 0i64);
+        let (mut empty_nudges, mut announce_retries, mut tool_leak_retries, mut open_todo_rounds) = (0i64, 0i64, 0i64, 0i64);
         let mut final_no_tools = false;
         let mut force_final_refusals = 0usize;
         let bcf = fx.budget_context_fixes;
@@ -2471,24 +2497,33 @@ impl Orchestrator {
             if let Some(iv) = self.hooks.before_step() {
                 step_budget_emitted = iv.name.starts_with("budget_");
                 self.log_hook(&iv);
-                if bcf && iv.name == "budget_stop" && (force_final || !final_by.is_empty()) {
-                    // bug from logs (t_9a4bc496bd): after the one write/edit step the stop note still said "only write
+                if bcf && iv.name == "budget_stop" && write_only && wrapup_steps_left > 0 {
+                    pending.push(note(
+                        &iv.name,
+                        "[Harness note] Final wrap-up tool step remaining: finish verification or remove temporary artifacts, then deliver the final answer.",
+                    ));
+                } else if bcf && iv.name == "budget_stop" && (force_final || !final_by.is_empty()) {
+                    // bug from logs (t_9a4bc496bd): after the wrap-up steps the stop note still said "only write
                     // and edit remain ... save it now", so the model kept calling write in a step that had no tools
                     pending.push(note(&iv.name, py("prompts.BUDGET_FINAL_NOTE")));
                 } else if self.hooks.s.soft && iv.name == "budget_stop" {
                     pending.push(note(
                         &iv.name,
-                        "[Harness note] The budget is nearly up. You have one last tool step to save or verify your deliverable (write, edit, or a quick bash check), then give the final answer from what you already have.",
+                        "[Harness note] The budget is nearly up. You have up to two final tool steps to build, save, or run a quick bash check and clean up temporary artifacts (write, edit, bash, or check_page), then give the final answer from what you already have.",
                     ));
                 } else {
                     pending.push(note(&iv.name, &iv.note));
                 }
                 if iv.control == "stop" || iv.control == "finalize" {
-                    if iv.name == "budget_stop" && !(force_final || !final_by.is_empty()) {
+                    if iv.name == "budget_stop" && write_only && wrapup_steps_left > 0 {
+                        // Preserve remaining soft-budget wrap-up step(s) before forcing final.
+                    } else if iv.name == "budget_stop" && !(force_final || !final_by.is_empty()) {
                         write_only = true;
+                        wrapup_steps_left = if self.hooks.s.soft { 2 } else { 1 };
                     } else {
                         force_final = true;
                         write_only = false;
+                        wrapup_steps_left = 0;
                     }
                     if final_by.is_empty() {
                         final_by = iv.name.clone();
@@ -2764,6 +2799,22 @@ impl Orchestrator {
                     self.hooks.s.last_reasoning_windows.clear();
                     continue;
                 }
+                if final_by.is_empty() && !force_final && !write_only && tool_leak_retries < TOOL_LEAK_RETRY_MAX {
+                    if let Some(leaked) = leaks_raw_tool_call(&final_text, &self.offered_names()) {
+                        tool_leak_retries += 1;
+                        let msg = format!(
+                            "[Harness note] You emitted a raw `{leaked}` tool call as plain text instead of invoking it. Do not print tool JSON/XML in your reply — call the `{leaked}` tool directly via the tool-calling interface now."
+                        );
+                        let mut iv = Intervention::new("tool_call_leak_retry", &msg, "continue");
+                        iv.meta.insert("round".into(), json!(tool_leak_retries));
+                        iv.meta.insert("tool".into(), json!(leaked));
+                        self.push_iv(iv);
+                        pending.push(stored(msg));
+                        self.last_step_needs_full_effort = true;
+                        self.hooks.s.last_reasoning_windows.clear();
+                        continue;
+                    }
+                }
                 if fx.announce_retry && final_by.is_empty() && !force_final && !write_only && announce_retries < ANNOUNCE_RETRY_MAX
                     && announces_action(&final_text) {
                     announce_retries += 1;
@@ -2771,6 +2822,7 @@ impl Orchestrator {
                     iv.meta.insert("round".into(), json!(announce_retries));
                     self.push_iv(iv);
                     pending.push(stored(py("orchestrator.ANNOUNCE_NOTE")));
+                    self.last_step_needs_full_effort = true;
                     self.hooks.s.last_reasoning_windows.clear();
                     continue;
                 }
@@ -2859,6 +2911,7 @@ impl Orchestrator {
             let parallel = calls.len() > 1 && self.settings.budget.parallel_read_only;
             let mut prerun: BTreeMap<usize, (String, f64, Vec<docs::AttachedImage>, bool)> = BTreeMap::new();
             let mut images_after: Vec<(String, Vec<docs::AttachedImage>)> = vec![];
+            let mut next_full_effort = false;
             for k in 0..calls.len() {
                 let mut pre = prerun.remove(&k);
                 // CC2-19-5: the user's note on a Yes reaches the model after the call's result
@@ -2873,7 +2926,8 @@ impl Orchestrator {
                         self.ctx.add_tool_result(&tc.id, &tc.name, &skip);
                         continue;
                     }
-                    let allow_wrapup_tool = tc.name == "write" || tc.name == "edit" || (self.hooks.s.soft && tc.name == "bash");
+                    let allow_wrapup_tool = tc.name == "write" || tc.name == "edit"
+                        || (self.hooks.s.soft && (tc.name == "bash" || tc.name == "check_page"));
                     if force_final || (write_only && !allow_wrapup_tool) {
                         let why = if final_by.is_empty() { "budget" } else { &final_by };
                         self.ctx.add_tool_result(&tc.id, &tc.name, &format!("[harness] tool execution refused ({why}). Give the final answer now."));
@@ -2886,13 +2940,17 @@ impl Orchestrator {
                         }
                         force_final = true;
                         write_only = false;
+                        wrapup_steps_left = 0;
                         skip = "[harness] not executed: the run is finishing. Give the final answer now.".into();
                         continue;
                     }
-                    last_write = write_only;
                     if write_only {
-                        force_final = true;
-                        write_only = false;
+                        wrapup_steps_left = wrapup_steps_left.saturating_sub(1);
+                        if wrapup_steps_left == 0 {
+                            last_write = true;
+                            force_final = true;
+                            write_only = false;
+                        }
                     }
                     is_poll = tc.name == "bash" && (!crate::llm::is_falsy(tc.arguments.get("poll")) || !crate::llm::is_falsy(tc.arguments.get("kill")));
                     let iv = if is_poll { None } else { self.hooks.before_tool(&tc.name) };
@@ -3191,6 +3249,9 @@ impl Orchestrator {
                     self.ctx.add_tool_result(&tc.id, &tc.name, &shown);
                 }
                 self.log.add(self.hooks.s.steps, &tc.name, &tc.arguments, &obs);
+                if step_needs_full_effort(&tc.name, &obs) {
+                    next_full_effort = true;
+                }
                 self.save_state();
                 if tc.name == "confirm_action" {
                     if let Some(n) = self.count_denial(obs.starts_with("[denied"), &head(&s_arg(&tc.arguments, "action"), 80)) {
@@ -3216,6 +3277,7 @@ impl Orchestrator {
                     }
                     if iv.control == "finalize" && !force_final {
                         write_only = true;
+                        wrapup_steps_left = 1;
                         if final_by.is_empty() {
                             final_by = iv.name.clone();
                         }
@@ -3226,6 +3288,7 @@ impl Orchestrator {
                     pending.push(stored(n));
                 }
             }
+            self.last_step_needs_full_effort = next_full_effort;
             let mut batch = calls.clone();
             batch.extend(over_calls.iter().cloned());
             for tc in over_calls {
@@ -3391,7 +3454,8 @@ impl Orchestrator {
         }
         if stage == "step" && !tools.is_empty() && (self.effort_name == "standard" || self.effort_name == "high")
             && !self.hooks.s.pushback_active && !fx.medium_effort {
-            o.reasoning_effort = Some(if self.hooks.s.steps > 1 { "low".into() } else { eff.reasoning_effort.clone() });
+            let use_low = self.hooks.s.steps > 1 && !self.last_step_needs_full_effort;
+            o.reasoning_effort = Some(if use_low { "low".into() } else { eff.reasoning_effort.clone() });
         }
         if fx.medium_effort && self.effort_name == "standard" && effort_override.is_none() {
             o.reasoning_effort = Some("medium".into());

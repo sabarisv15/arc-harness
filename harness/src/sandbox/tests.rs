@@ -576,4 +576,38 @@ fn run_blocking_preserves_stdout_and_returns_quickly_with_detached_pipe_holder()
     assert!(elapsed < Duration::from_secs(2), "pipe drain stalled too long: {elapsed:?}");
 }
 
+#[test]
+fn isolated_home_never_points_into_workdir_on_unsafe_or_bwrap() {
+    let dir = tmpdir("iso_home");
+    let wd = dir.join("project");
+    std::fs::create_dir_all(&wd).unwrap();
+
+    // Even if data_dir lives inside workdir, isolated HOME must stay outside workdir.
+    let mut s = Settings::default();
+    s.paths.data_dir = wd.join("arc_data").to_string_lossy().into_owned();
+    let sb_unsafe = Sandbox::new(Arc::new(s.clone()), &wd.to_string_lossy(), Some("unsafe"), Some(false));
+    let prep = sb_unsafe.prepare("echo ok", &[]).expect("unsafe prepare ok");
+    let env = prep.env.expect("unsafe env present");
+    let home = env.iter().find(|(k, _)| k == "HOME").map(|(_, v)| v.as_str()).expect("HOME set");
+    assert!(!is_within(&resolve(Path::new(home)), &resolve(&wd)), "HOME must not be inside workdir: {home}");
+    assert!(env.iter().any(|(k, v)| k == "npm_config_cache" && v.starts_with(home)), "npm_config_cache should live under isolated HOME");
+    assert!(env.iter().any(|(k, v)| k == "XDG_CACHE_HOME" && v.starts_with(home)), "XDG_CACHE_HOME should live under isolated HOME");
+    assert!(!wd.join(".pki").exists(), "workdir must not receive .pki");
+
+    // bwrap must bind /tmp/arcnave-home and set HOME=/tmp/arcnave-home rather than HOME=/work.
+    let mut sb_bwrap = Sandbox::new(Arc::new(s), &wd.to_string_lossy(), Some("bwrap"), Some(false));
+    sb_bwrap.ok = true;
+    sb_bwrap.tested = true;
+    let prep_b = sb_bwrap.prepare("echo ok", &[]).expect("bwrap prepare ok");
+    let argv = prep_b.argv;
+    assert!(argv.windows(2).any(|w| w[0] == "--setenv" && w[1] == "HOME"), "bwrap sets HOME");
+    assert!(argv.windows(3).any(|w| w[0] == "--setenv" && w[1] == "HOME" && w[2] == "/tmp/arcnave-home"),
+            "bwrap HOME must be /tmp/arcnave-home, got {argv:?}");
+    assert!(argv.windows(3).any(|w| w[0] == "--bind" && w[2] == "/tmp/arcnave-home"),
+            "bwrap must bind isolated home at /tmp/arcnave-home");
+    assert!(!argv.iter().any(|x| x == "/work/.pki/nssdb"),
+            "bwrap must not mount .pki/nssdb inside /work");
+}
+
+
 

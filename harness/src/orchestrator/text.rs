@@ -57,6 +57,50 @@ pub fn announces_action(text: &str) -> bool {
     sentences.len() == 1 && t.chars().count() <= 200 && open_end && gerund.is_match(lastsent) && !done.is_match(t)
 }
 
+/// Detects when a model emits a raw JSON/XML tool invocation as plain assistant text with `tool_calls: []`
+/// (e.g. `{"name": "bash", "arguments": {...}}` or `<tool_call>...</tool_call>`), which would otherwise
+/// exit immediately as a `"final"` answer with zero tool execution.
+///
+/// Only matches when the leaked tool name is in `offered` AND either wrapped in `<tool_call>` / `<function=...>`
+/// or placed at the trailing end of the reply (avoiding false positives when prose merely quotes an example).
+pub fn leaks_raw_tool_call(text: &str, offered: &std::collections::HashSet<String>) -> Option<String> {
+    static RE: OnceLock<(Regex, Regex, Regex)> = OnceLock::new();
+    let (xml_tag, xml_fn, json_call) = RE.get_or_init(|| (
+        Regex::new(r#"(?is)<tool_call>\s*\{[^}]*"(?:name|tool)"\s*:\s*"([a-zA-Z0-9_.-]+)""#).unwrap(),
+        Regex::new(r#"(?is)<function=([a-zA-Z0-9_.-]+)>.*</function>"#).unwrap(),
+        Regex::new(r#"(?is)\{\s*"(?:name|tool)"\s*:\s*"([a-zA-Z0-9_.-]+)"\s*,\s*"(?:arguments|parameters|input)"\s*:"#).unwrap(),
+    ));
+    let t = crate::pystr::strip(text);
+    if t.is_empty() || offered.is_empty() {
+        return None;
+    }
+    if let Some(cap) = xml_tag.captures(t).or_else(|| xml_fn.captures(t)) {
+        let name = cap[1].to_string();
+        if offered.contains(&name) {
+            return Some(name);
+        }
+    }
+    // Strip an optional trailing closing code fence (` ``` `) so fenced trailing raw JSON is caught too.
+    let tail = t.trim_end().trim_end_matches("```").trim_end();
+    // Require the match to sit in the trailing payload (ending with `}` or truncated mid-object without trailing prose).
+    if let Some(m) = json_call.find_iter(tail).last() {
+        let rest = &tail[m.start()..];
+        let looks_trailing = rest.trim_end().ends_with('}')
+            || rest.trim_end().ends_with('"')
+            || rest.trim_end().ends_with(']')
+            || !rest.contains("\n\n");
+        if looks_trailing {
+            if let Some(cap) = json_call.captures(rest) {
+                let name = cap[1].to_string();
+                if offered.contains(&name) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The task with the view_pages advice of each attached PDF's upload notice replaced: its pages are already here.
 pub fn attached_task_text(task: &str, attached: &[String]) -> String {
     static R: OnceLock<(Regex, Regex)> = OnceLock::new();
@@ -342,3 +386,54 @@ pub fn approval_details(name: &str, a: &Map<String, Value>) -> String {
         _ => crate::llm::py_dumps(&Value::Object(a.clone())).chars().take(4000).collect(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn offered() -> HashSet<String> {
+        ["bash", "read", "write", "edit", "check_page"].into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn leaks_raw_tool_call_catches_json_and_xml_without_false_positives() {
+        let tools = offered();
+        // Exact trailing raw JSON tool-call leak seen in open-weight models
+        let leaked = "Let me run a script.\n{\"name\": \"bash\", \"arguments\": {\"cmd\": \"python3 solve.py\"}}";
+        assert_eq!(leaks_raw_tool_call(leaked, &tools), Some("bash".to_string()));
+
+        // XML <tool_call> wrapper
+        let xml = "<tool_call>{\"name\": \"write\", \"arguments\": {\"path\": \"a.py\"}}</tool_call>";
+        assert_eq!(leaks_raw_tool_call(xml, &tools), Some("write".to_string()));
+
+        // Truncated raw JSON tool call at end of message
+        let trunc = "{\"name\": \"edit\", \"arguments\": {\"path\": \"main.rs\", \"old\": \"x";
+        assert_eq!(leaks_raw_tool_call(trunc, &tools), Some("edit".to_string()));
+
+        // Unregistered tool name must not trigger
+        let unknown = "{\"name\": \"not_a_tool\", \"arguments\": {\"x\": 1}}";
+        assert_eq!(leaks_raw_tool_call(unknown, &tools), None);
+
+        // Normal answer mentioning JSON mid-reply followed by prose must not trigger
+        let prose = "An example payload looks like {\"name\": \"bash\", \"arguments\": {\"cmd\": \"ls\"}}.\n\nEverything passed and the report is ready.";
+        assert_eq!(leaks_raw_tool_call(prose, &tools), None);
+
+        // Normal final answer
+        assert_eq!(leaks_raw_tool_call("All tests passed (12/12).", &tools), None);
+    }
+
+    #[test]
+    fn adaptive_effort_classifier_keeps_full_effort_on_code_and_errors() {
+        use crate::orchestrator::step_needs_full_effort;
+        assert!(!step_needs_full_effort("read", "fn main() {}"));
+        assert!(!step_needs_full_effort("glob", "src/main.rs\nsrc/lib.rs"));
+        assert!(step_needs_full_effort("read", "[tool error: file not found]"));
+        assert!(step_needs_full_effort("write", "wrote 42 bytes"));
+        assert!(step_needs_full_effort("edit", "edited 1 line"));
+        assert!(step_needs_full_effort("bash", "ok"));
+        assert!(step_needs_full_effort("check_page", "{\"ok\": true}"));
+        assert!(step_needs_full_effort("grep", "error: invalid regex"));
+    }
+}
+

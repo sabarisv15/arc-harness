@@ -1126,15 +1126,27 @@ impl Context {
         if b.auto_compact {
             return self.enforce_auto(llm, info).await;
         }
-        if info["tokens_before"].as_i64().unwrap_or(0) > b.mask_observations_after_tokens {
-            let m = self.mask_old_observations(b.keep_last_turns_unmasked, b.mask_observations_after_tokens.div_euclid(20));
+        // Scale static non-auto thresholds proportionally on large-window (>128K) models only when left at
+        // legacy 60K/85K/100K defaults so explicit user/test caps are respected verbatim.
+        let win = self.window(llm).await;
+        let is_legacy_defaults = b.mask_observations_after_tokens == 60_000
+            && b.summarize_after_tokens == 85_000
+            && b.hard_context_limit_tokens == 100_000;
+        let (mask_after, summarize_after, hard_limit) = if win > 128_000 && is_legacy_defaults {
+            let hard = (win - self.settings.budget.auto_compact_reserve_tokens.max(self.out_reserve)).max(b.hard_context_limit_tokens);
+            ((hard * 6) / 10, (hard * 85) / 100, hard)
+        } else {
+            (b.mask_observations_after_tokens, b.summarize_after_tokens, b.hard_context_limit_tokens)
+        };
+        if info["tokens_before"].as_i64().unwrap_or(0) > mask_after {
+            let m = self.mask_old_observations(b.keep_last_turns_unmasked, mask_after.div_euclid(20));
             info.insert("masked".into(), json!(m));
         }
-        if self.total_tokens() > b.summarize_after_tokens && self.settings.fixes.clear_tool_results {
+        if self.total_tokens() > summarize_after && self.settings.fixes.clear_tool_results {
             let c = self.clear_old_tool_results();
             info.insert("cleared".into(), json!(c));
         }
-        let over = self.total_tokens() > b.summarize_after_tokens;
+        let over = self.total_tokens() > summarize_after;
         let gated = match llm.filter(|_| over) {
             Some(_) if !self.pre_compact().await => {
                 info.insert("compact_blocked".into(), json!(true));
@@ -1156,7 +1168,7 @@ impl Context {
         let mut hard_dropped = 0usize;
         // hard limit: drop the oldest steps (an assistant turn with its results and images) until under the cliff;
         // summaries and the user's own messages are kept
-        while self.total_tokens() > b.hard_context_limit_tokens && self.messages.len() > 3 {
+        while self.total_tokens() > hard_limit && self.messages.len() > 3 {
             let len = self.messages.len();
             let mut i = 1;
             while i < len - 2 && (is_summary(&self.messages[i]) || is_typed_user(&self.messages[i])) {

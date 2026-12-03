@@ -960,6 +960,10 @@ pub struct Sandbox {
     pub web_hosts: Arc<Mutex<BTreeSet<String>>>,
     /// SEC-2: validated main `.git` directory of a linked worktree, snapshotted once before session start.
     initial_git_common: Option<PathBuf>,
+    /// Per-sandbox isolated HOME directory outside `workdir` so CLI tools (`npm`, `pip`, `git`, Chromium/NSS,
+    /// `fontconfig`, etc.) never write dotfiles (`.npm/`, `.cache/`, `.config/`, `.pki/`, `.gitconfig`) into
+    /// the user's project workspace.
+    isolated_home: PathBuf,
 }
 
 /// argv, cwd, env (None = inherit), and a cleanup folder.
@@ -979,6 +983,20 @@ impl Sandbox {
         let initial_git_common = validate_worktree_gitdir(&wd);
         let backend = backend.map(String::from).unwrap_or_else(|| cfg.backend.clone());
         let isolation = if backend == "native" { cfg.native_isolation.clone() } else { String::new() };
+        let home_root = {
+            let candidate = Path::new(&settings.paths.data_dir).join("sandbox-home");
+            if settings.paths.data_dir.trim().is_empty() || is_within(&resolve(&candidate), Path::new(&wd)) {
+                #[cfg(unix)]
+                let tag = format!("arcnave-sandbox-home-{}", unsafe { libc::geteuid() });
+                #[cfg(not(unix))]
+                let tag = "arcnave-sandbox-home".to_string();
+                std::env::temp_dir().join(tag)
+            } else {
+                candidate
+            }
+        };
+        prune(&home_root, Duration::from_secs(86400));
+        let isolated_home = home_root.join(uuid::Uuid::new_v4().simple().to_string());
         Self {
             workdir: wd,
             network: network.unwrap_or(cfg.network),
@@ -997,9 +1015,35 @@ impl Sandbox {
             isolation_reason: String::new(),
             web_hosts: Arc::new(Mutex::new(BTreeSet::new())),
             initial_git_common,
+            isolated_home,
             backend,
             settings,
         }
+    }
+
+    /// Host path of the isolated per-session HOME directory (always outside `self.workdir`).
+    /// Creates the directory with private permissions (0700 on Unix) and, when networking is enabled,
+    /// stages host public NSS CA trust files (`cert9.db`, `pkcs11.txt`, never `key4.db`) under
+    /// `<home>/.pki/nssdb` so Chromium/NSS trusts host/proxy CAs without polluting the workspace.
+    pub fn ensure_isolated_home(&self) -> PathBuf {
+        let home = self.scratch.as_ref().map(|s| s.join("home")).unwrap_or_else(|| self.isolated_home.clone());
+        let _ = std::fs::create_dir_all(&home);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = std::fs::create_dir_all(home.join(".config"));
+        let _ = std::fs::create_dir_all(home.join(".cache").join("npm"));
+        if self.network {
+            if let Some(host_nss) = detect_host_public_nssdb(|k| std::env::var(k).ok(), |p| p.is_file()) {
+                let target = home.join(".pki").join("nssdb");
+                if !target.join("cert9.db").is_file() {
+                    let _ = stage_public_nssdb(&host_nss, &target);
+                }
+            }
+        }
+        home
     }
 
     fn fail(&mut self, reason: impl Into<String>) -> bool {
@@ -1508,16 +1552,11 @@ impl Sandbox {
                 a.extend(["--ro-bind".into(), s.clone(), s]);
             }
         }
-        // Stage host public NSS CA trust store (`cert9.db` + `pkcs11.txt`, never `key4.db`) into a
-        // writable directory outside /work so Chromium/NSS trusts host CAs when HOME=/work.
-        if self.network {
-            if let Some(host_nss) = detect_host_public_nssdb(|k| std::env::var(k).ok(), |p| p.is_file()) {
-                let staged = Path::new(&self.settings.paths.data_dir).join("sandbox-nssdb");
-                if stage_public_nssdb(&host_nss, &staged) {
-                    a.extend(["--bind".into(), staged.to_string_lossy().into_owned(), "/work/.pki/nssdb".into()]);
-                }
-            }
-        }
+        // Bind the per-session isolated HOME directory outside /work (under /tmp/arcnave-home after
+        // --tmpfs /tmp) so CLI tools (`npm`, `pip`, `git`, Chromium/NSS, `fontconfig`) write caches,
+        // configs, and `.pki/nssdb` there instead of polluting the user's project workspace.
+        let iso_home = self.ensure_isolated_home();
+        a.extend(["--bind".into(), iso_home.to_string_lossy().into_owned(), "/tmp/arcnave-home".into()]);
         for (k, v) in env {
             a.extend(["--setenv".into(), k.clone(), v.clone()]);
         }
@@ -1599,34 +1638,44 @@ impl Sandbox {
         let skip = |keys: &[&str]| -> Vec<(String, String)> {
             base.iter().filter(|(k, _)| !keys.contains(&k.as_str())).cloned().collect()
         };
+        fn set_env(env: &mut Vec<(String, String)>, k: &str, v: &str, only_missing: bool) {
+            match env.iter_mut().find(|(a, _)| a == k) {
+                Some(s) if !only_missing => s.1 = v.to_string(),
+                Some(_) => {}
+                None => env.push((k.to_string(), v.to_string())),
+            }
+        }
+        fn apply_isolated_home_env(env: &mut Vec<(String, String)>, home: &str) {
+            set_env(env, "HOME", home, false);
+            set_env(env, "XDG_CONFIG_HOME", &format!("{home}/.config"), true);
+            set_env(env, "XDG_CACHE_HOME", &format!("{home}/.cache"), true);
+            set_env(env, "npm_config_cache", &format!("{home}/.cache/npm"), true);
+        }
         match self.backend.as_str() {
             "bwrap" => {
+                let mut env = base.clone();
+                if !home_passed {
+                    apply_isolated_home_env(&mut env, "/tmp/arcnave-home");
+                }
                 if !self.proxy_needed() {
-                    return Ok(Prepared { argv: self.bwrap_argv(cmd, &base), cwd: None, env: None, cleanup: None });
+                    return Ok(Prepared { argv: self.bwrap_argv(cmd, &env), cwd: None, env: None, cleanup: None });
                 }
                 let Some(folder) = crate::netproxy::running(self.network) else {
                     return Err(SandboxUnavailable("the sandbox network proxy is not running (it needs Unix sockets: \
                                                    Linux with the bwrap backend)".into()));
                 };
                 let url = format!("http://127.0.0.1:{}", crate::netproxy::PORT);
-                let mut env = base.clone();
-                fn set(env: &mut Vec<(String, String)>, k: &str, v: &str, only_missing: bool) {
-                    match env.iter_mut().find(|(a, _)| a == k) {
-                        Some(s) if !only_missing => s.1 = v.to_string(),
-                        Some(_) => {}
-                        None => env.push((k.to_string(), v.to_string())),
-                    }
-                }
                 for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-                    set(&mut env, k, &url, false);
+                    set_env(&mut env, k, &url, false);
                 }
-                set(&mut env, "NO_PROXY", "localhost,127.0.0.1", false);
-                set(&mut env, "no_proxy", "localhost,127.0.0.1", false);
-                // PEP 668: /usr is read-only here, pip installs into the user site under HOME=/work (pip env options)
-                set(&mut env, "PIP_BREAK_SYSTEM_PACKAGES", "1", true);
-                set(&mut env, "PIP_USER", "1", true);
+                set_env(&mut env, "NO_PROXY", "localhost,127.0.0.1", false);
+                set_env(&mut env, "no_proxy", "localhost,127.0.0.1", false);
+                // PEP 668: /usr is read-only here, pip installs into the user site under isolated HOME
+                set_env(&mut env, "PIP_BREAK_SYSTEM_PACKAGES", "1", true);
+                set_env(&mut env, "PIP_USER", "1", true);
                 let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap_or_default();
-                set(&mut env, "PATH", &format!("/work/.local/bin:{path}"), false);
+                let bin_dir = if home_passed { "/work/.local/bin" } else { "/tmp/arcnave-home/.local/bin" };
+                set_env(&mut env, "PATH", &format!("{bin_dir}:{path}"), false);
                 let full = format!("python3 {d}/fwd.py >/dev/null 2>&1 &\nfor i in $(seq 40); do [ -e {r} ] && break; sleep 0.05; done\n{cmd}",
                                    d = crate::netproxy::SANDBOX_DIR, r = crate::netproxy::READY);
                 Ok(Prepared { argv: self.bwrap_argv_px(&full, &env, Some(&folder)), cwd: None, env: None, cleanup: None })
@@ -1643,33 +1692,27 @@ impl Sandbox {
                 env: Some(self.native_env(&skip(&["PATH", "HOME", "LANG", "TMPDIR", "MPLCONFIGDIR"]))),
                 cleanup: None,
             }),
-            "unshare" => Ok(Prepared {
-                argv: vec!["unshare".into(), "-rn".into(), "--".into(), self.shell(), "-lc".into(),
-                           format!("cd {} && {cmd}", sh_quote(&self.workdir))],
-                cwd: None,
-                env: Some(base),
-                cleanup: None,
-            }),
+            "unshare" => {
+                let mut env = base;
+                if !home_passed {
+                    let iso = self.ensure_isolated_home();
+                    apply_isolated_home_env(&mut env, &iso.to_string_lossy());
+                }
+                Ok(Prepared {
+                    argv: vec!["unshare".into(), "-rn".into(), "--".into(), self.shell(), "-lc".into(),
+                               format!("cd {} && {cmd}", sh_quote(&self.workdir))],
+                    cwd: None,
+                    env: Some(env),
+                    cleanup: None,
+                })
+            }
             _ => {
                 let sh = if cfg!(windows) { which("sh").map(|p| p.to_string_lossy().into_owned()).unwrap_or("/bin/sh".into()) }
                          else { self.shell() };
-                let mut env = base.clone();
+                let mut env = base;
                 if !home_passed {
-                    if let Some(h) = env.iter_mut().find(|(k, _)| k == "HOME") {
-                        h.1 = self.workdir.clone();
-                    }
-                    // When HOME is redirected to a non-git workdir with network enabled, stage only
-                    // public NSS CA trust files (`cert9.db`, `pkcs11.txt`) so headless Chromium/NSS
-                    // trusts host/proxy CAs without polluting git working trees or copying key4.db.
-                    let wd = Path::new(&self.workdir);
-                    if self.network && !wd.join(".git").exists() {
-                        if let Some(host_nss) = detect_host_public_nssdb(|k| std::env::var(k).ok(), |p| p.is_file()) {
-                            let target = wd.join(".pki").join("nssdb");
-                            if !target.join("cert9.db").is_file() {
-                                let _ = stage_public_nssdb(&host_nss, &target);
-                            }
-                        }
-                    }
+                    let iso = self.ensure_isolated_home();
+                    apply_isolated_home_env(&mut env, &iso.to_string_lossy());
                 }
                 Ok(Prepared { argv: vec![sh, "-lc".into(), cmd.into()], cwd: Some(self.workdir.clone()), env: Some(env),
                               cleanup: None })
