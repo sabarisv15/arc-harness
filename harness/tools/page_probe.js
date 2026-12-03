@@ -159,20 +159,37 @@ function startServer(rootDir) {
   });
 }
 
+function shouldIgnoreHttpsErrors() {
+  if (process.env.ARCNAVE_PROBE_IGNORE_TLS === '0') return false;
+  if (process.env.ARCNAVE_PROBE_IGNORE_TLS === '1') return true;
+  // Standard corporate-proxy / sandbox CA bundle env vars honored by curl,
+  // Python, and Node but ignored by Chromium's bundled root store.
+  return Boolean(
+    process.env.SSL_CERT_FILE ||
+    process.env.NODE_EXTRA_CA_CERTS ||
+    process.env.CURL_CA_BUNDLE ||
+    process.env.REQUESTS_CA_BUNDLE ||
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy
+  );
+}
+
 async function launchBrowser(chromium) {
   const executablePath = findChrome();
-  const opts = {
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--use-gl=angle',
-      '--use-angle=swiftshader',
-      '--enable-webgl',
-      '--ignore-gpu-blocklist',
-    ],
-  };
+  const args = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--use-gl=angle',
+    '--use-angle=swiftshader',
+    '--enable-unsafe-swiftshader',
+    '--enable-webgl',
+    '--ignore-gpu-blocklist',
+  ];
+  if (shouldIgnoreHttpsErrors()) {
+    args.push('--ignore-certificate-errors');
+  }
+  const opts = { headless: true, args };
   if (executablePath) opts.executablePath = executablePath;
   return chromium.launch(opts);
 }
@@ -389,7 +406,7 @@ async function runCli(argv) {
   watchdog.unref();
 
   try {
-    const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1 });
+    const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, ignoreHTTPSErrors: shouldIgnoreHttpsErrors() });
     const page = await ctx.newPage();
     page.on('pageerror', (e) => pageErrors.push(String(e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : (e && e.message ? e.message : e)).slice(0, 500)));
     page.on('console', (m) => {
@@ -515,7 +532,7 @@ async function runCheckPageJson(raw) {
   const shots = [];
 
   try {
-    const ctx = await browser.newContext({ viewport: { width: 1024, height: 640 }, deviceScaleFactor: 1 });
+    const ctx = await browser.newContext({ viewport: { width: 1024, height: 640 }, deviceScaleFactor: 1, ignoreHTTPSErrors: shouldIgnoreHttpsErrors() });
     const page = await ctx.newPage();
     if (allowed.length === 0) {
       await page.route('**/*', (route) => {
