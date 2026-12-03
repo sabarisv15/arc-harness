@@ -7,6 +7,7 @@
 - The dedicated distro now uses WSL init. A cold start passed without the systemd user-session warning. Ubuntu `ure-java` and headless OpenJDK supply LibreOffice's Java helper, and the headless commands use GIO memory settings.
 - A fresh Arcnave desktop chat ran three Bash checks with exit code 0 and empty stderr. Private temp and read-only tool paths, ImageMagick 7.1.2-36 image resizing, offline Rust/Cargo 1.100.1 compilation and execution, Playwright Core 1.65.2 with Chromium 159.0.8154.6 WebGL, and PyMuPDF 1.28.2 text extraction and rendering all passed.
 - The same chat converted DOCX, XLSX, and PPTX to PDF and verified PDF text extraction, Poppler rendering, and English Tesseract OCR. The LibreOffice call explicitly checked that stderr was empty.
+- Fast-forwarded the local checkout to origin/main at be37eff, preserving local app and model edits byte for byte. Rebuilt and deployed the desktop harness and refreshed the installed WSL page probe from that checkout. A fresh desktop chat passed all three sandbox calls with exit code 0 and empty stderr, including the synced page probe, WebGL, offline Cargo, and Office-to-PDF/OCR.
 
 
 One page, rewritten (not appended) when things change. Everything before 2026-11-29 morning, word for word:
