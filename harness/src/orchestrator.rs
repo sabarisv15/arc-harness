@@ -1278,6 +1278,20 @@ impl Orchestrator {
         self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline = wd;
     }
 
+    /// Seconds after t0 past which no model call may run (None = no wall budget or budget.wrapup_timeout_s = 0).
+    fn wall_hard_end_s(&self) -> Option<f64> {
+        let h = &self.hooks.s;
+        wall_hard_end(h.max_wall_s, h.deadline_s, self.settings.budget.wrapup_timeout_s as f64)
+    }
+
+    /// Deadline for the next model call, derived from the wall time left (see `llm_call_end_s`).
+    fn llm_call_deadline(&self) -> Option<std::time::Instant> {
+        let h = &self.hooks.s;
+        let elapsed = h.t0.elapsed().as_secs_f64();
+        let end = llm_call_end_s(elapsed, h.max_wall_s, h.deadline_s, self.settings.budget.wrapup_timeout_s as f64)?;
+        Some(h.t0 + std::time::Duration::from_secs_f64(end.max(0.0)))
+    }
+
     fn wall_deadline(&self) -> Option<f64> {
         let h = &self.hooks.s;
         if h.max_wall_s == 0.0 {
@@ -2499,6 +2513,18 @@ impl Orchestrator {
                 // the shared budget: this message's and its subagents' spend
                 self.hooks.s.tokens = self.hooks.s.tokens.max(self.spent.load(Ordering::SeqCst));
             }
+            if let Some(hard) = self.wall_hard_end_s() {
+                // wall budget honored (bug from benchmark logs: max_wall_s=360 runs took 480-650 s): past the hard
+                // end no further model call starts; the run ends with the text it has, as max_turns does below.
+                let wall = self.hooks.s.t0.elapsed().as_secs_f64();
+                if wall >= hard {
+                    final_text = self.last_assistant_text();
+                    stopped_by = "budget".into();
+                    self.traj.record("wall_hard_stop", json!({"wall": (wall * 10.0).round() / 10.0, "hard_end_s": hard,
+                        "max_wall_s": self.hooks.s.max_wall_s}));
+                    break;
+                }
+            }
             if self.max_turns > 0 && self.hooks.s.steps >= self.max_turns {
                 // B2, Claude Code subagent `maxTurns`: "Maximum number of agentic turns before the subagent stops. When
                 // the subagent reaches the limit, Claude Code returns its output marked as partial" (sub-agents,
@@ -3642,6 +3668,12 @@ impl Orchestrator {
                 rem_wall_s,
                 self.stream_cut_downgrade,
             );
+            // wall budget honored: this call ends by the wall time left (in-flight step: max_wall_s; wrap-up: short)
+            o.deadline = self.llm_call_deadline();
+            if o.deadline.is_some() && rem_wall_s == Some(0.0) && !thinking_locked(&eff.reasoning_effort) {
+                // a wrap-up call has seconds, not minutes: answer directly instead of thinking first
+                o.enable_thinking = Some(false);
+            }
             let stream_started = std::time::Instant::now();
             self.hooks.new_stream();
             let stall = AtomicBool::new(false);
@@ -3698,6 +3730,15 @@ impl Orchestrator {
             let r = llm.stream(&msgs, &o, &should_stop, &mut on_event).await;
             reasoning_len = reasoning_buf.chars().count();
             match r {
+                Ok(x) if x.finish_reason == crate::llm::FINISH_DEADLINE => {
+                    // the wall budget ended this call: keep its streamed text, drop cut tool calls (their arguments
+                    // may be incomplete) and let the run loop wrap up or stop
+                    self.traj.record("wall_deadline_cut", json!({"stage": stage, "content_chars": x.content.chars().count(),
+                        "reasoning_chars": reasoning_len, "wall": (self.hooks.s.t0.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
+                    res = x;
+                    res.tool_calls.clear();
+                    break;
+                }
                 Ok(x) => {
                     if reasoning_cap_cut && !content_seen && x.tool_calls.is_empty() && reasoning_cap_retries < 2 {
                         let already_downgraded = self.stream_cut_downgrade;
@@ -3998,10 +4039,11 @@ impl Orchestrator {
             // breaks the cache). The appended STALL_REASK_NOTE does the steering.
             let o2 = if fx.budget_context_fixes {
                 RequestOpts { tools: o.tools.clone(), effort: o.effort.clone(), reasoning_effort: o.reasoning_effort.clone(),
-                              max_tokens: o.max_tokens, tool_choice: o.tool_choice.clone(), enable_thinking: o.enable_thinking, ..Default::default() }
+                              max_tokens: o.max_tokens, tool_choice: o.tool_choice.clone(), enable_thinking: o.enable_thinking,
+                              deadline: self.llm_call_deadline(), ..Default::default() }
             } else {
                 RequestOpts { tools: o.tools.clone(), enable_thinking: Some(false), max_tokens: o.max_tokens,
-                              tool_choice: o.tool_choice.clone(), ..Default::default() }
+                              tool_choice: o.tool_choice.clone(), deadline: self.llm_call_deadline(), ..Default::default() }
             };
             // STAB-04: stream with cancellation check instead of blocking `llm.chat(...)`, and handle context overflow.
             let ctrl2 = self.control.clone();
@@ -4308,6 +4350,23 @@ fn truthy_v(v: Option<&Value>) -> bool {
 /// "ultrathink" as a word in the message (any case), as Claude Code reads it in a prompt or a skill.
 /// R1: effort levels at which thinking cannot be switched off (ha-8664678.txt:27: "attempting to disable thinking at
 /// xhigh or max effort returns an error").
+/// Hard end of a run with a wall budget, in seconds after t0: deadline_s - 3 when a hard deadline above max_wall_s
+/// is set, else max_wall_s + wrapup_s. None when there is no wall budget or wrapup_s <= 0 (enforcement off).
+pub fn wall_hard_end(max_wall_s: f64, deadline_s: f64, wrapup_s: f64) -> Option<f64> {
+    if max_wall_s <= 0.0 || wrapup_s <= 0.0 {
+        return None;
+    }
+    Some(if deadline_s > max_wall_s { (deadline_s - 3.0).max(max_wall_s) } else { max_wall_s + wrapup_s })
+}
+
+/// End (seconds after t0) of a model call starting at `elapsed`: a call started before max_wall_s must end by
+/// max_wall_s (the in-flight step); a wrap-up call after it gets at most `wrapup_s`, never past the hard end.
+/// Bug from benchmark logs: the in-flight step plus the budget_stop wrap-up step overshot max_wall_s=360 by 120-290 s.
+pub fn llm_call_end_s(elapsed: f64, max_wall_s: f64, deadline_s: f64, wrapup_s: f64) -> Option<f64> {
+    let hard = wall_hard_end(max_wall_s, deadline_s, wrapup_s)?;
+    Some(if elapsed < max_wall_s { max_wall_s } else { hard.min(elapsed + wrapup_s) })
+}
+
 pub fn thinking_locked(reasoning_effort: &str) -> bool {
     matches!(reasoning_effort, "xhigh" | "max")
 }

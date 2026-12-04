@@ -495,3 +495,90 @@ async fn proactive_reasoning_cap_recovers_with_partial_reasoning_and_steps_down(
 }
 
 
+
+// ------------------------------------------------------------------------------------------------ wall budget
+// Bug from benchmark logs (3,318 runs): with budget.max_wall_s=360 runs took 480-650 s, the in-flight call plus
+// the budget_stop wrap-up call ran unbounded. Now the in-flight call ends at max_wall_s and wrap-up calls get at
+// most budget.wrapup_timeout_s, never past the hard end.
+
+#[test]
+fn llm_call_end_follows_wall_budget() {
+    // no wall budget or enforcement off
+    assert_eq!(llm_call_end_s(10.0, 0.0, 0.0, 30.0), None);
+    assert_eq!(llm_call_end_s(10.0, 360.0, 0.0, 0.0), None);
+    // in-flight step: ends at max_wall_s
+    assert_eq!(llm_call_end_s(100.0, 360.0, 0.0, 30.0), Some(360.0));
+    assert_eq!(llm_call_end_s(359.0, 360.0, 0.0, 30.0), Some(360.0));
+    // wrap-up after max_wall_s: at most wrapup_s, never past max_wall_s + wrapup_s
+    assert_eq!(llm_call_end_s(361.0, 360.0, 0.0, 30.0), Some(390.0));
+    assert_eq!(llm_call_end_s(380.0, 360.0, 0.0, 30.0), Some(390.0));
+    // a hard request deadline above max_wall_s bounds wrap-up at deadline_s - 3
+    assert_eq!(wall_hard_end(324.0, 360.0, 30.0), Some(357.0));
+    assert_eq!(llm_call_end_s(325.0, 324.0, 360.0, 30.0), Some(355.0));
+    assert_eq!(llm_call_end_s(340.0, 324.0, 360.0, 30.0), Some(357.0));
+    assert_eq!(crate::config::BudgetConfig::default().wrapup_timeout_s, 30);
+}
+
+/// A model that starts every reply and then never finishes it.
+async fn stub_hang() -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let (mut buf, mut tmp) = (vec![], [0u8; 65536]);
+                loop {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    let t = String::from_utf8_lossy(&buf);
+                    if let Some(i) = t.find("\r\n\r\n") {
+                        let len: usize = t[..i].lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let t = String::from_utf8_lossy(&buf).into_owned();
+                if !t.lines().next().unwrap_or("").contains("/chat/completions") {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    return;
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await;
+                let _ = s.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"Working on it\"}}]}\n\n").await;
+                let _ = s.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wall_budget_is_honoured_when_the_model_never_finishes() {
+    let url = stub_hang().await;
+    let (mut s, base) = settings("wall", &url);
+    s.budget.max_steps = 0;
+    s.budget.max_wall_s = 2;
+    s.budget.wrapup_timeout_s = 2;
+    s.llm.stream_idle_s = 0;
+    s.llm.first_byte_timeout_s = 0;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let mut o = OrchOpts::new(s.clone(), &base.join("work").display().to_string());
+    o.approvals = Some(Arc::new(ApprovalGate::new(Some(Mode::AutoAllow), None, s.gates.clone(), bus().clone())));
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let t = std::time::Instant::now();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30), orch.run("explain photosynthesis")).await
+        .expect("run must end near max_wall_s + wrapup_timeout_s, not hang").unwrap();
+    let took = t.elapsed().as_secs_f64();
+    assert!(took < 8.0, "wall budget 2 s + 2 s wrap-up overshot: {took:.1} s");
+    assert!(took >= 1.5, "the in-flight call ran until max_wall_s: {took:.1} s");
+    assert!(r.final_text.contains("Working on it"), "the streamed text is kept: {}", r.final_text);
+}

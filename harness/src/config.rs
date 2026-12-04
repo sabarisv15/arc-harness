@@ -279,6 +279,10 @@ pub struct BudgetConfig {
     pub subagent_max_steps: i64,
     /// P0-A (W050-5): a note after each step with the tokens left of max_total_tokens. Off by default (GH1-20-77).
     pub token_countdown: bool,
+    /// Wall-budget enforcement (bug from benchmark logs: max_wall_s=360 runs took 480-650 s). With a wall budget,
+    /// a model call in flight at max_wall_s is cut there (keeping its streamed text), and each wrap-up call after it
+    /// gets at most this many seconds (and never past deadline_s - 3 when a hard deadline is set). 0 = off.
+    pub wrapup_timeout_s: i64,
 }
 
 impl Default for BudgetConfig {
@@ -316,6 +320,7 @@ impl Default for BudgetConfig {
             subagent_spend_estimate_tokens: 115_000,
             subagent_max_steps: 0, // Agent SDK default: no limit; config.desktop.yaml sets it
             token_countdown: false,
+            wrapup_timeout_s: 30,
         }
     }
 }
@@ -1251,6 +1256,7 @@ mod tests {
         // Rust-only keys of 2026-11-27 P0-A (stream idle / first-byte timeouts, token countdown)
         mine["llm"].as_object_mut().unwrap().remove("stream_idle_s");
         // Rust-only keys of 2026-12-04 (eval-found bugs: wall wrap-up timeout, image compaction, rate limit)
+        mine["budget"].as_object_mut().unwrap().remove("wrapup_timeout_s");
         mine["ingest"].as_object_mut().unwrap().remove("agent_image_compact_bytes");
         mine["llm"].as_object_mut().unwrap().remove("first_byte_timeout_s");
         mine["llm"].as_object_mut().unwrap().remove("fallback_models");

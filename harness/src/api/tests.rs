@@ -521,3 +521,30 @@ async fn health_probes_metrics_and_request_id() {
     assert!(txt.contains("arc_harness_requests_total"), "{txt}");
     assert!(txt.contains("arc_harness_active_connections"), "{txt}");
 }
+// ---- bug from benchmark logs: no bytes on /v1/chat/completions during long reasoning/tool phases
+#[tokio::test]
+async fn sse_frames_send_keepalive_comment_while_idle() {
+    use futures_util::StreamExt as _;
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+    let mut frames = Box::pin(sse_frames(rx, Some(Duration::from_millis(40))));
+    tx.send("data: a\n\n".into()).await.unwrap();
+    assert_eq!(frames.next().await.unwrap(), "data: a\n\n");
+    // nothing sent: a keepalive comment comes instead
+    assert_eq!(frames.next().await.unwrap(), SSE_KEEPALIVE);
+    assert_eq!(SSE_KEEPALIVE, ": keepalive\n\n");
+    tx.send("data: b\n\n".into()).await.unwrap();
+    assert_eq!(frames.next().await.unwrap(), "data: b\n\n");
+    drop(tx);
+    assert!(frames.next().await.is_none(), "stream ends when the channel closes");
+}
+
+#[tokio::test]
+async fn sse_frames_without_keepalive_only_forward() {
+    use futures_util::StreamExt as _;
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+    let mut frames = Box::pin(sse_frames(rx, None));
+    tx.send("x".into()).await.unwrap();
+    drop(tx);
+    assert_eq!(frames.next().await.unwrap(), "x");
+    assert!(frames.next().await.is_none());
+}

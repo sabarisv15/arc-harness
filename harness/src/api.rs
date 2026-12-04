@@ -98,11 +98,37 @@ fn bad_session_id() -> Response<Body> {
     err_obj(400, "invalid session_id (use letters, digits, '_', '-', '.'; at most 80 characters)", "invalid_session_id")
 }
 
+/// SSE comment line sent while no event flows (HTML Living Standard, server-sent events: lines starting with ":" are
+/// comments clients ignore; the spec suggests one "every 15 seconds or so" so proxies keep the connection open).
+pub const SSE_KEEPALIVE: &str = ": keepalive\n\n";
+
+/// Keepalive interval for SSE responses: ARCNAVE_SSE_KEEPALIVE_S (default 15 s, 0 = off).
+fn sse_keepalive_interval() -> Option<Duration> {
+    let s = std::env::var("ARCNAVE_SSE_KEEPALIVE_S").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(15.0);
+    (s > 0.0).then(|| Duration::from_secs_f64(s))
+}
+
+/// The frames of an SSE response: each channel message, plus a keepalive comment after `keepalive` without one.
+/// Bug from benchmark logs: long reasoning / tool phases sent no bytes on /v1/chat/completions, so idle-timeout
+/// proxies and clients dropped the stream.
+fn sse_frames(rx: tokio::sync::mpsc::Receiver<String>, keepalive: Option<Duration>)
+              -> impl futures_util::Stream<Item = String> + Send {
+    futures_util::stream::unfold(rx, move |mut rx| async move {
+        match keepalive {
+            Some(d) => match tokio::time::timeout(d, rx.recv()).await {
+                Ok(Some(s)) => Some((s, rx)),
+                Ok(None) => None,
+                Err(_) => Some((SSE_KEEPALIVE.to_string(), rx)),
+            },
+            None => rx.recv().await.map(|s| (s, rx)),
+        }
+    })
+}
+
 /// An SSE response fed from a channel.
 fn sse(rx: tokio::sync::mpsc::Receiver<String>) -> Response<Body> {
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|s| (Ok::<_, Infallible>(Frame::data(Bytes::from(s))), rx))
-    });
+    let stream = futures_util::StreamExt::map(sse_frames(rx, sse_keepalive_interval()),
+                                              |s| Ok::<_, Infallible>(Frame::data(Bytes::from(s))));
     Response::builder().status(200).header("content-type", "text/event-stream; charset=utf-8").header("cache-control", "no-cache")
         .body(StreamBody::new(stream).boxed()).unwrap()
 }
