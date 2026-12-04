@@ -449,3 +449,38 @@ async fn bash_enforces_offline_guard_when_web_is_false_on_unsafe_backend() {
     assert!(allowed.contains("42"), "local offline command must still work, got: {allowed}");
 }
 
+
+// bug from benchmark logs (efficiency audit, 2026-12-04): a search service without /healthz was "not running", and
+// Bing-wrapped result URLs hid the real host (allowed_domains dropped every result; web_fetch refused the page)
+#[test]
+fn search_result_redirect_urls_are_unwrapped() {
+    let bing = "https://www.bing.com/ck/a?!&&p=7a61fe&ptn=3&ver=2&hsh=4&u=a1aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnL3dpa2kvRWlmZmVsX1Rvd2Vy&ntb=1";
+    assert_eq!(search::unwrap_redirect(bing), "https://en.wikipedia.org/wiki/Eiffel_Tower");
+    assert_eq!(search::unwrap_redirect("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1&rut=x"),
+               "https://example.org/a?b=1");
+    assert_eq!(search::unwrap_redirect("https://www.google.com/url?q=https://example.org/p&sa=U"), "https://example.org/p");
+    for keep in ["https://en.wikipedia.org/wiki/Bing", "https://www.bing.com/search?q=x", "https://www.bing.com/ck/a?u=a1bm90IGEgdXJs",
+                 "https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)"] {
+        assert_eq!(search::unwrap_redirect(keep), keep);
+    }
+}
+
+#[tokio::test]
+async fn web_search_works_without_healthz_and_unwraps_result_hosts() {
+    let body = json!({"results": [
+        {"title": "Eiffel Tower - Wikipedia", "url": "https://www.bing.com/ck/a?!&&p=1&u=a1aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnL3dpa2kvRWlmZmVsX1Rvd2Vy&ntb=1", "content": "The Eiffel Tower is a lattice tower."},
+        {"title": "Other", "url": "https://example.com/x", "content": "y"}]}).to_string();
+    let base = stub(vec![("/search", 200, vec![("Content-Type", "application/json".into())], body.into_bytes())]).await;
+    let dir = std::env::temp_dir().join(format!("arc-web-search-{}", std::process::id()));
+    let mut s = Settings::default();
+    s.paths.data_dir = dir.join("data").to_string_lossy().into_owned();
+    s.web.search_url = base;
+    let s = Arc::new(s);
+    let mut sb = Sandbox::new(s.clone(), &dir.join("wd").to_string_lossy(), Some("unsafe"), None);
+    sb.ok = true;
+    let c = ToolContext::new(s, sb, "search");
+    c.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web = Some(true);
+    let r = default_registry().call("web_search", &c, json!({"query": "Eiffel Tower", "allowed_domains": ["en.wikipedia.org"]})).await;
+    assert!(!r.contains("not running"), "{r}");
+    assert!(r.contains("https://en.wikipedia.org/wiki/Eiffel_Tower") && !r.contains("bing.com") && !r.contains("example.com"), "{r}");
+}

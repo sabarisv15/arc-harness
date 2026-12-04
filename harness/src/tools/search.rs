@@ -38,8 +38,41 @@ async fn get(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     r.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
 }
 
+/// Bug from benchmark logs (efficiency audit, 2026-12-04): a SearXNG-compatible service without /healthz answered 404
+/// and was reported as "not running" on every call (the model then fell back to curl in bash). Any HTTP answer means
+/// the service is listening; only a refused or timed-out connection counts as down.
 async fn up(base: &str) -> bool {
-    get(&format!("{}/healthz", base.trim_end_matches('/')), Duration::from_secs(3)).await.is_ok()
+    http().get(format!("{}/healthz", base.trim_end_matches('/'))).timeout(Duration::from_secs(3)).send().await.is_ok()
+}
+
+/// A result URL wrapped by the engine's click tracker (Bing `/ck/a?...&u=a1<base64url>`, DuckDuckGo `/l/?uddg=`,
+/// Google `/url?q=`) -> the target URL; other URLs unchanged. Bug from benchmark logs: with Bing-wrapped URLs every
+/// host was bing.com, so allowed_domains filtered out every result and web_fetch refused the real page because its
+/// host "did not come from a web_search result".
+pub fn unwrap_redirect(url: &str) -> String {
+    use base64::Engine as _;
+    let sp = urlsplit(url);
+    let host = sp.hostname().unwrap_or_default().to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let q = crate::pyurl::parse_qsl(&sp.query);
+    let param = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let target = if (host == "bing.com" || host.ends_with(".bing.com")) && sp.path.starts_with("/ck/") {
+        param("u").and_then(|u| u.strip_prefix("a1").map(String::from)).and_then(|b| {
+            let b = b.trim_end_matches('=');
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b).ok()
+                .or_else(|| base64::engine::general_purpose::STANDARD_NO_PAD.decode(b).ok())
+        }).and_then(|v| String::from_utf8(v).ok())
+    } else if host.ends_with("duckduckgo.com") && sp.path.starts_with("/l/") {
+        param("uddg")
+    } else if (host == "google.com" || host.starts_with("google.")) && sp.path == "/url" {
+        param("q").or_else(|| param("url"))
+    } else {
+        None
+    };
+    match target {
+        Some(t) if (t.starts_with("https://") || t.starts_with("http://")) && !urlsplit(&t).hostname().unwrap_or_default().is_empty() => t,
+        _ => url.to_string(),
+    }
 }
 
 async fn ensure_backend(ctx: &ToolContext, base: &str) -> String {
@@ -178,7 +211,7 @@ async fn web_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, 
     let mut seen = std::collections::HashSet::new();
     for r in data.get("results").and_then(|r| r.as_array()).into_iter().flatten() {
         let s = |k: &str| match r.get(k) { Some(Value::String(s)) => s.clone(), None | Some(Value::Null) => String::new(), Some(o) => o.to_string() };
-        let url = s("url");
+        let url = unwrap_redirect(&s("url"));
         let host = urlsplit(&url).hostname().unwrap_or_default();
         if !(url.starts_with("http://") || url.starts_with("https://")) || host.is_empty() || seen.contains(&url) {
             continue;
