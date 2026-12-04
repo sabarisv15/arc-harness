@@ -270,11 +270,12 @@ mod tests {
         // text with none of the names comes back unchanged
         assert_eq!(cto_text("plain text"), "plain text");
         let s = crate::config::Settings::default();
-        assert_eq!(crate::api::agent_tools(&s).len(), crate::api::AGENT_TOOLS.len());
+        assert_eq!(crate::api::agent_tools(&s).len(), crate::api::AGENT_TOOLS.len() + 1); // + web_browser
         let mut on = crate::config::Settings::default();
         on.fixes.claude_tools_only = true;
         let got = crate::api::agent_tools(&on);
-        assert_eq!(got.len(), crate::tools::claude::CLAUDE_AGENT_TOOLS.len());
+        assert_eq!(got.len(), crate::tools::claude::CLAUDE_AGENT_TOOLS.len() + 1); // + web_browser
+        assert!(got.iter().any(|t| t == "web_browser"));
         for n in ARCNAVE_ONLY_TOOLS.iter().chain(["todo_write"].iter()) {
             assert!(!got.iter().any(|t| t == n), "{n} is still offered");
         }

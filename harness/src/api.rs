@@ -64,9 +64,12 @@ pub fn agent_tools(s: &crate::config::Settings) -> Vec<String> {
         if s.fixes.picture_job && s.fixes.prompt_visual_explain {
             v.push("make_picture".into());
         }
+        // 2026-12-05: the headless browser (tools/browser.rs, Playwright MCP's model, which Claude Code has as an MCP
+        // server); its `available` check drops it where node / Playwright / Chromium are missing or web.browser is off
+        v.push("web_browser".into());
         return v;
     }
-    AGENT_TOOLS.iter().map(|t| t.to_string()).collect()
+    AGENT_TOOLS.iter().map(|t| t.to_string()).chain(["web_browser".to_string()]).collect()
 }
 
 pub const AGENT_TOOLS: [&str; 19] = ["tool_search", "bash", "read", "write", "edit", "grep", "glob", "view_pages", "load_skill", "todo_write", "ask_user",
