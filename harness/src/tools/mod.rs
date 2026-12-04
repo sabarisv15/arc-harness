@@ -974,6 +974,14 @@ pub fn compact_schema(schema: &mut Value, s: &Settings, offered: &std::collectio
             set_param_desc(func, "allowed_domains", "include only these domains");
             set_param_desc(func, "blocked_domains", "exclude these domains");
         }
+        "ask_user" => {
+            // efficiency audit: the long ask_user text was the largest schema on every turn (1494 chars); same rules,
+            // in the short form of Codex's request_user_input description
+            func.insert("description".into(), json!(
+                "Ask the user 1-4 short questions and wait for the answers. Only when the answer changes the result and cannot be found in the message or files; otherwise pick a sensible default and say which. 2-4 options per question (multi_select=true if several apply; no 'Other' option, the user can type). One question: question+options; several: questions. If unanswered, continue with the best assumption."
+            ));
+            set_param_desc(func, "header", "short label (max 12 chars)");
+        }
         "tool_search" => {
             let list = misc::deferred_for(s);
             let lines: Vec<String> = list.iter()
