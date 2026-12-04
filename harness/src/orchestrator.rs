@@ -1312,6 +1312,23 @@ impl Orchestrator {
         Some(now_s() - h.t0.elapsed().as_secs_f64() + hard)
     }
 
+    /// Bug from logs (OmegaUse officeval_009 arc/qwen dev, walls 854 s and 862 s): after budget_stop at the wall the
+    /// wrap-up note offers "up to two final tool steps to build, save, or run a quick bash check", but the tools'
+    /// deadline was still max_wall_s, so both save-and-check commands got "[timeout after 1s]". Once the wall has
+    /// passed, commands may run until the run's hard end (max_wall_s + wrapup_timeout_s, or deadline_s - 3), the same
+    /// bound the wrap-up model calls already have.
+    fn extend_tool_deadline_for_wrapup(&mut self) {
+        let h = &self.hooks.s;
+        let elapsed = h.t0.elapsed().as_secs_f64();
+        if let Some(end) = wrapup_tool_end_s(elapsed, h.max_wall_s, self.wall_hard_end_s()) {
+            let dl = now_s() - elapsed + end;
+            let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.wall_deadline.is_some_and(|d| d < dl) {
+                st.wall_deadline = Some(dl);
+            }
+        }
+    }
+
     fn end_interrupted(&mut self, stopped_by: &str, header: &str, error: &str) {
         let n = repair_open_tool_calls(&mut self.ctx.messages, None);
         if n > 0 {
@@ -2590,6 +2607,7 @@ impl Orchestrator {
                         // Preserve remaining soft-budget wrap-up step(s) before forcing final.
                     } else if iv.name == "budget_stop" && !(force_final || !final_by.is_empty()) {
                         write_only = true;
+                        self.extend_tool_deadline_for_wrapup();
                         wrapup_steps_left = if self.hooks.s.soft { 2 } else { 1 };
                     } else {
                         force_final = true;
@@ -4370,6 +4388,15 @@ pub fn wall_hard_end(max_wall_s: f64, deadline_s: f64, wrapup_s: f64) -> Option<
     Some(if deadline_s > max_wall_s { (deadline_s - 3.0).max(max_wall_s) } else { max_wall_s + wrapup_s })
 }
 
+/// End (seconds after t0) of tool commands in the wrap-up after the wall: the run's hard end, once max_wall_s has
+/// passed (None before the wall, or with no wall budget / wrap-up enforcement).
+pub fn wrapup_tool_end_s(elapsed: f64, max_wall_s: f64, hard_end_s: Option<f64>) -> Option<f64> {
+    if max_wall_s <= 0.0 || elapsed < max_wall_s {
+        return None;
+    }
+    hard_end_s
+}
+
 /// End (seconds after t0) of a model call starting at `elapsed`: a call started before max_wall_s must end by
 /// max_wall_s (the in-flight step); a wrap-up call after it gets at most `wrapup_s`, never past the hard end.
 /// Bug from benchmark logs: the in-flight step plus the budget_stop wrap-up step overshot max_wall_s=360 by 120-290 s.
@@ -4609,6 +4636,15 @@ fn should_disable_thinking_on_cap(
 #[cfg(test)]
 mod tests_reasoning_cap {
     use super::*;
+
+    #[test]
+    fn wrapup_tool_end_only_after_the_wall() {
+        assert_eq!(wrapup_tool_end_s(500.0, 840.0, Some(870.0)), None);
+        assert_eq!(wrapup_tool_end_s(854.6, 840.0, Some(870.0)), Some(870.0));
+        assert_eq!(wrapup_tool_end_s(854.6, 0.0, Some(870.0)), None);
+        assert_eq!(wrapup_tool_end_s(854.6, 840.0, wall_hard_end(840.0, 0.0, 30.0)), Some(870.0));
+        assert_eq!(wrapup_tool_end_s(854.6, 840.0, wall_hard_end(840.0, 0.0, 0.0)), None);
+    }
 
     #[test]
     fn reasoning_cap_retry_never_repeats_low_or_downgraded_attempt() {
