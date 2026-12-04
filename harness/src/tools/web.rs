@@ -93,7 +93,7 @@ pub fn check_url(url: &str) -> (String, String) {
 
 /// Hosts of the http(s) links in `text` join this chat's web_search_hosts (web_fetch may open them next). Capped so a
 /// link farm cannot grow the set without end.
-fn note_link_hosts(ctx: &ToolContext, text: &str) {
+pub(crate) fn note_link_hosts(ctx: &ToolContext, text: &str) {
     static RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let rx = RX.get_or_init(|| regex::Regex::new(r"https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,})").unwrap());
     let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

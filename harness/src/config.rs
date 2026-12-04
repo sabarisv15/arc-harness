@@ -650,13 +650,15 @@ pub struct WebConfig {
     pub search_stop_cmd: Vec<String>,
     pub search_max_per_session: i64,
     pub search_results: i64,
+    /// web_browser (tools/browser.rs): "auto" = on when node, Playwright and Chromium are found; "off" hides it
+    pub browser: String,
 }
 
 impl Default for WebConfig {
     fn default() -> Self {
         Self { fetch_enabled: true, fetch_max_chars: 100_000, fetch_timeout_s: 300, fetch_cache_ttl_s: 900,
                search_url: String::new(), search_start_cmd: vec![], search_stop_cmd: vec![],
-               search_max_per_session: 200, search_results: 10 }
+               search_max_per_session: 200, search_results: 10, browser: "auto".into() }
     }
 }
 
@@ -1284,6 +1286,8 @@ mod tests {
         mine["budget"].as_object_mut().unwrap().remove("wrapup_timeout_s");
         mine["ingest"].as_object_mut().unwrap().remove("agent_image_compact_bytes");
         mine.as_object_mut().unwrap().remove("rate_limit");
+        // Rust-only key of 2026-12-05 (web_browser, tools/browser.rs)
+        mine["web"].as_object_mut().unwrap().remove("browser");
         // Rust-only efforts: xhigh (Claude Extra high) and fast (zero-thinking economy profile).
         mine["efforts"].as_object_mut().unwrap().remove("xhigh");
         mine["efforts"].as_object_mut().unwrap().remove("fast");

@@ -277,7 +277,7 @@ const EMBEDDED_PAGE_PROBE_JS: &str = include_str!("../tools/page_probe.js");
 
 /// Return a per-user private directory for materializing embedded helper scripts (CWE-377).
 /// Never writes directly into shared world-writable `/tmp/arcnave_page_probe.js`.
-fn private_probe_dir() -> PathBuf {
+pub(crate) fn private_probe_dir() -> PathBuf {
     #[cfg(unix)]
     {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
@@ -302,6 +302,11 @@ fn private_probe_dir() -> PathBuf {
 /// On Unix, verifies the directory is not a symlink, is owned by the current user, and enforces `0o700`
 /// permissions; rejects a symlinked target file and writes atomically via a unique sibling temp file.
 pub(crate) fn materialize_page_probe_in_dir(dir: &Path) -> Option<PathBuf> {
+    materialize_script_in_dir(dir, "page_probe", EMBEDDED_PAGE_PROBE_JS)
+}
+
+/// The same private-dir checks and atomic write for any embedded script (`<stem>.js`); web_browser's driver uses it.
+pub(crate) fn materialize_script_in_dir(dir: &Path, stem: &str, content: &str) -> Option<PathBuf> {
     if let Ok(md) = std::fs::symlink_metadata(dir) {
         if md.file_type().is_symlink() || !md.is_dir() {
             return None;
@@ -330,17 +335,17 @@ pub(crate) fn materialize_page_probe_in_dir(dir: &Path) -> Option<PathBuf> {
         }
     }
 
-    let target = dir.join("page_probe.js");
+    let target = dir.join(format!("{stem}.js"));
     if let Ok(md) = std::fs::symlink_metadata(&target) {
         if md.file_type().is_symlink() || !md.is_file() {
             return None;
         }
-        if std::fs::read_to_string(&target).map(|s| s == EMBEDDED_PAGE_PROBE_JS).unwrap_or(false) {
+        if std::fs::read_to_string(&target).map(|s| s == content).unwrap_or(false) {
             return Some(target);
         }
     }
 
-    let tmp_name = format!("page_probe.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple());
+    let tmp_name = format!("{stem}.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple());
     let tmp = dir.join(tmp_name);
     {
         use std::io::Write;
@@ -352,7 +357,7 @@ pub(crate) fn materialize_page_probe_in_dir(dir: &Path) -> Option<PathBuf> {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp).ok()?;
-        if f.write_all(EMBEDDED_PAGE_PROBE_JS.as_bytes()).is_err() || f.sync_all().is_err() {
+        if f.write_all(content.as_bytes()).is_err() || f.sync_all().is_err() {
             let _ = std::fs::remove_file(&tmp);
             return None;
         }
