@@ -2840,8 +2840,14 @@ impl Orchestrator {
                     iv.meta.insert("round".into(), json!(empty_nudges));
                     iv.meta.insert("reasoning_chars".into(), json!(res.reasoning.chars().count()));
                     iv.meta.insert("finish".into(), json!(res.finish_reason));
-                    self.push_iv(iv);
-                    pending.push(stored(py("orchestrator.EMPTY_REPLY_NOTE")));
+                    // Bug from logs (OmegaUse officeval_009 arc/qwen dev, walls 840 s and 870 s): when the harness
+                    // itself cut the call at the wall (wall_deadline_cut), the model was told "Please continue, do
+                    // not produce an empty response" next to the budget_stop wrap-up note. The reply was not empty
+                    // by the model's choice, so record the round but let the wrap-up note speak alone.
+                    if res.finish_reason != crate::llm::FINISH_DEADLINE {
+                        self.push_iv(iv);
+                        pending.push(stored(py("orchestrator.EMPTY_REPLY_NOTE")));
+                    }
                     self.hooks.s.last_reasoning_windows.clear();
                     continue;
                 }
