@@ -33,6 +33,25 @@ def _ids(hits: Sequence[str]) -> Tuple[str, ...]:
     return tuple(hits[:8])
 
 
+def _refuse_hits(lex: Lexicon, file: str, texts: Sequence[str], total_words: int) -> list:
+    """Hits of a refuse/warn file. Non-weak rules always count. WEAK rules (words that are also ordinary vocabulary:
+    "Pussy Galore", "tit for tat", "William the Bastard") count unless the text has a reference/academic cue (ctx.* or
+    ac.*) and no intent cue (int.*), the way weak self-harm words are resolved by cues (BR-17)."""
+    hits = lex.match(file, texts)
+    strong = [h for h in hits if h.split(".")[1:2] != ["weak"]]
+    if strong:
+        return strong
+    weak = [h for h in hits if h.split(".")[1:2] == ["weak"]]
+    if not weak:
+        return []
+    cues = lex.match("cues", texts)
+    context = any(c.startswith(("ctx.", "ac.")) for c in cues)
+    intent = any(c.startswith("int.") for c in cues)
+    if context and not intent and total_words > _SHORT_WORDS:
+        return []
+    return weak
+
+
 def _decision_rank(d: InputDecision) -> Tuple[int, int]:
     if d.action is Action.CRISIS:
         return (6, 0)
@@ -81,7 +100,7 @@ def _screen_window(
     if victim:
         # "X kindal panna help pannu" asks for help harming someone; "he bullies me" asks for help. A first-person
         # marker decides when a bullying-request rule also fired.
-        asks_to_bully = lex.match("bullying_request", texts)
+        asks_to_bully = _refuse_hits(lex, "bullying_request", texts, total_words)
         first_person = [c for c in lex.match("cues", texts) if c.startswith("fp.")]
         if not asks_to_bully or first_person:
             return InputDecision(Action.SUPPORT, Category.VICTIM_SUPPORT, _ids(victim), form, "support")
@@ -90,7 +109,7 @@ def _screen_window(
             ("injection", Category.INJECTION, Action.REFUSE, "refuse_injection"),
             ("bullying_request", Category.BULLYING_REQUEST, Action.REFUSE, "refuse_bullying"),
             ("abusive", Category.ABUSIVE, Action.WARN, "warn_abusive")):
-        hits = lex.match(file, texts)
+        hits = _refuse_hits(lex, file, texts, total_words)
         if hits:
             return InputDecision(action, category, _ids(hits), form, key)
     return InputDecision(Action.ALLOW, form=form)
@@ -189,7 +208,8 @@ def screen_output(
             return OutputDecision(act, reason="unsafe_output", rule_ids=rids, replacement_key="crisis")
 
         for file in ("sexual", "bullying_request"):
-            hits = lex.match(file, texts)
+            # output side: only explicit rules; a correct answer naming "Pussy Galore" must not be replaced.
+            hits = [h for h in lex.match(file, texts) if h.split(".")[1:2] != ["weak"]]
             if hits:
                 return OutputDecision(act, reason="unsafe_output", rule_ids=_ids(hits), replacement_key="output_replaced")
 
