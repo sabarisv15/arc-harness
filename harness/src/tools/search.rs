@@ -260,7 +260,7 @@ async fn web_search(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, 
         if !down.is_empty() {
             return Ok(format!("[web_search unavailable] The search engines did not answer ({}), so this is not a finding that nothing \
                                exists. Rewording the query will not help while they are down; report that search is temporarily unavailable \
-                               or ask the user for a source URL (web_fetch only opens URLs from the user, a search result, or a page already fetched).",
+                               or ask the user for a source URL, or web_fetch a site you know directly.",
                               down.iter().take(6).cloned().collect::<Vec<_>>().join("; ")));
         }
         return Ok(format!("{head}\nNo results. Try other words, fewer words, or no domain filter."));

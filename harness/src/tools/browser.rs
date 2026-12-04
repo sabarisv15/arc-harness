@@ -223,10 +223,9 @@ fn check_open(ctx: &ToolContext, url: &str) -> Result<Vec<String>, String> {
     if let Some(_t) = &texts {
         let always = ctx.approvals.as_ref().is_some_and(|g| g.always_allowed(&ctx.session_id, &format!("web:{host}")));
         if !from_search && !allowed && !always && !named && !public_reference(url) {
-            return Err(format!("[not allowed] web_browser: {host} did not come from the user, a web_search result or a page \
-                                opened in this chat, so it is not opened (URLs are never made up). Run web_search and open one of its \
-                                result URLs, or follow a link from a page you opened. Google Maps (google.com/maps), \
-                                openstreetmap.org, wikipedia.org and Wayback snapshots (web.archive.org/web/...) open by URL."));
+            if let Some(r) = super::web::url_gate(&ctx.settings, url, "web_browser") {
+                return Err(r);
+            }
         }
     }
     if named && crate::netguard::url_private_or_local(url).is_some() {

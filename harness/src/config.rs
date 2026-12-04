@@ -652,13 +652,17 @@ pub struct WebConfig {
     pub search_results: i64,
     /// web_browser (tools/browser.rs): "auto" = on when node, Playwright and Chromium are found; "off" hides it
     pub browser: String,
+    /// "open" (default): web_fetch / web_browser open any public http(s) URL, as Claude Code's WebFetch takes any URL;
+    /// "strict": only URLs from the user, a web_search result or a page opened in this chat (tools/web.rs url_gate)
+    pub url_policy: String,
 }
 
 impl Default for WebConfig {
     fn default() -> Self {
         Self { fetch_enabled: true, fetch_max_chars: 100_000, fetch_timeout_s: 300, fetch_cache_ttl_s: 900,
                search_url: String::new(), search_start_cmd: vec![], search_stop_cmd: vec![],
-               search_max_per_session: 200, search_results: 10, browser: "auto".into() }
+               search_max_per_session: 200, search_results: 10, browser: "auto".into(),
+               url_policy: "open".into() }
     }
 }
 
@@ -1288,6 +1292,7 @@ mod tests {
         mine.as_object_mut().unwrap().remove("rate_limit");
         // Rust-only key of 2026-12-05 (web_browser, tools/browser.rs)
         mine["web"].as_object_mut().unwrap().remove("browser");
+        mine["web"].as_object_mut().unwrap().remove("url_policy");
         // Rust-only efforts: xhigh (Claude Extra high) and fast (zero-thinking economy profile).
         mine["efforts"].as_object_mut().unwrap().remove("xhigh");
         mine["efforts"].as_object_mut().unwrap().remove("fast");

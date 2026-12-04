@@ -607,6 +607,49 @@ struct Got {
     cut: bool,
 }
 
+/// web.url_policy for a URL the model wrote itself (not from the user, web_search or an opened page). Owner decision
+/// 2026-12-05: "open" by default, as Claude Code's WebFetch takes any URL; bash curl reaches the same URLs, so refusing
+/// only cost calls (AssistantBench dev: 25-34 bash calls per task reading refused pages). Unchanged either way: file://
+/// and private, loopback, link-local and metadata hosts are refused (check_url, netguard; the browser driver checks every
+/// request and redirect), a redirect to another host is handed back and checked again, and page text stays untrusted.
+/// Open mode still refuses an unseen URL that carries encoded data (exfil_suspect). None = open it.
+pub(crate) fn url_gate(s: &crate::config::Settings, url: &str, tool: &str) -> Option<String> {
+    let host = urlsplit(url).hostname().unwrap_or_default();
+    if s.web.url_policy == "strict" {
+        let verb = if tool == "web_browser" { "opened" } else { "fetched" };
+        return Some(format!("[not allowed] {tool}: {host} did not come from the user, a web_search result or a page {verb} \
+                             in this chat, so it is not {verb} (URLs are never made up). Run web_search for what you need and \
+                             open one of its result URLs, or follow a link from a page you opened. Wikipedia, OpenStreetMap \
+                             and Wayback snapshots (web.archive.org/web/...) open by URL."));
+    }
+    exfil_suspect(url).map(|why| format!("[not allowed] {tool}: this URL did not come from the user, a search result or an \
+        opened page, and {why}. Encoded data in a made-up URL is how page instructions leak private data, so it is not \
+        opened. Open the site without that data, or a link a page or search gave you."))
+}
+
+/// A long hex or base64-like query value or path segment, or a very long query: the shape of data smuggled out in a
+/// URL (OWASP LLM Top 10, LLM02 sensitive information disclosure via crafted links). Ids and search words are shorter.
+pub(crate) fn exfil_suspect(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let b64 = |v: &str| v.chars().all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
+        && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_alphabetic());
+    let hex = |v: &str| v.chars().all(|c| c.is_ascii_hexdigit());
+    if u.query().map_or(0, str::len) > 600 {
+        return Some(format!("its query is {} characters long", u.query().map_or(0, str::len)));
+    }
+    for (k, v) in u.query_pairs() {
+        if (v.len() >= 32 && hex(&v)) || (v.len() >= 40 && b64(&v)) {
+            return Some(format!("its query value {k}= is {} characters of encoded data", v.len()));
+        }
+    }
+    for seg in u.path_segments().into_iter().flatten() {
+        if seg.len() >= 80 && b64(seg) {
+            return Some(format!("its path has a {}-character encoded segment", seg.len()));
+        }
+    }
+    None
+}
+
 /// A client that connects `host` only to `pin` (W1), with redirects left to the caller.
 fn pinned_client(host: &str, pin: &[IpAddr]) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
@@ -1089,14 +1132,17 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     // it "is limited to search results and URLs you've shared" (support ha-13364135:66), and the API tool takes only
     // URLs "provided by the user or that come from previous web search or web fetch results". So: a host the user
     // named, one a web_search returned, one linked from a page fetched in this chat, or one allowed before (an old
-    // "Always allow") is fetched; any other URL the model made up is refused with the way forward, no prompt.
+    // "Always allow") is fetched; any other URL the model wrote goes through web.url_policy (url_gate: open by default
+    // since 2026-12-05, strict refuses it with the way forward, no prompt).
     if let Some(texts) = user_texts {
         let always = ctx.approvals.as_ref().is_some_and(|g| g.always_allowed(&ctx.session_id, &format!("web:{host}")));
         // public reference pages (Wikipedia, OpenStreetMap, Wayback /web/ snapshots) open by URL, as in web_browser
         // (browser.rs public_reference). Bug from benchmark logs: AssistantBench dev 55f42584 / 57d9dc69, 2026-12-05:
         // en.wikipedia.org was refused while web_search was degraded, and the same pages were read with bash curl
         if !from_search && !allowed_before && !always && !user_named(&texts, &host) && !super::browser::public_reference(&norm) {
-            return Ok(format!("[not allowed] web_fetch: {host} did not come from the user, a web_search result or a page fetched in this chat, so it is not fetched (URLs are never made up). Run web_search for what you need and fetch one of its result URLs, or follow a link from a page you fetched. Wikipedia, OpenStreetMap and Wayback snapshots (web.archive.org/web/...) are fetched by URL."));
+            if let Some(r) = url_gate(&ctx.settings, &norm, "web_fetch") {
+                return Ok(r);
+            }
         }
     }
     let (fin, text, err, cached) = page(ctx, &norm).await;

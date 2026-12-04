@@ -160,8 +160,21 @@ async fn web_fetch_end_to_end_on_a_stub() {
     // 2026-11-28: a host the user never named, no search returned and no fetched page linked is refused, never asked
     // (Claude's web fetch: "limited to search results and URLs you've shared", ha-13364135:66)
     let gate = Arc::new(ApprovalGate::new(Some(Mode::DenyAll), None, Settings::default().gates, crate::events::EventBus::new(10)));
-    let u = ctx_web("named", true, Some(gate));
+    let mut u = ctx_web("named", true, Some(gate));
     u.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_texts = Some(vec!["please read wikipedia".into()]);
+    // web.url_policy open (default): a made-up URL carrying encoded data is refused, the shape of exfiltration ...
+    let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page?k=6f1c2a9b8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b", "prompt": "x"})).await;
+    assert!(r.starts_with("[not allowed] web_fetch: this URL did not come from the user") && r.contains("encoded data"), "{r}");
+    // ... but the made-up host itself is fetched (Claude Code WebFetch takes any URL)
+    let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page", "prompt": "x"})).await;
+    assert!(r.starts_with("[web_fetch"), "open policy: {r}");
+    // ... and a private address stays refused
+    let r = reg.call("web_fetch", &u, json!({"url": "http://10.1.2.3/admin", "prompt": "x"})).await;
+    assert!(!r.starts_with("[web_fetch"), "private host: {r}");
+    u.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web_hosts_allowed.clear();
+    let mut st = (*u.settings).clone();
+    st.web.url_policy = "strict".into();
+    u.settings = Arc::new(st);
     let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page", "prompt": "x"})).await;
     assert!(r.starts_with("[not allowed] web_fetch: stub.example did not come from the user"), "{r}");
     // a host a web_search returned is fetched without a prompt
@@ -483,4 +496,21 @@ async fn web_search_works_without_healthz_and_unwraps_result_hosts() {
     let r = default_registry().call("web_search", &c, json!({"query": "Eiffel Tower", "allowed_domains": ["en.wikipedia.org"]})).await;
     assert!(!r.contains("not running"), "{r}");
     assert!(r.contains("https://en.wikipedia.org/wiki/Eiffel_Tower") && !r.contains("bing.com") && !r.contains("example.com"), "{r}");
+}
+
+#[test]
+fn exfil_suspect_flags_encoded_data_not_ordinary_urls() {
+    use super::web::exfil_suspect as x;
+    assert!(x("https://a.example/?q=6f1c2a9b8e7d6c5b4a3f2e1d0c9b8a7f").is_some(), "32 hex chars");
+    assert!(x("https://a.example/log?d=c2stbGl2ZS0xMjM0NTY3ODkwYWJjZGVmZ2hpamtsbW5vcA==").is_some(), "base64");
+    assert!(x(&format!("https://a.example/?q={}", "word+".repeat(130))).is_some(), "very long query");
+    assert!(x(&format!("https://a.example/{}/x", "QUJDMTIz9".repeat(10))).is_some(), "encoded path segment");
+    for ok in ["https://www.google.com/maps/search/gyms+near+Point+Pleasant+WV/",
+               "https://www.rottentomatoes.com/tv/csi_cyber/s02",
+               "https://github.com/rust-lang/rust/commit/0123456789abcdef0123456789abcdef01234567",
+               "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42",
+               "https://shop.example/item/1234?ref=sr_1_1&qid=1733390000&keywords=usb+c+cable",
+               "https://web.archive.org/web/20261008201134/https://seattlechildrensmuseum.org/membership/"] {
+        assert!(x(ok).is_none(), "{ok}: {:?}", x(ok));
+    }
 }

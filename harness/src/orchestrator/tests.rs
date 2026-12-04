@@ -583,6 +583,7 @@ async fn p1_webfetch_allow_rule_covers_every_call_of_a_parallel_group() {
             s.llm.base_url = url;
             s.budget.parallel_read_only = true;
             s.budget.max_tool_calls_per_step = 8;
+            s.web.url_policy = "strict".into(); // the per-host rule matters only under strict (open fetches any public URL)
             s.permissions.allow = allow.iter().map(|x| x.to_string()).collect();
             for e in s.efforts.values_mut() {
                 e.plan_preview = false;
@@ -603,7 +604,7 @@ async fn p1_webfetch_allow_rule_covers_every_call_of_a_parallel_group() {
     for r in &got {
         assert!(r.starts_with("[web_fetch https://") && r.contains("The value is 42."), "allowed by rule: {r}");
     }
-    // one host by rule: the other two are refused (not from the user, a search or a fetched page; 2026-11-28 web.rs)
+    // one host by rule, web.url_policy strict: the other two are refused (not from the user, a search or a fetched page; 2026-11-28 web.rs)
     let got = run("one", vec!["WebFetch(domain:two.p1web.example)"]).await;
     assert!(got[0].starts_with("[not allowed"), "{}", got[0]);
     assert!(got[1].starts_with("[web_fetch https://two.p1web.example/b"), "{}", got[1]);
