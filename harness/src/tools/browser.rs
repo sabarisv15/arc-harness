@@ -79,6 +79,11 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Driver starts so far; a session that last ran on an older one lost its pages and is told so.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+fn click_counts() -> &'static std::sync::Mutex<HashMap<String, u32>> {
+    static C: OnceLock<std::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
 fn session_gens() -> &'static std::sync::Mutex<HashMap<String, u64>> {
     static G: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
     G.get_or_init(Default::default)
@@ -275,6 +280,7 @@ async fn web_browser(ctx: &ToolContext, a: Map<String, Value>) -> Result<String,
     if needs("ref") && !req.contains_key("ref") {
         return Ok(format!("[error] web_browser: {action} needs ref (an element ref like e12 from the snapshot)"));
     }
+    let click_ref = req.get("ref").and_then(Value::as_str).unwrap_or("").to_string();
     if action == "fill_form" {
         match a.get("fields") {
             Some(Value::Array(f)) if !f.is_empty() => {
@@ -333,6 +339,26 @@ async fn web_browser(ctx: &ToolContext, a: Map<String, Value>) -> Result<String,
         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
             super::docs::attach_image(ctx, bytes, "image/jpeg", &format!("web_browser screenshot of {page_url}"));
             text.push_str("\nThe screenshot is attached after this result.");
+        }
+    }
+    // repeated clicks on one control (OpenHands StuckDetector's repeated action, counted per element because the model
+    // types between the clicks). Bug from benchmark logs: AssistantBench dev 748899d9, 2026-12-05, the DHL quote
+    // button (one ref) was clicked 9 times over 4 minutes while the form showed "Mandatório" alerts
+    if action == "click" {
+        let r = click_ref.as_str();
+        let n = {
+            let mut m = click_counts().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if m.len() > 4096 {
+                m.clear();
+            }
+            let c = m.entry(format!("{}\u{1}{page_url}\u{1}{r}", ctx.session_id)).or_insert(0);
+            *c += 1;
+            *c
+        };
+        if n == 3 || n == 6 {
+            text.push_str(&format!("\n[note] {r} has now been clicked {n} times on this page. If it is not moving on, a field \
+                is likely missing or invalid (look for alert or required lines with snapshot), or the site does not work \
+                headless; after one fix, try another source or answer with what you have."));
         }
     }
     if restarted && action != "navigate" {

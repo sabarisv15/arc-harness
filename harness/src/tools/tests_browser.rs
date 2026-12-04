@@ -193,6 +193,11 @@ async fn browser_end_to_end_on_a_fixture_site() {
     assert!(!out.contains("[error]") && out.contains("Ravi"), "{out}");
     let out = call(json!({"action": "click", "ref": ref_of(&snap, "button \"Send\"")})).await;
     assert!(out.contains("Thanks Ravi, size Small, gift wrap"), "{out}");
+    // the third click on one control gets the repeat note
+    let send = ref_of(&snap, "button \"Send\"");
+    let _ = call(json!({"action": "click", "ref": send})).await;
+    let out = call(json!({"action": "click", "ref": send})).await;
+    assert!(out.contains("clicked 3 times"), "{out}");
     let out = call(json!({"action": "fill_form"})).await;
     assert!(out.contains("needs fields"), "{out}");
 
