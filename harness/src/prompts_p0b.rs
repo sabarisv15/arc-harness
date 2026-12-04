@@ -111,6 +111,17 @@ pub fn romanized_note(text: &str) -> Option<&'static str> {
     }
 }
 
+/// fixes.office_proportion_note: added once per chat after the first tool call that touches an Office file. Anthropic
+/// prompting guide "Avoid over-engineering" ("Only make changes that are directly requested or clearly necessary. Keep
+/// solutions simple and focused"), the same rule SCOPE_CODE_RULE applies to code; Codex prompt ("Keep changes minimal
+/// and focused", run the changed code to check it). Bug from logs (OmegaUse officeval_030 arc/qwen dev, 2026-12-04):
+/// a 300-line raw-XML transform written in one go, then 14 patch-and-rerun rounds and 3 renders; 46 calls, 2.49M tokens.
+pub const OFFICE_PROPORTION_NOTE: &str = "[Office files: do the simplest thing that meets the request. Use the document \
+libraries (python-docx, openpyxl, python-pptx) for what they cover and raw XML only for what they lack; change only what \
+was asked and keep the rest as it is. Build a long script in small parts and run each part as you go. Check the result \
+once at the end with a cheap check (reopen the file and print the changed parts, or one render); compare against \
+pictures or pixels only when the task asks for a visual match.]";
+
 pub const P0B_EDITS: &[(&str, &str, &str)] = &[
     ("CRISIS", r#"
 </user_wellbeing>"#,

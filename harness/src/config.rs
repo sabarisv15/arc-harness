@@ -617,6 +617,11 @@ pub struct FixesConfig {
     /// `memory` tool (tools/memory.rs): a MEMORY.md index plus one file per memory, saved during the chat. Off = the
     /// earlier design (a note after each run, a nightly merge into one 2,000-character MEMORY.md).
     pub memory_tool: bool,
+    /// 2026-12-05 (OmegaUse officeval_030 arc/qwen dev: 46 tool calls / 2.49M prompt tokens on a format task, a
+    /// hand-written raw-XML script patched 14 times; Anthropic prompting guide "Avoid over-engineering"): the first time
+    /// a chat touches an Office file, one short note on doing the simplest edit with the document libraries and
+    /// verifying once (prompts_p0b::OFFICE_PROPORTION_NOTE)
+    pub office_proportion_note: bool,
 }
 
 impl Default for FixesConfig {
@@ -634,6 +639,7 @@ impl Default for FixesConfig {
             time_capped_calls: false, full_trace: false, scan_check: false, budget_context_fixes: false,
             defer_tools: false, explicit_cache: false, todo_reminder: false, progress_reminder: false, file_changed_reminder: false, claude_tools_only: false,
             prompt_web_sources: false, fetch_scan_result: false, grep_totals: false, denial_stop: false, job_end_notice: false, keep_partial_stream: false, reply_style_note: false, system_rewrite: false, memory_tool: false,
+            office_proportion_note: false,
         }
     }
 }
@@ -1267,7 +1273,7 @@ mod tests {
         mine["fixes"].as_object_mut().unwrap().remove("file_changed_reminder");
         mine["fixes"].as_object_mut().unwrap().remove("claude_tools_only");
         // Rust-only keys of 2026-11-26 (bench5: web sources, fetch warning on the result)
-        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool"] {
+        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool", "office_proportion_note"] {
             mine["fixes"].as_object_mut().unwrap().remove(k);
         }
         // Rust-only key: a private /tmp per chat in the WSL sandbox

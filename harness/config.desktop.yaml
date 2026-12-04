@@ -158,6 +158,7 @@ fixes:
   denial_stop: true
   job_end_notice: true
   keep_partial_stream: true
+  office_proportion_note: true
   reply_style_note: true
   system_rewrite: true
   memory_tool: true

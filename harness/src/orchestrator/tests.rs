@@ -1259,3 +1259,29 @@ async fn three_mid_reasoning_stream_cuts_are_retried() {
     assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 4);
     assert!(t0.elapsed().as_secs_f64() >= 3.0, "backoff 0.5 + 1 + 2 s between the retries");
 }
+
+/// fixes.office_proportion_note: the first call that names an Office file gets the note, once per chat; a call on other
+/// files does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn office_proportion_note_once_per_chat() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-officenote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, _served) = stub(vec![
+        json!({"tool_calls": [["c1", "bash", {"cmd": "ls notes.txt"}]]}),
+        json!({"tool_calls": [["c2", "bash", {"cmd": "ls report.docx"}]]}),
+        json!({"tool_calls": [["c3", "bash", {"cmd": "ls sheet.xlsx"}]]}),
+        json!({"content": "done"}),
+    ]).await;
+    let mut s = stream_cut_settings(&base, url);
+    s.fixes.office_proportion_note = true;
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut orch = Orchestrator::new(OrchOpts::new(s.clone(), &wd.display().to_string())).await.unwrap();
+    orch.run_session("look at the files").await.unwrap();
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert_eq!(all.matches("[Office files: do the simplest thing").count(), 1, "{all}");
+    let pos_note = all.find("[Office files:").unwrap();
+    assert!(all.find("report.docx").unwrap() < pos_note && pos_note < all.find("sheet.xlsx").unwrap());
+}

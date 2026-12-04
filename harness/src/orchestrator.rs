@@ -448,6 +448,8 @@ pub struct Orchestrator {
     len_boost: bool,
     /// True once a step hits a server stream cut or proactive reasoning cap, keeping follow-up turns on low effort.
     stream_cut_downgrade: bool,
+    /// fixes.office_proportion_note was given in this chat
+    office_note_given: bool,
     /// Adaptive effort signal: true on step 1 or after any mutating/execution/verification/error step so complex
     /// coding, debugging, and verification turns retain full configured effort while routine read-only turns stay fast.
     last_step_needs_full_effort: bool,
@@ -721,7 +723,7 @@ impl Orchestrator {
             todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
             control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0, auto_row: 0, auto_total: 0, auto_paused: false,
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
-            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, last_step_needs_full_effort: true, reasoning_cap_hits: 0, runaway_thinking_latched: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
+            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, office_note_given: false, last_step_needs_full_effort: true, reasoning_cap_hits: 0, runaway_thinking_latched: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
             switches: ChatSwitches::default(), sandbox_down,
@@ -2250,6 +2252,21 @@ impl Orchestrator {
     }
 
     /// Claude Code path-scoped skills: a skill whose `paths` globs match a file the agent opens loads automatically.
+    /// fixes.office_proportion_note: the note once per chat, after the first call whose path or command names an Office
+    /// file (prompts_p0b::OFFICE_PROPORTION_NOTE has the source).
+    fn office_note(&mut self, tc: &ToolCall) -> Option<String> {
+        if !self.settings.fixes.office_proportion_note || self.office_note_given {
+            return None;
+        }
+        let text = format!("{} {}", s_arg(&tc.arguments, "path"), s_arg(&tc.arguments, "cmd"));
+        if !mentions_office_file(&text) {
+            return None;
+        }
+        self.office_note_given = true;
+        self.traj.record("hook", json!({"name": "office_proportion_note"}));
+        Some(crate::prompts_p0b::OFFICE_PROPORTION_NOTE.to_string())
+    }
+
     async fn path_skill_note(&mut self, tc: &ToolCall) -> Option<String> {
         let path = if FILE_TOOLS.contains(&tc.name.as_str()) || tc.name == "view_pages" {
             tc.arguments.get("path").and_then(Value::as_str).map(String::from)
@@ -3466,6 +3483,9 @@ impl Orchestrator {
                 if let Some(n) = self.path_skill_note(&tc).await {
                     pending.push(stored(n));
                 }
+                if let Some(n) = self.office_note(&tc) {
+                    pending.push(stored(n));
+                }
             }
             self.last_step_needs_full_effort = next_full_effort;
             let mut batch = calls.clone();
@@ -4432,6 +4452,13 @@ pub fn wall_hard_end(max_wall_s: f64, deadline_s: f64, wrapup_s: f64) -> Option<
     Some(if deadline_s > max_wall_s { (deadline_s - 3.0).max(max_wall_s) } else { max_wall_s + wrapup_s })
 }
 
+/// A path or command that names a Word, Excel or PowerPoint file (.docx/.docm/.dotx, .xlsx/.xlsm, .pptx, and the
+/// legacy .doc/.xls/.ppt).
+pub fn mentions_office_file(text: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"(?i)\.(docx|docm|dotx|doc|xlsx|xlsm|xls|pptx|ppt)\b").unwrap()).is_match(text)
+}
+
 /// Stream cuts retried per model step before the run fails (was 2; bench3 omega dev 014 / 035 lost whole runs).
 pub const STREAM_RETRY_MAX: u32 = 3;
 
@@ -4696,6 +4723,15 @@ fn should_disable_thinking_on_cap(
 #[cfg(test)]
 mod tests_reasoning_cap {
     use super::*;
+
+    #[test]
+    fn office_files_are_recognised_in_paths_and_commands() {
+        assert!(mentions_office_file("/work/report.docx"));
+        assert!(mentions_office_file("cd /work && python3 -c \"import openpyxl; openpyxl.load_workbook('Sales.XLSX')\""));
+        assert!(mentions_office_file("soffice --convert-to pdf deck.pptx"));
+        assert!(!mentions_office_file("cat notes.md; ls /work/docs"));
+        assert!(!mentions_office_file("python3 -m pip show python-docx"));
+    }
 
     #[test]
     fn stream_retry_backoff_doubles_and_respects_the_deadline() {
