@@ -921,10 +921,8 @@ pub fn compact_schema(schema: &mut Value, s: &Settings, offered: &std::collectio
             let cwd_note = if unsafe_or_native {
                 "Each call starts in the workspace dir (use relative paths, not /work; cd/export do not persist)."
             } else if s.sandbox.backend == "bwrap" {
-                // bug from benchmark logs (efficiency audit): bwrap mounts a fresh tmpfs on /tmp for every call
-                // (sandbox.rs bwrap_argv), so a file saved to /tmp in one call was gone in the next and the model lost
-                // a turn re-downloading it
-                "Each call starts in /work with an empty /tmp (cd/export and /tmp files do not persist; keep files a later call needs in /work)."
+                // /tmp is the chat's own folder and keeps its files between calls (sandbox.rs private_tmp)
+                "Each call starts in /work (cd/export do not persist; /tmp is private to this chat and keeps its files)."
             } else {
                 "Each call starts in /work (cd/export do not persist)."
             };

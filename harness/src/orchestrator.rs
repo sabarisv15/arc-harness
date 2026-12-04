@@ -574,6 +574,11 @@ impl Orchestrator {
         }
         {
             let mut sb = sandbox.write().await;
+            // the bwrap backend's /tmp is this chat's folder, so it lasts across messages too (sandbox.rs private_tmp)
+            if !shared_sandbox && sb.backend == "bwrap" && !session_id.is_empty() && session_id.len() <= 80
+                && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                sb.private_tmp = scratch_home(&session_id).join("tmp");
+            }
             // ENG2-12-15, CC2-20-114: bypassPermissions needs an isolated shell; a warning once per chat otherwise
             if let Some(w) = approvals.note_isolation(&session_id, crate::approvals::bypass_safe(&sb.backend, sb.isolated, &sb.isolation)) {
                 bus().emit(&session_id, "notice", data!("text" => w));
