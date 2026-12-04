@@ -403,6 +403,30 @@ const ACTIONS = {
       () => el.selectOption({ label: v }, { timeout: 3000 }).catch(() => el.selectOption(v, { timeout: r.timeout_ms })));
     return { text: await snapshotReply(s, 'diff') };
   },
+  // Playwright MCP's browser_fill_form: several fields in one call (text boxes filled, selects chosen by label,
+  // checkboxes / radios set), then one diff. W1 of the 2026-12-05 runs took 9 calls for one form without it.
+  async fill_form(s, r) {
+    const p = page(s);
+    const fields = Array.isArray(r.fields) ? r.fields.slice(0, 60) : [];
+    if (!fields.length) throw new Error('fill_form needs fields: [{"ref": "e5", "value": "..."}, ...]');
+    for (const f of fields) {
+      const el = await locate(p, f && f.ref);
+      const info = await el.evaluate((e) => ({ tag: e.tagName.toLowerCase(), type: (e.getAttribute('type') || '').toLowerCase(),
+        role: (e.getAttribute('role') || '').toLowerCase() }));
+      const v = f.value;
+      await acted(p, Math.min(r.timeout_ms, 15000), async () => {
+        if (info.tag === 'select' || info.role === 'combobox' && info.tag !== 'input') {
+          await el.selectOption({ label: String(v) }, { timeout: 3000 }).catch(() => el.selectOption(String(v), { timeout: r.timeout_ms }));
+        } else if (['checkbox', 'radio'].includes(info.type) || ['checkbox', 'radio', 'switch'].includes(info.role)) {
+          const on = !(v === false || /^(false|no|off|0|unchecked)$/i.test(String(v)));
+          await el.setChecked(on, { timeout: r.timeout_ms });
+        } else {
+          await el.fill(String(v ?? ''), { timeout: r.timeout_ms });
+        }
+      });
+    }
+    return { text: await snapshotReply(s, 'diff') };
+  },
   async press(s, r) {
     const p = page(s);
     await acted(p, Math.min(r.timeout_ms, 15000), () => p.keyboard.press(String(r.key || 'Enter')));

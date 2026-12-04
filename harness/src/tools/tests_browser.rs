@@ -91,7 +91,8 @@ const INDEX: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>S
 <h1>Order form</h1>
 <label>Name <input id="n" name="n"></label>
 <label>Size <select id="sz"><option>Small</option><option>Large</option></select></label>
-<button onclick="document.getElementById('out').textContent='Thanks '+document.getElementById('n').value+', size '+document.getElementById('sz').value">Send</button>
+<label><input type="checkbox" id="gw"> Gift wrap</label>
+<button onclick="document.getElementById('out').textContent='Thanks '+document.getElementById('n').value+', size '+document.getElementById('sz').value+(document.getElementById('gw').checked?', gift wrap':'')">Send</button>
 <p id="out"></p>
 <a href="/files/prices.csv" download>Download prices</a>
 <a href="/page2.html">Next page</a>
@@ -183,6 +184,17 @@ async fn browser_end_to_end_on_a_fixture_site() {
     assert!(out.contains("Order form"), "{out}");
     let out = call(json!({"action": "tabs"})).await;
     assert!(out.contains("* 0: Shop"), "{out}");
+
+    // fill_form: a text box, a select and a checkbox in one call, then one diff
+    let snap = call(json!({"action": "snapshot"})).await;
+    let (name, size, gift) = (ref_of(&snap, "textbox \"Name\""), ref_of(&snap, "combobox \"Size\""), ref_of(&snap, "checkbox \"Gift wrap\""));
+    let out = call(json!({"action": "fill_form", "fields": [{"ref": name, "value": "Ravi"}, {"ref": size, "value": "Small"},
+        {"ref": gift, "value": true}]})).await;
+    assert!(!out.contains("[error]") && out.contains("Ravi"), "{out}");
+    let out = call(json!({"action": "click", "ref": ref_of(&snap, "button \"Send\"")})).await;
+    assert!(out.contains("Thanks Ravi, size Small, gift wrap"), "{out}");
+    let out = call(json!({"action": "fill_form"})).await;
+    assert!(out.contains("needs fields"), "{out}");
 
     // a stale ref fails fast with the way forward
     let out = call(json!({"action": "click", "ref": "e999"})).await;

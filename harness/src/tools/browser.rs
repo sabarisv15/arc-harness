@@ -17,7 +17,7 @@ use tokio::sync::{oneshot, Mutex};
 
 const DRIVER_JS: &str = include_str!("../../tools/browser_driver.js");
 
-pub const ACTIONS: &[&str] = &["navigate", "snapshot", "click", "type", "select", "press", "scroll", "back", "tabs",
+pub const ACTIONS: &[&str] = &["navigate", "snapshot", "click", "type", "fill_form", "select", "press", "scroll", "back", "tabs",
     "wait_for", "extract", "screenshot", "download", "close"];
 /// Plan mode: looking only, as the app browser allows in plan mode (desktop.rs) — nothing is typed, clicked or saved.
 const READ_ACTIONS: &[&str] = &["navigate", "snapshot", "scroll", "back", "tabs", "wait_for", "extract", "screenshot"];
@@ -253,6 +253,14 @@ async fn web_browser(ctx: &ToolContext, a: Map<String, Value>) -> Result<String,
     if needs("ref") && !req.contains_key("ref") {
         return Ok(format!("[error] web_browser: {action} needs ref (an element ref like e12 from the snapshot)"));
     }
+    if action == "fill_form" {
+        match a.get("fields") {
+            Some(Value::Array(f)) if !f.is_empty() => {
+                req.insert("fields".into(), Value::Array(f.clone()));
+            }
+            _ => return Ok("[error] web_browser: fill_form needs fields, a list of {\"ref\": \"e5\", \"value\": \"...\"}".into()),
+        }
+    }
     let mut url = String::new();
     if let Some(u) = arg_str(&a, "url").filter(|u| !u.trim().is_empty()) {
         url = norm_url(&u);
@@ -319,7 +327,8 @@ pub const DESC: &str = "A headless web browser for pages that need interaction o
 asked for, search boxes, buttons, paging, menus, downloads. For looking something up, web_search and web_fetch are \
 faster; use this when web_fetch cannot get the content or the task needs clicks or typing. navigate opens a URL and \
 returns an accessibility snapshot of the page with element refs like [ref=e12]; click, type (text, submit=true presses \
-Enter), select (value = option label) act on a ref and return only what changed. snapshot shows the whole page again \
+Enter), select (value = option label) act on a ref and return only what changed; fill_form sets several fields at \
+once (fields: [{ref, value}], checkboxes take true/false). snapshot shows the whole page again \
 (offset pages through long ones); extract returns the main content as Markdown; press sends a key (Enter, Escape, \
 ArrowDown); scroll (direction, amount, or ref); back; tabs lists tabs (index switches, close=true closes); wait_for \
 waits until text appears; screenshot attaches a JPEG of the visible part (only when the layout or an image matters); \
@@ -333,6 +342,8 @@ pub fn tools() -> Vec<Tool> {
         "ref": {"type": "string", "description": "element ref from the snapshot, e.g. e12"},
         "text": {"type": "string", "description": "type: the text; wait_for: the text to wait for"},
         "submit": {"type": "boolean", "description": "type: press Enter after typing"},
+        "fields": {"type": "array", "description": "fill_form: the fields to set", "items": {"type": "object",
+            "properties": {"ref": {"type": "string"}, "value": {"type": ["string", "boolean"]}}, "required": ["ref", "value"]}},
         "value": {"type": "string", "description": "select: the option to choose"},
         "key": {"type": "string", "description": "press: the key, e.g. Enter"},
         "direction": {"type": "string", "enum": ["down", "up"]},
@@ -347,3 +358,18 @@ pub fn tools() -> Vec<Tool> {
 #[cfg(test)]
 #[path = "tests_browser.rs"]
 mod tests;
+
+/// The short web_browser entry offered until the model first calls it (orchestrator.rs schemas(); Claude Code's
+/// deferred MCP tools). The call itself takes every argument of the full schema.
+pub fn stub_schema() -> Value {
+    json!({"type": "function", "function": {
+        "name": "web_browser",
+        "description": "Headless browser for pages that need clicks, typing or JavaScript (forms, logins, search boxes, \
+paging, downloads); for lookups web_search + web_fetch are faster. Start with action=navigate and url; the full \
+action list is offered after the first call.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "description": "navigate first"},
+            "url": {"type": "string"}
+        }, "required": ["action"]}
+    }})
+}

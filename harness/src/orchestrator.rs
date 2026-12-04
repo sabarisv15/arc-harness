@@ -772,6 +772,16 @@ impl Orchestrator {
             }
             all.iter_mut().for_each(walk);
         }
+        // lazy web_browser schema (Claude Code's deferred MCP tools: a short entry until the tool is used, the full
+        // schema after): the full one was ~460 tokens on every turn of every chat; the stub is ~90, and the full
+        // action list replaces it once the model has called web_browser in this chat (read from the chat)
+        if let Some(i) = all.iter().position(|s| s["function"]["name"].as_str() == Some("web_browser")) {
+            let used = self.ctx.messages.iter().any(|m| m.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten()
+                .any(|tc| tc["function"]["name"].as_str() == Some("web_browser")));
+            if !used {
+                all[i] = crate::tools::browser::stub_schema();
+            }
+        }
         // deferred tools (Claude Code's tool search): only where tool_search is offered; a deferred tool joins the list
         // once tool_search named it or the model called it (read from the chat, so it holds after a restart)
         let offered = all.iter().any(|s| s["function"]["name"].as_str() == Some("tool_search"));
