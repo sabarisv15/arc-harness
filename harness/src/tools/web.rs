@@ -1092,8 +1092,11 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     // "Always allow") is fetched; any other URL the model made up is refused with the way forward, no prompt.
     if let Some(texts) = user_texts {
         let always = ctx.approvals.as_ref().is_some_and(|g| g.always_allowed(&ctx.session_id, &format!("web:{host}")));
-        if !from_search && !allowed_before && !always && !user_named(&texts, &host) {
-            return Ok(format!("[not allowed] web_fetch: {host} did not come from the user, a web_search result or a page fetched in this chat, so it is not fetched (URLs are never made up). Run web_search for what you need and fetch one of its result URLs, or follow a link from a page you fetched."));
+        // public reference pages (Wikipedia, OpenStreetMap, Wayback /web/ snapshots) open by URL, as in web_browser
+        // (browser.rs public_reference). Bug from benchmark logs: AssistantBench dev 55f42584 / 57d9dc69, 2026-12-05:
+        // en.wikipedia.org was refused while web_search was degraded, and the same pages were read with bash curl
+        if !from_search && !allowed_before && !always && !user_named(&texts, &host) && !super::browser::public_reference(&norm) {
+            return Ok(format!("[not allowed] web_fetch: {host} did not come from the user, a web_search result or a page fetched in this chat, so it is not fetched (URLs are never made up). Run web_search for what you need and fetch one of its result URLs, or follow a link from a page you fetched. Wikipedia, OpenStreetMap and Wayback snapshots (web.archive.org/web/...) are fetched by URL."));
         }
     }
     let (fin, text, err, cached) = page(ctx, &norm).await;
