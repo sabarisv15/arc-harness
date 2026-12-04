@@ -1817,6 +1817,18 @@ impl Sandbox {
         if self.backend == "native" {
             return self.native_host_path(p);
         }
+        // Bug from logs (OmegaUse officeval_009, arc/qwen dev): bash wrote scratch files under /tmp, then
+        // write(path="/tmp/fix_tables.py") failed with "path outside workspace" and the model rewrote the script
+        // through a heredoc (one wasted ~45 s step). Claude Code's Read/Write/Edit reach /tmp like bash does; with the
+        // per-chat /tmp bind (bwrap) the file tools map /tmp/... to the same private host dir.
+        if self.backend == "bwrap" && (p == "/tmp" || p.starts_with("/tmp/")) {
+            let root = resolve(&self.ensure_private_tmp());
+            let hp = resolve(&root.join(p["/tmp".len()..].trim_start_matches('/')));
+            if !is_within(&hp, &root) {
+                return Err(PathDenied(format!("path escapes /tmp: {sandbox_path}")));
+            }
+            return Ok(hp);
+        }
         let rel = if p == "/work" || p.starts_with("/work/") {
             p["/work".len()..].trim_start_matches('/').to_string()
         } else if p.starts_with('/') {
@@ -2551,6 +2563,10 @@ mod audit_tests {
         other.share_tmp_from(&sb);
         let r = other.run("cat /tmp/w/f.txt", Some(20), &[]).await.unwrap();
         assert_eq!(r.stdout.trim(), marker);
+        // the file tools see the same /tmp as bash; escapes are refused
+        let hp = sb.host_path("/tmp/w/f.txt").expect("file tools reach the chat's /tmp");
+        assert_eq!(std::fs::read_to_string(&hp).unwrap().trim(), marker);
+        assert!(sb.host_path("/tmp/../etc/passwd").is_err());
         let _ = std::fs::remove_dir_all(&sb.private_tmp);
         let _ = std::fs::remove_dir_all(&ws);
     }
