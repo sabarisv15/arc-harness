@@ -154,6 +154,29 @@ async function settle(p, ms) {
   await p.waitForLoadState('networkidle', { timeout: Math.min(ms, 3000) }).catch(() => {});
 }
 
+// Run an action, then wait for what it set off: a navigation it started (a form post, an ASP.NET postback on a
+// select) is followed to its load before the page is read. Bug from benchmark logs (2026-12-05, quotes.toscrape.com
+// search.aspx): select returned during the postback, so the next refs were already stale.
+async function acted(p, ms, fn) {
+  let navReq = false, navDone = false;
+  const onReq = (r) => { try { if (r.isNavigationRequest() && r.frame() === p.mainFrame()) navReq = true; } catch (_) {} };
+  const onNav = (f) => { if (f === p.mainFrame()) navDone = true; };
+  p.on('request', onReq);
+  p.on('framenavigated', onNav);
+  try {
+    await fn();
+    await p.waitForTimeout(150);
+    if (navReq && !navDone) {
+      await p.waitForEvent('framenavigated', { predicate: (f) => f === p.mainFrame(), timeout: ms }).catch(() => {});
+    }
+    if (navReq || navDone) await p.waitForLoadState('load', { timeout: ms }).catch(() => {});
+    await settle(p, ms);
+  } finally {
+    p.off('request', onReq);
+    p.off('framenavigated', onNav);
+  }
+}
+
 // Cookie / consent banners: the common consent-manager buttons first, then a button whose whole label is an accept
 // phrase inside an element that looks like a cookie or consent banner.
 const CONSENT_SELECTORS = ['#onetrust-accept-btn-handler', '#didomi-notice-agree-button', '.fc-cta-consent',
@@ -267,6 +290,11 @@ async function snapshotReply(s, mode, offset) {
   } else {
     text = formatSnapshot(lines, offset);
   }
+  if (!offset && text.startsWith('Page content') && !lines.some((l) => INTERACTIVE.has(roleOf(l)))) {
+    // a page with nothing to act on (JSON, plain text, a form's echo) is read as text: the snapshot cuts long text
+    const md = await extract(p, SNAP_PAGE_CHARS).catch(() => '');
+    if (md.length > text.length) text = `Page text (no interactive elements):\n${md}`;
+  }
   return `${await header(p, notes ? `(${notes})` : '')}\n${text}`;
 }
 
@@ -356,37 +384,42 @@ const ACTIONS = {
   async snapshot(s, r) { return { text: await snapshotReply(s, 'full', r.offset || 0) }; },
   async click(s, r) {
     const p = page(s);
-    await (await locate(p, r.ref)).click({ timeout: r.timeout_ms });
-    await settle(p, Math.min(r.timeout_ms, 8000));
+    const el = await locate(p, r.ref);
+    await acted(p, Math.min(r.timeout_ms, 15000), () => el.click({ timeout: r.timeout_ms }));
     return { text: await snapshotReply(s, 'diff') };
   },
   async type(s, r) {
     const p = page(s);
     const el = await locate(p, r.ref);
     await el.fill(String(r.text ?? ''), { timeout: r.timeout_ms });
-    if (r.submit) { await el.press('Enter', { timeout: r.timeout_ms }); await settle(p, Math.min(r.timeout_ms, 8000)); }
+    if (r.submit) await acted(p, Math.min(r.timeout_ms, 15000), () => el.press('Enter', { timeout: r.timeout_ms }));
     return { text: await snapshotReply(s, 'diff') };
   },
   async select(s, r) {
     const p = page(s);
     const el = await locate(p, r.ref);
     const v = String(r.value ?? '');
-    await el.selectOption({ label: v }, { timeout: 3000 }).catch(() => el.selectOption(v, { timeout: r.timeout_ms }));
-    await settle(p, 3000);
+    await acted(p, Math.min(r.timeout_ms, 15000),
+      () => el.selectOption({ label: v }, { timeout: 3000 }).catch(() => el.selectOption(v, { timeout: r.timeout_ms })));
     return { text: await snapshotReply(s, 'diff') };
   },
   async press(s, r) {
     const p = page(s);
-    await p.keyboard.press(String(r.key || 'Enter'));
-    await settle(p, Math.min(r.timeout_ms, 8000));
+    await acted(p, Math.min(r.timeout_ms, 15000), () => p.keyboard.press(String(r.key || 'Enter')));
     return { text: await snapshotReply(s, 'diff') };
   },
   async scroll(s, r) {
     const p = page(s);
     const dy = (r.direction === 'up' ? -1 : 1) * 700 * Math.max(1, Math.min(10, r.amount || 1));
     if (r.ref) await (await locate(p, r.ref)).scrollIntoViewIfNeeded({ timeout: r.timeout_ms });
-    else await p.mouse.wheel(0, dy);
-    await settle(p, 2000);
+    else {
+      // the wheel scrolls what is under the mouse, so put it in the viewport first; infinite-scroll pages load on
+      // the scroll event, so give their request a moment to start before waiting for the network
+      await p.mouse.move(640, 400);
+      await p.mouse.wheel(0, dy);
+      await p.waitForTimeout(400);
+    }
+    await settle(p, 4000);
     return { text: await snapshotReply(s, 'diff') };
   },
   async back(s, r) {
