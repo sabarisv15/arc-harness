@@ -185,6 +185,27 @@ fn norm_url(raw: &str) -> String {
 /// The URL rules of web_fetch (web.rs): a host the user named, one a web_search returned, one linked from a page read
 /// in this chat, or one allowed before; the app browser's rules for schemes and local hosts (desktop.rs
 /// check_browser_url). Returns the hosts the driver may open although they are private (the user named them).
+/// Public map and reference pages the browser opens by URL, like a person typing them (Playwright MCP's
+/// browser_navigate takes any URL). Bug from benchmark logs: AssistantBench dev 0ec43718 (gyms near the Mothman
+/// Museum), 2026-12-05: google.com/maps was refused, and with web_search degraded the model spent 31 bash calls and
+/// 860 s writing its own Playwright scripts (bash has no host rule); Maps showed a gold answer on its first page. Only
+/// read paths of hosts no page author controls: no Wayback /save (it fetches a live URL), no Google web search.
+pub(crate) fn public_reference(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    if u.scheme() != "https" && u.scheme() != "http" {
+        return false;
+    }
+    let h = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = u.path();
+    let sub = |d: &str| h == d || h.ends_with(&format!(".{d}"));
+    match h.as_str() {
+        "www.google.com" | "google.com" => path == "/maps" || path.starts_with("/maps/"),
+        "maps.google.com" => true,
+        "web.archive.org" => path.starts_with("/web/"),
+        _ => sub("openstreetmap.org") || sub("wikipedia.org"),
+    }
+}
+
 fn check_open(ctx: &ToolContext, url: &str) -> Result<Vec<String>, String> {
     let (texts, from_search, allowed) = {
         let st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -196,10 +217,11 @@ fn check_open(ctx: &ToolContext, url: &str) -> Result<Vec<String>, String> {
     let named = texts.as_ref().is_some_and(|t| super::web::user_named(t, &host));
     if let Some(_t) = &texts {
         let always = ctx.approvals.as_ref().is_some_and(|g| g.always_allowed(&ctx.session_id, &format!("web:{host}")));
-        if !from_search && !allowed && !always && !named {
+        if !from_search && !allowed && !always && !named && !public_reference(url) {
             return Err(format!("[not allowed] web_browser: {host} did not come from the user, a web_search result or a page \
                                 opened in this chat, so it is not opened (URLs are never made up). Run web_search and open one of its \
-                                result URLs, or follow a link from a page you opened."));
+                                result URLs, or follow a link from a page you opened. Google Maps (google.com/maps), \
+                                openstreetmap.org, wikipedia.org and Wayback snapshots (web.archive.org/web/...) open by URL."));
         }
     }
     if named && crate::netguard::url_private_or_local(url).is_some() {

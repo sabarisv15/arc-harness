@@ -208,3 +208,15 @@ async fn browser_end_to_end_on_a_fixture_site() {
     assert!(out.contains("Shipping"), "{out}");
     let _ = call(json!({"action": "close"})).await;
 }
+
+#[test]
+fn public_reference_pages_open_by_url_only_on_read_paths() {
+    use super::public_reference as p;
+    assert!(p("https://www.google.com/maps/search/gyms+near+Point+Pleasant+WV/"));
+    assert!(p("https://en.wikipedia.org/wiki/Mothman_Museum") && p("https://www.openstreetmap.org/search?query=gym"));
+    assert!(p("https://web.archive.org/web/2026/https://seattlechildrensmuseum.org/membership/"));
+    assert!(!p("https://www.google.com/search?q=x"), "Google web search is not on the list");
+    assert!(!p("https://web.archive.org/save/https://evil.example/?d=secret"), "Wayback save fetches a live URL");
+    assert!(!p("https://wikipedia.org.evil.example/"), "a lookalike host");
+    assert!(!p("https://evil.example/maps/"));
+}
