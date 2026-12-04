@@ -402,8 +402,8 @@ async fn read_media_route(ctx: &ToolContext, p: &Path, path: &str, pages: &Value
 // ------------------------------------------------------------------ read
 
 const READ_DESC: &str = "Read a text file in the workspace (or list a folder) and get numbered lines like '    12| text'. Use it for code, notes, CSV/JSON and the page text of uploaded documents (/work/docs/<id>/pages/NNN.md). Without offset and limit it shows the whole file up to the read limit (about {cap} tokens); a longer file shows only its start with a PARTIAL view notice, and that view does not count as reading the file for edit or write. A whole file over 256 KB, or an offset/limit range over the read limit, is refused: read a smaller range or grep for the lines you need. A Jupyter notebook (.ipynb) is shown as its cells with their outputs. {media}If the name is slightly misspelled and exactly one close name exists, that file is opened with a note.";
-const MEDIA_TEXT: &str = "It shows text only: for PDF or image pages use view_pages, for xlsx/docx/pptx use python in bash or the matching skill. ";
-const MEDIA_IMAGE: &str = "A PDF or an image (png, jpg, gif, webp) is shown to you as page images: a PDF of up to 10 pages whole, a longer one only with pages (e.g. '1-5', at most {mx} pages per call). For xlsx/docx/pptx use python in bash or the matching skill. ";
+const MEDIA_TEXT: &str = "It shows text only: for PDF or image pages use view_pages. An xlsx, docx or pptx file is shown as text (a spreadsheet as a grid with cell references, formulas and dates; offset and limit pick its rows); to change one use python in bash or the matching skill. ";
+const MEDIA_IMAGE: &str = "A PDF or an image (png, jpg, gif, webp) is shown to you as page images: a PDF of up to 10 pages whole, a longer one only with pages (e.g. '1-5', at most {mx} pages per call). An xlsx, docx or pptx file is shown as text (a spreadsheet as a grid with cell references, formulas and dates; offset and limit pick its rows); to change one use python in bash or the matching skill. ";
 
 fn read_params() -> Value {
     json!({"type": "object", "properties": {
@@ -461,6 +461,13 @@ async fn read(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         return Ok(note + &if items.is_empty() { "(empty dir)".into() } else { items.join("\n") });
     }
     let ext = suffix(&p);
+    // bug from benchmark logs (efficiency audit): Office files were refused here, which cost a probe script per task
+    if let Some(r) = super::office_read::read_office(&p, &sandbox_name(ctx, &p, &path), &ext, arg_i64(&a, "offset"), arg_i64(&a, "limit")) {
+        return Ok(note + &match r {
+            Ok(t) => t,
+            Err(e) => format!("[error] {path} could not be read as {ext} ({e}). Use python in bash (openpyxl / python-docx / zipfile) or the matching skill."),
+        });
+    }
     if BINARY.contains(&ext.as_str()) {
         if MEDIA.contains(&ext.as_str()) && image_route(ctx) {
             return Ok(note + &read_media_route(

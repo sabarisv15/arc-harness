@@ -13,6 +13,7 @@ pub mod external;
 pub mod fs;
 pub mod memory;
 pub mod misc;
+pub mod office_read;
 pub mod pastchats;
 pub mod search;
 pub mod shell;
@@ -861,7 +862,7 @@ pub fn compact_schema(schema: &mut Value, s: &Settings, offered: &std::collectio
                 String::new()
             };
             func.insert("description".into(), json!(format!(
-                "Read a workspace or /spill/... file (numbered lines) or list a folder. Shows up to ~{cap} tok (256 KB max whole file; PARTIAL views do not unlock edit/write — use offset/limit or grep). Renders .ipynb cells. {media}For xlsx/docx/pptx use python in bash or matching skill."
+                "Read a workspace or /spill/... file (numbered lines) or list a folder. Shows up to ~{cap} tok (256 KB max whole file; PARTIAL views do not unlock edit/write — use offset/limit or grep). Renders .ipynb cells. {media}xlsx/docx/pptx show as text (xlsx: grid with cell refs, formulas, dates; offset/limit pick rows)."
             )));
             set_param_desc(func, "path", "file/folder path (/work/..., relative, or /spill/...)");
             set_param_desc(func, "offset", "1-based start line");
