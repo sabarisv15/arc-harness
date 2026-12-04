@@ -227,6 +227,18 @@ impl Hooks {
         vec![iv]
     }
 
+    /// The hard wall the pacing cues count down to: the caller's task deadline when one is set, otherwise the
+    /// configured `budget.max_wall_s` (the run is stopped there just the same). Bug from logs (OmegaUse
+    /// officeval_009/016/008 and TB2 circuit-fibsqrt, llm-inference-batching-scheduler, arc/qwen dev): the bench
+    /// sets only `max_wall_s`, so neither cue ever fired and every run hit the wall still exploring, with no
+    /// deliverable written. `None` when there is no wall at all.
+    fn pacing_horizon(&self) -> Option<f64> {
+        if self.s.max_wall_s <= 0.0 {
+            return None;
+        }
+        Some(if self.s.deadline_s > 0.0 { self.s.deadline_s } else { self.s.max_wall_s })
+    }
+
     /// One-shot non-blocking pacing cue when a finite task deadline (`deadline_s > 0`) is active,
     /// `budget_notes` is disabled, 40% of `max_wall_s` has elapsed, and no deliverable file has
     /// been written or edited yet (`files_written == 0`). Helps prevent time-boxed runs from
@@ -235,23 +247,21 @@ impl Hooks {
         if self.settings.budget.budget_notes || self.s.early_deliverable_pacing_issued || files_written > 0 {
             return None;
         }
-        if self.s.deadline_s <= 0.0 || self.s.max_wall_s <= 0.0 {
-            return None;
-        }
+        let Some(horizon) = self.pacing_horizon() else { return None };
         let wall = self.wall();
         if wall < self.s.max_wall_s * 0.40 || wall >= self.s.max_wall_s * 0.65 {
             return None;
         }
         self.s.early_deliverable_pacing_issued = true;
-        let rem = (self.s.deadline_s - wall).max(1.0).round() as i64;
+        let rem = (horizon - wall).max(1.0).round() as i64;
         let iv = Intervention::new(
             "early_deliverable_pacing",
             &format!(
-                "[Harness note] About {rem}s remain before the task deadline and no deliverable file has been written yet. Move from exploration/scratch work to writing the main deliverable file directly now so you leave enough time to verify and fix any issues."
+                "[Harness note] About {rem}s remain before the task deadline and no deliverable file has been written yet. If the requested output does not exist yet, move from exploration/scratch work to writing the main deliverable file directly now so you leave enough time to verify and fix any issues."
             ),
             "continue",
         )
-        .with_meta(json!({"wall": (wall * 10.0).round() / 10.0, "deadline_s": self.s.deadline_s, "files_written": files_written}));
+        .with_meta(json!({"wall": (wall * 10.0).round() / 10.0, "deadline_s": horizon, "files_written": files_written}));
         self.s.interventions.push(iv.clone());
         Some(iv)
     }
@@ -263,15 +273,13 @@ impl Hooks {
         if self.settings.budget.budget_notes || self.s.deadline_pacing_issued {
             return None;
         }
-        if self.s.deadline_s <= 0.0 || self.s.max_wall_s <= 0.0 {
-            return None;
-        }
+        let Some(horizon) = self.pacing_horizon() else { return None };
         let wall = self.wall();
         if wall < self.s.max_wall_s * 0.65 || wall >= self.s.max_wall_s {
             return None;
         }
         self.s.deadline_pacing_issued = true;
-        let rem = (self.s.deadline_s - wall).max(1.0).round() as i64;
+        let rem = (horizon - wall).max(1.0).round() as i64;
         let iv = Intervention::new(
             "deadline_pacing",
             &format!(
@@ -279,7 +287,7 @@ impl Hooks {
             ),
             "continue",
         )
-        .with_meta(json!({"wall": (wall * 10.0).round() / 10.0, "deadline_s": self.s.deadline_s}));
+        .with_meta(json!({"wall": (wall * 10.0).round() / 10.0, "deadline_s": horizon}));
         self.s.interventions.push(iv.clone());
         Some(iv)
     }
@@ -1778,10 +1786,24 @@ mod audit_tests {
         s.budget.budget_notes = false;
         let s = Arc::new(s);
 
-        // No finite deadline -> never fires.
-        let mut h_unbounded = Hooks::new(s.clone(), HookState::new(&s, "standard", None));
+        // No deadline and no configured wall -> never fires.
+        let mut s0 = (*s).clone();
+        s0.budget.max_wall_s = 0;
+        let s0 = Arc::new(s0);
+        let mut h_unbounded = Hooks::new(s0.clone(), HookState::new(&s0, "standard", None));
         h_unbounded.s.t0 = Instant::now() - Duration::from_secs(500);
         assert!(h_unbounded.deadline_pacing_note().is_none());
+
+        // Only the configured wall (budget.max_wall_s, no caller deadline) -> fires at 65% of it.
+        let mut cfg = (*s).clone();
+        cfg.budget.max_wall_s = 840;
+        let cfg = Arc::new(cfg);
+        let mut hw = Hooks::new(cfg.clone(), HookState::new(&cfg, "standard", None));
+        hw.s.t0 = Instant::now() - Duration::from_secs(500);
+        assert!(hw.deadline_pacing_note().is_none());
+        hw.s.t0 = Instant::now() - Duration::from_secs(560);
+        let iv = hw.deadline_pacing_note().expect("configured wall alone should pace");
+        assert!(iv.note.contains("About 280s remain"), "{}", iv.note);
 
         // Finite deadline (240s, max_wall_s=210s): silent before 65% (<136.5s), fires once at 70%.
         let mut h = Hooks::new(s.clone(), HookState::new(&s, "standard", Some(240.0)));
@@ -1803,10 +1825,21 @@ mod audit_tests {
         s.budget.budget_notes = false;
         let s = Arc::new(s);
 
-        // No finite deadline -> never fires.
-        let mut h_unbounded = Hooks::new(s.clone(), HookState::new(&s, "standard", None));
+        // No deadline and no configured wall -> never fires.
+        let mut s0 = (*s).clone();
+        s0.budget.max_wall_s = 0;
+        let s0 = Arc::new(s0);
+        let mut h_unbounded = Hooks::new(s0.clone(), HookState::new(&s0, "standard", None));
         h_unbounded.s.t0 = Instant::now() - Duration::from_secs(500);
         assert!(h_unbounded.early_deliverable_pacing_note(0).is_none());
+
+        // Only the configured wall (budget.max_wall_s=840, no caller deadline) -> fires at 40% of it.
+        let mut cfg = (*s).clone();
+        cfg.budget.max_wall_s = 840;
+        let cfg = Arc::new(cfg);
+        let mut hw = Hooks::new(cfg.clone(), HookState::new(&cfg, "standard", None));
+        hw.s.t0 = Instant::now() - Duration::from_secs(400);
+        assert!(hw.early_deliverable_pacing_note(0).is_some());
 
         // Finite deadline (240s, max_wall_s=210s): silent before 40% (<84s).
         let mut h = Hooks::new(s.clone(), HookState::new(&s, "standard", Some(240.0)));

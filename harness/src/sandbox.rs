@@ -969,6 +969,12 @@ pub struct Sandbox {
     /// `fontconfig`, etc.) never write dotfiles (`.npm/`, `.cache/`, `.config/`, `.pki/`, `.gitconfig`) into
     /// the user's project workspace.
     isolated_home: PathBuf,
+    /// Host folder mounted on /tmp in the bwrap backend: one per chat, so a file saved to /tmp in one command is
+    /// still there in the next (Claude Code's Bash tool keeps /tmp for the whole session; the WSL backend does the
+    /// same with WSL_TMP_WRAP). Bug from TB2-lite logs (circuit-fibsqrt, 2026-12-04): `mkdir -p /tmp/w && cat >
+    /// /tmp/w/ref.c` in one call, then `cd /tmp/w` failed with "No such file or directory" in the next because each
+    /// call got a fresh tmpfs. Subagents and folder switches carry it over (`share_tmp_from`).
+    pub private_tmp: PathBuf,
 }
 
 /// argv, cwd, env (None = inherit), and a cleanup folder.
@@ -1001,7 +1007,9 @@ impl Sandbox {
             }
         };
         prune(&home_root, Duration::from_secs(86400));
-        let isolated_home = home_root.join(uuid::Uuid::new_v4().simple().to_string());
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let isolated_home = home_root.join(&id);
+        let private_tmp = home_root.join(format!("{id}-tmp"));
         Self {
             workdir: wd,
             network: network.unwrap_or(cfg.network),
@@ -1021,6 +1029,7 @@ impl Sandbox {
             web_hosts: Arc::new(Mutex::new(BTreeSet::new())),
             initial_git_common,
             isolated_home,
+            private_tmp,
             backend,
             settings,
         }
@@ -1049,6 +1058,23 @@ impl Sandbox {
             }
         }
         home
+    }
+
+    /// The chat's private /tmp folder on the host (created 0700 on first use); see `private_tmp`.
+    pub fn ensure_private_tmp(&self) -> PathBuf {
+        let d = self.private_tmp.clone();
+        let _ = std::fs::create_dir_all(&d);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+        }
+        d
+    }
+
+    /// A subagent or a new folder of the same chat keeps the chat's /tmp.
+    pub fn share_tmp_from(&mut self, other: &Sandbox) {
+        self.private_tmp = other.private_tmp.clone();
     }
 
     fn fail(&mut self, reason: impl Into<String>) -> bool {
@@ -1521,8 +1547,11 @@ impl Sandbox {
 
     fn bwrap_argv_px(&self, cmd: &str, env: &[(String, String)], px: Option<&Path>) -> Vec<String> {
         let mut a: Vec<String> = ["bwrap", "--clearenv", "--die-with-parent", "--new-session", "--unshare-user",
-            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-            "--bind"].iter().map(|s| s.to_string()).collect();
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--proc", "/proc", "--dev", "/dev"].iter()
+            .map(|s| s.to_string()).collect();
+        // the chat's own /tmp, kept between commands (see `private_tmp`)
+        a.extend(["--bind".into(), self.ensure_private_tmp().to_string_lossy().into_owned(), "/tmp".into()]);
+        a.push("--bind".into());
         a.push(self.workdir.clone());
         a.push("/work".into());
         for rel in protected_existing(&self.workdir) {
@@ -1686,7 +1715,8 @@ impl Sandbox {
                 let path = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap_or_default();
                 let bin_dir = if home_passed { "/work/.local/bin" } else { "/tmp/arcnave-home/.local/bin" };
                 set_env(&mut env, "PATH", &format!("{bin_dir}:{path}"), false);
-                let full = format!("python3 {d}/fwd.py >/dev/null 2>&1 &\nfor i in $(seq 40); do [ -e {r} ] && break; sleep 0.05; done\n{cmd}",
+                // /tmp persists between commands, so clear the previous command's ready mark before starting this one's forwarder
+                let full = format!("rm -f {r}\npython3 {d}/fwd.py >/dev/null 2>&1 &\nfor i in $(seq 40); do [ -e {r} ] && break; sleep 0.05; done\n{cmd}",
                                    d = crate::netproxy::SANDBOX_DIR, r = crate::netproxy::READY);
                 Ok(Prepared { argv: self.bwrap_argv_px(&full, &env, Some(&folder)), cwd: None, env: None, cleanup: None })
             }
@@ -1786,6 +1816,18 @@ impl Sandbox {
         }
         if self.backend == "native" {
             return self.native_host_path(p);
+        }
+        // Bug from logs (OmegaUse officeval_009, arc/qwen dev): bash wrote scratch files under /tmp, then
+        // write(path="/tmp/fix_tables.py") failed with "path outside workspace" and the model rewrote the script
+        // through a heredoc (one wasted ~45 s step). Claude Code's Read/Write/Edit reach /tmp like bash does; with the
+        // per-chat /tmp bind (bwrap) the file tools map /tmp/... to the same private host dir.
+        if self.backend == "bwrap" && (p == "/tmp" || p.starts_with("/tmp/")) {
+            let root = resolve(&self.ensure_private_tmp());
+            let hp = resolve(&root.join(p["/tmp".len()..].trim_start_matches('/')));
+            if !is_within(&hp, &root) {
+                return Err(PathDenied(format!("path escapes /tmp: {sandbox_path}")));
+            }
+            return Ok(hp);
         }
         let rel = if p == "/work" || p.starts_with("/work/") {
             p["/work".len()..].trim_start_matches('/').to_string()
@@ -2483,6 +2525,49 @@ mod audit_tests {
         assert!(res.stdout.contains("P=OK"), "page_probe.js must be readable in bwrap: stdout={}", res.stdout);
         assert!(ws.join("ok.txt").is_file());
 
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// TB2-lite circuit-fibsqrt (2026-12-04): a file written to /tmp in one bash call was gone in the next. The bwrap
+    /// backend's /tmp is now the chat's folder: it keeps files between commands, is shared with a sandbox that takes it
+    /// over (`share_tmp_from`), and is not the host's /tmp.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bwrap_tmp_persists_between_commands_and_is_private() {
+        if which("bwrap").is_none() {
+            return;
+        }
+        let ns_ok = Command::new("bwrap").args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        if !ns_ok {
+            return;
+        }
+        let ws = std::env::temp_dir().join(format!("arc-bwrap-tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let mut cfg = Settings::default();
+        cfg.sandbox.backend = "bwrap".into();
+        cfg.sandbox.web_domains.clear();
+        cfg.sandbox.proxy_domains.clear();
+        let cfg = Arc::new(cfg);
+        let mut sb = Sandbox::new(cfg.clone(), &ws.to_string_lossy(), Some("bwrap"), Some(false));
+        assert!(sb.self_test().await, "bwrap self_test failed: {}", sb.reason);
+        let marker = format!("m{}", uuid::Uuid::new_v4().simple());
+        let r = sb.run(&format!("mkdir -p /tmp/w && echo {marker} > /tmp/w/f.txt"), Some(20), &[]).await.unwrap();
+        assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+        let r = sb.run("cd /tmp/w && cat f.txt", Some(20), &[]).await.unwrap();
+        assert_eq!(r.stdout.trim(), marker, "stderr={}", r.stderr);
+        assert!(sb.private_tmp.join("w/f.txt").is_file());
+        assert!(!Path::new("/tmp/w/f.txt").is_file() || std::fs::read_to_string("/tmp/w/f.txt").unwrap_or_default().trim() != marker);
+        let mut other = Sandbox::new(cfg, &ws.to_string_lossy(), Some("bwrap"), Some(false));
+        assert!(other.self_test().await);
+        other.share_tmp_from(&sb);
+        let r = other.run("cat /tmp/w/f.txt", Some(20), &[]).await.unwrap();
+        assert_eq!(r.stdout.trim(), marker);
+        // the file tools see the same /tmp as bash; escapes are refused
+        let hp = sb.host_path("/tmp/w/f.txt").expect("file tools reach the chat's /tmp");
+        assert_eq!(std::fs::read_to_string(&hp).unwrap().trim(), marker);
+        assert!(sb.host_path("/tmp/../etc/passwd").is_err());
+        let _ = std::fs::remove_dir_all(&sb.private_tmp);
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
