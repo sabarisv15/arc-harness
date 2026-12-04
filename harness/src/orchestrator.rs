@@ -2261,7 +2261,7 @@ impl Orchestrator {
         let prep = std::fs::read(&p).map_err(|e| e.to_string())
             .and_then(|d| docs::prepare_image(&d, side, 0, None, 1.0, ing.agent_image_max_bytes));
         let (data, mime) = match prep {
-            Ok((d, m, _)) => (d, m),
+            Ok((d, m, _)) => docs::compact_image(d, &m, ing.agent_image_compact_bytes),
             Err(_) => return false,
         };
         let (w, h) = docs::image_size(&data);

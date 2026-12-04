@@ -439,6 +439,9 @@ pub struct IngestConfig {
     pub agent_images_keep_low: i64,
     pub attach_pdf_pages: i64,
     pub attach_max_window_frac: f64,
+    /// an image sent to the model above this many bytes is encoded again as JPEG when that is smaller (docs.rs
+    /// compact_image; DashScope hung on 1.4 MB PNGs); 0 = off
+    pub agent_image_compact_bytes: i64,
     pub attach_max_tokens: i64,
 }
 
@@ -476,6 +479,7 @@ impl Default for IngestConfig {
             agent_images_keep_low: 30,
             attach_pdf_pages: 20,
             attach_max_window_frac: 0.5,
+            agent_image_compact_bytes: 150_000,
             attach_max_tokens: 60_000,
         }
     }
@@ -1246,6 +1250,8 @@ mod tests {
         mine["llm"].as_object_mut().unwrap().remove("max_thinking_tokens");
         // Rust-only keys of 2026-11-27 P0-A (stream idle / first-byte timeouts, token countdown)
         mine["llm"].as_object_mut().unwrap().remove("stream_idle_s");
+        // Rust-only keys of 2026-12-04 (eval-found bugs: wall wrap-up timeout, image compaction, rate limit)
+        mine["ingest"].as_object_mut().unwrap().remove("agent_image_compact_bytes");
         mine["llm"].as_object_mut().unwrap().remove("first_byte_timeout_s");
         mine["llm"].as_object_mut().unwrap().remove("fallback_models");
         mine["llm"].as_object_mut().unwrap().remove("max_effort");

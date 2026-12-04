@@ -163,3 +163,81 @@ async fn read_high_res_image_reports_original_size_and_supports_region_zoom() {
     assert!(cropped.contains("crop x=800..1600, y=200..800 of original 3200x1000 px"), "cropped={cropped}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A 1212x720 RGBA photo-like PNG (gradients with grain, a transparent strip on the left), over 1 MB as PNG: the
+/// shape of the screenshot
+/// that hung DashScope.
+fn noisy_rgba_png(w: u32, h: u32) -> Vec<u8> {
+    let mut seed: u32 = 12345;
+    let im = image::RgbaImage::from_fn(w, h, |x, y| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let n = (seed >> 27) as u8; // 0..31 of grain over smooth gradients, like a photo or a rendered chart
+        let v = ((x * 200 / w) as u8).wrapping_add(n);
+        image::Rgba([v, ((y * 200 / h) as u8).wrapping_add(n), 255 - v, if x < 10 { 0 } else { 255 }])
+    });
+    let mut buf = std::io::Cursor::new(vec![]);
+    im.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+    buf.into_inner()
+}
+
+#[test]
+fn compact_image_reencodes_heavy_png_as_jpeg_and_keeps_size() {
+    let png = noisy_rgba_png(1212, 720);
+    assert!(png.len() > 1_000_000, "fixture should be heavy: {}", png.len());
+    let (b, m) = docs::compact_image(png.clone(), "image/png", 150_000);
+    assert_eq!(m, "image/jpeg");
+    assert!(b.len() < png.len() / 2, "{} vs {}", b.len(), png.len());
+    assert_eq!(docs::image_size(&b), (1212, 720)); // pixels unchanged -> token estimate unchanged
+    // transparent pixels were composited onto white, not black
+    let px = image::load_from_memory(&b).unwrap().to_rgb8().get_pixel(2, 2).0;
+    assert!(px.iter().all(|c| *c > 200), "{px:?}");
+    // off switch and small images: untouched
+    let (b0, m0) = docs::compact_image(png.clone(), "image/png", 0);
+    assert!(b0 == png && m0 == "image/png");
+    let small = std::fs::read(fixture_dir().join("red.png")).unwrap();
+    let (b1, m1) = docs::compact_image(small.clone(), "image/png", 150_000);
+    assert!(b1 == small && m1 == "image/png");
+}
+
+#[test]
+fn compact_image_keeps_png_when_png_is_smaller() {
+    // line art: flat white with a few black lines; PNG beats JPEG, so even over the threshold the PNG stays
+    let im = image::RgbImage::from_fn(1212, 720, |x, y| if x % 200 == 0 || y % 150 == 0 { image::Rgb([0, 0, 0]) } else { image::Rgb([255, 255, 255]) });
+    let mut buf = std::io::Cursor::new(vec![]);
+    im.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+    let png = buf.into_inner();
+    let (b, m) = docs::compact_image(png.clone(), "image/png", 100);
+    assert_eq!(m, "image/png");
+    assert!(b == png);
+    // bytes that do not decode are passed through
+    let (b, m) = docs::compact_image(vec![1u8; 500], "application/octet-stream", 100);
+    assert!(b == vec![1u8; 500] && m == "application/octet-stream");
+}
+
+#[tokio::test]
+async fn read_attaches_heavy_png_under_long_side_as_compact_jpeg() {
+    let base = std::env::temp_dir().join(format!("arc-compact-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let wd = base.join("wd");
+    std::fs::create_dir_all(&wd).unwrap();
+    let png = noisy_rgba_png(1212, 720);
+    std::fs::write(wd.join("shot.png"), &png).unwrap();
+    let mut s = Settings::default();
+    s.paths.data_dir = base.join("data").to_string_lossy().into_owned();
+    s.ingest.scan_route = "image".into();
+    let s = Arc::new(s);
+    let mut sb = Sandbox::new(s.clone(), &wd.to_string_lossy(), Some("unsafe"), None);
+    sb.ok = true;
+    let ctx = ToolContext::new(s.clone(), sb, "compact1");
+    let reg = default_registry();
+    let r = reg.call("read", &ctx, json!({"path": "shot.png"})).await;
+    assert!(r.contains("1212x720"), "{r}");
+    let st = ctx.state.lock().unwrap();
+    let a = st.attach_images.last().expect("an image is attached");
+    assert_eq!(a.mime, "image/jpeg");
+    assert!(a.data.len() < png.len() / 2, "{} vs {}", a.data.len(), png.len());
+    assert_eq!(docs::image_size(&a.data), (1212, 720));
+    assert_eq!(a.tokens, docs::image_tokens(1212, 720, s.llm.image_max_tokens));
+    drop(st);
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -200,6 +200,9 @@ pub fn image_tokens(w: u32, h: u32, cap: i64) -> i64 {
 }
 
 pub fn attach_image(ctx: &ToolContext, data: Vec<u8>, mime: &str, label: &str) -> i64 {
+    // every tool image (read, view_pages image route, screenshots, video frames) passes here: keep the request body small
+    let (data, mime) = compact_image(data, mime, ctx.settings.ingest.agent_image_compact_bytes);
+    let mime = mime.as_str();
     let (w, h) = image_size(&data);
     let t = image_tokens(w, h, ctx.settings.llm.image_max_tokens);
     let im = AttachedImage { mime: mime.into(), data, label: label.into(), tokens: t };
@@ -256,6 +259,11 @@ pub fn prepare_image(data: &[u8], long_side: u32, rotate: i64, region: Option<&[
             return Ok((b, "image/png".into(), String::new()));
         }
     }
+    Ok((encode_jpeg(&im, 90)?, "image/jpeg".into(), String::new()))
+}
+
+/// JPEG bytes of an image: transparent areas composited onto white (JPEG has no alpha), greyscale kept greyscale.
+fn encode_jpeg(im: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     let rgb: image::DynamicImage = if im.color().has_alpha() {
         let rgba = im.to_rgba8();
         let mut bg = image::RgbImage::from_pixel(rgba.width(), rgba.height(), image::Rgb([255, 255, 255]));
@@ -266,14 +274,35 @@ pub fn prepare_image(data: &[u8], long_side: u32, rotate: i64, region: Option<&[
         }
         image::DynamicImage::ImageRgb8(bg)
     } else if matches!(im.color(), image::ColorType::L8) {
-        im
+        im.clone()
     } else {
         image::DynamicImage::ImageRgb8(im.to_rgb8())
     };
     let mut buf = Cursor::new(vec![]);
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90);
+    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
     rgb.write_with_encoder(enc).map_err(|e| e.to_string())?;
-    Ok((buf.into_inner(), "image/jpeg".into(), String::new()))
+    Ok(buf.into_inner())
+}
+
+/// JPEG quality for images re-encoded to keep a model request small (Pillow's guidance: 85-90 keeps text legible).
+pub const COMPACT_JPEG_QUALITY: u8 = 86;
+
+/// Bug from benchmark logs (MMMU on DashScope, 2026-12): an image under the long-side limit was sent as its original
+/// PNG (a 1212x720 RGBA screenshot = 1.4 MB, ~1.9 MB of base64) and the provider hung past its 240 s timeout; the same
+/// image as RGB JPEG q88 was ~160 KB and answered in 21-30 s. Claude vision docs: send images at the size the model
+/// uses, and keep request bodies small. So an image above `threshold` bytes is encoded again as JPEG (alpha onto
+/// white) and the smaller of the two encodings is kept: line art and flat screenshots that PNG stores well stay PNG.
+/// The pixel size never changes, so the token estimate (w*h) stays exact. `threshold` <= 0 = off; bytes that do not
+/// decode are kept as they are.
+pub fn compact_image(data: Vec<u8>, mime: &str, threshold: i64) -> (Vec<u8>, String) {
+    if threshold <= 0 || (data.len() as i64) <= threshold {
+        return (data, mime.to_string());
+    }
+    let Ok(im) = image::load_from_memory(&data) else { return (data, mime.to_string()) };
+    match encode_jpeg(&im, COMPACT_JPEG_QUALITY) {
+        Ok(j) if j.len() < data.len() => (j, "image/jpeg".into()),
+        _ => (data, mime.to_string()),
+    }
 }
 
 pub fn image_content_parts(images: &[Vec<u8>], mime: &str) -> Vec<Value> {
@@ -672,6 +701,7 @@ pub async fn pdf_pages_for_message(ctx: &ToolContext, p: &Path, max_pages: usize
         let pp = p.to_path_buf();
         let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || render_pdf_page_long_side(&pp, pg, l)).await else { return vec![] };
         let Ok((img, mime, _)) = prepare_image(&raw, l, rot, None, 1.0, cfg.agent_image_max_bytes) else { return vec![] };
+        let (img, mime) = compact_image(img, &mime, cfg.agent_image_compact_bytes);
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut label = view_label(&format!("Page {pg} of {name}"), None, 1.0, rot);
         if let Some(lab) = labels.get(pg - 1) {
@@ -691,7 +721,12 @@ pub async fn pdf_pages_for_message(ctx: &ToolContext, p: &Path, max_pages: usize
 
 pub async fn ask_vlm(ctx: &ToolContext, images: &[Vec<u8>], question: &str, mime: &str, max_tokens: i64) -> String {
     let Some(llm) = &ctx.llm else { return "[error] no LLM client available for vision".into() };
-    let mut content = image_content_parts(images, mime);
+    let thr = ctx.settings.ingest.agent_image_compact_bytes;
+    let mut content: Vec<Value> = images.iter().flat_map(|b| {
+        let given = if image_mime(b) == "application/octet-stream" { mime.to_string() } else { image_mime(b).to_string() };
+        let (b, m) = compact_image(b.clone(), &given, thr);
+        image_content_parts(&[b], &m)
+    }).collect();
     content.push(json!({"type": "text", "text": question}));
     let msgs = vec![json!({"role": "user", "content": content})];
     let (mut text, mut finish) = (String::new(), String::new());
