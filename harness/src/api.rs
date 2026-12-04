@@ -125,6 +125,26 @@ fn sse_frames(rx: tokio::sync::mpsc::Receiver<String>, keepalive: Option<Duratio
     })
 }
 
+/// The TCP peer of a request (set by the listener; absent for in-process requests).
+#[derive(Debug, Clone, Copy)]
+pub struct PeerAddr(pub std::net::SocketAddr);
+
+/// Requests per minute per user: ARCNAVE_RATE_LIMIT_PER_MIN when set and valid, else rate_limit.per_user_per_min
+/// (0 = off).
+pub fn rate_limit_per_min(cfg: &crate::config::RateLimitConfig, env: Option<&str>) -> usize {
+    env.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| cfg.per_user_per_min.max(0) as usize)
+}
+
+/// A request is not rate-limited when its user is in rate_limit.exempt_users, or when rate_limit.exempt_loopback
+/// is on and it came from a loopback peer.
+pub fn rate_limit_exempt(cfg: &crate::config::RateLimitConfig, user: &str, peer: Option<std::net::IpAddr>) -> bool {
+    cfg.exempt_users.iter().any(|u| u == user)
+        || (cfg.exempt_loopback && peer.is_some_and(|ip| match ip {
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+            v4 => v4.is_loopback(),
+        }))
+}
+
 /// An SSE response fed from a channel.
 fn sse(rx: tokio::sync::mpsc::Receiver<String>) -> Response<Body> {
     let stream = futures_util::StreamExt::map(sse_frames(rx, sse_keepalive_interval()),
@@ -583,11 +603,16 @@ impl App {
         let (parts, body) = req.into_parts();
         let path = parts.uri.path().to_string();
         let query: HashMap<String, String> = crate::pyurl::parse_qsl(parts.uri.query().unwrap_or("")).into_iter().collect();
-        // M-02: rate-limit heavy endpoints (configurable via ARCNAVE_RATE_LIMIT_PER_MIN, default 120/min)
+        // M-02: rate-limit heavy endpoints, per user and endpoint (rate_limit.* in YAML; ARCNAVE_RATE_LIMIT_PER_MIN
+        // overrides the rate). Bug from benchmark logs: a fixed 120/min returned 429 to local parallel eval workers.
         if matches!(path.as_str(), "/v1/chat/completions" | "/ingest" | "/complete") {
-            let max_rpm = std::env::var("ARCNAVE_RATE_LIMIT_PER_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(120);
-            let client_key = format!("{}:{}", header(&parts.headers, "x-user").unwrap_or("local"), path);
-            if !self.check_rate_limit(&client_key, max_rpm) {
+            let env_rpm = std::env::var("ARCNAVE_RATE_LIMIT_PER_MIN").ok();
+            let max_rpm = rate_limit_per_min(&self.settings.rate_limit, env_rpm.as_deref());
+            let user = header(&parts.headers, "x-user").unwrap_or("local");
+            let peer = parts.extensions.get::<PeerAddr>().map(|p| p.0.ip());
+            let exempt = rate_limit_exempt(&self.settings.rate_limit, user, peer);
+            let client_key = format!("{user}:{path}");
+            if !exempt && !self.check_rate_limit(&client_key, max_rpm) {
                 return json_resp(429, json!({"error": {"message": "rate limit exceeded; try again shortly", "type": "rate_limited"}}));
             }
         }
@@ -2489,7 +2514,7 @@ pub async fn serve_listener_with_shutdown<F: std::future::Future<Output = ()>>(
                 break;
             }
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let Ok((stream, peer)) = accepted else { continue };
                 let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
                     crate::applog::warn("connection limit reached; rejecting connection");
                     drop(stream);
@@ -2501,7 +2526,8 @@ pub async fn serve_listener_with_shutdown<F: std::future::Future<Output = ()>>(
                     let _permit = permit;
                     let metrics = app.metrics.clone();
                     let io = hyper_util::rt::TokioIo::new(stream);
-                    let svc = hyper::service::service_fn(move |req| {
+                    let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                        req.extensions_mut().insert(PeerAddr(peer));
                         let app = app.clone();
                         async move {
                             // audit H1: a request that ends in a server error goes to the debug log (applog)

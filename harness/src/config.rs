@@ -439,14 +439,14 @@ pub struct IngestConfig {
     pub auto_rotate: bool,
     pub agent_image_long_side_px: i64,
     pub agent_image_max_bytes: i64,
+    /// an image sent to the model above this many bytes is encoded again as JPEG when that is smaller (docs.rs
+    /// compact_image; DashScope hung on 1.4 MB PNGs); 0 = off
+    pub agent_image_compact_bytes: i64,
     pub agent_image_max_pages: i64,
     pub agent_images_keep_last: i64,
     pub agent_images_keep_low: i64,
     pub attach_pdf_pages: i64,
     pub attach_max_window_frac: f64,
-    /// an image sent to the model above this many bytes is encoded again as JPEG when that is smaller (docs.rs
-    /// compact_image; DashScope hung on 1.4 MB PNGs); 0 = off
-    pub agent_image_compact_bytes: i64,
     pub attach_max_tokens: i64,
 }
 
@@ -479,12 +479,12 @@ impl Default for IngestConfig {
             auto_rotate: false,
             agent_image_long_side_px: 2000,
             agent_image_max_bytes: 2_000_000,
+            agent_image_compact_bytes: 150_000,
             agent_image_max_pages: 20,
             agent_images_keep_last: 40,
             agent_images_keep_low: 30,
             attach_pdf_pages: 20,
             attach_max_window_frac: 0.5,
-            agent_image_compact_bytes: 150_000,
             attach_max_tokens: 60_000,
         }
     }
@@ -680,10 +680,31 @@ impl Default for GatesConfig {
     }
 }
 
+/// API rate limit on the heavy endpoints (/v1/chat/completions, /ingest, /complete). Bug from benchmark logs: the
+/// old fixed 120 requests/min for every caller together returned 429 to local parallel eval workers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    /// Requests per minute per user (x-user header, else "local") and endpoint; 0 = no limit.
+    /// ARCNAVE_RATE_LIMIT_PER_MIN overrides it.
+    pub per_user_per_min: i64,
+    /// Requests from a loopback peer (127.0.0.1 / ::1) are not limited.
+    pub exempt_loopback: bool,
+    /// Users (x-user values) that are never limited, e.g. an eval runner.
+    pub exempt_users: Vec<String>,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self { per_user_per_min: 600, exempt_loopback: false, exempt_users: Vec::new() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub llm: LlmConfig,
+    pub rate_limit: RateLimitConfig,
     pub sandbox: SandboxConfig,
     pub budget: BudgetConfig,
     pub paths: PathsConfig,
@@ -775,7 +796,7 @@ impl Default for Settings {
             llm: LlmConfig::default(), sandbox: SandboxConfig::default(), budget: BudgetConfig::default(),
             paths: PathsConfig::default(), ingest: IngestConfig::default(), browser: BrowserConfig::default(),
             manim: ManimConfig::default(), gates: GatesConfig::default(), permissions: PermissionsConfig::default(),
-            fixes: FixesConfig::default(), web: WebConfig::default(), hooks: BTreeMap::new(), disable_all_hooks: false, efforts: default_efforts(),
+            fixes: FixesConfig::default(), web: WebConfig::default(), rate_limit: RateLimitConfig::default(), hooks: BTreeMap::new(), disable_all_hooks: false, efforts: default_efforts(),
             host: "127.0.0.1".into(), port: 8080, offline_mode: true, api_token: String::new(),
             workspace_files: false, models: vec![], default_model: String::new(), background_model: String::new(), output_style: String::new(),
             project_memory: true, instruction_files: "claude-md-or-agents-md".into(), skill_shell_execution: "bundled-only".into(),
@@ -1255,13 +1276,14 @@ mod tests {
         mine["llm"].as_object_mut().unwrap().remove("max_thinking_tokens");
         // Rust-only keys of 2026-11-27 P0-A (stream idle / first-byte timeouts, token countdown)
         mine["llm"].as_object_mut().unwrap().remove("stream_idle_s");
-        // Rust-only keys of 2026-12-04 (eval-found bugs: wall wrap-up timeout, image compaction, rate limit)
-        mine["budget"].as_object_mut().unwrap().remove("wrapup_timeout_s");
-        mine["ingest"].as_object_mut().unwrap().remove("agent_image_compact_bytes");
         mine["llm"].as_object_mut().unwrap().remove("first_byte_timeout_s");
         mine["llm"].as_object_mut().unwrap().remove("fallback_models");
         mine["llm"].as_object_mut().unwrap().remove("max_effort");
         mine["budget"].as_object_mut().unwrap().remove("token_countdown");
+        // Rust-only keys of 2026-12-04 (eval-found bugs: wall wrap-up timeout, image compaction, rate limit)
+        mine["budget"].as_object_mut().unwrap().remove("wrapup_timeout_s");
+        mine["ingest"].as_object_mut().unwrap().remove("agent_image_compact_bytes");
+        mine.as_object_mut().unwrap().remove("rate_limit");
         // Rust-only efforts: xhigh (Claude Extra high) and fast (zero-thinking economy profile).
         mine["efforts"].as_object_mut().unwrap().remove("xhigh");
         mine["efforts"].as_object_mut().unwrap().remove("fast");
