@@ -53,6 +53,45 @@ warnings, notes on well-known facts, summaries or offers that were not asked for
 bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
 English letters, no Tamil script.]";
 
+/// Romanized Tamil / Hindi (Tanglish, Hinglish): a note only when the message is one, placed with the other per-message
+/// notes. Bug from benchmark logs: W5 of the 2026-12-05 browser runs ("... 15th quote yaaru ezhuthinathu nu sollu")
+/// was answered in Tamil script on Qwen although REPLY_STYLE_NOTE ends with the Tanglish rule; the rule is the last
+/// clause of a long note on every message, this one is short and names the script. Claude's system prompt: Claude
+/// "always responds to the person in the language they use".
+pub fn romanized_note(text: &str) -> Option<&'static str> {
+    const TA: &[&str] = &[
+        "enna", "eppadi", "epdi", "sollu", "sollunga", "solla", "pannu", "panni", "pannunga", "panna", "pannanum",
+        "irukku", "iruku", "irukka", "illa", "illai", "venum", "vendum", "vendam", "venam", "theriyala", "theriyum",
+        "puriyala", "romba", "nalla", "enakku", "enaku", "unakku", "neenga", "naan", "yaaru", "yaru", "paaru", "paru",
+        "paarunga", "kodu", "kudu", "podu", "seri", "sari", "aana", "appo", "ippo", "inga", "anga", "ethu", "edhu",
+        "enga", "keela", "mela", "kitta", "thaan", "dhaan", "mattum", "onnu", "rendu", "indha", "intha", "antha",
+        "andha", "evlo", "evvalavu", "ezhuthinathu", "ezhuthu", "eduthu", "vaanga", "ponga", "machan", "nanba",
+    ];
+    const HI: &[&str] = &[
+        "kya", "nahi", "nahin", "hai", "hain", "kaise", "kaisa", "kaisi", "mujhe", "mera", "meri", "mere", "tum",
+        "aap", "karo", "karna", "kijiye", "batao", "bataiye", "bata", "chahiye", "kitna", "kitne", "kitni", "kyun",
+        "kyon", "accha", "acha", "bhai", "matlab", "wala", "wali", "raha", "rahi", "sakta", "sakte", "dekho", "samjhao",
+        "liye", "kuch", "abhi", "kaun", "kaunsa", "kahan", "yeh", "woh", "aur", "lekin", "toh", "hoga", "hota",
+    ];
+    if text.chars().any(|c| ('\u{0900}'..='\u{0DFF}').contains(&c)) {
+        return None; // already in an Indic script
+    }
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).collect();
+    let n = |set: &[&str]| words.iter().filter(|w| set.contains(*w)).count();
+    let (ta, hi) = (n(TA), n(HI));
+    let enough = |h: usize| h >= 2 && h * 8 >= words.len();
+    if enough(ta) && ta >= hi {
+        Some("[Reply script: the user writes Tamil in English letters (Tanglish). Reply the same way, in English letters \
+              with their mix of English words; no Tamil script.]")
+    } else if enough(hi) {
+        Some("[Reply script: the user writes Hindi in English letters (Hinglish). Reply the same way, in English letters \
+              with their mix of English words; no Devanagari.]")
+    } else {
+        None
+    }
+}
+
 pub const P0B_EDITS: &[(&str, &str, &str)] = &[
     ("CRISIS", r#"
 </user_wellbeing>"#,
@@ -227,4 +266,20 @@ pub fn apply(system: &str) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod romanized_tests {
+    use super::romanized_note;
+    #[test]
+    fn detects_tanglish_and_hinglish_only() {
+        let w5 = "https://quotes.toscrape.com/scroll page la keela scroll panni paaru, 15th quote yaaru ezhuthinathu nu sollu, antha quote um sollu.";
+        assert!(romanized_note(w5).unwrap().contains("Tanglish"));
+        assert!(romanized_note("indha form fill pannu da, enna error varudhu nu sollu").unwrap().contains("Tanglish"));
+        assert!(romanized_note("bhai yeh website pe login kaise karna hai batao").unwrap().contains("Hinglish"));
+        assert!(romanized_note("What is the capital of France? Give a short answer.").is_none());
+        assert!(romanized_note("இது என்ன? sollu").is_none());
+        // one stray word in a long English task is not a romanized message
+        assert!(romanized_note("Find the cheapest flight from Chennai to Delhi next week and list the airline, the time and the price; aap means app").is_none());
+    }
 }

@@ -1115,6 +1115,9 @@ impl App {
         if self.settings.fixes.reply_style_note {
             task += &format!("\n\n{}", crate::prompts_p0b::REPLY_STYLE_NOTE);
         }
+        if let Some(n) = crate::prompts_p0b::romanized_note(&text) {
+            task += &format!("\n\n{n}");
+        }
         for n in &switch_notes {
             task += &format!("\n\n{n}");
         }
