@@ -1119,7 +1119,12 @@ impl LlmClient {
                 Err((e, false)) if tries == 0 && e.0.starts_with(STREAM_CUT) => {
                     tries += 1;
                     if let Some(cb) = &self.on_retry {
-                        cb(1, 1, 0.0, &format!("{}; sending again", e.0.chars().take(100).collect::<String>()));
+                        cb(1, 1, RETRY_BASE_S, &format!("{}; sending again", e.0.chars().take(100).collect::<String>()));
+                    }
+                    // the client's own backoff floor (RETRY_BASE_S) before the resend instead of an instant one into
+                    // the same failing upstream, unless the call's deadline is that close
+                    if o.deadline.is_none_or(|d| d.saturating_duration_since(Instant::now()).as_secs_f64() > RETRY_BASE_S + 5.0) {
+                        tokio::time::sleep(Duration::from_secs_f64(RETRY_BASE_S)).await;
                     }
                 }
                 Err((e, _)) => return Err(e),

@@ -3676,7 +3676,8 @@ impl Orchestrator {
         let base = self.ctx.system_messages().len() + self.ctx.messages.len();
         let extra: Vec<Value> = msgs.get(base..).map(|x| x.to_vec()).unwrap_or_default();
         let mut recoveries = vec!["mask", "summarize", "minimal"];
-        let (mut images_dropped, mut stream_retries, mut content_seen) = (false, 0, false);
+        let (mut images_dropped, mut stream_retries) = (false, 0);
+        let mut content_seen: bool;
         let mut reasoning_cap_retries = 0u32;
         let mut image_timeout_retries = 0u64;
         // W005-18: the largest max_tokens the server said it takes, once it refused the request's value
@@ -3706,6 +3707,12 @@ impl Orchestrator {
             let mut reasoning_cap_cut = false;
             let mut reasoning_cap_reason = "";
             let mut tool_call_seen = false;
+            // Whether text reached the user in *this* attempt. Bug from logs (bench3 omega dev officeval_014 / 035,
+            // arc/qwen 2026-12-04: "The run stopped because of an error: RuntimeError: stream cut: IncompleteRead"):
+            // the flag was per step, so once a cut reply had been kept and continued (stream_cut_kept: 014's reply
+            // ended "Now I'll write the main transform script." before the cut), a second cut in the same step was no
+            // longer retried and the whole run (~10 min) was lost.
+            content_seen = false;
             // Proactive streaming reasoning guard: providers that ignore server-side thinking_budget
             // or hard-cut streams around ~90-100s are bounded per attempt (by active thinking_budget
             // char cap and wall clock) before upstream drops the connection.
@@ -3861,8 +3868,16 @@ impl Orchestrator {
                 }
                 Err(e) => {
                     let es = e.0.clone();
-                    if fx.stream_retry && stream_retries < 2 && es.contains(STREAM_CUT) && !content_seen {
+                    if fx.stream_retry && stream_retries < STREAM_RETRY_MAX && es.contains(STREAM_CUT) && !content_seen {
                         stream_retries += 1;
+                        // Claude Code errors page / Anthropic SDK: transient failures are retried "with exponential
+                        // backoff"; an immediate resend goes into the same failing upstream. Wait 0.5 s, 1 s, 2 s
+                        // (+ jitter), never past the call's deadline.
+                        let wait = stream_retry_wait_s(stream_retries, self.llm_call_deadline()
+                            .map(|d| d.saturating_duration_since(std::time::Instant::now()).as_secs_f64()));
+                        if wait > 0.0 {
+                            tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+                        }
                         self.stream_cut_downgrade = true;
                         // If the stream cut mid-reasoning before any output arrived, preserve the tail of the
                         // streamed reasoning as transient continuation context so the model does not re-derive
@@ -4417,6 +4432,22 @@ pub fn wall_hard_end(max_wall_s: f64, deadline_s: f64, wrapup_s: f64) -> Option<
     Some(if deadline_s > max_wall_s { (deadline_s - 3.0).max(max_wall_s) } else { max_wall_s + wrapup_s })
 }
 
+/// Stream cuts retried per model step before the run fails (was 2; bench3 omega dev 014 / 035 lost whole runs).
+pub const STREAM_RETRY_MAX: u32 = 3;
+
+/// Backoff before stream-cut retry `n` (1-based): 0.5 s doubling (llm::RETRY_BASE_S, the client's own policy), with
+/// up to 25 % jitter; 0 when the call's remaining time (`left_s`) would not leave 5 s for the resent request.
+pub fn stream_retry_wait_s(n: u32, left_s: Option<f64>) -> f64 {
+    let base = crate::llm::RETRY_BASE_S * 2f64.powi(n.saturating_sub(1) as i32);
+    let jit = base * 0.25 * (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos()).unwrap_or(0) as f64 / 1e9);
+    let w = base + jit;
+    match left_s {
+        Some(l) if l < w + 5.0 => 0.0,
+        _ => w,
+    }
+}
+
 /// End (seconds after t0) of tool commands in the wrap-up after the wall: the run's hard end, once max_wall_s has
 /// passed (None before the wall, or with no wall budget / wrap-up enforcement).
 pub fn wrapup_tool_end_s(elapsed: f64, max_wall_s: f64, hard_end_s: Option<f64>) -> Option<f64> {
@@ -4665,6 +4696,16 @@ fn should_disable_thinking_on_cap(
 #[cfg(test)]
 mod tests_reasoning_cap {
     use super::*;
+
+    #[test]
+    fn stream_retry_backoff_doubles_and_respects_the_deadline() {
+        let w1 = stream_retry_wait_s(1, None);
+        let w3 = stream_retry_wait_s(3, None);
+        assert!((0.5..=0.625).contains(&w1), "{w1}");
+        assert!((2.0..=2.5).contains(&w3), "{w3}");
+        assert_eq!(stream_retry_wait_s(2, Some(3.0)), 0.0);
+        assert!(stream_retry_wait_s(2, Some(60.0)) >= 1.0);
+    }
 
     #[test]
     fn wrapup_tool_end_only_after_the_wall() {
