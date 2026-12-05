@@ -60,6 +60,61 @@ pub async fn ask_channel(hub: &Hub, session: &str, to: &Address, text: &str, tim
     Ok(r.ok().and_then(|x| x.ok()))
 }
 
+/// Approval requests (core `ask_user` questions, confirmations) raised in a session bound to a chat channel are asked in
+/// that chat too, so a Telegram/Slack user can answer them; whichever side answers first wins.
+pub async fn approval_bridge(r: Arc<Runtime>, hub: Arc<Hub>) {
+    let mut sub = crate::events::bus().subscribe("*", false, 0, None);
+    let seen: Arc<Mutex<std::collections::HashSet<String>>> = Default::default();
+    let locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = Default::default();
+    while let Some(ev) = sub.next().await {
+        if ev["type"] != "approval_request" {
+            continue;
+        }
+        let (Some(rid), Some(session)) = (ev["request_id"].as_str(), ev["session"].as_str()) else { continue };
+        let Some((text, opts, multi, confirm)) = bridge_text(&ev) else { continue };
+        let Some(to) = hub.router.binding(session).filter(|b| b.channel != "web" && b.channel != "cli") else { continue };
+        if !seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(rid.to_string()) {
+            continue;
+        }
+        let (r, hub, rid, session) = (r.clone(), hub.clone(), rid.to_string(), session.to_string());
+        let lock = locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(session.clone()).or_default().clone();
+        tokio::spawn(async move {
+            let _one_at_a_time = lock.lock().await;
+            if !r.gate.pending_for(&session).contains(&rid) {
+                return; // answered elsewhere meanwhile
+            }
+            let Ok(Some(reply)) = ask_channel(&hub, &session, &to, &text, 900).await else { return };
+            let v = if confirm { json!(matches!(reply.trim().to_lowercase().as_str(), "yes" | "y" | "ok" | "approve" | "confirm" | "send")) }
+                    else { parse_choice(&reply, &opts, multi) };
+            if !r.gate.resolve(&rid, v, None) {
+                // already answered on another surface: treat the chat reply as a normal message
+                let _ = r.user_message(&session, &reply, &[]);
+            }
+        });
+    }
+}
+
+/// (chat text, options, multi, is_confirm) for an approval request; None for kinds a chat cannot answer.
+pub fn bridge_text(ev: &Value) -> Option<(String, Vec<String>, bool, bool)> {
+    let action = ev["action"].as_str().unwrap_or("");
+    let details = ev["details"].as_str().unwrap_or("");
+    match ev["kind"].as_str()? {
+        "question" => {
+            let q = json!({"question": if ev["header"].as_str().unwrap_or("").is_empty() { action.to_string() }
+                                       else { format!("{}: {action}", ev["header"].as_str().unwrap_or("")) },
+                           "options": ev["options"].clone(), "multi_select": ev["multi_select"] == true});
+            let (mut t, o, m) = render_question(&q);
+            if !details.is_empty() {
+                t += &format!("\n{details}");
+            }
+            Some((t, o, m, false))
+        }
+        "confirm" => Some((format!("Confirm: {action}{}\nReply yes or no.", if details.is_empty() { String::new() } else { format!("\n{details}") }),
+                           vec![], false, true)),
+        _ => None,
+    }
+}
+
 /// The user's reply to a numbered question: option labels (by number or text) or free text.
 pub fn parse_choice(reply: &str, options: &[String], multi: bool) -> Value {
     let picks: Vec<String> = reply.split([',', ' ', ';']).filter(|s| !s.trim().is_empty()).filter_map(|p| {
@@ -345,6 +400,17 @@ pub fn form_fields(auth: &Auth) -> Vec<FormField> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_renders_questions_and_confirms() {
+        let q = json!({"kind": "question", "action": "Beach or hills?", "header": "Trip", "options": ["Beach", "Hills"], "details": ""});
+        let (t, o, m, c) = bridge_text(&q).unwrap();
+        assert!(t.starts_with("Trip: Beach or hills?\n1. Beach\n2. Hills") && o.len() == 2 && !m && !c, "{t}");
+        assert_eq!(parse_choice("2", &o, m), json!("Hills"));
+        let (t, _, _, c) = bridge_text(&json!({"kind": "confirm", "action": "send_notification", "details": "to 42"})).unwrap();
+        assert!(c && t.contains("to 42") && t.ends_with("yes or no."));
+        assert!(bridge_text(&json!({"kind": "plan"})).is_none());
+    }
 
     #[test]
     fn choices_and_rendering() {

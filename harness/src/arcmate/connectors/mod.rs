@@ -103,11 +103,17 @@ impl Hub {
             let mut st = self.store_lock();
             let clis = cli::context_block(&mut st);
             let defs = st.defs.clone();
-            let conn: Vec<String> = defs.iter().filter(|d| !matches!(d.kind, store::Kind::Cli { .. }))
-                .filter(|d| st.state(&d.id) == store::ConnState::Connected).map(|d| d.id.clone()).collect();
+            let on = |st: &mut store::Store, d: &store::ConnectorDef| st.state(&d.id) == store::ConnState::Connected;
+            let conn: Vec<String> = defs.iter().filter(|d| !matches!(d.kind, store::Kind::Cli { .. } | store::Kind::Data { .. }))
+                .filter(|d| on(&mut st, d)).map(|d| d.id.clone()).collect();
+            let data: Vec<String> = defs.iter().filter(|d| matches!(d.kind, store::Kind::Data { .. }))
+                .filter(|d| on(&mut st, d)).map(|d| d.id.clone()).collect();
             let mut b = clis;
             if !conn.is_empty() {
                 b += &format!("\nConnected connectors: {} (use connector_tools / connector_call; others via connector_discovery).", conn.join(", "));
+            }
+            if !data.is_empty() {
+                b += &format!("\nData connectors: {} (prefer connector_tools / connector_call over raw HTTP for these sources).", data.join(", "));
             }
             b.trim().to_string()
         };
@@ -180,6 +186,7 @@ impl Extension for Area {
         tokio::spawn(async move {
             cli::refresh(&h2.store).await;
         });
+        tokio::spawn(questions::approval_bridge(r.clone(), h.clone()));
         if r.cfg.ext_config("connectors")["telegram_poll"] == true {
             tokio::spawn(questions::telegram_poll_loop(r.clone(), h));
         }

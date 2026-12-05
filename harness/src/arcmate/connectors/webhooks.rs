@@ -151,8 +151,12 @@ pub fn summarize(source: &str, event: &str, v: &Value, raw: &[u8]) -> String {
         ("github", "issues") | ("github", "issue_comment") => format!("{} {} on #{} in {}: \"{}\" by {}{}", event, s(v, "/action"), v["issue"]["number"],
             s(v, "/repository/full_name"), s(v, "/issue/title"), s(v, "/sender/login"),
             v.pointer("/comment/body").and_then(Value::as_str).map(|b| format!(": {}", b.chars().take(300).collect::<String>())).unwrap_or_default()),
-        ("github", "workflow_run") | ("github", "check_suite") => format!("{event} {} in {}: {} -> {}", s(v, "/action"), s(v, "/repository/full_name"),
-            s(v, "/workflow_run/name"), v.pointer("/workflow_run/conclusion").or(v.pointer("/check_suite/conclusion")).and_then(Value::as_str).unwrap_or("pending")),
+        ("github", "workflow_run") => format!("workflow_run {} in {}: \"{}\" -> {} (branch {}, attempt {}, \"{}\", {})", s(v, "/action"),
+            s(v, "/repository/full_name"), s(v, "/workflow_run/name"), v.pointer("/workflow_run/conclusion").and_then(Value::as_str).unwrap_or("pending"),
+            s(v, "/workflow_run/head_branch"), v.pointer("/workflow_run/run_attempt").map(|x| x.to_string()).unwrap_or_else(|| "?".into()),
+            s(v, "/workflow_run/display_title"), s(v, "/workflow_run/html_url")),
+        ("github", "check_suite") => format!("check_suite {} in {}: {} -> {} (branch {})", s(v, "/action"), s(v, "/repository/full_name"),
+            s(v, "/check_suite/app/name"), v.pointer("/check_suite/conclusion").and_then(Value::as_str).unwrap_or("pending"), s(v, "/check_suite/head_branch")),
         ("github", e) => format!("GitHub {e} {} in {}", s(v, "/action"), s(v, "/repository/full_name")),
         _ => {
             let t = if v.is_null() { String::from_utf8_lossy(raw).to_string() } else { v.to_string() };
@@ -225,6 +229,10 @@ mod tests {
         let ping = h(&[("X-GitHub-Event", "ping"), ("X-Hub-Signature-256", &sig)]);
         assert!(handle(&sub("github", &[]), "topsecret", &ping, body, 0).unwrap().is_none());
         assert!(handle(&sub("github", &[]), "", &hd, body, 0).is_err(), "no secret = reject");
+        let wr = json!({"action": "completed", "repository": {"full_name": "o/r"}, "workflow_run": {"name": "CI", "conclusion": "failure",
+            "head_branch": "main", "run_attempt": 2, "display_title": "bump", "html_url": "https://x/runs/1"}});
+        let t = summarize("github", "workflow_run", &wr, b"");
+        assert!(t.contains("\"CI\" -> failure (branch main, attempt 2") && t.contains("https://x/runs/1"), "{t}");
     }
 
     #[test]

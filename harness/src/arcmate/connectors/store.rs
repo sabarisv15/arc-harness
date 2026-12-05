@@ -222,7 +222,14 @@ impl Store {
     }
 
     pub fn state(&mut self, id: &str) -> ConnState {
-        self.account(id, None).map(|a| a.state).unwrap_or(ConnState::Disconnected)
+        if let Some(a) = self.account(id, None) {
+            return a.state;
+        }
+        // keyless data plugins (open APIs) work without any sign-in
+        match self.def(id) {
+            Some(d) if matches!(d.kind, Kind::Data { .. }) && matches!(d.auth, Auth::None) => ConnState::Connected,
+            _ => ConnState::Disconnected,
+        }
     }
 
     /// Create or update an account; the first account becomes the default.
@@ -336,6 +343,8 @@ mod tests {
         let d = tmp();
         let mut s = Store::open(&d);
         assert_eq!(s.state("github"), ConnState::Disconnected);
+        assert_eq!(s.state("openalex"), ConnState::Connected, "keyless data plugin");
+        assert_eq!(s.state("alpha_vantage"), ConnState::Disconnected, "needs a key");
         s.upsert_account("github", "work", "work@x", ConnState::Connected, None).unwrap();
         s.upsert_account("github", "home", "", ConnState::Connected, None).unwrap();
         assert_eq!(s.account("github", None).unwrap().id, "work"); // first is default
