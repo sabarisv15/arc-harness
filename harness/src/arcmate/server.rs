@@ -60,7 +60,7 @@ async fn route(r: Arc<Runtime>, req: Request<hyper::body::Incoming>) -> R {
     match (&m, seg.as_slice()) {
         (&Method::GET, [""]) => Ok(http::text(200, "text/html", INDEX)),
         (&Method::GET, ["health"]) => Ok(http::json(200, &json!({"status": "ok", "service": "arcmate", "uptime_s": now() - r.started,
-            "live_sessions": r.live_sessions().len(), "hygiene": super::hygiene::snapshot(), "outbox": super::durable::stats(&r.store), "machine": super::guard::status(&r), "models": r.cfg.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
+            "live_sessions": r.live_sessions().len(), "hygiene": super::hygiene::snapshot(), "outbox": super::durable::stats(&r.store), "resilience": super::gateway::status(), "machine": super::guard::status(&r), "models": r.cfg.models.iter().map(|m| &m.id).collect::<Vec<_>>(),
             "spend": r.cfg.models.iter().map(|m| json!({"model": m.id, "usd": super::gateway::spent(&m.id), "cap": m.spend_cap_usd})).collect::<Vec<_>>()}))),
         (&Method::GET, ["v1", "sessions"]) => Ok(http::json(200, &json!(r.store.sessions(200)))),
         (&Method::POST, ["v1", "sessions"]) => {

@@ -133,7 +133,9 @@ impl Runtime {
             return Ok(r.clone());
         }
         let home = cfg.home();
+        super::gateway::resilience::configure(&cfg.ext_config("resilience"));
         let store = Arc::new(Store::open(&home)?);
+        super::durable::prune(&store, 30.0);
         let mut base = base;
         let hd = home.join("harness");
         base.paths.data_dir = hd.display().to_string();
