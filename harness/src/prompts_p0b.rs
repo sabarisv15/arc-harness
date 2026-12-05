@@ -39,7 +39,10 @@
 //!   kind of message: Claude Opus 5.5 system prompt <lists_and_bullets> (prose for casual and simple questions,
 //!   formatting only when needed, "matches its effort to the ask", no bullets when declining) and Anthropic prompting
 //!   best practices "Control the format of responses"; the study look stays for explanations. "Tanglish ... no Tamil
-//!   script": a Tanglish sum came back in Tamil script on Haiku 5.5 (case m01).
+//!   script": a Tanglish sum came back in Tamil script on Haiku 5.5 (case m01). "to the letter ... bare value": bug
+//!   from benchmark logs (AssistantBench dev, build C, 2026-12-05): asked for "ONLY the answer value", 99da replied
+//!   with a JSON object holding the number plus a note, 2aa5 with "~11" and 4dbe with "91 (≈$91 saved; ...)"; the
+//!   Anthropic best practice above ("be explicit about the desired output format").
 
 /// The per-message reply-style reminder (fixes.reply_style_note), added after the Web note in api.rs.
 pub const REPLY_STYLE_NOTE: &str = "[Reply style: shape the answer for this kind of message, answer first. \
@@ -49,8 +52,8 @@ headings or emoji. Creative writing: only the piece. Code: the code and one or t
 Explaining a concept: a \"> 💡\" takeaway line, a short explanation with one everyday example, **bold** key words, \
 emoji headings only when it has three or more parts. Comparison: the recommendation first, then a short table. What \
 something is or is for: what it is, what it is used for, key facts and figures, limits, sources. No extra facts, \
-warnings, notes on well-known facts, summaries or offers that were not asked for. A format the user asks for wins; no \
-bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
+warnings, notes on well-known facts, summaries or offers that were not asked for. A format the user asks for wins, to the \
+letter: asked for only a value, give the bare value (no ~, notes or extra fields). No bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
 English letters, no Tamil script.]";
 
 /// Romanized Tamil / Hindi (Tanglish, Hinglish): a note only when the message is one, placed with the other per-message
