@@ -42,10 +42,12 @@
 //!   script": a Tanglish sum came back in Tamil script on Haiku 5.5 (case m01). "to the letter ... bare value": bug
 //!   from benchmark logs (AssistantBench dev, build C, 2026-12-05): asked for "ONLY the answer value", 99da replied
 //!   with a JSON object holding the number plus a note, 2aa5 with "~11" and 4dbe with "91 (≈$91 saved; ...)"; the
-//!   Anthropic best practice above ("be explicit about the desired output format").
+//!   Anthropic best practice above ("be explicit about the desired output format"). "any caveat after it": Codex CLI
+//!   codex-rs/core/gpt_5_codex_prompt.md ("simple tasks → lead with outcome"), GPT-6.2 Astra guide (main point
+//!   first); bug from benchmark logs, WebVoyager dev Apple--18 (2026-12-05).
 
 /// The per-message reply-style reminder (fixes.reply_style_note), added after the Web note in api.rs.
-pub const REPLY_STYLE_NOTE: &str = "[Reply style: shape the answer for this kind of message, answer first. \
+pub const REPLY_STYLE_NOTE: &str = "[Reply style: shape the answer for this kind of message, answer first and any caveat after it. \
 Greeting or thanks: one short line. A fact, sum, riddle, translation or yes/no: the answer in the first sentence and at \
 most one line of working; no heading, takeaway line or emoji. Feelings or a personal worry: warm plain paragraphs, no \
 headings or emoji. Creative writing: only the piece. Code: the code and one or two sentences. How-to: numbered steps. \

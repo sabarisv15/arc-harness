@@ -1108,6 +1108,7 @@ impl App {
                 task += &format!("\n\n{}", if web { on } else { off.to_string() });
                 if web {
                     task += &format!("\n\n{}", crate::prompts::WEB_SEARCH_WHEN_NOTE);
+                    task += &format!("\n\n{}", crate::prompts::WEB_READING_NOTE);
                 }
             }
         }

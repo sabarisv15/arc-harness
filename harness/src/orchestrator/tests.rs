@@ -976,6 +976,40 @@ async fn p1_cut_stream_is_kept_and_continued() {
     assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2);
 }
 
+/// Bug from benchmark logs (WebVoyager dev Google Search--19): a reply ending in orphan tool-call markup and no tool
+/// call gets one retry, and no reply the user sees carries the tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stray_tool_markup_final_gets_one_retry() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-markup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, served) = stub(vec![
+        json!({"content": "The repo is first by last push. Now let me view the latest commit details.\n</invoke>"}),
+        json!({"content": "The latest commit is eedf571.\n</function_calls>"}),
+    ]).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run_session("latest commit of bert?").await.unwrap();
+    // one retry only: the second markup reply is the answer, with the tag dropped
+    assert_eq!(r.final_text, "The latest commit is eedf571.");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2);
+}
+
 /// CC2-19-5, W010-9, SDK-12-19, W007-28: No with a note refuses only that call with the note as the reason, Yes with a
 /// note runs the call and the note follows its result, a bare No in the main chat ends the turn; refused calls emit
 /// `tool_blocked`.

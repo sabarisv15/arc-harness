@@ -59,6 +59,20 @@ pub fn announces_action(text: &str) -> bool {
     sentences.len() == 1 && t.chars().count() <= 200 && open_end && gerund.is_match(lastsent) && !done.is_match(t)
 }
 
+/// Orphan tool-call or reasoning tags (`</invoke>`, `</function_calls>`, `</tool_call>`, `</parameter>`, `</think>`,
+/// ...) at the end of a text-only reply: the model meant to call a tool and wrote the markup's tail as text instead.
+/// Returns the reply without them, or None when there are none. Only the trailing run is touched, so an answer that
+/// quotes XML keeps it. Bug from benchmark logs: WebVoyager dev Google Search--19 (2026-12-05) ended its run on
+/// "Now let me view the latest commit details.\n</invoke>"; the orphan tag also hid that sentence from
+/// announces_action, and the user saw the tag.
+pub fn strip_trailing_tool_markup(text: &str) -> Option<String> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let r = R.get_or_init(|| Regex::new(
+        r"(?is)(?:\s*</?(?:invoke|function_calls|function|tool_call|tool_use|tool_result|parameter|think|thinking)\b[^<>]{0,200}>)+\s*$").unwrap());
+    let m = r.find(text)?;
+    Some(text[..m.start()].trim_end().to_string())
+}
+
 /// Detects when a model emits a raw JSON/XML tool invocation as plain assistant text with `tool_calls: []`
 /// (e.g. `{"name": "bash", "arguments": {...}}` or `<tool_call>...</tool_call>`), which would otherwise
 /// exit immediately as a `"final"` answer with zero tool execution.
@@ -683,7 +697,22 @@ mod tests {
     }
 
     #[test]
-    fn leaks_raw_tool_call_catches_json_and_xml_without_false_positives() {
+    fn trailing_tool_markup_is_stripped_and_quoted_xml_kept() {
+        let t = "The pcb-wiki repo is first. Now let me view the latest commit details.\n</invoke>";
+        let c = strip_trailing_tool_markup(t).unwrap();
+        assert_eq!(c, "The pcb-wiki repo is first. Now let me view the latest commit details.");
+        assert!(announces_action(&c) && !announces_action(t));
+        assert_eq!(strip_trailing_tool_markup("Done.\n</parameter>\n</invoke>\n</function_calls>").unwrap(), "Done.");
+        assert_eq!(strip_trailing_tool_markup("Answer: 42 </think>").unwrap(), "Answer: 42");
+        assert!(strip_trailing_tool_markup("Use `<invoke name=\"x\">` then </invoke> in your file. That is all.").is_none());
+        assert!(strip_trailing_tool_markup("Here is the config:\n```xml\n<parameter>1</parameter>\n```").is_none());
+        assert!(strip_trailing_tool_markup("Plain answer, 2 moons.").is_none());
+        // Tanglish reply, no markup
+        assert!(strip_trailing_tool_markup("126 da machan!").is_none());
+    }
+
+    #[test]
+        fn leaks_raw_tool_call_catches_json_and_xml_without_false_positives() {
         let tools = offered();
         // Exact trailing raw JSON tool-call leak seen in open-weight models
         let leaked = "Let me run a script.\n{\"name\": \"bash\", \"arguments\": {\"cmd\": \"python3 solve.py\"}}";

@@ -2536,6 +2536,7 @@ impl Orchestrator {
         let fx = self.settings.fixes.clone();
         self.len_rounds = 0;
         let (mut empty_nudges, mut announce_retries, mut tool_leak_retries, mut open_todo_rounds) = (0i64, 0i64, 0i64, 0i64);
+        let mut markup_retries = 0i64;
         let (mut hygiene_retries, mut claim_retries, mut post_edit_verify_retries) = (0i64, 0i64, 0i64);
         let mut final_no_tools = false;
         let mut force_final_refusals = 0usize;
@@ -2894,6 +2895,11 @@ impl Orchestrator {
             // ---- no tool call -> final answer
             if res.tool_calls.is_empty() {
                 final_text = strip(&res.content).to_string();
+                // orphan tool-call tags at the end are dropped, so the user never sees them (text.rs)
+                let markup = match strip_trailing_tool_markup(&final_text) {
+                    Some(t) => { final_text = t; true }
+                    None => false,
+                };
                 self.ctx.add_assistant(&final_text, None, &res.reasoning);
                 if let Some(z) = self.scan_note(&final_text, &final_by, force_final, write_only) {
                     pending.push(stored(z));
@@ -2902,6 +2908,18 @@ impl Orchestrator {
                 }
                 if let Some(g) = self.gate_note(&final_by, force_final, write_only) {
                     self.arb.offer("completion_gate", &g, false);
+                    self.hooks.s.last_reasoning_windows.clear();
+                    continue;
+                }
+                // a reply ending in orphan tool-call markup meant to call a tool: one retry (WV Google Search--19)
+                if markup && final_by.is_empty() && !force_final && !write_only && markup_retries < 1 {
+                    markup_retries += 1;
+                    let msg = "[Harness note] Your last reply ended with tool-call markup written as plain text and made no \
+                               tool call, so nothing ran. If you meant to use a tool, call it now through the tool-calling \
+                               interface. If the work is done, give the final answer.";
+                    self.push_iv(Intervention::new("tool_markup_retry", msg, "continue"));
+                    pending.push(stored(msg.to_string()));
+                    self.last_step_needs_full_effort = true;
                     self.hooks.s.last_reasoning_windows.clear();
                     continue;
                 }
