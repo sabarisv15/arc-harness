@@ -115,7 +115,7 @@ pub fn parse_state(v: &Value) -> PrState {
 
 /// Whether a change from `old` to `new` is news worth waking the agent for.
 pub fn newsworthy(old: Option<&PrState>, new: &PrState) -> Option<String> {
-    let Some(o) = old else { return None };
+    let o = old?;
     if o.digest() == new.digest() {
         return None;
     }

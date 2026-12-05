@@ -189,7 +189,7 @@ async fn wide_row(m: &ModelRef, s: &dyn Searcher, entity: &str, fields: &[String
     let q = format!("{entity} {hint} {}", fields.join(" ")).split_whitespace().collect::<Vec<_>>().join(" ");
     let mut hits = s.search(&q).await.unwrap_or_default();
     if hits.len() < 3 {
-        hits.extend(s.search(&format!("{entity} {hint}").trim().to_string()).await.unwrap_or_default());
+        hits.extend(s.search(format!("{entity} {hint}").trim()).await.unwrap_or_default());
     }
     let mut hits: Vec<Hit> = rank(dedupe(hits)).into_iter().take(o.per_entity_results).collect();
     if hits.is_empty() {

@@ -206,9 +206,8 @@ pub fn pack(m: &Market, name: &str, description: &str, version: &str, skill_dirs
     if connectors.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
         write_json(&root.join(".mcp.json"), &json!({"mcpServers": connectors}))?;
     }
-    crate::plugins::load_dir(&root, &m.data).map_err(|e| {
+    crate::plugins::load_dir(&root, &m.data).inspect_err(|_e| {
         let _ = std::fs::remove_dir_all(&root);
-        e
     })?;
     Ok(json!({"packed": name, "path": root.display().to_string(), "skills": skills_of(&root), "connectors": connectors_of(&root)}))
 }

@@ -89,6 +89,24 @@ pub fn test_home(tag: &str) -> PathBuf {
     dir
 }
 
+/// A model-given path inside the agent's workdir (relative) or absolute.
+pub fn resolve(workdir: &str, p: &str) -> Result<PathBuf, String> {
+    if p.contains('\0') {
+        return Err("[error] path contains a NUL byte".into());
+    }
+    let pb = if Path::new(p).is_absolute() { PathBuf::from(p) } else { Path::new(workdir).join(p) };
+    Ok(pb)
+}
+
+/// Tool-argument string array (accepts a single string too).
+pub fn arg_strs(a: &serde_json::Map<String, serde_json::Value>, k: &str) -> Vec<String> {
+    match a.get(k) {
+        Some(serde_json::Value::Array(v)) => v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+        Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        _ => vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,23 +128,5 @@ mod tests {
         assert_eq!(v, vec![1, 2, 3]);
         assert_eq!(preview("a  b\nc", 10), "a b c");
         assert_eq!(preview("abcdef", 3), "abc…");
-    }
-}
-
-/// A model-given path inside the agent's workdir (relative) or absolute.
-pub fn resolve(workdir: &str, p: &str) -> Result<PathBuf, String> {
-    if p.contains('\0') {
-        return Err("[error] path contains a NUL byte".into());
-    }
-    let pb = if Path::new(p).is_absolute() { PathBuf::from(p) } else { Path::new(workdir).join(p) };
-    Ok(pb)
-}
-
-/// Tool-argument string array (accepts a single string too).
-pub fn arg_strs(a: &serde_json::Map<String, serde_json::Value>, k: &str) -> Vec<String> {
-    match a.get(k) {
-        Some(serde_json::Value::Array(v)) => v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
-        Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
-        _ => vec![],
     }
 }

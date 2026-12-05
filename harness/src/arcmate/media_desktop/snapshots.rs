@@ -39,6 +39,7 @@ fn mode_of(m: &std::fs::Metadata) -> u32 {
     }
 }
 
+#[allow(clippy::only_used_in_recursion)]
 fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {

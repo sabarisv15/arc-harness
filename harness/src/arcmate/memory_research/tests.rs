@@ -147,7 +147,7 @@ fn item34_skill_author_lint_repair() {
 fn item35_council_extract_classify() {
     let a = script(&[], "Paris. Confidence: 90%");
     let judge = script(&[("chair", r#"{"final":"Paris","agreement":0.95,"dissent":[],"best_member":1}"#)], "x");
-    let v = rt().block_on(council::council(&[a.clone()], &judge, "Capital of France?", 3, &Default::default())).unwrap();
+    let v = rt().block_on(council::council(std::slice::from_ref(&a), &judge, "Capital of France?", 3, &Default::default())).unwrap();
     assert_eq!(v["final"], json!("Paris"));
     assert_eq!(v["members"].as_array().unwrap().len(), 3);
 

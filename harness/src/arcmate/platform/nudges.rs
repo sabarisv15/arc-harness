@@ -3,7 +3,6 @@
 //! background jobs that stalled or finished unread. Each nudge fires once per distinct state (deduped by key).
 
 use super::super::store::Store;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -73,7 +72,7 @@ pub fn fresh(agent_key: &str, all: Vec<(String, String)>) -> Vec<String> {
 pub fn state(st: &Store, session: &str, path: &str, now: f64) -> NudgeState {
     let plan = st.plan(session, path).and_then(|p| p["plan"].as_array().cloned()).unwrap_or_default().iter()
         .map(|x| (x["step"].as_str().unwrap_or("").to_string(), x["status"].as_str().unwrap_or("pending").to_string())).collect();
-    let children = st.agents(session).iter().filter(|a| a["parent"] == Value::from(path))
+    let children = st.agents(session).iter().filter(|a| a["parent"] == path)
         .map(|a| (a["path"].as_str().unwrap_or("").to_string(), a["status"].as_str().unwrap_or("").to_string(),
                   now - a["updated"].as_f64().unwrap_or(now))).collect();
     let pending_mail = st.pending_mail(session, path).iter()

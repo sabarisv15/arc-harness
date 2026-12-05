@@ -225,7 +225,7 @@ pub async fn run_task(r: &Arc<Runtime>, tag: &str, t: &Task) -> (Run, f64) {
 pub async fn run_suite(r: Arc<Runtime>, only: &[String], net: bool) -> (Vec<Value>, PathBuf) {
     let model = r.endpoint(None).map(|e| e.id).unwrap_or_default();
     let stamp = super::util::iso_utc(super::util::now_s()).replace([':', '-'], "");
-    let tag = format!("par{}", &stamp[4..13].replace('T', ""));
+    let tag = format!("par{}", stamp[4..13].replace('T', ""));
     let mut rows = vec![];
     for t in tasks().into_iter().filter(|t| only.is_empty() || only.contains(&t.id)).filter(|t| net || !t.net) {
         eprintln!("== parity {} ({model})", t.id);

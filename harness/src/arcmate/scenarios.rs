@@ -108,7 +108,7 @@ pub async fn run_suite(r: Arc<Runtime>, f: &Flags) -> Result<(), String> {
     let _ = std::fs::create_dir_all(&dir);
     let base = dir.join(format!("{model}-{stamp}"));
     let _ = std::fs::write(base.with_extension("json"), serde_json::to_string_pretty(&rows).unwrap_or_default());
-    let mut md = format!("| scenario | model | result | prompt tok | completion tok | cached | model calls | tool calls | cost $ | wall s |\n|---|---|---|---|---|---|---|---|---|---|\n");
+    let mut md = "| scenario | model | result | prompt tok | completion tok | cached | model calls | tool calls | cost $ | wall s |\n|---|---|---|---|---|---|---|---|---|---|\n".to_string();
     for x in &rows {
         let u = &x["usage"];
         md += &format!("| {} | {} | {} | {} | {} | {} | {} | {} | {:.4} | {} |\n", x["scenario"].as_str().unwrap_or(""), model,

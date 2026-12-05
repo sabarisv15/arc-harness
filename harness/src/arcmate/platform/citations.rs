@@ -38,11 +38,12 @@ const GENERIC: &[&str] = &["source", "sources", "link", "here", "this", "this li
 pub fn lint(answer: &str, known: &BTreeSet<String>) -> Vec<Issue> {
     let mut out = vec![];
     let mut linked = BTreeSet::new();
+    let numeric = Regex::new(r"^\[?\d+\]?$").unwrap();
     for c in link_re().captures_iter(answer) {
         let (anchor, url) = (c[1].trim().to_string(), c[2].to_string());
         linked.insert(norm_url(&url));
         let a = anchor.to_lowercase();
-        if GENERIC.contains(&a.as_str()) || Regex::new(r"^\[?\d+\]?$").unwrap().is_match(&a) || a.is_empty() {
+        if GENERIC.contains(&a.as_str()) || numeric.is_match(&a) || a.is_empty() {
             out.push(Issue { kind: "generic_anchor", detail: format!("[{anchor}]({url}): use the source's name or a descriptive phrase") });
         } else if a.starts_with("http") || a.starts_with("www.") {
             out.push(Issue { kind: "raw_url_anchor", detail: format!("[{anchor}]: anchor text must not be a raw URL") });

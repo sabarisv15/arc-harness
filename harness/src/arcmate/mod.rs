@@ -7,6 +7,9 @@
 //! flags only), an HTTP API, a CLI and a parity scenario suite. It is additive: nothing outside `src/arcmate/`
 //! changes except one `pub mod` line and one subcommand dispatch.
 
+// Style-only lints that the store/tool signatures and module docs trip; correctness lints stay on.
+#![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::doc_lazy_continuation, clippy::doc_overindented_list_items)]
+
 pub mod cli;
 pub mod supervise;
 pub mod codemode;

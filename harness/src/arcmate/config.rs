@@ -219,6 +219,7 @@ impl Default for SafetyConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct MediaConfig {
     /// OpenAI-compatible images endpoint (POST {base}/images/generations); empty = off
     pub image_base_url: String,
@@ -228,12 +229,6 @@ pub struct MediaConfig {
     pub api_key_env: String,
 }
 
-impl Default for MediaConfig {
-    fn default() -> Self {
-        Self { image_base_url: String::new(), image_model: String::new(), tts_base_url: String::new(),
-               tts_model: String::new(), api_key_env: String::new() }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

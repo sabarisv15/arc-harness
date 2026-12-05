@@ -63,11 +63,11 @@ async fn ddg_lite(q: &str) -> Result<Vec<Value>, String> {
     let url = format!("https://lite.duckduckgo.com/lite/?q={}", http::urlencode(q));
     let t = client().get(url).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
     let mut out = vec![];
+    let strip = regex::Regex::new("<[^>]+>").unwrap();
     for chunk in t.split("class=\"result-link\"").skip(1) {
         let href = chunk.split("href=\"").nth(1).and_then(|x| x.split('"').next()).unwrap_or("");
         let title = chunk.split('>').nth(1).and_then(|x| x.split('<').next()).unwrap_or("");
         let snip = chunk.split("result-snippet").nth(1).and_then(|x| x.split('>').nth(1)).and_then(|x| x.split("</td").next()).unwrap_or("");
-        let strip = regex::Regex::new("<[^>]+>").unwrap();
         out.push(json!({"title": unescape(title), "url": unescape(href), "content": unescape(&strip.replace_all(snip, "")), "engine": "duckduckgo"}));
     }
     if out.is_empty() {

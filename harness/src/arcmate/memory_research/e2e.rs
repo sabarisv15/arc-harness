@@ -64,7 +64,7 @@ fn tmp(tag: &str) -> std::path::PathBuf {
 #[ignore]
 fn e2e_council_extract_classify() {
     let m = qwen();
-    let v = rt().block_on(council::council(&[m.clone()], &m, "Is 1009 a prime number? Answer yes or no with one line of reasoning.", 3, &Default::default())).unwrap();
+    let v = rt().block_on(council::council(std::slice::from_ref(&m), &m, "Is 1009 a prime number? Answer yes or no with one line of reasoning.", 3, &Default::default())).unwrap();
     println!("council: {}", clip(&v.to_string(), 800));
     assert!(v["final"].as_str().unwrap_or("").to_lowercase().contains("yes") || v["final"].as_str().unwrap_or("").to_lowercase().contains("prime"));
     let schema = json!({"type": "object", "required": ["name", "city", "year"], "properties": {"name": {"type": "string"}, "city": {"type": "string"}, "year": {"type": "integer"}}});

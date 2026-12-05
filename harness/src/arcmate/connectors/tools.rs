@@ -138,12 +138,11 @@ pub async fn notify(r: &Arc<Runtime>, h: &Hub, session: &str, a: &Map<String, Va
             r.store.kv_set(&format!("connectors.{key}"), "1");
         }
     }
-    let id = h.router.send(&to, text).await.map_err(|e| {
-        if let Some(st) = ConnState::from_error(&e) {
+    let id = h.router.send(&to, text).await.inspect_err(|e| {
+        if let Some(st) = ConnState::from_error(e) {
             let acc = if to.account.is_empty() { "default" } else { &to.account };
-            let _ = h.store_lock().set_state(channel, acc, st, &e, None);
+            let _ = h.store_lock().set_state(channel, acc, st, e, None);
         }
-        e
     })?;
     r.store.diag(session, "notification_sent", &format!("{channel} -> {}", to.chat));
     Ok(format!("sent via {channel}{}", if id.is_empty() { String::new() } else { format!(" (id {id})") }))

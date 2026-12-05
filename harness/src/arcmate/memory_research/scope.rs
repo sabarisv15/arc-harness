@@ -74,7 +74,7 @@ pub fn resolve(i: &Intel) -> Value {
             let prev = eff.get(k).cloned();
             if locked_here {
                 if let Some(mut p) = prev {
-                    p["blocked"].as_array_mut().map(|a| a.push(json!(name)));
+                    if let Some(a) = p["blocked"].as_array_mut() { a.push(json!(name)) }
                     if p["blocked"].is_null() {
                         p["blocked"] = json!([name]);
                     }

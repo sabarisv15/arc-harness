@@ -800,6 +800,38 @@ pub fn map_of(v: &Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
 }
 
+/// The first send pattern (`*` = anything, across lines) the command matches, also after quotes, commas and brackets
+/// are read as spaces (`['gws','gmail','send']` -> `gws gmail send`).
+pub fn send_match(patterns: &[String], cmd: &str) -> Option<String> {
+    let flat: String = cmd.chars().map(|c| if "'\",[](){}".contains(c) { ' ' } else { c }).collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    patterns.iter().find(|p| {
+        let re = format!("(?is)^{}$", p.split('*').map(regex::escape).collect::<Vec<_>>().join(".*"));
+        let re = if p.starts_with('*') { re } else { re.replacen("^", "(?:^|[\\n;&|]\\s*)", 1).replacen("(?is)", "(?is)(?:.*)", 1) };
+        regex::Regex::new(&re).map(|r| r.is_match(cmd) || r.is_match(&flat)).unwrap_or(false)
+    }).cloned()
+}
+
+/// `arcmate send-gate <b64 patterns>`: the PreToolUse hook. Reads the hook JSON on stdin and answers "ask" for a
+/// send-type command; prints nothing otherwise (allow as usual).
+pub fn send_gate_main(arg: &str) -> i32 {
+    use base64::Engine;
+    use std::io::Read;
+    let pats: Vec<String> = base64::engine::general_purpose::STANDARD_NO_PAD.decode(arg.trim()).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    let ti = &v["tool_input"];
+    let cmd = [&ti["cmd"], &ti["command"]].iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("\n");
+    if let Some(p) = send_match(&pats, &cmd) {
+        let short: String = cmd.chars().take(160).collect();
+        println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                               "permissionDecisionReason": format!("send ({p}): {short}")}}));
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,36 +868,4 @@ mod tests {
         assert!(format_mail("automation:a1", "automation", "x", t, 330).starts_with("[automation a1 fired"));
         assert!(format_mail("/root/a", "report", "done", t, 330).contains("from /root/a]\ndone\n[check its evidence"));
     }
-}
-
-/// The first send pattern (`*` = anything, across lines) the command matches, also after quotes, commas and brackets
-/// are read as spaces (`['gws','gmail','send']` -> `gws gmail send`).
-pub fn send_match(patterns: &[String], cmd: &str) -> Option<String> {
-    let flat: String = cmd.chars().map(|c| if "'\",[](){}".contains(c) { ' ' } else { c }).collect();
-    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    patterns.iter().find(|p| {
-        let re = format!("(?is)^{}$", p.split('*').map(regex::escape).collect::<Vec<_>>().join(".*"));
-        let re = if p.starts_with('*') { re } else { re.replacen("^", "(?:^|[\\n;&|]\\s*)", 1).replacen("(?is)", "(?is)(?:.*)", 1) };
-        regex::Regex::new(&re).map(|r| r.is_match(cmd) || r.is_match(&flat)).unwrap_or(false)
-    }).cloned()
-}
-
-/// `arcmate send-gate <b64 patterns>`: the PreToolUse hook. Reads the hook JSON on stdin and answers "ask" for a
-/// send-type command; prints nothing otherwise (allow as usual).
-pub fn send_gate_main(arg: &str) -> i32 {
-    use base64::Engine;
-    use std::io::Read;
-    let pats: Vec<String> = base64::engine::general_purpose::STANDARD_NO_PAD.decode(arg.trim()).ok()
-        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let mut input = String::new();
-    let _ = std::io::stdin().read_to_string(&mut input);
-    let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
-    let ti = &v["tool_input"];
-    let cmd = [&ti["cmd"], &ti["command"]].iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("\n");
-    if let Some(p) = send_match(&pats, &cmd) {
-        let short: String = cmd.chars().take(160).collect();
-        println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
-                               "permissionDecisionReason": format!("send ({p}): {short}")}}));
-    }
-    0
 }

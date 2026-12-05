@@ -185,11 +185,10 @@ pub fn validate(p: &Path) -> Result<Validated, Vec<String>> {
                 preview = text_preview(&b);
             }
         },
-        "zip" => {
-            if !b.starts_with(b"PK") {
+        "zip"
+            if !b.starts_with(b"PK") => {
                 errs.push(format!("{name}: not a ZIP file"));
             }
-        }
         _ => {}
     }
     if errs.is_empty() {

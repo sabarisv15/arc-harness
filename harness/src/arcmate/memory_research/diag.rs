@@ -100,9 +100,9 @@ fn disk_free_mb(_p: &std::path::Path) -> i64 {
 pub fn health(i: &Intel, models: &[String], recent: &[Value]) -> Value {
     let mut checks = vec![];
     let (tot, avail) = meminfo();
-    checks.push(json!({"check": "ram", "ok": avail < 0 || avail >= 700, "detail": format!("{avail} MB available of {tot} MB")}));
+    checks.push(json!({"check": "ram", "ok": !(0..700).contains(&avail), "detail": format!("{avail} MB available of {tot} MB")}));
     let free = disk_free_mb(&i.root);
-    checks.push(json!({"check": "disk", "ok": free < 0 || free >= 1024, "detail": format!("{free} MB free at data root")}));
+    checks.push(json!({"check": "disk", "ok": !(0..1024).contains(&free), "detail": format!("{free} MB free at data root")}));
     let probe = i.path(".probe");
     let w = std::fs::write(&probe, b"ok").is_ok();
     let _ = std::fs::remove_file(&probe);

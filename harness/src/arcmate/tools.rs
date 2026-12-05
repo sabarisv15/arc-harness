@@ -621,7 +621,10 @@ fn norm_target(t: &str, me: &str) -> String {
     } else if t == "parent" || t == "root" {
         "/root".into()
     } else {
-        format!("{}/{}", if me == "/root" { "/root" } else { "/root" }, t)
+        {
+        let _ = me;
+        format!("/root/{t}")
+    }
     }
 }
 
@@ -669,7 +672,7 @@ pub fn catalog(query: &str, limit: usize, root: bool) -> String {
     }).collect();
     if !words.is_empty() {
         scored.retain(|(sc, _)| *sc > 0);
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     }
     if scored.is_empty() {
         let groups: std::collections::BTreeSet<&str> = specs().iter().filter(|s| !s.core).map(|s| s.group).collect();

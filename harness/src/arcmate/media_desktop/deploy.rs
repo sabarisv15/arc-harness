@@ -227,7 +227,7 @@ fn external_publish(name: &str, dir: &Path, kind: &str) -> Option<Result<String,
     Some(match o {
         Ok(o) if o.status.success() => {
             let t = String::from_utf8_lossy(&o.stdout);
-            t.split_whitespace().filter(|w| w.starts_with("http://") || w.starts_with("https://")).last().map(String::from)
+            t.split_whitespace().rfind(|w| w.starts_with("http://") || w.starts_with("https://")).map(String::from)
                 .ok_or_else(|| "external publisher printed no URL".to_string())
         }
         Ok(o) => Err(format!("external publisher failed: {}", String::from_utf8_lossy(&o.stderr).chars().take(400).collect::<String>())),
