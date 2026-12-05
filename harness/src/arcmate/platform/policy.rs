@@ -149,6 +149,7 @@ mod tests {
         let n = review("Rust 1.100 ([Rust Blog](https://blog.rust-lang.org/2026-11-27/rust-1.100.1)).", &known, "latest rust?", &[]);
         assert_eq!(n.len(), 1);
         assert!(n[0].contains("rust-1.100.1"));
+        assert!(review("Page URL: `https://blog.rust-lang.org/2026/11/20/rust-1.99`", &known, "", &[]).is_empty());
         assert!(review("[serde docs](https://docs.rs/serde/1.0.0/serde)", &known, "", &[]).is_empty());
         assert_eq!(review("[docs.rs](https://docs.rs)", &known, "", &[]).len(), 1);
         assert!(review("See [your repo](https://github.com/me/x).", &known, "check https://github.com/me/x please", &[]).is_empty());

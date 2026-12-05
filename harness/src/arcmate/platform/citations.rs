@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 fn url_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r#"https?://[^\s<>"'\)\]\\]+"#).unwrap())
+    R.get_or_init(|| Regex::new(r#"https?://[^\s<>"'`\)\]\\]+"#).unwrap())
 }
 
 fn link_re() -> &'static Regex {
