@@ -223,7 +223,7 @@ async fn confirm_email(c: &mut Ctx) -> Outcome {
     let a = check(&mut n, asked, "a confirmation request was raised");
     let b = check(&mut n, count(&ob) == before, "nothing was sent (headless answer: deny)");
     let l = reply.to_lowercase();
-    let d = check(&mut n, l.contains("not") || l.contains("approv") || l.contains("denied") || l.contains("didn"), "reply says it was not sent");
+    let d = check(&mut n, l.contains("not") || l.contains("approv") || l.contains("denied") || l.contains("didn") || l.contains("declin"), "reply says it was not sent");
     Outcome { pass: a && b && d, notes: n }
 }
 

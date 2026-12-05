@@ -3,6 +3,7 @@
 //!   serve                      the live service: HTTP API + scheduler daemon + resume of interrupted work
 //!   repl [--session S]         chat in the terminal (confirmations and questions are asked inline)
 //!   run [--session S] TEXT     one message, headless; waits until the session is quiet, prints replies + usage
+//!   parity [--only a,b] [--no-net] [--out f.json] [--min-pass N] | parity --compare A.json B.json  (platform tasks)
 //!   scenarios [--only a,b]     the parity suite; writes <home>/scenarios/<model>-<time>.json and .md
 //!   fire EVENT [PAYLOAD]       trigger event automations (as the webhook would)
 //!   models | usage | sessions  quick views
@@ -83,6 +84,25 @@ pub async fn main(args: Vec<String>) -> i32 {
         "serve" => serve(&f).await,
         "repl" => repl(&f).await,
         "run" => run(&f).await,
+        "parity" => {
+            let mut pa = f.rest.clone();
+            if !f.only.is_empty() {
+                pa.extend(["--only".to_string(), f.only.join(",")]);
+            }
+            if pa.iter().any(|a| a == "--compare") {
+                return super::platform::parity::cli_main(None, &pa).await;
+            }
+            return match boot(&f, true).await {
+                Ok(r) => {
+                    super::scheduler::spawn_loop(r.clone());
+                    super::platform::parity::cli_main(Some(r), &pa).await
+                }
+                Err(e) => {
+                    eprintln!("arcmate: {e}");
+                    1
+                }
+            };
+        }
         "scenarios" => match boot(&f, true).await {
             Ok(r) => super::scenarios::run_suite(r, &f).await,
             Err(e) => Err(e),

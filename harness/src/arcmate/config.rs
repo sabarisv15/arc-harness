@@ -200,13 +200,20 @@ pub struct SafetyConfig {
     pub headless_answer: String,
     /// tool names that always need confirmation (on top of the harness gates)
     pub always_confirm: Vec<String>,
+    /// shell commands that send something on the user's behalf (email/chat CLIs, raw API posts); added to the
+    /// harness `permissions.ask` rules so a bash call matching one always asks first, like `mail`/`sendmail` do
+    pub send_commands: Vec<String>,
 }
 
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self { confirm_timeout_s: 0, headless_answer: "deny".into(),
                always_confirm: vec!["send_email".into(), "notify".into(), "deploy_website".into(), "publish".into(),
-                                    "site_deploy".into()] }
+                                    "site_deploy".into()],
+               send_commands: ["gws gmail *send*", "*sendmail *", "mutt *", "msmtp *", "swaks *", "*smtplib*",
+                               "curl *api.telegram.org*/send*", "curl *slack.com/api/chat.postMessage*",
+                               "curl *hooks.slack.com*", "curl *smtp://*", "curl *smtps://*"]
+                   .iter().map(|x| x.to_string()).collect() }
     }
 }
 

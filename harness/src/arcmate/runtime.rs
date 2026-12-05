@@ -144,6 +144,12 @@ impl Runtime {
         base.paths.index_db = hd.join("index.sqlite").display().to_string();
         base.paths.queue_db = hd.join("queue.sqlite").display().to_string();
         base.offline_mode = false;
+        for c in &cfg.safety.send_commands {
+            let rule = format!("Bash({c})");
+            if !base.permissions.ask.contains(&rule) {
+                base.permissions.ask.push(rule);
+            }
+        }
         let _ = base.ensure_dirs();
         let base = Arc::new(base);
         let timeout = (cfg.safety.confirm_timeout_s > 0).then(|| std::time::Duration::from_secs(cfg.safety.confirm_timeout_s));
@@ -760,6 +766,26 @@ pub fn map_of(v: &Value) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_commands_ask() {
+        use crate::permrules::{check, Kind, PathCtx, Rules};
+        let ask: Vec<String> = super::super::config::SafetyConfig::default().send_commands.iter().map(|c| format!("Bash({c})")).collect();
+        let r = Rules::from_lists(&[], &ask, &[], "");
+        let ctx = PathCtx { cwd: "/w".into(), home: "/h".into(), ci: true };
+        let no_ro = |_: &str| false;
+        let k = |cmd: &str| {
+            let mut m = serde_json::Map::new();
+            m.insert("cmd".into(), serde_json::json!(cmd));
+            check(&r, "bash", &m, &ctx, &no_ro).map(|h| h.kind)
+        };
+        assert_eq!(k("gws gmail users messages send --params '{}' --json '{}'"), Some(Kind::Ask));
+        assert_eq!(k("cd x && gws gmail +send --to a@b.c"), Some(Kind::Ask));
+        assert_eq!(k("curl -s https://api.telegram.org/bot1/sendMessage -d x"), Some(Kind::Ask));
+        assert_eq!(k("python3 -c 'import smtplib'"), Some(Kind::Ask));
+        assert_ne!(k("gws gmail users messages list"), Some(Kind::Ask));
+        assert_ne!(k("gws --help"), Some(Kind::Ask));
+    }
 
     #[test]
     fn paths_and_sids() {
