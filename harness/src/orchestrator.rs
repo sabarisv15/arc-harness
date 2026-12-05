@@ -1073,6 +1073,7 @@ impl Orchestrator {
         self.stream_cut_downgrade = false;
         self.reasoning_cap_hits = 0;
         self.runaway_thinking_latched = false;
+        self.approvals.new_user_message(&self.session_id);
         self.hooks.s.early_deliverable_pacing_issued = false;
         self.hooks.s.deadline_pacing_issued = false;
         self.traj.record("task", json!({"text": task}));
@@ -3290,7 +3291,7 @@ impl Orchestrator {
                     let crit = if tc.name == "bash" { self.critical_rm(&tc).await } else { None };
                     if let Some(t) = &crit {
                         self.traj.record("critical_rm", json!({"target": t}));
-                        why = Some(format!("removal of a critical path: rm {} (the root, a top-level or drive folder, home, or the working folder or a folder above it)", head(t, 160)));
+                        why = Some(format!("{}: rm {} (the root, a top-level or drive folder, home, or the working folder or a folder above it)", crate::approvals::CRITICAL_RM_WHY, head(t, 160)));
                         akey = None;
                         force = true;
                     }
