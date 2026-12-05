@@ -74,6 +74,12 @@ fn session_user(r: &Runtime, session: &str) -> String {
 }
 
 /// URLs this session has seen in tool results (search hits, fetched pages): the citation allowlist.
+/// Tool names a user-facing reply must not mention (extension tools plus the core ones with underscores).
+fn tool_names() -> Vec<String> {
+    super::ext::tools().iter().map(|t| t.name.clone()).chain(["web_search", "web_fetch", "send_message", "share_file", "spawn_agent",
+        "message_agent", "use_tool", "tool_catalog", "update_plan"].map(String::from)).collect()
+}
+
 /// The latest user message per session (from turn_context), for the reply review.
 fn last_user_text() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
     static U: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
@@ -202,7 +208,7 @@ fn t_quality() -> Vec<ExtTool> {
         ExtTool::new("check_reply", "quality policy lint reply", "Lint a draft user-facing reply against the behaviour rules (tool names, filler, credit estimates, emojis, italics) and the citation rules.",
             json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
             |c: ExtCall| async move {
-                let names: Vec<String> = super::ext::tools().iter().map(|t| t.name.clone()).chain(["web_search", "web_fetch", "send_message", "share_file", "spawn_agent", "message_agent", "use_tool", "tool_catalog", "update_plan"].map(String::from)).collect();
+                let names = tool_names();
                 let refs: Vec<&str> = names.iter().map(|x| x.as_str()).collect();
                 let text = s(&c, "text");
                 let mut lines: Vec<String> = policy::lint_reply(&text, &refs, false).iter().map(|v| format!("rule {}: {}", v.rule, v.detail)).collect();
@@ -595,7 +601,9 @@ impl Extension for Area {
             return None;
         }
         let user = last_user_text().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&agent.session).cloned().unwrap_or_default();
-        let notes = policy::review(reply, &known_urls(r, &agent.session), &user);
+        let names = tool_names();
+        let refs: Vec<&str> = names.iter().map(|x| x.as_str()).collect();
+        let notes = policy::review(reply, &known_urls(r, &agent.session), &user, &refs);
         if notes.is_empty() {
             return None;
         }
