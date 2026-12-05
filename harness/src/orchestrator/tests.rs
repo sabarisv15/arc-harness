@@ -1212,7 +1212,7 @@ fn stream_cut_settings(base: &std::path::Path, url: String) -> Settings {
     s
 }
 
-/// Bug from logs (bench3 omega dev officeval_014 / 035, arc/qwen 2026-12-04, "The run stopped because of an error:
+/// Bug from logs (two office tasks, arc/qwen 2026-12-04, "The run stopped because of an error:
 /// RuntimeError: stream cut: IncompleteRead"): a reply cut mid-tool-call after some text is kept and continued; the
 /// next attempt of the same step is cut before any byte (twice: the client's own resend, then the step retry). That
 /// cut must be retried like any other, not end the run because text was seen in the earlier attempt.

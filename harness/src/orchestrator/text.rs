@@ -73,7 +73,7 @@ pub fn strip_trailing_tool_markup(text: &str) -> Option<String> {
     Some(text[..m.start()].trim_end().to_string())
 }
 
-/// Bug from logs (OmegaUse dev officeval_009, arc/qwen 2026-12-04, run d0b6f9): the turn ended after 83 s, nothing
+/// Bug from logs (an office editing task, arc/qwen 2026-12-04, run d0b6f9): the turn ended after 83 s, nothing
 /// written, with the reply "... Now I need to map which rows end each page in the rendered output." (score 0). The
 /// announce check (CC1-21-5) knew "let me / I'll / I'm going to" but not "I need to / I have to": the same promise of a
 /// next step with no tool call. Rust-only wording (the Python pattern in py_prompts.json is left as it is).
@@ -518,8 +518,8 @@ fn is_stray_artifact_path(rel: &str, task_text_lc: &str) -> bool {
         }
     }
     // Backup, pristine or test copies of a document left beside the deliverable: a reader of the folder (or a
-    // grader that opens the first .docx) can take the copy for the result. Bug reproduced from logs:
-    // `.git_backup.docx` and `.orig_head.pptx` sorted ahead of the edited file and were scored instead of it.
+    // tool that opens the first .docx it finds) can take the copy for the result. Bug reproduced from logs:
+    // `.git_backup.docx` and `.orig_head.pptx` sorted ahead of the edited file and were taken as the result.
     if is_document_copy_name(fname, stem) {
         return true;
     }

@@ -382,7 +382,7 @@ pub const CRITICAL_RM_WHY: &str = "removal of a critical path";
 /// prompt for a critical-path removal shows a two-minute countdown: If the countdown runs out before you answer, Claude
 /// Code denies the command and tells Claude what to do instead, so an unattended session keeps working ... After three
 /// of these prompts run out unanswered in a session, Claude Code stops showing them and denies further critical-path
-/// removals immediately." Bug from logs (tb2 db-wal-recovery, serve + bypass, 2026-12-05): the prompt for
+/// removals immediately." Bug from logs (a database-recovery shell task, serve + bypass, 2026-12-05): the prompt for
 /// `rm /work_recovered_wal` waited with no time limit and the task hung until the runner's timeout.
 pub const CRITICAL_RM_COUNTDOWN: Duration = Duration::from_secs(120);
 pub const CRITICAL_RM_MAX_RUNOUTS: u32 = 3;

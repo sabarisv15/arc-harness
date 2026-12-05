@@ -623,12 +623,12 @@ pub struct FixesConfig {
     /// `memory` tool (tools/memory.rs): a MEMORY.md index plus one file per memory, saved during the chat. Off = the
     /// earlier design (a note after each run, a nightly merge into one 2,000-character MEMORY.md).
     pub memory_tool: bool,
-    /// 2026-12-05 (OmegaUse officeval_030 arc/qwen dev: 46 tool calls / 2.49M prompt tokens on a format task, a
+    /// 2026-12-05 (an office formatting task, arc/qwen: 46 tool calls / 2.49M prompt tokens on a format task, a
     /// hand-written raw-XML script patched 14 times; Anthropic prompting guide "Avoid over-engineering"): the first time
     /// a chat touches an Office file, one short note on doing the simplest edit with the document libraries and
     /// verifying once (prompts_p0b::OFFICE_PROPORTION_NOTE)
     pub office_proportion_note: bool,
-    /// 2026-12-05 (TB2-lite arc/qwen dev: 30-40 step runs of ~2M prompt tokens, where each step's 3-4k tokens of
+    /// 2026-12-05 (terminal tasks, arc/qwen: 30-40 step runs of ~2M prompt tokens, where each step's 3-4k tokens of
     /// thinking go back for the rest of the tool loop): when the endpoint does not need past thinking sent back
     /// (llm.reasoning_replay_required: false), keep the thinking of only the last N assistant steps of the current
     /// turn (0 = keep all, the earlier behaviour). Older steps' thinking is dropped in batches of at least

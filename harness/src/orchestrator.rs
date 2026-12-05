@@ -1327,7 +1327,7 @@ impl Orchestrator {
         Some(now_s() - h.t0.elapsed().as_secs_f64() + hard)
     }
 
-    /// Bug from logs (OmegaUse officeval_009 arc/qwen dev, walls 854 s and 862 s): after budget_stop at the wall the
+    /// Bug from logs (an office editing task, arc/qwen, walls 854 s and 862 s): after budget_stop at the wall the
     /// wrap-up note offers "up to two final tool steps to build, save, or run a quick bash check", but the tools'
     /// deadline was still max_wall_s, so both save-and-check commands got "[timeout after 1s]". Once the wall has
     /// passed, commands may run until the run's hard end (max_wall_s + wrapup_timeout_s, or deadline_s - 3), the same
@@ -2893,7 +2893,7 @@ impl Orchestrator {
                     iv.meta.insert("round".into(), json!(empty_nudges));
                     iv.meta.insert("reasoning_chars".into(), json!(res.reasoning.chars().count()));
                     iv.meta.insert("finish".into(), json!(res.finish_reason));
-                    // Bug from logs (OmegaUse officeval_009 arc/qwen dev, walls 840 s and 870 s): when the harness
+                    // Bug from logs (an office editing task, arc/qwen, walls 840 s and 870 s): when the harness
                     // itself cut the call at the wall (wall_deadline_cut), the model was told "Please continue, do
                     // not produce an empty response" next to the budget_stop wrap-up note. The reply was not empty
                     // by the model's choice, so record the round but let the wrap-up note speak alone.
@@ -3733,9 +3733,9 @@ impl Orchestrator {
             let mut reasoning_cap_cut = false;
             let mut reasoning_cap_reason = "";
             let mut tool_call_seen = false;
-            // Whether text reached the user in *this* attempt. Bug from logs (bench3 omega dev officeval_014 / 035,
+            // Whether text reached the user in *this* attempt. Bug from logs (two office tasks,
             // arc/qwen 2026-12-04: "The run stopped because of an error: RuntimeError: stream cut: IncompleteRead"):
-            // the flag was per step, so once a cut reply had been kept and continued (stream_cut_kept: 014's reply
+            // the flag was per step, so once a cut reply had been kept and continued (stream_cut_kept: one run's reply
             // ended "Now I'll write the main transform script." before the cut), a second cut in the same step was no
             // longer retried and the whole run (~10 min) was lost.
             content_seen = false;
@@ -4494,13 +4494,13 @@ pub fn mentions_office_file(text: &str) -> bool {
     R.get_or_init(|| regex::Regex::new(r"(?i)\.(docx|docm|dotx|doc|xlsx|xlsm|xls|pptx|ppt)\b").unwrap()).is_match(text)
 }
 
-/// Stream cuts retried per model step before the run fails (was 2; bench3 omega dev 014 / 035 lost whole runs).
+/// Stream cuts retried per model step before the run fails (was 2; two office-task runs were lost whole).
 pub const STREAM_RETRY_MAX: u32 = 3;
 
 /// A stream cut this late (seconds after the request started) means an upstream limit on how long one request may
-/// run, which a resend at the same settings meets again. Bug from logs (OmegaUse dev, arc/qwen 2026-12-05): 11 stream
+/// run, which a resend at the same settings meets again. Bug from logs (office tasks, arc/qwen 2026-12-05): 11 stream
 /// cuts in 5 runs, every one 100.4-104.3 s after the request started while a long reply was still streaming; the
-/// resends at the same settings were cut again at ~101 s (officeval_016: 300 s lost, score 0.03), and only the attempt
+/// resends at the same settings were cut again at ~101 s (one task lost 300 s and delivered almost nothing), and only the attempt
 /// with thinking off finished, in 51 s. Gateways commonly end requests at about 100 s (Cloudflare: "If your origin
 /// server does not return any data after 100 seconds, we will close the connection and serve a 524 error"). So the
 /// resend goes without thinking and the model is told to keep the reply short and write a long file in parts.
@@ -4747,8 +4747,8 @@ fn reasoning_caps_for_attempt(
 /// The longest the wall cap waits past REASONING_CAP_WALL_S for a thinking budget that is about to run out.
 const REASONING_BUDGET_GRACE_S: f64 = 25.0;
 
-/// Whether the per-attempt reasoning wall cap cuts now. Bug from logs (OmegaUse dev 009 / 016, TB2 llm-inference
-/// batching, arc/qwen 2026-12-04): the 68 s cap cut reasoning at 12-14k characters, about 3,400-4,000 of the 4,000
+/// Whether the per-attempt reasoning wall cap cuts now. Bug from logs (two office tasks and a terminal
+/// scheduling task, arc/qwen 2026-12-04): the 68 s cap cut reasoning at 12-14k characters, about 3,400-4,000 of the 4,000
 /// tokens of the thinking budget the provider enforces itself (reasoning_tokens never exceeded it), so the retry spent
 /// 6-15 s more and kept only the last 6,000 characters of reasoning that was seconds from ending on its own. When the
 /// projected end of the budget, at the rate seen so far, is within REASONING_BUDGET_GRACE_S, the cap waits for it

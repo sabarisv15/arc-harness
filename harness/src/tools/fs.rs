@@ -719,9 +719,9 @@ const SCRIPT_EXTS: &[&str] = &["py", "sh", "bash", "js", "mjs", "cjs", "ts", "rb
 /// Below this a rewrite is cheap and the note would be noise.
 const UNRUN_REWRITE_MIN_CHARS: usize = 1500;
 
-/// Bug from logs (OmegaUse DEV arc/qwen, 18 of 33 timeouts): a 10-22k-char build script written whole, then written
-/// whole again two or three times before its first run (officeval_076: four writes of build_pptx.py before running
-/// it; 022: four generator scripts) - each such write is ~2 minutes of generation. Claude Code's Write tool: "Prefer
+/// Bug from logs (office tasks, arc/qwen: 18 of 33 timed-out runs): a 10-22k-char build script written whole, then written
+/// whole again two or three times before its first run (one run: four writes of build_pptx.py before running
+/// it; another: four generator scripts) - each such write is ~2 minutes of generation. Claude Code's Write tool: "Prefer
 /// the Edit tool for modifying existing files - it only sends the diff"; Codex: run the changed code to check it.
 /// The write stands (its tokens are already spent); the result asks to run this version and patch with edit.
 fn unrun_rewrite_note(st: &mut super::ToolState, k: &str, p: &Path, path: &str, existed: bool, chars: usize) -> String {

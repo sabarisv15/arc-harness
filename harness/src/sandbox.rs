@@ -971,7 +971,7 @@ pub struct Sandbox {
     isolated_home: PathBuf,
     /// Host folder mounted on /tmp in the bwrap backend: one per chat, so a file saved to /tmp in one command is
     /// still there in the next (Claude Code's Bash tool keeps /tmp for the whole session; the WSL backend does the
-    /// same with WSL_TMP_WRAP). Bug from TB2-lite logs (circuit-fibsqrt, 2026-12-04): `mkdir -p /tmp/w && cat >
+    /// same with WSL_TMP_WRAP). Bug from terminal-task logs (a C build task, 2026-12-04): `mkdir -p /tmp/w && cat >
     /// /tmp/w/ref.c` in one call, then `cd /tmp/w` failed with "No such file or directory" in the next because each
     /// call got a fresh tmpfs. Subagents and folder switches carry it over (`share_tmp_from`).
     pub private_tmp: PathBuf,
@@ -1830,7 +1830,7 @@ impl Sandbox {
         if self.backend == "native" {
             return self.native_host_path(p);
         }
-        // Bug from logs (OmegaUse officeval_009, arc/qwen dev): bash wrote scratch files under /tmp, then
+        // Bug from logs (an office editing task, arc/qwen): bash wrote scratch files under /tmp, then
         // write(path="/tmp/fix_tables.py") failed with "path outside workspace" and the model rewrote the script
         // through a heredoc (one wasted ~45 s step). Claude Code's Read/Write/Edit reach /tmp like bash does; with the
         // per-chat /tmp bind (bwrap) the file tools map /tmp/... to the same private host dir.
@@ -2541,7 +2541,7 @@ mod audit_tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    /// TB2-lite circuit-fibsqrt (2026-12-04): a file written to /tmp in one bash call was gone in the next. The bwrap
+    /// Terminal-task logs (a C build task, 2026-12-04): a file written to /tmp in one bash call was gone in the next. The bwrap
     /// backend's /tmp is now the chat's folder: it keeps files between commands, is shared with a sandbox that takes it
     /// over (`share_tmp_from`), and is not the host's /tmp.
     #[cfg(target_os = "linux")]

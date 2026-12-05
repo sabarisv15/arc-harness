@@ -229,8 +229,8 @@ impl Hooks {
     }
 
     /// The hard wall the pacing cues count down to: the caller's task deadline when one is set, otherwise the
-    /// configured `budget.max_wall_s` (the run is stopped there just the same). Bug from logs (OmegaUse
-    /// officeval_009/016/008 and TB2 circuit-fibsqrt, llm-inference-batching-scheduler, arc/qwen dev): the bench
+    /// configured `budget.max_wall_s` (the run is stopped there just the same). Bug from logs (three office
+    /// tasks and two terminal tasks, arc/qwen): the evaluation
     /// sets only `max_wall_s`, so neither cue ever fired and every run hit the wall still exploring, with no
     /// deliverable written. `None` when there is no wall at all.
     fn pacing_horizon(&self) -> Option<f64> {
@@ -293,9 +293,9 @@ impl Hooks {
         Some(iv)
     }
 
-    /// One-shot late cue at 85% of `max_wall_s` (same conditions as `deadline_pacing_note`). Bug from logs (OmegaUse dev
-    /// officeval_030, arc/qwen 2026-12-05, run 2e835b): the finished document sat in /tmp/workbuild while the model ran
-    /// a third audit pass; the wall came before "then install to /work" and the task scored 0. The 65% cue says to
+    /// One-shot late cue at 85% of `max_wall_s` (same conditions as `deadline_pacing_note`). Bug from logs (an office
+    /// formatting task, arc/qwen 2026-12-05, run 2e835b): the finished document sat in /tmp/workbuild while the model ran
+    /// a third audit pass; the wall came before "then install to /work" and nothing was delivered. The 65% cue says to
     /// build and verify, not to put the result where the task asks for it. Source: Anthropic "context awareness"
     /// (Claude is told the budget left as it works, so it can wrap up before the limit) and the Codex prompt (keep
     /// going until the task is resolved: the deliverable in place is the resolution).
