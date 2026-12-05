@@ -58,6 +58,10 @@ warnings, notes on well-known facts, summaries or offers that were not asked for
 letter: asked for only a value, give the bare value (no ~, notes or extra fields). No bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
 English letters, no Tamil script.]";
 
+/// 2026-12-05 (cross-model check, build 9): with "Reply the same way, in English letters" Haiku 5.5 answered 8 of 12
+/// short Tanglish sums in plain English ("15% of 840 is 126"), Qwen 3.8 Flash 0 of 5; the note now names Tanglish /
+/// Hinglish, gives a two-word example and says "not plain English" (Anthropic prompting best practices: tell the model
+/// what to do and give an example of the wanted output).
 /// Romanized Tamil / Hindi (Tanglish, Hinglish): a note only when the message is one, placed with the other per-message
 /// notes. Bug from benchmark logs: W5 of the 2026-12-05 browser runs ("... 15th quote yaaru ezhuthinathu nu sollu")
 /// was answered in Tamil script on Qwen although REPLY_STYLE_NOTE ends with the Tanglish rule; the rule is the last
@@ -87,11 +91,13 @@ pub fn romanized_note(text: &str) -> Option<&'static str> {
     let (ta, hi) = (n(TA), n(HI));
     let enough = |h: usize| h >= 2 && h * 8 >= words.len();
     if enough(ta) && ta >= hi {
-        Some("[Reply script: the user writes Tamil in English letters (Tanglish). Reply the same way, in English letters \
-              with their mix of English words; no Tamil script.]")
+        Some("[Reply script: the user writes Tamil in English letters (Tanglish). Reply in Tanglish too: Tamil words \
+              in English letters, mixed with English words the way they wrote (\"126 da\", \"idhu dhaan answer\"), \
+              not plain English and not Tamil script.]")
     } else if enough(hi) {
-        Some("[Reply script: the user writes Hindi in English letters (Hinglish). Reply the same way, in English letters \
-              with their mix of English words; no Devanagari.]")
+        Some("[Reply script: the user writes Hindi in English letters (Hinglish). Reply in Hinglish too: Hindi words \
+              in English letters, mixed with English words the way they wrote (\"1024 hota hai\", \"yeh dekho\"), \
+              not plain English and not Devanagari.]")
     } else {
         None
     }
