@@ -696,3 +696,29 @@ async fn v9_universal_ergonomics_and_parallel_readonly() {
     assert_eq!(crate::subagents::effort_name(&s, "none").as_deref(), Some("fast"));
     assert_eq!(crate::subagents::effort_name(&s, "minimal").as_deref(), Some("fast"));
 }
+
+/// Bug from benchmark logs (AssistantBench e6bc98/c7afe0): bash calls that fetch a search engine's result page are
+/// redirected to web_search; other web use from bash (APIs, files, a site's own search) still runs.
+#[test]
+fn bash_search_engine_pages_are_redirected_to_web_search() {
+    use super::shell::search_page_host;
+    for c in [
+        r#"cd /work && curl -s -m 40 "https://html.duckduckgo.com/html/?q=%22Mission+Bay%22+condo""#,
+        r#"curl -s -A "Mozilla/5.0" "https://lite.duckduckgo.com/lite/?q=Mission+Bay" | head -200"#,
+        r#"curl -s -o bing1.html "https://www.bing.com/search?q=%22mission+bay%22""#,
+        "python3 - <<'EOF'\nimport subprocess\nfor u in ['https://www.mojeek.com/search?q=x','https://www.google.com/search?q=x']:\n  subprocess.run(['curl','-s',u])\nEOF",
+        r#"wget -qO- 'https://duckduckgo.com/?q=daniel+craig+netflix'"#,
+    ] {
+        assert!(search_page_host(c).is_some(), "{c}");
+    }
+    for c in [
+        r#"curl -s -X POST 'https://apis.justwatch.com/graphql' -d '{}'"#,
+        "curl -s https://api.github.com/repos/google-research/bert/commits",
+        "curl -sL https://docs.google.com/spreadsheets/d/abc/export?format=csv",
+        "grep -rn 'google.com/search' src/",
+        "pip install duckduckgo-search",
+        r#"curl -s "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=Mission+Bay""#,
+    ] {
+        assert!(search_page_host(c).is_none(), "{c}");
+    }
+}

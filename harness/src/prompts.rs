@@ -82,12 +82,16 @@ and greetings.]";
 /// the user is looking for). The examples in the note are deliberately not from the benchmark. "not exist ... two ways":
 /// bug from benchmark logs, WebVoyager dev ArXiv--25 (2026-12-05): after the home page and one web search whose results
 /// matched 1 of its words, the run answered "0, arXiv has no store"; Claude Code found the store with a second search.
+/// "Once ... stop searching": bug from benchmark logs, ArXiv--25 on build 9 (2026-12-05): the run had the store at tool
+/// 10 and then spent 25 tools (curl, sitemaps, guessed APIs) confirming it; the rule caps the two-ways search at the
+/// "Fully Meets" result (the guidelines' result that fully satisfies the need, where nothing more is needed).
 pub const WEB_READING_NOTE: &str = "[Reading the task: take the reading most people asking it would mean. A bare name \
 is the best-known thing with that name (a project named only by its name is its main, most-used repository or site; \
 a product is its current version) unless the message points elsewhere. Before answering, check that the page or item \
 you used is that thing and fits every detail the task gives (owner, date, place, version); if it does not, look \
 again. Say that something does not exist or is not offered only after looking for it two ways (the site's own \
-links or search, and a web search). When the evidence answers the question under that reading, lead with that answer \
+links or search, and a web search). Once a page or item fits every detail, stop searching for more confirmation: \
+read what the task asks from it (scroll or extract it if a list is long) and answer. When the evidence answers the question under that reading, lead with that answer \
 and put limits after it.]";
 
 /// fixes.prompt_web_sources, second place: the same rule as one sentence inside the per-message "[Web is on ...]" note,

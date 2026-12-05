@@ -113,6 +113,15 @@ const PAGE2: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>P
 const TABS: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Tabs</title></head><body>
 <button onclick="for(let i=0;i<7;i++)window.open('/page2.html?'+i)">Open tabs</button></body></html>"#;
 
+// A store page as on bonfire.com (bug from benchmark logs, WebVoyager ArXiv--25): a long about text next to a product
+// grid whose cards render only as the bottom comes into view.
+const LAZY: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Store</title></head><body>
+<div id="about"><h2>About</h2><p>Official merchandise. Every purchase supports open science and the people who keep it running. We print on demand, ship worldwide, and send all proceeds to the archive. Thanks for wearing the logo and telling your friends about it.</p></div>
+<div style="visibility:hidden"><div id="grid" style="visibility:visible"></div></div><div id="more" style="height:10px"></div>
+<script>let n=0;const add=()=>{for(let k=0;k<2&&n<6;k++){n++;const a=document.createElement('a');a.href='/p'+n;a.innerHTML='<div style="height:900px"><h3>Gift item '+n+'</h3><span>$'+(10+n)+'</span></div>';document.getElementById('grid').appendChild(a)}};
+add();new IntersectionObserver(e=>{if(e.some(x=>x.isIntersecting))setTimeout(add,100)}).observe(document.getElementById('more'));</script>
+</body></html>"#;
+
 async fn fixture_server() -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -127,6 +136,7 @@ async fn fixture_server() -> String {
                 let (ct, extra, body): (&str, &str, Vec<u8>) = match path.as_str() {
                     "/" | "/index.html" => ("text/html; charset=utf-8", "", INDEX.as_bytes().to_vec()),
                     "/page2.html" => ("text/html; charset=utf-8", "", PAGE2.as_bytes().to_vec()),
+                    "/lazy.html" => ("text/html; charset=utf-8", "", LAZY.as_bytes().to_vec()),
                     "/tabs.html" => ("text/html; charset=utf-8", "", TABS.as_bytes().to_vec()),
                     "/files/prices.csv" => ("text/csv", "Content-Disposition: attachment; filename=\"prices.csv\"\r\n", b"item,price\nmug,120\npen,15\n".to_vec()),
                     _ => ("text/plain", "", b"nf".to_vec()),
@@ -192,6 +202,14 @@ async fn browser_end_to_end_on_a_fixture_site() {
     assert!(out.contains("Page 2") && out.contains("Shipping"), "{out}");
     let out = call(json!({"action": "extract"})).await;
     assert!(out.contains("# Shipping") && out.contains("Orders ship in 3 days."), "{out}");
+    // lazy grid: extract scrolls through the page first (Crawl4AI scan_full_page) and keeps the product cards
+    let snap = call(json!({"action": "navigate", "url": format!("{base}/lazy.html")})).await;
+    assert!(!snap.contains("Gift item 6"), "the grid should still be unloaded here:\n{snap}");
+    let out = call(json!({"action": "extract"})).await;
+    assert!(out.contains("Gift item 6") && out.contains("$16") && out.contains("Gift item 1"), "{out}");
+    let snap = call(json!({"action": "snapshot"})).await;
+    assert!(snap.contains("Gift item 6"), "{snap}");
+    let _ = call(json!({"action": "back"})).await;
     let out = call(json!({"action": "back"})).await;
     assert!(out.contains("Order form"), "{out}");
     let out = call(json!({"action": "tabs"})).await;

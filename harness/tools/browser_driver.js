@@ -356,6 +356,27 @@ function formatSnapshot(lines, offset) {
   return (start === 0 ? head : '') + `Page content${start ? ` from character ${start}` : ''}:\n` + piece + tail;
 }
 
+// Lazy-loaded lists (product grids, feeds) render their items only once scrolled into view, so a read of a long
+// page first scrolls through it once and back: Crawl4AI's documented `scan_full_page` option (CrawlerRunConfig,
+// "auto-scroll to load lazy content"). Bug from benchmark logs (2026-12-05, WebVoyager ArXiv--25 on
+// bonfire.com/store/arxiv-official): the snapshot showed 1 of 6 products and the run spent 25 tools on it.
+async function scanFullPage(s, p) {
+  const url = p.url();
+  if (s.scanned === url) return;
+  s.scanned = url;
+  const start = Date.now();
+  const y0 = await p.evaluate(() => window.scrollY).catch(() => 0);
+  await p.mouse.move(640, 400).catch(() => {});
+  for (let i = 0; i < 15 && Date.now() - start < 6000; i++) {
+    const end = await p.evaluate(() => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 50).catch(() => true);
+    if (end) break;
+    await p.mouse.wheel(0, 800).catch(() => {});
+    await p.waitForTimeout(300);
+  }
+  await settle(p, 2000);
+  await p.evaluate((y) => window.scrollTo(0, y), y0).catch(() => {});
+}
+
 async function takeLines(p) {
   const raw = await p.ariaSnapshot({ mode: 'ai', timeout: 8000 });
   return compactSnapshot(raw);
@@ -429,6 +450,9 @@ async function extract(p, maxChars) {
         const sc = t - 2 * links;
         if (sc > score && t < (document.body.innerText || '').length * 0.95) { score = sc; best = el; }
       }
+      // a block that leaves out most of the page's headings is a side text (an about box next to a product grid)
+      const heads = (el) => el.querySelectorAll('h1,h2,h3,h4,h5,h6').length;
+      if (score > 500 && heads(document.body) >= 4 && heads(best) * 2 < heads(document.body)) return document.body;
       return score > 500 ? best : document.body;
     };
     const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'NAV', 'FOOTER', 'IFRAME', 'TEMPLATE', 'FORM', 'BUTTON']);
@@ -437,7 +461,11 @@ async function extract(p, maxChars) {
     const walk = (el) => {
       if (skip.has(el.tagName)) return;
       const st = getComputedStyle(el);
-      if (st.display === 'none' || st.visibility === 'hidden') return;
+      if (st.display === 'none') return;
+      // visibility is inherited but a child may set it back to visible (CSS 2.1 §11.2), as slider cards inside a
+      // hidden track do: walk into a hidden container and keep its visible children. Bug from benchmark logs
+      // (ArXiv--25 on build 11, bonfire.com: extract returned 163 characters while 6 product cards were shown).
+      if (st.visibility === 'hidden') { for (const k of el.children) walk(k); return; }
       const tag = el.tagName;
       if (/^H[1-6]$/.test(tag)) { const t = txt(el); if (t) out.push('\n' + '#'.repeat(+tag[1]) + ' ' + t + '\n'); return; }
       if (tag === 'P' || tag === 'BLOCKQUOTE' || tag === 'PRE' || tag === 'DT' || tag === 'DD' || tag === 'FIGCAPTION') {
@@ -490,7 +518,7 @@ const ACTIONS = {
     if (status >= 400) s.notes.push(`HTTP ${status}`);
     return { text: await snapshotReply(s, 'full', 0) };
   },
-  async snapshot(s, r) { return { text: await snapshotReply(s, 'full', r.offset || 0) }; },
+  async snapshot(s, r) { if (!r.offset) await scanFullPage(s, page(s)); return { text: await snapshotReply(s, 'full', r.offset || 0) }; },
   async click(s, r) {
     const p = page(s);
     const el = await locate(p, r.ref);
@@ -583,6 +611,7 @@ const ACTIONS = {
   },
   async extract(s, r) {
     const p = page(s);
+    await scanFullPage(s, p);
     const md = await extract(p, r.max_chars || 20000);
     return { text: `${await header(p)}\n${md}` };
   },
