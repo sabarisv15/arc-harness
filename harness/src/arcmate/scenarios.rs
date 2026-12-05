@@ -162,12 +162,12 @@ async fn team(c: &mut Ctx) -> Outcome {
 async fn memory(c: &mut Ctx) -> Outcome {
     let s1 = c.session("mem1");
     let key = format!("{}", (now() as i64) % 9000 + 1000);
-    let _ = c.say(&s1, &format!("Please remember for the future: my favourite code editor is Helix, and my locker number is {key}."), 300.0).await;
+    let _ = c.say(&s1, &format!("Please remember for the future: my favourite code editor is Helix, and my lucky number is {key}."), 300.0).await;
     let mut n = vec![];
     let saved = c.r.store.search_memories("Helix", 5);
     let a = check(&mut n, !saved.is_empty(), "memory saved in session 1");
     let s2 = c.session("mem2");
-    let reply = c.say(&s2, "Quick question: what is my locker number, and which editor do I like?", 300.0).await;
+    let reply = c.say(&s2, "Quick question: what is my lucky number, and which editor do I like?", 300.0).await;
     let b = check(&mut n, reply.contains(&key) && reply.to_lowercase().contains("helix"), "new session recalls both facts");
     Outcome { pass: a && b, notes: n }
 }
