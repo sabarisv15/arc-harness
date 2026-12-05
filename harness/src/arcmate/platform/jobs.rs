@@ -32,7 +32,7 @@ fn table() -> &'static Mutex<BTreeMap<String, Arc<Job>>> {
     T.get_or_init(Default::default)
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -102,8 +102,17 @@ pub fn start(owner: &str, cmd: &str, workdir: &str, env: &[(String, String)]) ->
     Ok(job)
 }
 
+/// A job by id, only if `owner` started it (empty owner = any).
+pub fn get_owned(owner: &str, id: &str) -> Option<Arc<Job>> {
+    get(id).filter(|j| owner.is_empty() || j.owner == owner)
+}
+
 pub fn get(id: &str) -> Option<Arc<Job>> {
     lock(table()).get(id).cloned()
+}
+
+pub fn running_count() -> usize {
+    lock(table()).values().filter(|j| lock(&j.exit).is_none()).count()
 }
 
 pub fn list(owner: &str) -> Vec<Arc<Job>> {
