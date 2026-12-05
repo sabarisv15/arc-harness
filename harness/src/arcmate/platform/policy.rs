@@ -63,6 +63,35 @@ pub fn lint_reply(reply: &str, tools: &[&str], allow_emoji: bool) -> Vec<Violati
     v
 }
 
+/// Final-reply review (runtime review_reply hook): only concrete, cheap-to-fix problems, since every note costs a
+/// revision turn. Invented links (in the reply, not in any tool output of the session nor in the user's message),
+/// markdown italics, exclamation marks in our own voice, emoji when the user used none.
+pub fn review(reply: &str, known: &std::collections::BTreeSet<String>, user_text: &str) -> Vec<String> {
+    use super::citations::{norm_url, urls_in};
+    let mut out = vec![];
+    let from_user = urls_in(user_text);
+    let invented: Vec<String> = urls_in(reply).into_iter()
+        .filter(|u| !u.starts_with("arcmate://") && !u.contains("://127.0.0.1") && !u.contains("://localhost"))
+        .filter(|u| !from_user.contains(u) && !known.contains(u)
+                && !known.iter().any(|k| k.len() > 12 && (u.starts_with(k.as_str()) || k.starts_with(u.as_str()))))
+        .map(|u| norm_url(&u)).collect();
+    if !invented.is_empty() {
+        out.push(format!("These links did not appear in any tool result or the user's message, so they may be invented: {}. \
+            Remove them, or replace them with URLs that tool results actually returned.", invented.join(", ")));
+    }
+    for v in lint_reply(reply, &[], true) {
+        match v.detail.as_str() {
+            "markdown italics" => out.push("Remove markdown italics (*text*); use plain text or **bold**.".into()),
+            "exclamation marks" => out.push("Remove the exclamation marks.".into()),
+            _ => {}
+        }
+    }
+    if reply.chars().any(emoji) && !user_text.chars().any(emoji) {
+        out.push("Remove the emoji; the user did not use any.".into());
+    }
+    out
+}
+
 /// Rule 12: a shell command that busy-waits (long sleeps, sleep loops polling a condition).
 pub fn busy_wait(cmd: &str) -> Option<String> {
     let re = Regex::new(r"\bsleep\s+(\d+)").unwrap();
@@ -104,6 +133,21 @@ mod tests {
         assert!(!lint_reply("Great! Done!", &tools, false).is_empty());
         assert!(lint_reply("*Note:* careful", &tools, false).iter().any(|v| v.detail.contains("italics")));
     }
+    #[test]
+    fn review_flags_only_concrete_issues() {
+        let known: std::collections::BTreeSet<String> = ["https://blog.rust-lang.org/2026/11/20/rust-1.99"].iter().map(|u| super::super::citations::norm_url(u)).collect();
+        assert!(review("Rust 1.99 is out ([Rust Blog](https://blog.rust-lang.org/2026/11/20/Rust-1.99/)).", &known, "latest rust?").is_empty());
+        let n = review("Rust 1.100 ([Rust Blog](https://blog.rust-lang.org/2026-11-27/rust-1.100.1)).", &known, "latest rust?");
+        assert_eq!(n.len(), 1);
+        assert!(n[0].contains("rust-1.100.1"));
+        assert!(review("See [your repo](https://github.com/me/x).", &known, "check https://github.com/me/x please").is_empty());
+        assert!(review("Preview at http://127.0.0.1:8080/ and arcmate://assets/report.", &known, "").is_empty());
+        assert_eq!(review("This is *very* nice. Great! Done!", &known, "hi").len(), 2);
+        assert_eq!(review("Done \u{1F680}", &known, "ship it").len(), 1);
+        assert!(review("Done \u{1F680}", &known, "ship it \u{1F680}").is_empty());
+        assert!(review("Plain reply with **bold** and `a*b*c`.", &known, "").is_empty());
+    }
+
     #[test]
     fn busy_wait_and_confirm() {
         assert!(busy_wait("sleep 120 && cat out").is_some());

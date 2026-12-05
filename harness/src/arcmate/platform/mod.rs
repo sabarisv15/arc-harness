@@ -74,6 +74,12 @@ fn session_user(r: &Runtime, session: &str) -> String {
 }
 
 /// URLs this session has seen in tool results (search hits, fetched pages): the citation allowlist.
+/// The latest user message per session (from turn_context), for the reply review.
+fn last_user_text() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static U: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    U.get_or_init(Default::default)
+}
+
 fn known_urls(r: &Runtime, session: &str) -> BTreeSet<String> {
     let mut k = BTreeSet::new();
     for t in r.store.traces(session, "") {
@@ -553,6 +559,7 @@ impl Extension for Area {
         (d.verdict != content::Verdict::Allow).then_some(d.note)
     }
     fn turn_context(&self, r: &Runtime, session: &str, user_text: &str) -> Option<String> {
+        last_user_text().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(session.to_string(), util::preview(user_text, 4000));
         let c = pcfg(r);
         let profile = c["profile"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or(v.to_string()))).collect()).unwrap_or_default();
         let url = if r.cfg.server.public_url.is_empty() { String::new() } else { format!("{}/s/{session}", r.cfg.server.public_url.trim_end_matches('/')) };
@@ -582,6 +589,18 @@ impl Extension for Area {
         let mut all = nudges::compute(&st);
         all.extend(followthrough::take_nudges(&key).into_iter().filter(|(_, t)| !t.is_empty()));
         nudges::fresh(&key, all)
+    }
+    fn review_reply(&self, r: &Runtime, agent: &Agent, reply: &str) -> Option<String> {
+        if pcfg(r)["review_reply"] == json!(false) {
+            return None;
+        }
+        let user = last_user_text().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&agent.session).cloned().unwrap_or_default();
+        let notes = policy::review(reply, &known_urls(r, &agent.session), &user);
+        if notes.is_empty() {
+            return None;
+        }
+        health::log(&home(r), "info", "reply_review", &agent.session, json!({"notes": notes.len()}));
+        Some(notes.join(" "))
     }
     fn route_model(&self, r: &Runtime, task: &str) -> Option<String> {
         spawn::route(&r.cfg.models, &pcfg(r), task, "worker").map(|(id, _)| id)

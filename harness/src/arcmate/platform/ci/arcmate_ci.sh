@@ -21,8 +21,9 @@ wrap() { if [ -n "$CRED" ] && command -v pplx >/dev/null; then pplx credentials 
 
 echo "== build + offline tests"
 cargo build -j "$JOBS" -q || exit 1
-cargo test -j "$JOBS" -q --lib arcmate 2>&1 | tail -3 | tee "$OUT/offline.txt"
-grep -q "test result: ok" "$OUT/offline.txt" || { echo "offline tests failed"; exit 1; }
+cargo test -j "$JOBS" -q --lib arcmate > "$OUT/offline-full.txt" 2>&1
+tail -3 "$OUT/offline-full.txt" | tee "$OUT/offline.txt"
+grep -q "test result: ok" "$OUT/offline.txt" || { grep -E "panicked|^    arcmate" "$OUT/offline-full.txt" | head -20; echo "offline tests failed"; exit 1; }
 
 status=0
 results=()

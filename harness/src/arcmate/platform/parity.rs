@@ -267,7 +267,7 @@ pub async fn cli_main(r: Option<Arc<Runtime>>, args: &[String]) -> i32 {
         eprintln!("parity: runtime not available");
         return 2;
     };
-    let only: Vec<String> = val("--only").map(|s| s.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
+    let only: Vec<String> = val("--only").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
     let (rows, path) = run_suite(r.clone(), &only, !args.iter().any(|a| a == "--no-net")).await;
     println!("{}\nresults: {}", report_md(&r.endpoint(None).map(|e| e.id).unwrap_or_default(), &rows), path.display());
     if let Some(out) = val("--out") {
@@ -374,7 +374,7 @@ mod tests {
                                                   answer: Some("deny".into()), only: vec![], wait_s: 600.0, rest: vec![] };
         let r = super::super::super::cli::boot(&f, true).await.expect("boot");
         super::super::super::scheduler::spawn_loop(r.clone());
-        let only: Vec<String> = std::env::var("ARCMATE_ONLY").map(|s| s.split(',').map(String::from).collect()).unwrap_or_default();
+        let only: Vec<String> = std::env::var("ARCMATE_ONLY").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
         let (rows, path) = run_suite(r.clone(), &only, std::env::var("ARCMATE_NO_NET").is_err()).await;
         let md = report_md(&r.endpoint(None).map(|e| e.id).unwrap_or_default(), &rows);
         println!("{md}\nresults: {}", path.display());
