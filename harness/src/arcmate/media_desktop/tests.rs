@@ -649,7 +649,6 @@ if (!pw) pw = require('playwright');
 
 /// The real MV3 extension in Chromium (headed on Xvfb) answering local_browser commands over the relay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs a real display/GPU: headless Chromium tab capture fails with 'image readback failed'; run with --ignored on Xvfb+GPU"]
 async fn real_chromium_extension_bridge() {
     let np = format!("{}/node_modules", std::env::var("HOME").unwrap_or_default());
     let ok = std::process::Command::new("node").args(["-e", "require(process.env.NODE_PATH+'/playwright')"]).env("NODE_PATH", &np).status().map(|s| s.success()).unwrap_or(false);

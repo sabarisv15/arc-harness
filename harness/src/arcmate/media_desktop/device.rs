@@ -5,6 +5,7 @@
 //!     with the platform APIs (AlarmClock intents, CalendarContract, SmsManager...) and answers `{ok, result}`.
 //!  2. `adb`: an Android device over ADB (`adb devices` shows it): intents via `am start`, input via `input`,
 //!     screenshots via `screencap`.
+//!
 //! Actions that reach other people or change the user's schedule (call, sms, alarm, reminder, calendar_event) ask
 //! the user first (confirmation gate), unless `extensions.media_desktop.phone_confirm` is false.
 
@@ -84,7 +85,9 @@ pub fn adb_device() -> Option<String> {
     if !which("adb") {
         return None;
     }
-    let o = Command::new("adb").arg("devices").output().ok()?;
+    let mut c = Command::new("adb");
+    c.arg("devices");
+    let o = super::providers::run_timeout(c, Duration::from_secs(15)).ok()?;
     String::from_utf8_lossy(&o.stdout).lines().skip(1).find(|l| l.ends_with("\tdevice")).map(|l| l.split('\t').next().unwrap_or("").to_string())
 }
 
@@ -131,8 +134,11 @@ pub async fn run(cx: Cx, a: Args) -> Result<String, String> {
     }
     let serial = adb.unwrap();
     let args = adb_args(&action, &a).ok_or(format!("{action} is not available over adb (needs the ArcMate phone app)"))?;
-    let o = tokio::task::spawn_blocking(move || Command::new("adb").arg("-s").arg(&serial).args(&args).output()).await.map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let o = tokio::task::spawn_blocking(move || {
+        let mut c = Command::new("adb");
+        c.arg("-s").arg(&serial).args(&args);
+        super::providers::run_timeout(c, Duration::from_secs(60))
+    }).await.map_err(|e| e.to_string())??;
     if !o.status.success() {
         return Err(format!("adb failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
     }

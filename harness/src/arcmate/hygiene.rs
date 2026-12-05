@@ -13,6 +13,7 @@
 //!       - orphaned: its parent chain no longer reaches this process (re-parented to init/a subreaper), or
 //!       - stale: it carries the marker of an earlier ArcMate run on the same home (crashed/restarted), or
 //!       - overdue: a browser/tool binary (`reap_names`) older than `tool_timeout_s`.
+//!
 //!     Long-lived services (deployed apps, Xvfb desktops, the persistent browser driver) are spawned with
 //!     `ARCMATE_HYGIENE_KEEP=1` (see [`KEEP_ENV`]) or registered with [`keep`]; they are only reaped when stale and
 //!     `reap_stale_services` is on. Processes are matched by (pid, starttime) so pid reuse is never hit.

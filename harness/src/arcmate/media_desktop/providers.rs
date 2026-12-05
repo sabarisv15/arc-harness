@@ -72,8 +72,11 @@ fn sh(cmd: &str, timeout: Duration) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).to_string())
 }
 
-fn run_timeout(mut c: Command, timeout: Duration) -> Result<std::process::Output, String> {
-    let child = c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+/// Runs `c` to completion with a hard deadline; on timeout the whole process group is killed.
+pub(crate) fn run_timeout(mut c: Command, timeout: Duration) -> Result<std::process::Output, String> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let child = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -82,8 +85,9 @@ fn run_timeout(mut c: Command, timeout: Duration) -> Result<std::process::Output
     match rx.recv_timeout(timeout) {
         Ok(r) => r.map_err(|e| e.to_string()),
         Err(_) => {
-            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
-            Err(format!("timed out after {}s", timeout.as_secs()))
+            let _ = Command::new("kill").arg("-9").arg(format!("-{pid}")).stdin(std::process::Stdio::null()).status();
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).stdin(std::process::Stdio::null()).status();
+            Err(format!("{} timed out after {}s", c.get_program().to_string_lossy(), timeout.as_secs()))
         }
     }
 }
@@ -221,12 +225,12 @@ print(json.dumps({"text": " ".join(s.text.strip() for s in segs), "language": in
 "#;
 
 pub fn local_stt_available() -> bool {
-    which("whisper") || Command::new("python3").args(["-c", "import faster_whisper"]).output().map(|o| o.status.success()).unwrap_or(false)
+    which("whisper") || run_timeout({ let mut c = Command::new("python3"); c.args(["-c", "import faster_whisper"]); c }, Duration::from_secs(30)).map(|o| o.status.success()).unwrap_or(false)
 }
 
 pub fn local_stt(input: &Path, lang: &str, model: &str) -> Result<Value, String> {
     let model = if model.is_empty() { "tiny" } else { model };
-    if Command::new("python3").args(["-c", "import faster_whisper"]).output().map(|o| o.status.success()).unwrap_or(false) {
+    if run_timeout({ let mut c = Command::new("python3"); c.args(["-c", "import faster_whisper"]); c }, Duration::from_secs(30)).map(|o| o.status.success()).unwrap_or(false) {
         let mut c = Command::new("python3");
         c.args(["-c", WHISPER_PY]).arg(input).arg(model).arg(lang);
         let o = run_timeout(c, Duration::from_secs(600))?;

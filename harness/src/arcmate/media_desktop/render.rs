@@ -4,6 +4,7 @@
 //!  - vision: the result carries `[[image:<path>]]` markers (core attaches them) plus each page's text excerpt
 //!  - no vision (or mode=text): each page's text (`pdftotext -layout`) and the image paths, which can still be
 //!    shared with the user or checked by a vision-capable sub-agent (deliverable QA)
+//!
 //! Renders are cached by (file, mtime, size, dpi) under `<workdir>/.renders/`.
 
 use super::{i, img_marker, opt, out, s, Cx, Spec};
@@ -11,6 +12,8 @@ use super::super::ext::Args;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+use super::providers::run_timeout;
 
 pub const MAX_PAGES: usize = 10;
 const OFFICE: &[&str] = &["pptx", "ppt", "docx", "doc", "xlsx", "xls", "odp", "odt", "ods", "rtf", "key"];
@@ -21,7 +24,9 @@ pub fn ext_of(p: &Path) -> String {
 }
 
 pub fn page_count(pdf: &Path) -> usize {
-    let o = Command::new("pdfinfo").arg(pdf).output();
+    let mut c = Command::new("pdfinfo");
+    c.arg(pdf);
+    let o = run_timeout(c, Duration::from_secs(30));
     o.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).lines().find(|l| l.starts_with("Pages:"))
         .and_then(|l| l[6..].trim().parse().ok())).unwrap_or(0)
 }
@@ -88,8 +93,10 @@ pub fn render_page(pdf: &Path, page: usize, dpi: i64, dst: &Path) -> Result<Path
         return Ok(png);
     }
     let prefix = dst.join(format!("tmp-{page}"));
-    let o = Command::new("pdftoppm").args(["-png", "-singlefile", "-r", &dpi.to_string(), "-f", &page.to_string(), "-l", &page.to_string()])
-        .arg(pdf).arg(&prefix).output().map_err(|e| format!("pdftoppm (poppler-utils) is needed: {e}"))?;
+    let mut c = Command::new("pdftoppm");
+    c.args(["-png", "-singlefile", "-r", &dpi.to_string(), "-f", &page.to_string(), "-l", &page.to_string()])
+        .arg(pdf).arg(&prefix);
+    let o = run_timeout(c, Duration::from_secs(300)).map_err(|e| format!("pdftoppm (poppler-utils) is needed: {e}"))?;
     if !o.status.success() {
         return Err(format!("pdftoppm failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
     }
@@ -98,7 +105,9 @@ pub fn render_page(pdf: &Path, page: usize, dpi: i64, dst: &Path) -> Result<Path
 }
 
 pub fn page_text(pdf: &Path, page: usize) -> String {
-    let o = Command::new("pdftotext").args(["-layout", "-f", &page.to_string(), "-l", &page.to_string()]).arg(pdf).arg("-").output();
+    let mut c = Command::new("pdftotext");
+    c.args(["-layout", "-f", &page.to_string(), "-l", &page.to_string()]).arg(pdf).arg("-");
+    let o = run_timeout(c, Duration::from_secs(60));
     o.map(|o| String::from_utf8_lossy(&o.stdout).trim_end().to_string()).unwrap_or_default()
 }
 

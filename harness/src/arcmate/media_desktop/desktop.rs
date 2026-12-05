@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use super::providers::run_timeout;
 use std::time::Duration;
 
 pub const MAX_W: u32 = 1280;
@@ -44,9 +45,14 @@ pub fn active_display(home: &Path) -> Option<String> {
 }
 
 pub fn display_up(d: &str) -> bool {
-    Command::new("xdpyinfo").env("DISPLAY", d).output().map(|o| o.status.success()).unwrap_or(false)
+    let probe = |p: &str, a: &[&str]| {
+        let mut c = Command::new(p);
+        c.env("DISPLAY", d).args(a);
+        run_timeout(c, Duration::from_secs(5)).map(|o| o.status.success()).unwrap_or(false)
+    };
+    probe("xdpyinfo", &[])
         || Path::new(&format!("/tmp/.X11-unix/X{}", d.trim_start_matches(':'))).exists() && which("xdotool")
-            && Command::new("xdotool").env("DISPLAY", d).arg("getmouselocation").output().map(|o| o.status.success()).unwrap_or(false)
+            && probe("xdotool", &["getmouselocation"])
 }
 
 pub fn start_xvfb(home: &Path, w: i64, h: i64) -> Result<String, String> {
@@ -90,7 +96,9 @@ pub fn stop(home: &Path) -> bool {
 
 /// Raw PNG/JPEG of the whole screen.
 pub fn capture(d: &str, fmt: &str) -> Result<Vec<u8>, String> {
-    let o = Command::new("import").env("DISPLAY", d).args(["-window", "root", &format!("{fmt}:-")]).output()
+    let mut c = Command::new("import");
+    c.env("DISPLAY", d).args(["-window", "root", &format!("{fmt}:-")]);
+    let o = run_timeout(c, Duration::from_secs(30))
         .map_err(|e| format!("ImageMagick import is needed: {e}"))?;
     if !o.status.success() || o.stdout.is_empty() {
         return Err(format!("screenshot failed: {}", String::from_utf8_lossy(&o.stderr).trim()));
@@ -115,7 +123,9 @@ pub fn screenshot(d: &str) -> Result<(Vec<u8>, f64, u32, u32), String> {
 }
 
 pub fn xdo(d: &str, args: &[String]) -> Result<String, String> {
-    let o = Command::new("xdotool").env("DISPLAY", d).args(args).output().map_err(|e| format!("xdotool is needed: {e}"))?;
+    let mut c = Command::new("xdotool");
+    c.env("DISPLAY", d).args(args);
+    let o = run_timeout(c, Duration::from_secs(60)).map_err(|e| format!("xdotool is needed: {e}"))?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
     }

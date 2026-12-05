@@ -39,14 +39,14 @@ fn mode_of(m: &std::fs::Metadata) -> u32 {
     }
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().to_string();
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
             if !SKIP_DIRS.contains(&n.as_str()) {
-                walk(root, &e.path(), out);
+                walk(&e.path(), out);
             }
         } else if ft.is_file() {
             out.push(e.path());
@@ -61,7 +61,7 @@ fn rel(root: &Path, p: &Path) -> String {
 /// The workspace as it is now (hashing every file).
 pub fn scan(ws: &Path) -> Result<(Manifest, Vec<String>), String> {
     let mut files = vec![];
-    walk(ws, ws, &mut files);
+    walk(ws, &mut files);
     let mut m = Manifest::new();
     let mut skipped = vec![];
     let mut total = 0u64;

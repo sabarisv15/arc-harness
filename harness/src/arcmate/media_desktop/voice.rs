@@ -3,7 +3,8 @@
 //!  - `POST /voice/stt?t=..[&lang=ta]`        body = audio (wav/mp3/m4a/ogg/webm) -> {"text"}
 //!  - `POST /voice/tts?t=..[&voice=..]`        body = {"text"} -> audio/wav
 //!  - `POST /voice/turn?t=..&session=<id>`     body = audio: transcribed and posted as the user's message in that
-//!                                              session (the reply is spoken back with /voice/tts on the reply text)
+//!    session (the reply is spoken back with /voice/tts on the reply text)
+//!
 //! Tool `speech`: transcribe a file, speak text to a file, or `reply`: speak and post the audio to the user channel.
 
 use super::host::{self, HostState};
