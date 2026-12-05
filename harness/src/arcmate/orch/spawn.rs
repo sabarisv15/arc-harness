@@ -184,7 +184,10 @@ fn prepare_dir(o: &Orch, spec: &Spec, workdir: &Path) -> Result<Value, String> {
 
 /// The header every worker brief starts with.
 pub fn header(w: &Worker, creds: &[String], skip: &[String], off: i64) -> String {
-    let mut h = format!("[worker {} · attempt {}] Workdir: {} · Port: {}", w.name, w.attempt, w.workdir, w.port);
+    // an agent's shell may see its workspace under another path (a sandbox mount): tell it to use relative paths
+    let wd = if w.launch["kind"] == "runtime" { "your workspace = the current directory (use relative paths like out/x.jsonl; \
+                                                the orchestrator recounts results there)".to_string() } else { w.workdir.clone() };
+    let mut h = format!("[worker {} · attempt {}] Workdir: {wd} · Port: {}", w.name, w.attempt, w.port);
     if w.deadline > 0.0 {
         h += &format!(" · Deadline: {} (UTC{:+}min)", super::fmt_time(w.deadline, off), off);
     }

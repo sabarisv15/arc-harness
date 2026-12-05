@@ -144,7 +144,7 @@ pub fn tick(o: &Orch, r: Option<&Arc<Runtime>>, cfg: &SupCfg) -> Vec<Value> {
         let Some(w) = o.worker(&w0.name) else { continue };
         if w.status == "done" {
             // a process that reported final may still be exiting; reap it, free its port
-            if w.launch["kind"] == "process" && matches!(spawn::poll(o, r, &w), Liveness::Exited(_)) {
+            if w.launch["kind"] != "process" || matches!(spawn::poll(o, r, &w), Liveness::Exited(_)) {
                 let _ = super::ports::Ports::new(&o.dir).release(&w.name);
             }
             continue;
