@@ -441,17 +441,38 @@ impl Runtime {
     /// Put mail in an agent's inbox. High priority wakes an idle agent and is injected into a running turn at its next
     /// step; low priority waits for the agent's next turn.
     pub fn deliver(&self, session: &str, to: &str, from: &str, priority: &str, kind: &str, text: &str) -> Result<i64, String> {
+        self.deliver_keyed(None, session, to, from, priority, kind, text)
+    }
+
+    /// `deliver` with an optional dedup key: mail with a key already in the store is dropped (returns Ok(0)).
+    pub fn deliver_keyed(&self, dkey: Option<&str>, session: &str, to: &str, from: &str, priority: &str, kind: &str,
+                         text: &str) -> Result<i64, String> {
         let Some(a) = self.agent(session, to) else { return Err(format!("no agent {to} in this session")) };
         if a.closed.load(Ordering::SeqCst) {
             return Err(format!("{to} was interrupted and closed"));
         }
         let priority = if from != "user" && super::ext::mail_class(kind, text) == Some("lifecycle") { "low" } else { priority };
-        let id = self.store.add_mail(session, to, from, priority, kind, text);
+        let id = match dkey {
+            None => self.store.add_mail(session, to, from, priority, kind, text),
+            Some(k) => match super::durable::add_mail_once(&self.store, k, session, to, from, priority, kind, text) {
+                Some(id) => id,
+                None => return Ok(0),
+            },
+        };
         if priority == "high" {
             if a.busy.load(Ordering::SeqCst) {
                 let ctl = a.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 if let Some(c) = ctl {
-                    c.queue_message(&format_mail(from, kind, text, now(), self.cfg.scheduler.utc_offset_min));
+                    let formatted = format_mail(from, kind, text, now(), self.cfg.scheduler.utc_offset_min);
+                    let key = format!("inflight.{}", a.orch_sid);
+                    if let Some(mut v) = self.store.kv_get(&key).and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+                        v["text"] = json!(format!("{}\n\n{formatted}", v["text"].as_str().unwrap_or("")));
+                        if let Some(m) = v["mail"].as_array_mut() {
+                            m.push(json!(id));
+                        }
+                        self.store.kv_set(&key, &v.to_string());
+                    }
+                    c.queue_message(&formatted);
                     self.store.mark_delivered(&[id]);
                 }
             } else {
@@ -553,7 +574,6 @@ impl Runtime {
                 continue;
             }
             let ids: Vec<i64> = mail.iter().filter_map(|m| m["id"].as_i64()).collect();
-            self.store.mark_delivered(&ids);
             let text = mail.iter().map(|m| format_mail(m["from"].as_str().unwrap_or(""), m["kind"].as_str().unwrap_or(""),
                                                        m["text"].as_str().unwrap_or(""), m["ts"].as_f64().unwrap_or(now()),
                                                        self.cfg.scheduler.utc_offset_min))
@@ -563,9 +583,13 @@ impl Runtime {
                 text += &format!("\n\n[reminder] {n}");
             }
             let only_background = mail.iter().all(|m| m["from"] != "user");
-            // the turn's input survives a crash: a restart re-delivers it (state is saved only at the turn's end)
+            // the turn's input survives a crash: a restart re-delivers it (state is saved only at the turn's end).
+            // Written before the mail is marked taken, with the mail ids, so a crash in between neither loses nor
+            // doubles it; the turn id is reused by the re-run so its sends are not repeated (durable.rs).
             let key = format!("inflight.{}", a.orch_sid);
-            self.store.kv_set(&key, &json!({"text": text, "background": only_background}).to_string());
+            let turn_id = super::durable::begin_turn(&self.store, &a.orch_sid);
+            self.store.kv_set(&key, &json!({"text": text, "background": only_background, "turn": turn_id, "mail": ids}).to_string());
+            self.store.mark_delivered(&ids);
             self.turn(&a, &text, only_background).await;
             self.store.kv_del(&key);
         }
@@ -755,7 +779,15 @@ impl Runtime {
                     already done (files, finished commands) and continue from there; do not redo finished steps.";
         let body = if text.is_empty() { note.to_string() } else { format!("{note}\n\n<interrupted_turn>\n{text}\n</interrupted_turn>") };
         let from = if v["background"].as_bool().unwrap_or(false) || text.is_empty() { "system" } else { "user" };
-        self.store.add_mail(session, path, from, "high", "resume", &body);
+        // the mail this turn had taken is inside `text`; make sure it is not delivered a second time
+        let ids: Vec<i64> = v["mail"].as_array().map(|x| x.iter().filter_map(|i| i.as_i64()).collect()).unwrap_or_default();
+        self.store.mark_delivered(&ids);
+        if let Some(t) = v["turn"].as_str() {
+            self.store.kv_set(&format!("resume_turn.{orch_sid}"), t);
+        }
+        // keyed so a crash during recovery itself cannot queue the resume twice
+        let dk = format!("resume:{orch_sid}:{}", v["turn"].as_str().unwrap_or("none"));
+        super::durable::add_mail_once(&self.store, &dk, session, path, from, "high", "resume", &body);
         self.store.kv_del(&key);
     }
 

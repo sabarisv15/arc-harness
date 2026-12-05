@@ -12,6 +12,7 @@
 
 pub mod cli;
 pub mod supervise;
+pub mod durable;
 pub mod codemode;
 pub mod config;
 pub mod creds;

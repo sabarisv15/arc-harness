@@ -51,7 +51,7 @@ pub struct Store {
     db: Mutex<Db>,
 }
 
-fn s(v: &Val) -> String {
+pub fn s(v: &Val) -> String {
     match v {
         Val::Text(t) => t.clone(),
         Val::Int(i) => i.to_string(),
@@ -73,7 +73,7 @@ fn f(v: &Val) -> f64 {
     v.as_f64().unwrap_or(0.0)
 }
 
-fn i(v: &Val) -> i64 {
+pub fn i(v: &Val) -> i64 {
     v.as_i64().unwrap_or(0)
 }
 
@@ -98,7 +98,9 @@ impl Store {
         let db = Db::open(&home.join("arcmate.sqlite").display().to_string())?;
         db.exec_batch("PRAGMA journal_mode=WAL;")?;
         db.exec_batch(SCHEMA)?;
-        Ok(Self { home: home.to_path_buf(), db: Mutex::new(db) })
+        let st = Self { home: home.to_path_buf(), db: Mutex::new(db) };
+        super::durable::init(&st);
+        Ok(st)
     }
 
     /// Run a batch of SQL statements (extension schemas).

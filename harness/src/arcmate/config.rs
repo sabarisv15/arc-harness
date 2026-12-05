@@ -203,6 +203,8 @@ pub struct SafetyConfig {
     /// shell commands that send something on the user's behalf (email/chat CLIs, raw API posts); added to the
     /// harness `permissions.ask` rules so a bash call matching one always asks first, like `mail`/`sendmail` do
     pub send_commands: Vec<String>,
+    /// tools with an outside effect that run through the crash-safe outbox (never repeated after a restart)
+    pub idempotent_tools: Vec<String>,
 }
 
 impl Default for SafetyConfig {
@@ -213,6 +215,10 @@ impl Default for SafetyConfig {
                send_commands: ["*gmail*send*", "*sendmail *", "mutt *", "msmtp *", "swaks *", "*smtplib*",
                                "curl *api.telegram.org*/send*", "curl *slack.com/api/chat.postMessage*",
                                "curl *hooks.slack.com*", "curl *smtp://*", "curl *smtps://*"]
+                   .iter().map(|x| x.to_string()).collect(),
+               idempotent_tools: ["send_message", "share_file", "spawn_agent", "message_agent", "schedule", "notify",
+                                  "send_notification", "send_email", "post_message", "deploy_website", "site_deploy",
+                                  "publish", "git_pr", "pr_create", "purchase"]
                    .iter().map(|x| x.to_string()).collect() }
     }
 }

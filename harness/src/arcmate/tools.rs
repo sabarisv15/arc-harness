@@ -316,7 +316,23 @@ pub fn allowlist(cfg: &ArcMateConfig, sub: bool, may_spawn: bool) -> Vec<String>
 
 /// Run an ArcMate tool by name (core or deferred). The harness tools go through `call_any`.
 pub fn dispatch<'a>(name: &'a str, ctx: &'a ToolContext, a: Args) -> ToolFuture<'a> {
-    Box::pin(dispatch_inner(name, ctx, a))
+    Box::pin(dispatch_durable(name, ctx, a))
+}
+
+/// Effectful tools go through the outbox so a turn re-run after a crash never repeats them (S2).
+async fn dispatch_durable(name: &str, ctx: &ToolContext, a: Args) -> Result<String, String> {
+    let Ok((r, ag)) = me(ctx) else { return dispatch_inner(name, ctx, a).await };
+    if !r.cfg.safety.idempotent_tools.iter().any(|t| t == name) {
+        return dispatch_inner(name, ctx, a).await;
+    }
+    match super::durable::guard(&r.store, &ag.orch_sid, &ag.path, name, &super::durable::canon(&a)) {
+        super::durable::Gate::Skip(msg) => Ok(msg),
+        super::durable::Gate::Run(key) => {
+            let res = dispatch_inner(name, ctx, a).await;
+            super::durable::finish(&r.store, &key, &res);
+            res
+        }
+    }
 }
 
 async fn dispatch_inner(name: &str, ctx: &ToolContext, a: Args) -> Result<String, String> {

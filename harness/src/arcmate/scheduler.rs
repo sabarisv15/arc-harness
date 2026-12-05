@@ -60,6 +60,11 @@ pub fn create(r: &Arc<Runtime>, session: &str, agent: &str, a: &Args) -> Result<
 
 /// Deliver one firing.
 fn fire(r: &Arc<Runtime>, a: &Value, extra: &str) {
+    fire_keyed(r, a, extra, None);
+}
+
+/// Deliver one firing; with a key, a firing that was already delivered (crash before the schedule advanced) is dropped.
+fn fire_keyed(r: &Arc<Runtime>, a: &Value, extra: &str, dkey: Option<&str>) {
     let id = a["id"].as_str().unwrap_or("");
     let sess = a["session"].as_str().unwrap_or("");
     let agent = a["agent"].as_str().unwrap_or("/root");
@@ -71,7 +76,9 @@ fn fire(r: &Arc<Runtime>, a: &Value, extra: &str) {
         return;
     }
     let to = if r.agent(sess, agent).is_some() { agent } else { "/root" };
-    let _ = r.deliver(sess, to, &format!("automation:{id}"), "high", "automation", &text);
+    if matches!(r.deliver_keyed(dkey, sess, to, &format!("automation:{id}"), "high", "automation", &text), Ok(0)) {
+        return;
+    }
     crate::events::bus().emit(sess, "arcmate_automation", crate::data!("id" => id, "event" => "fired"));
 }
 
@@ -81,14 +88,18 @@ pub async fn tick(r: &Arc<Runtime>) {
     for a in r.store.due_automations(t) {
         let id = a["id"].as_str().unwrap_or("").to_string();
         match a["kind"].as_str().unwrap_or("") {
+            // deliver first (keyed by the scheduled time), then advance: a crash in between re-runs the tick, and the
+            // key drops the second delivery. Cron's next run is computed from now, so a long outage fires once.
             "once" => {
+                let k = format!("auto:{id}:{}", a["next_run"].as_f64().unwrap_or(0.0));
+                fire_keyed(r, &a, "", Some(&k));
                 r.store.automation_ran(&id, 0.0, false);
-                fire(r, &a, "");
             }
             "cron" => {
                 let next = Cron::parse(a["spec"].as_str().unwrap_or("")).ok().and_then(|c| c.next_after(t, off)).unwrap_or(0.0);
+                let k = format!("auto:{id}:{}", a["next_run"].as_f64().unwrap_or(0.0));
+                fire_keyed(r, &a, "", Some(&k));
                 r.store.automation_ran(&id, next, next > 0.0);
-                fire(r, &a, "");
             }
             "watch" => {
                 r.store.automation_ran(&id, t + 300.0, true);
