@@ -603,8 +603,13 @@ impl Runtime {
         };
         // one revision pass when an extension flags the main agent's final reply (invented URLs, style rules)
         let res = match res {
-            Some(Ok(r1)) if a.is_root() && !background && !r1.final_text.trim().is_empty() => {
-                let notes = super::ext::review_reply(self, a, &r1.final_text);
+            Some(Ok(r1)) if a.is_root() && !background && !r1.final_text.trim().is_empty() && !a.sent_final.load(Ordering::SeqCst) => {
+                let mut notes = super::ext::review_reply(self, a, &r1.final_text);
+                // output contract (item 55): background mail that arrived mid-turn must not swallow the user's reply
+                if r1.final_text.trim().ends_with(prompt::NO_REPLY) {
+                    notes = vec!["This turn started with a message from the user, so NO_REPLY is not allowed: reply to the \
+                                  user now with what you did and the result.".to_string()];
+                }
                 if notes.is_empty() {
                     Some(Ok(r1))
                 } else {
