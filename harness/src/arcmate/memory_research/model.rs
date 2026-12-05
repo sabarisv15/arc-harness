@@ -125,12 +125,23 @@ pub fn select(rt: &Arc<crate::arcmate::runtime::Runtime>, intel: &Intel, need: &
         let mut c = caps_of(ep);
         c.tier = tiers.get(&ep.id).and_then(|t| t.as_u64()).unwrap_or(0) as u8;
         (ep.id.clone(), c)
-    }).filter(|(id, c)| c.satisfies(need) && super::admin::check_model(intel, id, c).is_ok()).collect();
+    }).filter(|(id, c)| c.satisfies(need) && area_allows(rt, id) && super::admin::check_model(intel, id, c).is_ok()).collect();
     // the default model first among equals, so a one-model setup always works
     let def = rt.cfg.default_model.clone();
     v.sort_by(|a, b| b.1.tier.cmp(&a.1.tier).then((b.0 == def).cmp(&(a.0 == def)))
         .then((a.1.price_in + a.1.price_out).partial_cmp(&(b.1.price_in + b.1.price_out)).unwrap_or(std::cmp::Ordering::Equal)));
     v.into_iter().take(n.max(1)).map(|(id, caps)| Arc::new(RuntimeModel { rt: rt.clone(), id, caps }) as ModelRef).collect()
+}
+
+/// Area-level model allowlist: `extensions.memory_research.models: [ids]` or env `ARCMATE_MR_MODELS=a,b`
+/// (empty = every configured endpoint).
+pub fn area_allows(rt: &crate::arcmate::runtime::Runtime, id: &str) -> bool {
+    let mut allow: Vec<String> = rt.cfg.ext_config("memory_research")["models"].as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    if let Ok(e) = std::env::var("ARCMATE_MR_MODELS") {
+        allow.extend(e.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()));
+    }
+    allow.is_empty() || allow.iter().any(|a| a == id)
 }
 
 /// Scripted model for tests and offline runs: answers by first matching substring of the last user message.

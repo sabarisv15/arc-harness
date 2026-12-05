@@ -265,7 +265,7 @@ fn tools() -> Vec<ExtTool> {
                     return Err("give 1..60 entities and at least one field".into());
                 }
                 let m = pick(&c.runtime, &i, &Caps { json_mode: true, ..Default::default() }, 1)?.remove(0);
-                let o = super::research::WideOpts { fetch_pages: num(&a, "fetch_pages", 1.0) as usize, ..Default::default() };
+                let o = super::research::WideOpts { fetch_pages: (num(&a, "fetch_pages", 2.0) as usize).min(4), ..Default::default() };
                 let v = super::research::wide(&m, &super::research::WebSearcher, &ents, &fields, &arg_str(&a, "hint"), &o).await;
                 let stem = super::skills::kebab(arg_opt(&a, "name").as_deref().unwrap_or("wide-research"));
                 let dir = Path::new(&c.workdir);
@@ -283,7 +283,7 @@ fn tools() -> Vec<ExtTool> {
                 guard_budget(&i)?;
                 let m = pick(&c.runtime, &i, &Caps { reasoning: true, ..Default::default() }, 1)?.remove(0);
                 let v = super::research::deep(&m, &super::research::WebSearcher, &arg_str(&a, "question"), (num(&a, "max_queries", 4.0) as usize).clamp(1, 8), (num(&a, "fetch_pages", 3.0) as usize).min(6)).await;
-                let mut out = v["answer"].as_str().unwrap_or("").to_string();
+                let mut out = v["report"].as_str().or(v["error"].as_str()).unwrap_or("").to_string();
                 if let Some(src) = v["sources"].as_array() {
                     out += "\n\nSources:\n";
                     for (k, s) in src.iter().enumerate() {
@@ -440,7 +440,7 @@ fn recent_trace(i: &Intel, orch_sid: &str, n: usize) -> Vec<Value> {
     for d in super::trace::traj_dirs() {
         let p = d.join(format!("{orch_sid}.jsonl"));
         if p.exists() {
-            v = super::trace::from_trajectory(&p);
+            v = super::trace::trajectory_tail(&p, 1024 * 1024, n);
             break;
         }
     }
@@ -572,11 +572,11 @@ impl Extension for Area {
             if !p.exists() {
                 continue;
             }
-            // only the tail matters; skip big files' heads cheaply by limiting to the last records
-            let recs = super::trace::from_trajectory(&p);
-            let tail = &recs[recs.len().saturating_sub(12)..];
-            for iss in super::diag::tool_issues(tail) {
-                let key = format!("{}:{}:{}:{}", agent.orch_sid, iss["kind"], iss["tool"], recs.len() / 12);
+            // only the tail matters: read the last 256 KB
+            let tail = super::trace::trajectory_tail(&p, 256 * 1024, 12);
+            let calls = agent.tool_calls.load(std::sync::atomic::Ordering::Relaxed);
+            for iss in super::diag::tool_issues(&tail) {
+                let key = format!("{}:{}:{}:{}", agent.orch_sid, iss["kind"], iss["tool"], calls / 12);
                 if once(&NUDGED, key) {
                     if let Some(n) = iss["nudge"].as_str() {
                         v.push(n.to_string());

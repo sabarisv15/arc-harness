@@ -238,7 +238,8 @@ fn item84_trace_search_full_output() {
     // trajectory files are searched in place too
     let tj = tmp("tj84");
     std::fs::write(tj.join("sessX--root.jsonl"), format!("{}\n{}\n", json!({"kind": "session_start"}),
-        json!({"kind": "tool", "name": "web_fetch", "args": {"url": "u"}, "result": "TRAJ-HIT body", "ts": 1.0}))).unwrap();
+        json!({"kind": "tool", "name": "web_fetch", "args": {"url": "u"}, "result": "TRAJ-HIT body", "ts": 1.0}))
+        + &format!("{}\n", json!({"kind": "tool", "name": "use_tool", "args": {"name": "classify", "arguments": {"texts": ["a"]}}, "result": "label bug", "ts": 2.0}))).unwrap();
     std::env::set_var("ARCMATE_TRACE_DIRS", tj.display().to_string());
     let hits = trace::search(&i, &trace::Query { text: "NEEDLE-42".into(), limit: 5, ..Default::default() }).unwrap();
     assert_eq!(hits.len(), 1);
@@ -249,6 +250,11 @@ fn item84_trace_search_full_output() {
     let rx = trace::search(&i, &trace::Query { text: "TRAJ-H.T".into(), regex: true, limit: 5, ..Default::default() }).unwrap();
     assert_eq!(rx.len(), 1, "{rx:?}");
     assert!(trace::read(&i, rx[0]["id"].as_str().unwrap(), 0, 100).is_some());
+    let wrapped = trace::search(&i, &trace::Query { tool: Some("classify".into()), limit: 5, ..Default::default() }).unwrap();
+    assert_eq!(wrapped.len(), 1, "use_tool calls are indexed under the real tool name");
+    let tail = trace::trajectory_tail(&tj.join("sessX--root.jsonl"), 150, 5);
+    assert_eq!(tail.len(), 1, "partial read keeps only whole trailing records: {tail:?}");
+    assert_eq!(tail[0]["tool"], json!("classify"));
     std::env::remove_var("ARCMATE_TRACE_DIRS");
 }
 

@@ -96,7 +96,13 @@ pub fn directory(i: &Intel, sessions: &[Value], me: &str) -> Vec<Value> {
             t["status"] = st;
         }
     }
-    out.retain(|t| t["session"] != json!(me));
+    // the caller's own live session is not a teammate; explicitly registered entries stay (marked self)
+    out.retain(|t| t["session"] != json!(me) || t["transport"] != json!("local"));
+    for t in out.iter_mut() {
+        if t["session"] == json!(me) {
+            t["self"] = json!(true);
+        }
+    }
     out
 }
 

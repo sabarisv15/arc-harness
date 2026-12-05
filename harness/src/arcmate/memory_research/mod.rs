@@ -36,6 +36,8 @@ pub mod usage;
 pub mod widgets;
 
 #[cfg(test)]
+mod e2e;
+#[cfg(test)]
 mod tests;
 
 pub use tools::extension;

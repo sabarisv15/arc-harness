@@ -62,15 +62,50 @@ fn looks_failed(out: &str) -> bool {
     h.starts_with("[error") || h.starts_with("error") || h.starts_with("[denied") || h.starts_with("[blocked") || h.contains("exit code: 1") || h.starts_with("traceback")
 }
 
+/// The last tool records of a trajectory, reading at most `max_bytes` from the end (cheap per-turn checks).
+pub fn trajectory_tail(path: &Path, max_bytes: u64, n: usize) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return vec![] };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len <= max_bytes {
+        let v = from_trajectory(path);
+        let k = v.len().saturating_sub(n);
+        return v[k..].to_vec();
+    }
+    let _ = f.seek(SeekFrom::Start(len - max_bytes));
+    let mut buf = Vec::new();
+    let _ = f.take(max_bytes).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+    let tmp = std::env::temp_dir().join(format!("mr_tail_{}_{}.jsonl", safe(&stem), std::process::id()));
+    // skip the first (partial) line, reuse the parser
+    let body: String = text.split_once('\n').map(|x| x.1).unwrap_or("").to_string();
+    if std::fs::write(&tmp, body).is_err() {
+        return vec![];
+    }
+    let mut v = from_trajectory(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    for r in v.iter_mut() {
+        r["id"] = json!(format!("{}~tail", r["id"].as_str().unwrap_or("")));
+    }
+    let k = v.len().saturating_sub(n);
+    v.split_off(k)
+}
+
 /// Trajectory file -> trace records (id = tj:<file stem>:<line>, stable across reads).
 pub fn from_trajectory(path: &Path) -> Vec<Value> {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
     let session = stem.split("--").next().unwrap_or(&stem).to_string();
     read_jsonl(path).into_iter().enumerate().filter(|(_, r)| r.get("kind").and_then(|x| x.as_str()) == Some("tool")).map(|(k, r)| {
         let output = match r.get("result") { Some(Value::String(s)) => s.clone(), Some(v) => v.to_string(), None => String::new() };
+        // deferred tools run through use_tool {name, arguments}: index them under their real name
+        let (tool, args) = match (r.get("name").and_then(|x| x.as_str()), r.get("args")) {
+            (Some("use_tool"), Some(a)) if a["name"].is_string() => (a["name"].clone(), a.get("arguments").cloned().unwrap_or(json!({}))),
+            _ => (r.get("name").cloned().unwrap_or(json!("?")), r.get("args").cloned().unwrap_or(json!({}))),
+        };
         let ok = !r.get("blocked").and_then(|b| b.as_bool()).unwrap_or(false) && !looks_failed(&output);
         json!({"id": format!("tj:{stem}:{k}"), "ts": r.get("ts").cloned().unwrap_or(json!(0)), "session": session, "agent_sid": stem,
-               "tool": r.get("name").cloned().unwrap_or(json!("?")), "args": r.get("args").cloned().unwrap_or(json!({})),
+               "tool": tool, "args": args,
                "output": output, "ok": ok, "ms": (r.get("duration_s").and_then(|d| d.as_f64()).unwrap_or(0.0) * 1000.0) as u64})
     }).collect()
 }

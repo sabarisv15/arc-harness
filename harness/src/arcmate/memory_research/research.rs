@@ -39,8 +39,10 @@ impl Searcher for WebSearcher {
             let r = c.get(url).send().await.map_err(|e| e.to_string())?;
             let ct = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("text/html").to_string();
             let b = r.bytes().await.map_err(|e| e.to_string())?;
-            let (_, text) = crate::tools::web::to_text(&ct, &b, url);
-            Ok(text)
+            match crate::tools::web::to_text(&ct, &b, url) {
+                (Some(text), _) => Ok(text),
+                (None, kind) => Err(format!("unsupported content type {kind}")),
+            }
         })
     }
 }
@@ -83,30 +85,76 @@ pub struct WideOpts {
 
 impl Default for WideOpts {
     fn default() -> Self {
-        WideOpts { per_entity_results: 6, fetch_pages: 1, concurrency: 3 }
+        WideOpts { per_entity_results: 6, fetch_pages: 2, concurrency: 3 }
     }
 }
 
-async fn wide_row(m: &ModelRef, s: &dyn Searcher, entity: &str, fields: &[String], hint: &str, o: &WideOpts) -> Value {
-    let q = format!("{entity} {hint}").trim().to_string();
-    let mut hits = s.search(&q).await.unwrap_or_default();
-    if hits.len() < 2 {
-        // reformulation: entity + the field names
-        hits.extend(s.search(&format!("{entity} {}", fields.join(" "))).await.unwrap_or_default());
+/// The parts of a long page most relevant to `query` (windows of ~500 chars on line boundaries, kept in page
+/// order), within `budget` chars. Short pages are returned whole.
+pub fn focus(text: &str, query: &str, budget: usize) -> String {
+    if text.chars().count() <= budget {
+        return text.to_string();
     }
-    let hits: Vec<Hit> = dedupe(hits).into_iter().take(o.per_entity_results).collect();
+    // link targets are noise for reading; keep the anchor text
+    let text = regex::Regex::new(r"\]\((https?://|/)[^)\s]*\)").unwrap().replace_all(text, "]").to_string();
+    let text = text.as_str();
+    let mut query = query.to_string();
+    let ql = query.to_lowercase();
+    for (k, syn) in [("creat", "designed developer developed author founder founded invented"), ("found", "founded established founder"),
+                     ("release", "released appeared initial launched version"), ("year", "appeared released founded launched"),
+                     ("ceo", "chief executive officer leader"), ("headquart", "headquarters hq located based"),
+                     ("revenue", "revenue sales income"), ("price", "price cost pricing"), ("employ", "employees staff headcount")] {
+        if ql.contains(k) {
+            query = format!("{query} {syn}");
+        }
+    }
+    let query = query.as_str();
+    let mut wins: Vec<String> = vec![];
+    let mut cur = String::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if cur.len() + line.len() > 500 && !cur.is_empty() {
+            wins.push(std::mem::take(&mut cur));
+        }
+        cur += line;
+        cur.push('\n');
+    }
+    if !cur.is_empty() {
+        wins.push(cur);
+    }
+    let n = wins.len().max(1) as f64;
+    let mut scored: Vec<(usize, f64)> = wins.iter().enumerate()
+        .map(|(k, w)| (k, super::relevance(query, w) + 0.15 * (1.0 - k as f64 / n) + if w.contains(['0', '1', '2', '9']) { 0.02 } else { 0.0 })).collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut keep: Vec<usize> = vec![];
+    let mut used = 0;
+    for (k, _) in scored {
+        let l = wins[k].chars().count();
+        if used + l > budget {
+            continue;
+        }
+        used += l;
+        keep.push(k);
+    }
+    keep.sort();
+    keep.iter().map(|k| super::clip(&wins[*k], 520)).collect::<Vec<_>>().join("\n...\n")
+}
+
+fn rank(mut hits: Vec<Hit>) -> Vec<Hit> {
+    // reference-style sources first (they state facts plainly), keep search order otherwise
+    let score = |h: &Hit| { let u = h.url.to_lowercase(); if u.contains("wikipedia.org") { 0 } else if u.contains("britannica.com") || u.ends_with(".gov") { 1 } else { 2 } };
+    hits.sort_by_key(score);
+    hits
+}
+
+/// Ask the model for `fields` of `entity` from numbered sources; returns field -> (value, url) for cited values only.
+async fn fill(m: &ModelRef, entity: &str, fields: &[String], hits: &[Hit], pages: &[(usize, String)]) -> (serde_json::Map<String, Value>, usize) {
     let mut ctx = String::new();
     for (k, h) in hits.iter().enumerate() {
         ctx += &format!("[S{}] {} | {}\n{}\n", k + 1, h.title, h.url, super::clip(&h.content, 500));
-        if k < o.fetch_pages {
-            if let Ok(t) = s.fetch(&h.url).await {
-                ctx += &format!("[S{} page excerpt] {}\n", k + 1, super::clip(&t, 2500));
-            }
+        if let Some((_, t)) = pages.iter().find(|(i, _)| *i == k) {
+            ctx += &format!("[S{} page excerpt] {}\n", k + 1, focus(t, &format!("{entity} {}", fields.join(" ")), 3500));
         }
         ctx.push('\n');
-    }
-    if hits.is_empty() {
-        return json!({"entity": entity, "cells": {}, "sources": [], "error": "no search results"});
     }
     let fl = fields.iter().map(|f| format!("\"{f}\": {{\"value\": ..., \"source\": \"S<n>\"}}")).collect::<Vec<_>>().join(", ");
     let sys = format!("Fill a research table row for the entity from the SOURCES only. Output JSON only: {{{fl}}}. \
@@ -115,18 +163,70 @@ async fn wide_row(m: &ModelRef, s: &dyn Searcher, entity: &str, fields: &[String
     let r = m.complete(Ask::new(&sys, &format!("ENTITY: {entity}\n\nSOURCES:\n{ctx}")).json().max(900)).await;
     let v = r.ok().and_then(|c| extract_json(&c.text)).unwrap_or(Value::Null);
     let mut cells = serde_json::Map::new();
+    let mut dropped = 0;
     for f in fields {
         let c = &v[f];
         let val = if c.is_object() { c["value"].clone() } else { c.clone() };
-        let src = c["source"].as_str().unwrap_or("");
+        let src = c["source"].as_str().map(String::from).or_else(|| c["source"].as_u64().map(|n| n.to_string())).unwrap_or_default();
         let idx = src.trim().trim_start_matches(['S', 's', '[']).trim_end_matches(']').parse::<usize>().ok();
         let url = idx.and_then(|n| hits.get(n.wrapping_sub(1))).map(|h| h.url.clone());
-        let verified = url.is_some() && !val.is_null();
-        cells.insert(f.clone(), if verified { json!({"value": val, "source": url}) }
-                               else if val.is_null() { json!({"value": null, "source": null}) }
-                               else { json!({"value": null, "source": null, "dropped": "value had no valid source"}) });
+        let empty = val.is_null() || val.as_str().map(|x| x.trim().is_empty() || x.eq_ignore_ascii_case("n/a") || x.eq_ignore_ascii_case("unknown")).unwrap_or(false);
+        if let (Some(u), false) = (url, empty) {
+            cells.insert(f.clone(), json!({"value": val, "source": u}));
+        } else if !empty {
+            dropped += 1;
+        }
     }
-    json!({"entity": entity, "cells": cells, "sources": hits.iter().map(|h| &h.url).collect::<Vec<_>>()})
+    (cells, dropped)
+}
+
+async fn fetch_some(s: &dyn Searcher, hits: &[Hit], skip: usize, n: usize) -> Vec<(usize, String)> {
+    let futs = hits.iter().enumerate().skip(skip).take(n).map(|(k, h)| async move { (k, s.fetch(&h.url).await) });
+    futures_util::future::join_all(futs).await.into_iter().filter_map(|(k, r)| r.ok().filter(|t| t.len() > 200).map(|t| (k, t))).collect()
+}
+
+async fn wide_row(m: &ModelRef, s: &dyn Searcher, entity: &str, fields: &[String], hint: &str, o: &WideOpts) -> Value {
+    let q = format!("{entity} {hint} {}", fields.join(" ")).split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut hits = s.search(&q).await.unwrap_or_default();
+    if hits.len() < 3 {
+        hits.extend(s.search(&format!("{entity} {hint}").trim().to_string()).await.unwrap_or_default());
+    }
+    let mut hits: Vec<Hit> = rank(dedupe(hits)).into_iter().take(o.per_entity_results).collect();
+    if hits.is_empty() {
+        return json!({"entity": entity, "cells": {}, "sources": [], "error": "no search results"});
+    }
+    let mut pages = fetch_some(s, &hits, 0, o.fetch_pages).await;
+    let (mut cells, mut dropped) = fill(m, entity, fields, &hits, &pages).await;
+    if cells.is_empty() && !pages.is_empty() {
+        // a reply that cited nothing despite page text is usually a malformed reply: one retry
+        let (c2, d2) = fill(m, entity, fields, &hits, &pages).await;
+        cells = c2;
+        dropped += d2;
+    }
+    // gap fill: a targeted search per missing field (bounded), then ask only for those fields
+    let missing: Vec<String> = fields.iter().filter(|f| !cells.contains_key(f.as_str())).take(3).cloned().collect();
+    if !missing.is_empty() {
+        let base = hits.len();
+        for f in &missing {
+            let extra = s.search(&format!("{entity} {f}")).await.unwrap_or_default();
+            for h in rank(extra).into_iter().take(3) {
+                if !hits.iter().any(|x| x.url.trim_end_matches('/').eq_ignore_ascii_case(h.url.trim_end_matches('/'))) {
+                    hits.push(h);
+                }
+            }
+        }
+        if hits.len() > base {
+            pages.extend(fetch_some(s, &hits, base, 1).await);
+            let (more, d2) = fill(m, entity, &missing, &hits, &pages).await;
+            dropped += d2;
+            cells.extend(more);
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for f in fields {
+        out.insert(f.clone(), cells.get(f).cloned().unwrap_or_else(|| json!({"value": null, "source": null})));
+    }
+    json!({"entity": entity, "cells": out, "sources": hits.iter().map(|h| &h.url).collect::<Vec<_>>(), "dropped_uncited": dropped})
 }
 
 /// Wide research: rows for many entities with cited cells.
@@ -208,17 +308,16 @@ pub async fn deep(m: &ModelRef, s: &dyn Searcher, question: &str, max_queries: u
     for r in futures_util::future::join_all(futs).await {
         pool.extend(r.unwrap_or_default().into_iter().take(5));
     }
-    let pool: Vec<Hit> = dedupe(pool).into_iter().take(15).collect();
+    let pool: Vec<Hit> = rank(dedupe(pool)).into_iter().take(15).collect();
     if pool.is_empty() {
         return json!({"question": question, "queries": queries, "report": "", "sources": [], "error": "no sources found"});
     }
+    let pages = fetch_some(s, &pool, 0, fetch_pages).await;
     let mut ctx = String::new();
     for (k, h) in pool.iter().enumerate() {
         ctx += &format!("[{}] {} | {}\n{}\n", k + 1, h.title, h.url, super::clip(&h.content, 400));
-        if k < fetch_pages {
-            if let Ok(t) = s.fetch(&h.url).await {
-                ctx += &format!("(page) {}\n", super::clip(&t, 3000));
-            }
+        if let Some((_, t)) = pages.iter().find(|(i, _)| *i == k) {
+            ctx += &format!("(page) {}\n", focus(t, question, 3000));
         }
         ctx.push('\n');
     }
