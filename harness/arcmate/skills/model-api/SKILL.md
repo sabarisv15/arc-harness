@@ -7,4 +7,4 @@ description: Choose models and per-agent overrides. Load when the user asks whic
 
 - `list_models` shows configured endpoints with capability flags and prices.
 - `spawn_agent` accepts `model` and `effort` overrides per helper.
-- Spend caps per model and per session are enforced by the gateway; check `usage_report`.
+- Spend caps per model and per session are enforced by the gateway; check `budget` (and `budget_set_cap` to change a cap).

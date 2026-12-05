@@ -83,6 +83,9 @@ macro_rules! spec {
     };
 }
 
+/// Built-in tools an extension replaced (their handlers stay for compatibility but are no longer offered).
+pub const SUPERSEDED: &[&str] = &["council", "extract", "diagnostic", "usage_report"];
+
 /// Built-in tools plus every extension's tools (`ext.rs`; extension tools are always deferred).
 pub fn specs() -> Vec<Spec> {
     static EXT: std::sync::OnceLock<Vec<Spec>> = std::sync::OnceLock::new();
@@ -92,7 +95,7 @@ pub fn specs() -> Vec<Spec> {
                desc: Box::leak(t.description.clone().into_boxed_str()), params: Arc::new(move || p.clone()), core: false,
                root_only: t.root_only, consequential: t.consequential }
     }).collect());
-    let mut v = builtin_specs();
+    let mut v: Vec<Spec> = builtin_specs().into_iter().filter(|x| !SUPERSEDED.contains(&x.name)).collect();
     v.extend(ext.iter().cloned());
     v
 }
