@@ -631,3 +631,70 @@ async fn serve_command_on_host_and_checks() {
     let s = jv(&deploy::status(cx, args(json!({"action": "check", "name": "chk", "path": "missing.html"}))).await.unwrap());
     assert_eq!(s["status"], 404);
 }
+
+const EXT_LAUNCH_JS: &str = r#"
+const path = require('path');
+let pw; for (const d of (process.env.NODE_PATH || '').split(':').filter(Boolean)) { try { pw = require(path.join(d, 'playwright')); break; } catch (_) {} }
+if (!pw) pw = require('playwright');
+(async () => {
+  const [ext, prof, url] = process.argv.slice(-3);
+  const ctx = await pw.chromium.launchPersistentContext(prof, { headless: false,
+    args: ['--disable-extensions-except=' + ext, '--load-extension=' + ext, '--no-first-run'] });
+  const p = ctx.pages()[0] || await ctx.newPage();
+  await p.goto(url);
+  console.log('READY');
+  setTimeout(() => ctx.close().then(() => process.exit(0)), 90000);
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+
+/// The real MV3 extension in Chromium (headed on Xvfb) answering local_browser commands over the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_chromium_extension_bridge() {
+    let np = format!("{}/node_modules", std::env::var("HOME").unwrap_or_default());
+    let ok = std::process::Command::new("node").args(["-e", "require(process.env.NODE_PATH+'/playwright')"]).env("NODE_PATH", &np).status().map(|s| s.success()).unwrap_or(false);
+    if !ok || !which("Xvfb") {
+        eprintln!("skip: playwright or Xvfb missing");
+        return;
+    }
+    let (home, ws) = tmp("realext");
+    std::fs::create_dir_all(ws.join("site")).unwrap();
+    std::fs::write(ws.join("site/index.html"), "<title>Bridge Page</title><h1>hello bridge</h1><input id=q placeholder=Search><button onclick=\"document.querySelector('h1').textContent='clicked '+document.getElementById('q').value\">Go</button>").unwrap();
+    let cx = Cx::local(&home, &ws);
+    let d = jv(&deploy::run(cx.clone(), args(json!({"action": "deploy", "name": "bp", "dir": "site"}))).await.unwrap());
+    let url = d["url"].as_str().unwrap().to_string();
+    bridge::run(cx.clone(), args(json!({"action": "install", "dir": "ext"}))).await.unwrap();
+    let disp = jv(&desktop::run(cx.clone(), args(json!({"action": "start"}))).await.unwrap())["display"].as_str().unwrap().to_string();
+    let mut child = tokio::process::Command::new("node").args(["-e", EXT_LAUNCH_JS]).arg(ws.join("ext")).arg(ws.join("chrome-profile")).arg(&url)
+        .env("NODE_PATH", &np).env("DISPLAY", &disp).stdout(std::process::Stdio::null()).process_group(0).kill_on_drop(true).spawn().unwrap();
+    // wait for the extension's first poll
+    let mut connected = false;
+    for _ in 0..60 {
+        let st = jv(&bridge::run(cx.clone(), args(json!({"action": "status"}))).await.unwrap());
+        if st["connected"] == true {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(connected, "extension never connected");
+    let snap = jv(&bridge::run(cx.clone(), args(json!({"action": "snapshot"}))).await.unwrap());
+    assert_eq!(snap["title"], "Bridge Page", "{snap}");
+    let els = snap["elements"].as_array().unwrap();
+    let q = els.iter().find(|e| e["tag"] == "input").unwrap()["ref"].as_str().unwrap().to_string();
+    let go = els.iter().find(|e| e["tag"] == "button").unwrap()["ref"].as_str().unwrap().to_string();
+    bridge::run(cx.clone(), args(json!({"action": "type", "ref": q, "text": "arc"}))).await.unwrap();
+    bridge::run(cx.clone(), args(json!({"action": "click", "ref": go}))).await.unwrap();
+    let snap = jv(&bridge::run(cx.clone(), args(json!({"action": "snapshot"}))).await.unwrap());
+    assert!(snap["text"].as_str().unwrap().contains("clicked arc"), "{snap}");
+    let tabs = bridge::run(cx.clone(), args(json!({"action": "tabs"}))).await.unwrap();
+    assert!(tabs.contains("Bridge Page"));
+    let shot = bridge::run(cx.clone(), args(json!({"action": "screenshot"}))).await.unwrap();
+    assert!(shot.contains("[[image:"), "{shot}");
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGTERM);
+        }
+    }
+    let _ = child.kill().await;
+    desktop::stop(&home);
+}
