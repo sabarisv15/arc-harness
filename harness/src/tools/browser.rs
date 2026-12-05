@@ -60,7 +60,7 @@ fn runtime() -> Option<&'static Runtime> {
 }
 
 /// web.browser: "auto" (default: on when the runtime is found), "on" (the same; the runtime is still needed), "off".
-fn available(s: &crate::config::Settings) -> bool {
+pub(crate) fn available(s: &crate::config::Settings) -> bool {
     s.web.fetch_enabled && !s.web.browser.eq_ignore_ascii_case("off") && runtime().is_some()
 }
 

@@ -44,7 +44,11 @@
 //!   with a JSON object holding the number plus a note, 2aa5 with "~11" and 4dbe with "91 (≈$91 saved; ...)"; the
 //!   Anthropic best practice above ("be explicit about the desired output format"). "any caveat after it": Codex CLI
 //!   codex-rs/core/gpt_5_codex_prompt.md ("simple tasks → lead with outcome"), GPT-6.2 Astra guide (main point
-//!   first); bug from benchmark logs, WebVoyager dev Apple--18 (2026-12-05).
+//!   first); bug from benchmark logs, WebVoyager dev Apple--18 (2026-12-05). "a number ... digits only", "no added
+//!   qualifier", "best guess ... never end with not found": bug from benchmark logs (AssistantBench Haiku dev,
+//!   2026-12-05): 2ddae answered "$1,200,000" to a number question (scored 0; the bare number scores), f88066 added a
+//!   type word to a name, e6bc ended "Not verified" when the prompt asked for a best guess; Anthropic prompting best
+//!   practices ("be explicit about the desired output format").
 
 /// The per-message reply-style reminder (fixes.reply_style_note), added after the Web note in api.rs.
 pub const REPLY_STYLE_NOTE: &str = "[Reply style: shape the answer for this kind of message, answer first and any caveat after it. \
@@ -55,7 +59,11 @@ Explaining a concept: a \"> 💡\" takeaway line, a short explanation with one e
 emoji headings only when it has three or more parts. Comparison: the recommendation first, then a short table. What \
 something is or is for: what it is, what it is used for, key facts and figures, limits, sources. No extra facts, \
 warnings, notes on well-known facts, summaries or offers that were not asked for. A format the user asks for wins, to the \
-letter: asked for only a value, give the bare value (no ~, notes or extra fields). No bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
+letter: asked for only a value, give the bare value (no ~, notes or extra fields); \"a number\" means digits only, \
+with no currency sign, unit, thousands separator or words unless asked (4500, not $4,500); a name is given as asked, \
+with no added qualifier or type word (Paris, not Paris city). Before you send, check the final answer against the format \
+the user stated. Asked for a best guess or estimate: give one, never end with \"not found\" or \"not verified\"; keep \
+the caveat to a few words. No bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
 English letters, no Tamil script.]";
 
 /// 2026-12-05 (cross-model check, build 9): with "Reply the same way, in English letters" Haiku 5.5 answered 8 of 12

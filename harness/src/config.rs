@@ -663,6 +663,11 @@ pub struct WebConfig {
     pub browser_max_tabs: u32,
     pub browser_idle_min: u32,
     pub browser_max_rss_mb: u32,
+    /// Contact (e.g. "Example Org ops@example.org") that web_fetch adds to its User-Agent; empty (default) = none.
+    /// SEC EDGAR fair access (https://www.sec.gov/os/accessing-edgar-data): "Please declare your user agent in request
+    /// headers", sample "Sample Company Name AdminContact@<sample company domain>.com"; its 403 page says "Please declare your traffic by updating your user agent to include
+    /// company specific information." Off by default so no address is sent unless the owner sets one.
+    pub fetch_contact: String,
 }
 
 impl Default for WebConfig {
@@ -671,7 +676,7 @@ impl Default for WebConfig {
                search_url: String::new(), search_start_cmd: vec![], search_stop_cmd: vec![],
                search_max_per_session: 200, search_results: 10, browser: "auto".into(),
                url_policy: "open".into(), browser_max_contexts: 4, browser_max_tabs: 5, browser_idle_min: 10,
-               browser_max_rss_mb: 1536 }
+               browser_max_rss_mb: 1536, fetch_contact: String::new() }
     }
 }
 
@@ -1302,7 +1307,7 @@ mod tests {
         // Rust-only key of 2026-12-05 (web_browser, tools/browser.rs)
         mine["web"].as_object_mut().unwrap().remove("browser");
         mine["web"].as_object_mut().unwrap().remove("url_policy");
-        for k in ["browser_max_contexts", "browser_max_tabs", "browser_idle_min", "browser_max_rss_mb"] {
+        for k in ["browser_max_contexts", "browser_max_tabs", "browser_idle_min", "browser_max_rss_mb", "fetch_contact"] {
             mine["web"].as_object_mut().unwrap().remove(k);
         }
         // Rust-only efforts: xhigh (Claude Extra high) and fast (zero-thinking economy profile).

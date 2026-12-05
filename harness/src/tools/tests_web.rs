@@ -541,3 +541,37 @@ fn repeated_search_results_point_to_the_official_site_and_sitemap() {
     let note = repeat_note("b", &uk, &uh, &[("a".into(), uk.clone())]).unwrap();
     assert!(note.contains("https://bbc.co.uk/sitemap.xml") && note.contains("shop.bbc.co.uk") && !note.contains("itv"), "{note}");
 }
+
+#[test]
+fn fetch_contact_goes_into_the_user_agent_only_when_set() {
+    assert_eq!(web::user_agent(""), web::USER_AGENT);
+    assert_eq!(web::user_agent("  "), web::USER_AGENT);
+    let ua = web::user_agent("Example Org ops@example.org");
+    assert_eq!(ua, "ArcNave-User/1.0 (web_fetch) Example Org ops@example.org");
+    assert!(!ua.contains("http"), "SEC refuses a declared agent that also carries a URL");
+    assert!(crate::config::WebConfig::default().fetch_contact.is_empty());
+}
+
+#[test]
+fn a_refusal_page_asking_to_declare_the_agent_is_recognised() {
+    let sec = b"<title>SEC.gov | Your Request Originates from an Undeclared Automated Tool</title><p>Please declare your \
+                traffic by updating your user agent to include company specific information.</p>";
+    assert!(web::asks_declared_agent(sec));
+    assert!(!web::asks_declared_agent(b"<h1>403 Forbidden</h1><p>Access denied by bot protection</p>"));
+}
+
+#[test]
+fn reply_style_note_names_bare_numbers_names_and_best_guess() {
+    let n = crate::prompts_p0b::REPLY_STYLE_NOTE;
+    assert!(n.contains("4500, not $4,500"));
+    assert!(n.contains("no added qualifier"));
+    assert!(n.contains("best guess or estimate: give one"));
+}
+
+#[test]
+fn an_empty_or_script_built_page_is_not_summarised() {
+    assert!(web::page_needs_scripts("", b"<html><body></body></html>"));
+    assert!(web::page_needs_scripts("Fubo", b"<html><script src=/a.js></script><div id=root></div></html>"));
+    assert!(!web::page_needs_scripts("T The value is 42.", b"<html><p>The value is 42.</p></html>"));
+    assert!(!web::page_needs_scripts(&"word ".repeat(20), b"<script></script>"));
+}
