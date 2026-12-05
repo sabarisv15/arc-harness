@@ -1282,6 +1282,7 @@ async fn office_proportion_note_once_per_chat() {
     orch.run_session("look at the files").await.unwrap();
     let all = serde_json::to_string(&orch.ctx.messages).unwrap();
     assert_eq!(all.matches("[Office files: do the simplest thing").count(), 1, "{all}");
+    assert!(all.contains("in the input's file type unless the request names another"), "{all}");
     let pos_note = all.find("[Office files:").unwrap();
     assert!(all.find("report.docx").unwrap() < pos_note && pos_note < all.find("sheet.xlsx").unwrap());
 }

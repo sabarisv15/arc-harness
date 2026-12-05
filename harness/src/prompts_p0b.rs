@@ -121,7 +121,8 @@ libraries (python-docx, openpyxl, python-pptx) for what they cover and raw XML o
 was asked and keep the rest as it is. Build a long script in small parts and run each part as you go. Check the result \
 once at the end with a cheap check (reopen the file and print the changed parts, or one render); compare against \
 pictures or pixels only when the task asks for a visual match. Keep backups and test copies outside the output folder \
-(in a temp folder), so it ends with only the requested files.]";
+(in a temp folder), so it ends with only the requested files. Return the result in the input's file type unless the \
+request names another: a PDF to reformat comes back as a PDF (work through another format if needed, then export).]";
 
 pub const P0B_EDITS: &[(&str, &str, &str)] = &[
     ("CRISIS", r#"
