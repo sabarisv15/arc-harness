@@ -373,8 +373,8 @@ async fn client_for(gw: &Gw, ep: &ModelEndpoint) -> Result<reqwest::Client, Stri
 
 /// The egress proxy URL for a platform credential handle (it carries a short-lived token; kept in memory only).
 async fn fetch_proxy(handle: &str) -> Result<String, String> {
-    let out = tokio::process::Command::new("pplx").args(["credentials", "run", handle, "--", "printenv", "HTTPS_PROXY"])
-        .output().await.map_err(|e| format!("pplx: {e}"))?;
+    let out = super::guard::output_timeout(tokio::process::Command::new("pplx").args(["credentials", "run", handle, "--", "printenv", "HTTPS_PROXY"]), 60)
+        .await.map_err(|e| format!("pplx: {e}"))?;
     let u = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || u.is_empty() {
         return Err("could not get an egress credential for this endpoint (pplx credentials run failed)".into());

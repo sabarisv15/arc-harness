@@ -147,7 +147,7 @@ pub async fn media(r: &Arc<Runtime>, ag: &Agent, a: &Args) -> Result<String, Str
     let key = std::env::var(&m.api_key_env).unwrap_or_default();
     let body = if kind == "image" { json!({"model": model, "prompt": s(a, "prompt"), "response_format": "b64_json"}) }
                else { json!({"model": model, "input": s(a, "prompt"), "voice": "alloy"}) };
-    let resp = reqwest::Client::new().post(format!("{}/{route}", base.trim_end_matches('/'))).bearer_auth(key).json(&body)
+    let resp = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build().unwrap_or_default().post(format!("{}/{route}", base.trim_end_matches('/'))).bearer_auth(key).json(&body)
         .send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("media endpoint: HTTP {}", resp.status()));
@@ -229,18 +229,18 @@ pub async fn git_pr(a: &Args) -> Result<String, String> {
     if !s(a, "base").is_empty() {
         args.extend(["--base".to_string(), s(a, "base").to_string()]);
     }
-    let branch = tokio::process::Command::new("git").args(["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"]).output().await
+    let branch = super::guard::output_timeout(tokio::process::Command::new("git").args(["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"]), 30).await
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     if ["main", "master"].contains(&branch.as_str()) {
         return Err(format!("refusing: {dir} is on {branch}; PRs come from a feature branch"));
     }
     let shown = format!("gh {}", args.iter().map(|x| if x.contains(' ') { format!("{x:?}") } else { x.clone() }).collect::<Vec<_>>().join(" "));
     if a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) {
-        let log = tokio::process::Command::new("git").args(["-C", dir, "log", "--oneline", "-5"]).output().await
+        let log = super::guard::output_timeout(tokio::process::Command::new("git").args(["-C", dir, "log", "--oneline", "-5"]), 30).await
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
         return Ok(format!("[dry-run] branch {branch}; would run in {dir}:\n{shown}\nrecent commits:\n{log}"));
     }
-    let o = tokio::process::Command::new("gh").args(&args).current_dir(dir).output().await.map_err(|e| e.to_string())?;
+    let o = super::guard::output_timeout(tokio::process::Command::new("gh").args(&args).current_dir(dir), 120).await.map_err(|e| e.to_string())?;
     Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
 
@@ -258,8 +258,8 @@ pub async fn desktop(r: &Arc<Runtime>, ag: &Agent, a: &Args) -> Result<String, S
     let cmd = match action {
         "screenshot" => {
             let p = Path::new(&ag.workdir).join(format!("screen_{}.png", now() as i64));
-            let st = tokio::process::Command::new("import").args(["-window", "root", &p.display().to_string()]).status().await.map_err(|e| e.to_string())?;
-            return Ok(if st.success() { format!("saved {} (view it with view_pages)", p.display()) } else { "screenshot failed".into() });
+            let st = super::guard::output_timeout(tokio::process::Command::new("import").args(["-window", "root", &p.display().to_string()]), 30).await.map_err(|e| e.to_string())?;
+            return Ok(if st.status.success() { format!("saved {} (view it with view_pages)", p.display()) } else { "screenshot failed".into() });
         }
         "click" => vec!["mousemove".to_string(), a.get("x").map(|v| v.to_string()).unwrap_or_default(),
                         a.get("y").map(|v| v.to_string()).unwrap_or_default(), "click".into(), "1".into()],
@@ -267,6 +267,6 @@ pub async fn desktop(r: &Arc<Runtime>, ag: &Agent, a: &Args) -> Result<String, S
         "key" => vec!["key".into(), s(a, "text").into()],
         x => return Err(format!("unknown action {x}")),
     };
-    let o = tokio::process::Command::new("xdotool").args(&cmd).output().await.map_err(|e| e.to_string())?;
+    let o = super::guard::output_timeout(tokio::process::Command::new("xdotool").args(&cmd), 30).await.map_err(|e| e.to_string())?;
     Ok(if o.status.success() { "done".into() } else { String::from_utf8_lossy(&o.stderr).to_string() })
 }

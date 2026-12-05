@@ -128,8 +128,8 @@ pub fn fire_event(r: &Arc<Runtime>, event: &str, payload: &str) -> usize {
 async fn pr_change(r: &Arc<Runtime>, a: &Value) -> Option<String> {
     let spec = a["spec"].as_str()?.trim_start_matches("pr:");
     let (repo, num) = spec.split_once('#')?;
-    let out = tokio::process::Command::new("gh").args(["pr", "view", num, "-R", repo, "--json",
-        "state,reviewDecision,statusCheckRollup,comments,reviews"]).output().await.ok()?;
+    let out = super::guard::output_timeout(tokio::process::Command::new("gh").args(["pr", "view", num, "-R", repo, "--json",
+        "state,reviewDecision,statusCheckRollup,comments,reviews"]), 60).await.ok()?;
     if !out.status.success() {
         return None;
     }

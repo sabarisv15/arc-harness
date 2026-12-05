@@ -196,6 +196,15 @@ pub fn lease(r: &Runtime, session: &str, owner: &str, action: &str, resource: &s
     }
 }
 
+/// Run a command to completion with a hard timeout; the child is killed when the timeout hits (kill_on_drop).
+pub async fn output_timeout(cmd: &mut tokio::process::Command, secs: u64) -> std::io::Result<std::process::Output> {
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), cmd.output()).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("timed out after {secs}s"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,3 +222,4 @@ mod tests {
         assert!(mem_available_mb() > 0);
     }
 }
+
