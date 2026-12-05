@@ -1099,6 +1099,7 @@ impl Orchestrator {
                 h.abort();
             }
             st.written_this_run.clear();
+            st.unrun_scripts.clear();
             st.scan_run.clear();
         }
         self.stop_blocks = 0;

@@ -85,6 +85,8 @@ pub struct ToolState {
     pub read_stamps: BTreeMap<String, (i128, String)>,
     pub files_touched: BTreeSet<String>,
     pub written_this_run: BTreeSet<String>,
+    /// scripts written whole in this run and not run since (key -> file name); bash clears a name its command mentions
+    pub unrun_scripts: BTreeMap<String, String>,
     pub spill_n: u32,
     /// room left in the model's window after the last model call (read's allow_large sizes itself to it); None = not known
     pub context_room: Option<i64>,
