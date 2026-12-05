@@ -33,7 +33,7 @@ function loadPlaywright() {
 const SNAP_PAGE_CHARS = Number(process.env.ARCNAVE_BROWSER_SNAPSHOT_CHARS || 9000);
 const TEXT_CUT = 160;
 // Resource limits (web.browser_* in the harness config, sent with every request as req.limits). Production bug
-// (2026-12-05, WebVoyager dev on arc-browser6): every task is a new chat, a chat's context lived 30 min after its last
+// (2026-12-05): every task is a new chat, a chat's context lived 30 min after its last
 // use, so 7+ renderers at 360-670 MB each (~3.7 GB) piled up and took the machine to 1.3 GB available. Playwright MCP
 // closes its context when the client session ends; Chrome's own tab discarding frees background tabs under memory
 // pressure. Here: the harness ends a chat's contexts when its run ends (action "end"), plus an idle TTL, an LRU cap on
@@ -264,7 +264,7 @@ async function settle(p, ms) {
 }
 
 // Run an action, then wait for what it set off: a navigation it started (a form post, an ASP.NET postback on a
-// select) is followed to its load before the page is read. Bug from benchmark logs (2026-12-05, quotes.toscrape.com
+// select) is followed to its load before the page is read. Bug from logs (2026-12-05, quotes.toscrape.com
 // search.aspx): select returned during the postback, so the next refs were already stale.
 async function acted(p, ms, fn) {
   let navReq = false, navDone = false;
@@ -358,8 +358,8 @@ function formatSnapshot(lines, offset) {
 
 // Lazy-loaded lists (product grids, feeds) render their items only once scrolled into view, so a read of a long
 // page first scrolls through it once and back: Crawl4AI's documented `scan_full_page` option (CrawlerRunConfig,
-// "auto-scroll to load lazy content"). Bug from benchmark logs (2026-12-05, WebVoyager ArXiv--25 on
-// bonfire.com/store/arxiv-official): the snapshot showed 1 of 6 products and the run spent 25 tools on it.
+// "auto-scroll to load lazy content"). Bug from logs (2026-12-05, a store page on
+// bonfire.com): the snapshot showed 1 of 6 products and the run spent 25 tools on it.
 async function scanFullPage(s, p) {
   const url = p.url();
   if (s.scanned === url) return;
@@ -466,8 +466,8 @@ async function extract(p, maxChars) {
       const st = getComputedStyle(el);
       if (st.display === 'none') return;
       // visibility is inherited but a child may set it back to visible (CSS 2.1 §11.2), as slider cards inside a
-      // hidden track do: walk into a hidden container and keep its visible children. Bug from benchmark logs
-      // (ArXiv--25 on build 11, bonfire.com: extract returned 163 characters while 6 product cards were shown).
+      // hidden track do: walk into a hidden container and keep its visible children. Bug from logs
+      // (bonfire.com store page: extract returned 163 characters while 6 product cards were shown).
       if (st.visibility === 'hidden') { for (const k of el.children) walk(k); return; }
       const tag = el.tagName;
       if (/^H[1-6]$/.test(tag)) { const t = txt(el); if (t) out.push('\n' + '#'.repeat(+tag[1]) + ' ' + t + '\n'); return; }
