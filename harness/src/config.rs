@@ -655,6 +655,14 @@ pub struct WebConfig {
     /// "open" (default): web_fetch / web_browser open any public http(s) URL, as Claude Code's WebFetch takes any URL;
     /// "strict": only URLs from the user, a web_search result or a page opened in this chat (tools/web.rs url_gate)
     pub url_policy: String,
+    /// web_browser resources (tools/browser_driver.js LIM): chats with an open browser context at once (least
+    /// recently used closed first), tabs per chat, minutes idle before a chat's context closes, and the RSS of the
+    /// whole Chromium tree in MB above which idle contexts close and then Chromium restarts (0 = no guard).
+    /// A chat's contexts also close when its run ends; cookies are kept. Production bug of 2026-12-05 (3.7 GB leak).
+    pub browser_max_contexts: u32,
+    pub browser_max_tabs: u32,
+    pub browser_idle_min: u32,
+    pub browser_max_rss_mb: u32,
 }
 
 impl Default for WebConfig {
@@ -662,7 +670,8 @@ impl Default for WebConfig {
         Self { fetch_enabled: true, fetch_max_chars: 100_000, fetch_timeout_s: 300, fetch_cache_ttl_s: 900,
                search_url: String::new(), search_start_cmd: vec![], search_stop_cmd: vec![],
                search_max_per_session: 200, search_results: 10, browser: "auto".into(),
-               url_policy: "open".into() }
+               url_policy: "open".into(), browser_max_contexts: 4, browser_max_tabs: 5, browser_idle_min: 10,
+               browser_max_rss_mb: 1536 }
     }
 }
 
@@ -1293,6 +1302,9 @@ mod tests {
         // Rust-only key of 2026-12-05 (web_browser, tools/browser.rs)
         mine["web"].as_object_mut().unwrap().remove("browser");
         mine["web"].as_object_mut().unwrap().remove("url_policy");
+        for k in ["browser_max_contexts", "browser_max_tabs", "browser_idle_min", "browser_max_rss_mb"] {
+            mine["web"].as_object_mut().unwrap().remove(k);
+        }
         // Rust-only efforts: xhigh (Claude Extra high) and fast (zero-thinking economy profile).
         mine["efforts"].as_object_mut().unwrap().remove("xhigh");
         mine["efforts"].as_object_mut().unwrap().remove("fast");

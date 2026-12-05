@@ -1441,6 +1441,8 @@ impl App {
                 Outcome::Error(e) => crate::applog::error(&format!("run {sid} ended with an error: {e}")),
                 Outcome::Cancelled => crate::applog::info(&format!("run {sid} ended: cancelled")),
             }
+            // a run's browser contexts close when it ends, however it ended (tools/browser.rs end_session)
+            crate::tools::browser::end_session(&sid).await;
             *outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
             bus().emit(&sid, "run_end", end);
             me.gate.cancel_session(&sid);

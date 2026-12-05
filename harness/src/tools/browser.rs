@@ -129,7 +129,12 @@ logins and form state were lost. Navigate to the page again.";
 
 /// Send one request and wait for its reply. On timeout or a crashed driver the process is killed, so the next call
 /// starts a fresh one (Playwright MCP likewise relaunches the browser when it closed).
-async fn call(mut req: Map<String, Value>, timeout_ms: i64) -> Result<Value, String> {
+async fn call(req: Map<String, Value>, timeout_ms: i64) -> Result<Value, String> {
+    call_opt(req, timeout_ms, true).await
+}
+
+/// `spawn` = false: only talk to a driver that is already running (ending a run must not start Chromium).
+async fn call_opt(mut req: Map<String, Value>, timeout_ms: i64, spawn: bool) -> Result<Value, String> {
     let rt = runtime().ok_or("[error] web_browser: Chromium or Playwright is not installed on this machine")?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     req.insert("id".into(), json!(id));
@@ -141,6 +146,9 @@ async fn call(mut req: Map<String, Value>, timeout_ms: i64) -> Result<Value, Str
             Some(d) => d.child.try_wait().ok().flatten().is_some(),
             None => true,
         };
+        if dead && !spawn {
+            return Err("no browser running".into());
+        }
         if dead {
             *slot = Some(spawn_driver(rt).await.map_err(|e| format!("[error] web_browser: {e}"))?);
             GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -167,6 +175,31 @@ async fn call(mut req: Map<String, Value>, timeout_ms: i64) -> Result<Value, Str
             Err(RESTARTED.into())
         }
     }
+}
+
+/// The run of chat `sid` ended (done, budget stop, error, panic or cancel; api.rs start_run): close its browser
+/// contexts and its subagents' (cookies kept, a note on its next call), so renderers do not outlive the work.
+/// Playwright MCP closes its browser context when the client session closes. No-op when no driver is running.
+pub async fn end_session(sid: &str) {
+    if sid.is_empty() || runtime().is_none() {
+        return;
+    }
+    let mut req = Map::new();
+    req.insert("action".into(), json!("end"));
+    req.insert("session".into(), json!(sid));
+    let _ = call_opt(req, 10_000, false).await;
+}
+
+/// The driver's counts (contexts, pages, parked, rss_mb) for tests and diagnostics; None when no driver runs.
+pub async fn driver_stats() -> Option<Value> {
+    let mut req = Map::new();
+    req.insert("action".into(), json!("stats"));
+    call_opt(req, 10_000, false).await.ok()
+}
+
+fn limits(s: &crate::config::Settings) -> Value {
+    json!({"max_contexts": s.web.browser_max_contexts, "max_tabs": s.web.browser_max_tabs,
+           "idle_min": s.web.browser_idle_min, "max_rss_mb": s.web.browser_max_rss_mb})
 }
 
 /// Kill the driver (tests use it to check recovery).
@@ -260,6 +293,7 @@ async fn web_browser(ctx: &ToolContext, a: Map<String, Value>) -> Result<String,
     let mut req = Map::new();
     req.insert("session".into(), json!(ctx.session_id));
     req.insert("action".into(), json!(action));
+    req.insert("limits".into(), limits(&ctx.settings));
     for k in ["ref", "text", "value", "key", "direction"] {
         if let Some(v) = arg_str(&a, k).filter(|v| !v.is_empty()) {
             req.insert(k.into(), json!(v));

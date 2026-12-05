@@ -32,7 +32,24 @@ function loadPlaywright() {
 
 const SNAP_PAGE_CHARS = Number(process.env.ARCNAVE_BROWSER_SNAPSHOT_CHARS || 9000);
 const TEXT_CUT = 160;
-const IDLE_MS = 30 * 60 * 1000;
+// Resource limits (web.browser_* in the harness config, sent with every request as req.limits). Production bug
+// (2026-12-05, WebVoyager dev on arc-browser6): every task is a new chat, a chat's context lived 30 min after its last
+// use, so 7+ renderers at 360-670 MB each (~3.7 GB) piled up and took the machine to 1.3 GB available. Playwright MCP
+// closes its context when the client session ends; Chrome's own tab discarding frees background tabs under memory
+// pressure. Here: the harness ends a chat's contexts when its run ends (action "end"), plus an idle TTL, an LRU cap on
+// contexts, a cap on tabs per context and a memory guard on the whole Chromium process tree.
+const LIM = { idleMs: 10 * 60 * 1000, maxContexts: 4, maxPages: 5, maxRssMb: 1536 };
+function setLimits(l) {
+  if (!l) return;
+  if (l.idle_min > 0) LIM.idleMs = l.idle_min * 60 * 1000;
+  if (l.max_contexts > 0) LIM.maxContexts = l.max_contexts;
+  if (l.max_tabs > 0) LIM.maxPages = l.max_tabs;
+  if (l.max_rss_mb >= 0) LIM.maxRssMb = l.max_rss_mb; // 0 = no guard
+}
+// a closed chat's cookies and storage (storageState, a few KB) and last URL, restored when it uses the browser again
+const parked = new Map();
+// why a chat's tabs were closed, told to it once on its next call
+const lostNote = new Map();
 const INTERACTIVE = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'checkbox', 'radio', 'switch',
   'slider', 'spinbutton', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'option', 'listbox']);
 
@@ -95,21 +112,43 @@ async function ensureBrowser() {
   const opts = { headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] };
   if (process.env.ARCNAVE_CHROMIUM_PATH) opts.executablePath = process.env.ARCNAVE_CHROMIUM_PATH;
   browser = await pw.chromium.launch(opts);
-  browser.on('disconnected', () => { browser = null; sessions.clear(); });
+  browser.on('disconnected', () => {
+    browser = null;
+    for (const k of sessions.keys()) if (!lostNote.has(k)) lostNote.set(k, 'the browser was restarted');
+    sessions.clear();
+  });
   return browser;
 }
 
 async function session(req) {
   let s = sessions.get(req.session);
   if (!s) {
+    // LRU: past maxContexts the least recently used idle chat is closed (its cookies are kept)
+    while (sessions.size >= LIM.maxContexts) {
+      let lru = null;
+      for (const [k, v] of sessions) if (!v.busy && (!lru || v.used < lru[1].used)) lru = [k, v];
+      if (!lru) break;
+      await closeSession(lru[0], `more than ${LIM.maxContexts} chats had the browser open`);
+    }
     const b = await ensureBrowser();
+    const saved = parked.get(req.session);
     const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true,
-      userAgent: undefined, locale: 'en-US' });
+      userAgent: undefined, locale: 'en-US', storageState: saved && saved.state ? saved.state : undefined });
+    parked.delete(req.session);
     s = { ctx, pages: [], cur: 0, last: null, allow: new Set(), downloadDir: null, used: Date.now(), blocked: null,
-      notes: [] };
+      notes: [], busy: 0, lastUrl: saved ? saved.url : '' };
     await ctx.route('**/*', (route) => guard(route, s));
     ctx.on('page', (p) => {
       if (!s.pages.includes(p)) { if (s.pages.length) s.notes.push('a new tab opened'); s.pages.push(p); s.cur = s.pages.length - 1; }
+      // tab cap: past maxPages the oldest other tab is closed
+      while (s.pages.length > LIM.maxPages) {
+        const old = s.pages.find((q) => q !== p);
+        if (!old) break;
+        s.pages.splice(s.pages.indexOf(old), 1);
+        s.cur = s.pages.indexOf(p);
+        s.notes.push(`the oldest tab was closed (at most ${LIM.maxPages} tabs)`);
+        old.close().catch(() => {});
+      }
       p.on('close', () => { const i = s.pages.indexOf(p); if (i >= 0) { s.pages.splice(i, 1); s.cur = Math.max(0, Math.min(s.cur, s.pages.length - 1)); } });
       p.on('download', (d) => saveDownload(s, d).catch(() => {}));
       p.on('dialog', (dlg) => { s.notes.push(`dialog "${dlg.message().slice(0, 200)}" accepted`); dlg.accept().catch(() => {}); });
@@ -140,12 +179,75 @@ async function saveDownload(s, d) {
   return dest;
 }
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [k, s] of sessions) {
-    if (now - s.used > IDLE_MS) { sessions.delete(k); s.ctx.close().catch(() => {}); }
+// Close one chat's context, keeping its cookies and storage for when it comes back.
+async function closeSession(key, reason) {
+  const s = sessions.get(key);
+  if (!s) return;
+  sessions.delete(key);
+  let state = null;
+  try { state = await Promise.race([s.ctx.storageState(), new Promise((r) => setTimeout(() => r(null), 3000))]); } catch (e) { state = null; }
+  const p = page(s);
+  parked.set(key, { state, url: (p && p.url()) || s.lastUrl || '', at: Date.now() });
+  while (parked.size > 64) parked.delete(parked.keys().next().value);
+  if (reason) lostNote.set(key, reason);
+  await s.ctx.close().catch(() => {});
+}
+
+// RSS of every process under this driver (Chromium, its renderers, GPU and utility processes; Playwright's Browser
+// does not expose the pid), from /proc; 0 where there is no /proc.
+function treeRssMb() {
+  if (!browser || !fs.existsSync('/proc/self/statm')) return 0;
+  const kids = new Map();
+  for (const d of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(d)) continue;
+    try {
+      const st = fs.readFileSync(`/proc/${d}/stat`, 'utf8');
+      const ppid = Number(st.slice(st.lastIndexOf(')') + 2).split(' ')[1]);
+      if (!kids.has(ppid)) kids.set(ppid, []);
+      kids.get(ppid).push(Number(d));
+    } catch (e) { /* gone */ }
   }
-}, 60000).unref();
+  let pages = 0;
+  const todo = [...(kids.get(process.pid) || [])];
+  while (todo.length) {
+    const pid = todo.pop();
+    try { pages += Number(fs.readFileSync(`/proc/${pid}/statm`, 'utf8').split(' ')[1]) || 0; } catch (e) { /* gone */ }
+    for (const c of kids.get(pid) || []) todo.push(c);
+  }
+  return Math.round(pages * 4096 / 1048576);
+}
+
+let sweeping = false;
+async function sweep() {
+  if (sweeping) return;
+  sweeping = true;
+  try {
+    const now = Date.now();
+    for (const [k, s] of [...sessions]) {
+      if (!s.busy && now - s.used > LIM.idleMs) await closeSession(k, `it was idle for ${Math.round(LIM.idleMs / 60000)} min`);
+    }
+    if (LIM.maxRssMb > 0 && browser && treeRssMb() > LIM.maxRssMb) {
+      const why = `the browser used more than ${LIM.maxRssMb} MB`;
+      const idle = [...sessions].filter(([, s]) => !s.busy).sort((a, b) => a[1].used - b[1].used);
+      for (const [k] of idle) await closeSession(k, why);
+      await new Promise((r) => setTimeout(r, 1500));
+      if (browser && treeRssMb() > LIM.maxRssMb) {
+        // still over with only busy chats left: restart Chromium (their calls fail and say so)
+        for (const [k] of [...sessions]) await closeSession(k, why);
+        const b = browser;
+        browser = null;
+        await b.close().catch(() => {});
+      }
+    }
+  } finally { sweeping = false; }
+}
+setInterval(() => { sweep().catch(() => {}); }, 15000).unref();
+
+function stats() {
+  let pages = 0;
+  for (const s of sessions.values()) pages += s.pages.length;
+  return { contexts: sessions.size, pages, parked: parked.size, rss_mb: treeRssMb() };
+}
 
 // ------------------------------------------------------------------ page helpers
 async function settle(p, ms) {
@@ -522,19 +624,40 @@ const ACTIONS = {
 
 async function handle(req) {
   const action = String(req.action || '');
+  setLimits(req.limits);
   if (action === 'ping') return { text: 'pong' };
+  // harness-only actions (not in the model's enum): end a chat's contexts when its run ends, counts, a sweep now
+  if (action === 'end') {
+    const p = String(req.session || '');
+    for (const k of [...sessions.keys()]) {
+      if (k === p || k.startsWith(p + '-sub')) await closeSession(k, 'the previous message ended');
+    }
+    return { text: 'ended', ...stats() };
+  }
+  if (action === 'stats') return { text: 'stats', ...stats() };
+  if (action === 'sweep') { await sweep(); return { text: 'swept', ...stats() }; }
   if (!ACTIONS[action]) throw new Error(`unknown action ${action}`);
   req.timeout_ms = Math.max(1000, Math.min(Number(req.timeout_ms) || 15000, 120000));
+  const key = String(req.session || '');
   const s = await session(req);
+  s.busy++;
   try {
     const r = await ACTIONS[action](s, req);
     const p = page(s);
     if (p) { r.url = p.url(); r.title = await p.title().catch(() => ''); }
+    const why = lostNote.get(key);
+    if (why) {
+      lostNote.delete(key);
+      if (action !== 'navigate' && action !== 'close') {
+        r.text = `[note] this chat's browser tabs were closed because ${why}; cookies and logins were kept` +
+          (s.lastUrl ? `. The last page was ${s.lastUrl}; navigate there again if you need it.` : '; navigate again.') + `\n${r.text}`;
+      }
+    }
     return r;
   } catch (e) {
     if (s.blocked) { const h = s.blocked; s.blocked = null; throw new Error(`${h} is a private or local address; the browser does not open it`); }
     throw e;
-  }
+  } finally { s.busy--; }
 }
 
 function send(o) { process.stdout.write(JSON.stringify(o) + '\n'); }

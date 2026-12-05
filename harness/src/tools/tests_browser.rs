@@ -110,6 +110,9 @@ const INDEX: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>S
 const PAGE2: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Page 2</title></head><body>
 <article><h1>Shipping</h1><p>Orders ship in 3 days.</p></article></body></html>"#;
 
+const TABS: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Tabs</title></head><body>
+<button onclick="for(let i=0;i<7;i++)window.open('/page2.html?'+i)">Open tabs</button></body></html>"#;
+
 async fn fixture_server() -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
@@ -124,6 +127,7 @@ async fn fixture_server() -> String {
                 let (ct, extra, body): (&str, &str, Vec<u8>) = match path.as_str() {
                     "/" | "/index.html" => ("text/html; charset=utf-8", "", INDEX.as_bytes().to_vec()),
                     "/page2.html" => ("text/html; charset=utf-8", "", PAGE2.as_bytes().to_vec()),
+                    "/tabs.html" => ("text/html; charset=utf-8", "", TABS.as_bytes().to_vec()),
                     "/files/prices.csv" => ("text/csv", "Content-Disposition: attachment; filename=\"prices.csv\"\r\n", b"item,price\nmug,120\npen,15\n".to_vec()),
                     _ => ("text/plain", "", b"nf".to_vec()),
                 };
@@ -219,7 +223,46 @@ async fn browser_end_to_end_on_a_fixture_site() {
     assert!(out.contains("restarted"), "{out}");
     let out = call(json!({"action": "navigate", "url": format!("{base}/page2.html")})).await;
     assert!(out.contains("Shipping"), "{out}");
+
+    // resource limits (production bug 2026-12-05: renderers of ended chats piled up to ~3.7 GB)
+    // tab cap: a page opening 7 tabs leaves at most 5
+    let snap = call(json!({"action": "navigate", "url": format!("{base}/tabs.html")})).await;
+    let _ = call(json!({"action": "click", "ref": ref_of(&snap, "button \"Open tabs\"")})).await;
+    let out = call(json!({"action": "tabs"})).await;
+    let n = out.lines().filter(|l| regex::Regex::new(r"^[* ] \d+: ").unwrap().is_match(l)).count();
+    assert!((1..=5).contains(&n), "{n} tabs:\n{out}");
+    // LRU: 5 more chats open the browser; at most 4 contexts stay open
+    let mut others = vec![];
+    for i in 0..5 {
+        let (c, _) = ctx_b(&format!("lru{i}"), true, Some(vec![format!("{base}/ open pannu")]));
+        let out = reg.call("web_browser", &c, json!({"action": "navigate", "url": format!("{base}/page2.html")})).await;
+        assert!(out.contains("Shipping"), "{out}");
+        others.push(c);
+    }
+    let st = driver_stats().await.expect("stats");
+    assert!(st["contexts"].as_u64().unwrap() <= 4, "{st}");
+    // every run ends: no context and no page is left
+    for c in others.iter().chain(std::iter::once(&ctx)) {
+        end_session(&c.session_id).await;
+    }
+    let st = driver_stats().await.expect("stats");
+    assert_eq!((st["contexts"].as_u64(), st["pages"].as_u64()), (Some(0), Some(0)), "{st}");
+    // the next message of a chat: told once, cookies kept
+    let out = call(json!({"action": "snapshot"})).await;
+    assert!(out.contains("tabs were closed because"), "{out}"); // LRU-evicted above, or ended
+    let out = call(json!({"action": "snapshot"})).await;
+    assert!(!out.contains("tabs were closed"), "{out}");
+    // memory guard: over the RSS limit, idle contexts close
+    let mut req = Map::new();
+    req.insert("action".into(), json!("sweep"));
+    req.insert("limits".into(), json!({"max_rss_mb": 1}));
+    let st = call_opt(req, 20_000, false).await.expect("sweep");
+    assert_eq!(st["contexts"].as_u64(), Some(0), "{st}");
+    let out = call(json!({"action": "navigate", "url": format!("{base}/page2.html")})).await;
+    assert!(out.contains("Shipping"), "after the guard, the browser works again: {out}");
     let _ = call(json!({"action": "close"})).await;
+    let st = driver_stats().await.expect("stats");
+    assert_eq!((st["contexts"].as_u64(), st["pages"].as_u64()), (Some(0), Some(0)), "{st}");
 }
 
 #[test]
