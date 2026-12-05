@@ -1,0 +1,25 @@
+# systemd user unit: install with
+#   mkdir -p ~/.config/systemd/user && cp arcmate.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now arcmate
+#   loginctl enable-linger $USER   # keep running after logout
+# The supervisor restarts serve itself; systemd restarts the supervisor if it dies.
+[Unit]
+Description=ArcMate persistent coworker (arcmate supervise)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/arc-harness/harness
+ExecStart=%h/.local/bin/arc-harness arcmate supervise --config %h/arc-harness/harness/arcmate/arcmate.yaml
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=20
+MemoryMax=3G
+TasksMax=512
+LimitNOFILE=8192
+Environment=RUST_BACKTRACE=1
+
+[Install]
+WantedBy=default.target

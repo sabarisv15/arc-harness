@@ -8,6 +8,7 @@
 //! changes except one `pub mod` line and one subcommand dispatch.
 
 pub mod cli;
+pub mod supervise;
 pub mod codemode;
 pub mod config;
 pub mod creds;

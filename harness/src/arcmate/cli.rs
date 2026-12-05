@@ -3,6 +3,7 @@
 //!   serve                      the live service: HTTP API + scheduler daemon + resume of interrupted work
 //!   repl [--session S]         chat in the terminal (confirmations and questions are asked inline)
 //!   run [--session S] TEXT     one message, headless; waits until the session is quiet, prints replies + usage
+//!   supervise [serve flags]   run serve under a watchdog (restart with backoff, heartbeat, health checks)
 //!   parity [--only a,b] [--no-net] [--out f.json] [--min-pass N] | parity --compare A.json B.json  (platform tasks)
 //!   scenarios [--only a,b]     the parity suite; writes <home>/scenarios/<model>-<time>.json and .md
 //!   fire EVENT [PAYLOAD]       trigger event automations (as the webhook would)
@@ -84,6 +85,18 @@ pub async fn main(args: Vec<String>) -> i32 {
         "serve" => serve(&f).await,
         "repl" => repl(&f).await,
         "run" => run(&f).await,
+        "supervise" => {
+            let cfg = match ArcMateConfig::load(&f.config) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("arcmate: {e}");
+                    return 1;
+                }
+            };
+            let serve_args: Vec<String> = args[1.min(args.len())..].to_vec();
+            return tokio::task::spawn_blocking(move || super::supervise::main(&serve_args, &cfg.home(), cfg.server.port))
+                .await.unwrap_or(1);
+        }
         "send-gate" => return super::runtime::send_gate_main(f.rest.first().map(String::as_str).unwrap_or("")),
         "parity" => {
             let mut pa = f.rest.clone();
@@ -161,6 +174,7 @@ async fn serve(f: &Flags) -> Result<(), String> {
     super::scheduler::spawn_loop(r.clone());
     let resumed = r.resume_all();
     let addr = super::server::serve(r.clone()).await?;
+    super::supervise::spawn_heartbeat(r.cfg.home(), r.cfg.server.port);
     println!("ArcMate serving on http://{addr} (models: {}; home {}; resumed {} session(s))",
              r.cfg.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "), r.cfg.home().display(), resumed.len());
     crate::applog::info(&format!("arcmate serve on {addr}"));
