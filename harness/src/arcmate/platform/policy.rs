@@ -50,10 +50,14 @@ pub fn lint_reply(reply: &str, tools: &[&str], allow_emoji: bool) -> Vec<Violati
         || Regex::new(r"(?i)\bestimated? (credit|credits) (usage|cost)").unwrap().is_match(reply) {
         v.push(Violation { rule: 15, detail: "estimates credit usage".into() });
     }
-    if reply.matches('!').count() >= 2 {
+    // text drafted for the user to send (between --- rules, in > quotes or code) is theirs, not our voice
+    let own = Regex::new(r"(?s)---.*?(---|$)|(?m)^\s*>.*$|```.*?```").unwrap().replace_all(reply, " ");
+    if own.matches('!').count() >= 2 {
         v.push(Violation { rule: 9, detail: "exclamation marks".into() });
     }
-    if Regex::new(r"(?m)^\s*\*[^*\s][^*]*\*\s*$|[^*]\*[A-Za-z][^*\n]{2,}\*[^*]").unwrap().is_match(reply) {
+    // bold and code spans are fine; only single-star emphasis counts (bullets "* x" and "2 * 3" do not)
+    let plain = Regex::new(r"\*\*[^*\n]+\*\*|`[^`\n]*`").unwrap().replace_all(reply, " ");
+    if Regex::new(r"(?m)(^|[^*\w])\*[^*\s]([^*\n]*[^*\s])?\*($|[^*\w])").unwrap().is_match(&plain) {
         v.push(Violation { rule: 9, detail: "markdown italics".into() });
     }
     v
@@ -94,6 +98,11 @@ mod tests {
         assert_eq!(lint_reply("I searched the web_searches archive", &tools, false).len(), 0, "word boundary");
         assert!(lint_reply("this is *very* important", &tools, false).iter().any(|v| v.detail.contains("italics")));
         assert!(lint_reply("this is **bold** text", &tools, false).is_empty());
+        assert!(lint_reply("Plan: - **Quick version** (2 * 3 pages): small. - **Full run**: more. Use `a*b*c`.", &tools, false).is_empty());
+        assert!(lint_reply("* one\n* two", &tools, false).is_empty());
+        assert!(lint_reply("Here you go:\n---\nHi sir, thanks! Sorry for the notice!\n---\nOr:\n> Will update you!\n> Thanks!", &tools, false).is_empty());
+        assert!(!lint_reply("Great! Done!", &tools, false).is_empty());
+        assert!(lint_reply("*Note:* careful", &tools, false).iter().any(|v| v.detail.contains("italics")));
     }
     #[test]
     fn busy_wait_and_confirm() {

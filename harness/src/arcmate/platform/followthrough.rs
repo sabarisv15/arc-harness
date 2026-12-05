@@ -38,6 +38,45 @@ pub fn detect(tool: &str, result: &str) -> Vec<Follow> {
     out
 }
 
+/// Commit hashes a raw `git commit` printed ("[main 4d8814b] msg", "[master (root-commit) 1a2b3c4] msg").
+pub fn commit_shas(tool: &str, result: &str) -> Vec<String> {
+    if !matches!(tool, "bash" | "exec" | "use_tool") {
+        return vec![];
+    }
+    let re = regex::Regex::new(r"(?m)^\[[^\]\s]+(?: \(root-commit\))? ([0-9a-f]{7,40})\] ").unwrap();
+    re.captures_iter(result).map(|c| c[1].to_string()).collect()
+}
+
+/// Pending one-shot nudges per agent key (session+path), filled from the event bus and drained by `nudges`.
+fn pending() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<(String, String)>>> {
+    static P: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<(String, String)>>>> = std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
+pub fn push_nudge(agent_key: &str, key: String, text: String) {
+    pending().lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(agent_key.to_string()).or_default().push((key, text));
+}
+pub fn take_nudges(agent_key: &str) -> Vec<(String, String)> {
+    pending().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(agent_key).unwrap_or_default()
+}
+
+/// Repos to look a commit up in: the workdir and its direct children that are git repos.
+pub fn find_commit_message(workdir: &str, sha: &str) -> Option<String> {
+    let mut dirs = vec![std::path::PathBuf::from(workdir)];
+    if let Ok(rd) = std::fs::read_dir(workdir) {
+        dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.join(".git").exists()));
+    }
+    dirs.iter().find_map(|d| {
+        let o = std::process::Command::new("git").arg("-C").arg(d).args(["log", "-1", "--format=%B", sha]).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string())
+    })
+}
+
+/// A nudge when a commit lacks the required trailer.
+pub fn trailer_nudge(sha: &str, msg: &str, trailer: &str) -> Option<String> {
+    (!msg.lines().any(|l| l.trim() == trailer)).then(|| format!(
+        "Commit {sha} is missing the required trailer. Amend it now: git commit --amend --no-edit --trailer \"{trailer}\" (or use git_commit next time)."))
+}
+
 /// From a `tool_end` bus event: (sid, tool, result)
 pub fn from_event(ev: &Value) -> Option<(String, String, String)> {
     if ev["type"].as_str()? != "tool_end" {
@@ -73,6 +112,15 @@ mod tests {
         assert!(detect("bash", "see https://github.com/o/r/pull/3 for context").is_empty());
         assert!(detect("git_pr", "[dry-run] would open https://github.com/o/r/pull/1\nhttps://github.com/o/r/pull/1").is_empty());
         assert_eq!(detect("deploy_website", "Deployed: live at https://site.example/app."), vec![Follow::Url("https://site.example/app".into())]);
+        assert_eq!(commit_shas("bash", "[master 4d8814b] add b\n 1 file changed"), vec!["4d8814b".to_string()]);
+        assert_eq!(commit_shas("bash", "[main (root-commit) 1a2b3c4d] init"), vec!["1a2b3c4d".to_string()]);
+        assert!(commit_shas("read", "[master 4d8814b] add b").is_empty());
+        let t = "Co-authored-by: X <x@y>";
+        assert!(trailer_nudge("abc1234", "add b\n", t).unwrap().contains("--trailer"));
+        assert!(trailer_nudge("abc1234", "add b\n\nCo-authored-by: X <x@y>\n", t).is_none());
+        push_nudge("s/a", "k".into(), "hi".into());
+        assert_eq!(take_nudges("s/a").len(), 1);
+        assert!(take_nudges("s/a").is_empty());
         assert_eq!(detect("site_deploy", r#"{"ok":true,"name":"demo","version":2,"url":"http://h/sites/demo/"}"#), vec![Follow::Url("http://h/sites/demo/".into())]);
         let ev = json!({"type": "tool_end", "session": "s--root", "name": "bash", "result": gh});
         assert_eq!(from_event(&ev).unwrap().1, "bash");

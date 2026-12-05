@@ -431,6 +431,14 @@ async fn follow_loop(r: Arc<Runtime>) {
             }
             let Some((sid, tool, result)) = followthrough::from_event(&ev) else { continue };
             let Some(a) = r.agent_by_sid(&sid) else { continue };
+            for sha in followthrough::commit_shas(&tool, &result) {
+                let trailer = pcfg(&r)["git"]["trailer"].as_str().unwrap_or(gitflow::DEFAULT_TRAILER).to_string();
+                let (wd, key) = (a.workdir.clone(), format!("{}{}", a.session, a.path));
+                let msg = tokio::task::spawn_blocking(move || followthrough::find_commit_message(&wd, &sha).map(|m| (sha, m))).await.ok().flatten();
+                if let Some(n) = msg.and_then(|(sha, m)| followthrough::trailer_nudge(&sha, &m, &trailer).map(|n| (sha, n))) {
+                    followthrough::push_nudge(&key, format!("trailer:{}", n.0), n.1);
+                }
+            }
             for f in followthrough::detect(&tool, &result) {
                 let (kind, target, every) = match f {
                     followthrough::Follow::Pr(u) => ("pr", u, 120.0),
@@ -568,7 +576,10 @@ impl Extension for Area {
         let o = owner(agent);
         st.stalled_jobs = jobs::stalled(&o, nudges::JOB_QUIET_S);
         st.unread_jobs = jobs::unread_finished(&o);
-        nudges::fresh(&format!("{}{}", agent.session, agent.path), nudges::compute(&st))
+        let key = format!("{}{}", agent.session, agent.path);
+        let mut all = nudges::compute(&st);
+        all.extend(followthrough::take_nudges(&key));
+        nudges::fresh(&key, all)
     }
     fn route_model(&self, r: &Runtime, task: &str) -> Option<String> {
         spawn::route(&r.cfg.models, &pcfg(r), task, "worker").map(|(id, _)| id)
