@@ -168,6 +168,7 @@ fn areas() -> Vec<Box<dyn Extension>> {
         super::media_desktop::extension(),
         super::memory_research::extension(),
         super::platform::extension(),
+        super::orch::register(),
     ]
 }
 
