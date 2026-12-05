@@ -114,12 +114,12 @@ const TABS: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Ta
 <button onclick="for(let i=0;i<7;i++)window.open('/page2.html?'+i)">Open tabs</button></body></html>"#;
 
 // A store page as on bonfire.com (bug from benchmark logs, WebVoyager ArXiv--25): a long about text next to a product
-// grid whose cards render only as the bottom comes into view.
+// grid whose cards each render only once they come into view.
 const LAZY: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Store</title></head><body>
 <div id="about"><h2>About</h2><p>Official merchandise. Every purchase supports open science and the people who keep it running. We print on demand, ship worldwide, and send all proceeds to the archive. Thanks for wearing the logo and telling your friends about it.</p></div>
-<div style="visibility:hidden"><div id="grid" style="visibility:visible"></div></div><div id="more" style="height:10px"></div>
-<script>let n=0;const add=()=>{for(let k=0;k<2&&n<6;k++){n++;const a=document.createElement('a');a.href='/p'+n;a.innerHTML='<div style="height:900px"><h3>Gift item '+n+'</h3><span>$'+(10+n)+'</span></div>';document.getElementById('grid').appendChild(a)}};
-add();new IntersectionObserver(e=>{if(e.some(x=>x.isIntersecting))setTimeout(add,100)}).observe(document.getElementById('more'));</script>
+<div style="visibility:hidden"><div id="grid" style="visibility:visible"></div></div>
+<script>const g=document.getElementById('grid');for(let n=1;n<=6;n++){const a=document.createElement('a');a.href='/p'+n;a.style.cssText='display:block;height:900px';g.appendChild(a);
+new IntersectionObserver((e,o)=>{if(e[0].isIntersecting){o.disconnect();a.innerHTML='<h3>Gift item '+n+'</h3><span>$'+(10+n)+'</span>'}}).observe(a)}</script>
 </body></html>"#;
 
 async fn fixture_server() -> String {
@@ -205,8 +205,10 @@ async fn browser_end_to_end_on_a_fixture_site() {
     // lazy grid: extract scrolls through the page first (Crawl4AI scan_full_page) and keeps the product cards
     let snap = call(json!({"action": "navigate", "url": format!("{base}/lazy.html")})).await;
     assert!(!snap.contains("Gift item 6"), "the grid should still be unloaded here:\n{snap}");
+    // the model scrolls first with one big jump; extract still reads every card
+    let _ = call(json!({"action": "scroll", "direction": "down", "amount": 3})).await;
     let out = call(json!({"action": "extract"})).await;
-    assert!(out.contains("Gift item 6") && out.contains("$16") && out.contains("Gift item 1"), "{out}");
+    assert!(out.contains("Gift item 6") && out.contains("$16") && out.contains("Gift item 2"), "{out}");
     let snap = call(json!({"action": "snapshot"})).await;
     assert!(snap.contains("Gift item 6"), "{snap}");
     let _ = call(json!({"action": "back"})).await;

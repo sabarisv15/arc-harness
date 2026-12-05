@@ -366,12 +366,15 @@ async function scanFullPage(s, p) {
   s.scanned = url;
   const start = Date.now();
   const y0 = await p.evaluate(() => window.scrollY).catch(() => 0);
+  // from the top, in steps shorter than the viewport: cards that load as each one comes into view are skipped by a
+  // jump (bonfire.com: after one 2100 px scroll only 2 of 6 products ever loaded)
+  await p.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
   await p.mouse.move(640, 400).catch(() => {});
-  for (let i = 0; i < 15 && Date.now() - start < 6000; i++) {
+  for (let i = 0; i < 20 && Date.now() - start < 7000; i++) {
     const end = await p.evaluate(() => window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 50).catch(() => true);
     if (end) break;
-    await p.mouse.wheel(0, 800).catch(() => {});
-    await p.waitForTimeout(300);
+    await p.mouse.wheel(0, 600).catch(() => {});
+    await p.waitForTimeout(250);
   }
   await settle(p, 2000);
   await p.evaluate((y) => window.scrollTo(0, y), y0).catch(() => {});
