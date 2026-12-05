@@ -428,6 +428,7 @@ impl Runtime {
         if a.closed.load(Ordering::SeqCst) {
             return Err(format!("{to} was interrupted and closed"));
         }
+        let priority = if from != "user" && super::ext::mail_class(kind, text) == Some("lifecycle") { "low" } else { priority };
         let id = self.store.add_mail(session, to, from, priority, kind, text);
         if priority == "high" {
             if a.busy.load(Ordering::SeqCst) {
@@ -454,6 +455,12 @@ impl Runtime {
         if !files.is_empty() {
             let paths: Vec<String> = files.iter().filter_map(|f| f["path"].as_str().map(String::from)).collect();
             t += &format!("\n\n[attachments saved in your workspace: {}]", paths.join(", "));
+        }
+        for note in super::ext::screen_input(text) {
+            t += &format!("\n\n[system note] {note}");
+        }
+        for c in super::ext::turn_context(self, session, text) {
+            t += &format!("\n[context] {c}");
         }
         self.deliver(session, &a.path, "user", "high", "user", &t)?;
         Ok(id)
@@ -534,6 +541,10 @@ impl Runtime {
                                                        m["text"].as_str().unwrap_or(""), m["ts"].as_f64().unwrap_or(now()),
                                                        self.cfg.scheduler.utc_offset_min))
                 .collect::<Vec<_>>().join("\n\n");
+            let mut text = text;
+            for n in super::ext::nudges(&self, &a) {
+                text += &format!("\n\n[reminder] {n}");
+            }
             let only_background = mail.iter().all(|m| m["from"] != "user");
             self.turn(&a, &text, only_background).await;
         }

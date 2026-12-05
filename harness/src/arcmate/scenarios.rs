@@ -67,10 +67,10 @@ pub async fn run_suite(r: Arc<Runtime>, f: &Flags) -> Result<(), String> {
     super::scheduler::spawn_loop(r.clone());
     let model = r.endpoint(None).map(|e| e.id).unwrap_or_default();
     let names: Vec<&str> = if f.only.is_empty() { ALL.to_vec() } else { ALL.iter().copied().filter(|n| f.only.iter().any(|o| o == n)).collect() };
-    let stamp = super::cron::local_string(now(), r.cfg.scheduler.utc_offset_min).replace([' ', ':'], "").replace('-', "");
+    let stamp: String = super::cron::local_string(now(), r.cfg.scheduler.utc_offset_min).chars().filter(|c| c.is_ascii_digit()).take(12).collect();
     let mut rows = vec![];
     for name in names {
-        let tag = format!("sc{}_{}", &stamp[4..], name).replace('+', "");
+        let tag = format!("sc{}_{}", stamp.get(4..).unwrap_or(&stamp), name);
         let mut c = Ctx { r: r.clone(), tag, sessions: vec![] };
         let t0 = now();
         eprintln!("== scenario {name} ({model})");

@@ -77,10 +77,16 @@ pub struct ExtRequest {
     /// path segments, url-decoded (`/v1/connectors/x` -> ["v1", "connectors", "x"])
     pub segments: Vec<String>,
     pub query: String,
+    /// request headers, names lowercased
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
 impl ExtRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let n = name.to_ascii_lowercase();
+        self.headers.iter().find(|(k, _)| *k == n).map(|(_, v)| v.as_str())
+    }
     pub fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
@@ -113,6 +119,41 @@ pub trait Extension: Send + Sync {
         None
     }
     fn start(&self, _r: Arc<Runtime>) {}
+    /// Path prefixes served without the bearer token (webhooks, OAuth callbacks, one-time forms); the extension
+    /// must authenticate those requests itself (signatures, one-time state).
+    fn public_paths(&self) -> Vec<&'static str> {
+        vec![]
+    }
+
+    // ---- behaviour hooks (cheap, synchronous; defaults do nothing)
+    /// Before a file is shared with the user: Err refuses the share with that text; Ok(warnings) are appended.
+    fn before_share(&self, _path: &std::path::Path) -> Result<Vec<String>, String> {
+        Ok(vec![])
+    }
+    /// A user message arrives: Some(note) is added to that turn as a system note.
+    fn screen_input(&self, _text: &str) -> Option<String> {
+        None
+    }
+    /// Extra per-message context appended to user mail (time, location, language, ...).
+    fn turn_context(&self, _r: &Runtime, _session: &str, _user_text: &str) -> Option<String> {
+        None
+    }
+    /// Reminders queued at the start of each agent turn.
+    fn nudges(&self, _r: &Runtime, _agent: &Agent) -> Vec<String> {
+        vec![]
+    }
+    /// Model endpoint id for a helper spawned without an explicit model.
+    fn route_model(&self, _r: &Runtime, _task: &str) -> Option<String> {
+        None
+    }
+    /// Access control: kind is "tool" | "skill" | "connector".
+    fn allowed(&self, _r: &Runtime, _session: &str, _kind: &str, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
+    /// Mail class: Some("lifecycle") delivers at low priority (no wake, no ack).
+    fn mail_class(&self, _kind: &str, _text: &str) -> Option<&'static str> {
+        None
+    }
 }
 
 /// The registered areas, one line each. Each worker owns `src/arcmate/<area>/`.
@@ -158,6 +199,66 @@ pub fn migrate(store: &super::store::Store) {
             }
         }
     }
+}
+
+pub fn is_public(path: &str) -> bool {
+    all().iter().any(|e| e.public_paths().iter().any(|p| path.starts_with(p)))
+}
+
+pub fn before_share(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut w = vec![];
+    for e in all() {
+        w.extend(e.before_share(path)?);
+    }
+    Ok(w)
+}
+
+pub fn screen_input(text: &str) -> Vec<String> {
+    all().iter().filter_map(|e| e.screen_input(text)).collect()
+}
+
+pub fn turn_context(r: &Runtime, session: &str, user_text: &str) -> Vec<String> {
+    all().iter().filter_map(|e| e.turn_context(r, session, user_text)).collect()
+}
+
+pub fn nudges(r: &Runtime, agent: &Agent) -> Vec<String> {
+    all().iter().flat_map(|e| e.nudges(r, agent)).collect()
+}
+
+pub fn route_model(r: &Runtime, task: &str) -> Option<String> {
+    all().iter().find_map(|e| e.route_model(r, task))
+}
+
+pub fn allowed(r: &Runtime, session: &str, kind: &str, name: &str) -> Result<(), String> {
+    for e in all() {
+        e.allowed(r, session, kind, name)?;
+    }
+    Ok(())
+}
+
+pub fn mail_class(kind: &str, text: &str) -> Option<&'static str> {
+    all().iter().find_map(|e| e.mail_class(kind, text))
+}
+
+/// Images an extension tool returns as `[[image:/abs/path]]` lines: attached to the tool result for the model.
+pub fn take_images(ctx: &crate::tools::ToolContext, out: String) -> String {
+    if !out.contains("[[image:") {
+        return out;
+    }
+    let mut keep = vec![];
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some(p) = t.strip_prefix("[[image:").and_then(|x| x.strip_suffix("]]")) {
+            if let Ok(data) = std::fs::read(p) {
+                let mime = if p.ends_with(".jpg") || p.ends_with(".jpeg") { "image/jpeg" } else if p.ends_with(".webp") { "image/webp" } else { "image/png" };
+                crate::tools::docs::attach_image(ctx, data, mime, p);
+                keep.push(format!("[image attached: {p}]"));
+                continue;
+            }
+        }
+        keep.push(line.to_string());
+    }
+    keep.join("\n")
 }
 
 pub fn start(r: &Arc<Runtime>) {

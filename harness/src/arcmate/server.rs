@@ -20,7 +20,7 @@ pub async fn serve(r: Arc<Runtime>) -> Result<String, String> {
         let token = token.clone();
         Box::pin(async move {
             let path = req.uri().path().to_string();
-            let open = path == "/health" || path.starts_with("/sites/") || path == "/";
+            let open = path == "/health" || path.starts_with("/sites/") || path == "/" || super::ext::is_public(&path);
             if !token.is_empty() && !open {
                 let ok = req.headers().get("authorization").and_then(|v| v.to_str().ok()).map(|v| v.trim_start_matches("Bearer ").trim() == token)
                     .unwrap_or(false) || req.uri().query().and_then(|q| http::query_param(q, "token")).is_some_and(|t| t == token);
@@ -193,8 +193,10 @@ async fn route(r: Arc<Runtime>, req: Request<hyper::body::Incoming>) -> R {
         }
         _ => {
             let segments: Vec<String> = seg.iter().map(|x| x.to_string()).collect();
+            let headers: Vec<(String, String)> = req.headers().iter()
+                .map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or("").to_string())).collect();
             let (_, body) = http::body_bytes(req, 32 << 20).await.map_err(bad)?;
-            let er = super::ext::ExtRequest { method: m.to_string(), segments, query: q.clone(), body: body.to_vec() };
+            let er = super::ext::ExtRequest { method: m.to_string(), segments, query: q.clone(), headers, body: body.to_vec() };
             match super::ext::route(r.clone(), &er).await {
                 Some(super::ext::ExtResponse::Json(c, v)) => Ok(http::json(c, &v)),
                 Some(super::ext::ExtResponse::Bytes(c, ct, b)) => Ok(http::text(c, &ct, b)),

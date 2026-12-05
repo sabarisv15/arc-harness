@@ -308,6 +308,7 @@ pub fn dispatch<'a>(name: &'a str, ctx: &'a ToolContext, a: Args) -> ToolFuture<
 async fn dispatch_inner(name: &str, ctx: &ToolContext, a: Args) -> Result<String, String> {
     let (r, ag) = me(ctx)?;
     let sp = spec(name).ok_or(format!("unknown ArcMate tool {name}"))?;
+    super::ext::allowed(&r, &ag.session, if name == "connectors" { "connector" } else { "tool" }, name)?;
     if sp.root_only && !ag.is_root() {
         return Err(format!("{name} is only for the session's main agent; report to your parent instead"));
     }
@@ -351,7 +352,8 @@ async fn dispatch_inner(name: &str, ctx: &ToolContext, a: Args) -> Result<String
         "spawn_agent" => {
             let task = s(&a, "task");
             let miss = super::prompt::brief_missing(task);
-            let o = SpawnOpts { model: a.get("model").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from),
+            let o = SpawnOpts { model: a.get("model").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from)
+                                    .or_else(|| super::ext::route_model(&r, task)),
                                 effort: a.get("effort").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from),
                                 isolated: b(&a, "isolated"), name: None, attachments: list(&a, "attachments") };
             let child = r.spawn(&sess, &ag.path, s(&a, "name"), task, o)?;
@@ -555,7 +557,8 @@ async fn dispatch_inner(name: &str, ctx: &ToolContext, a: Args) -> Result<String
             Ok(format!("profile {} saved (applies to new sessions)", s(&a, "field")))
         }
         _ => match super::ext::tool(name) {
-            Some(t) => (t.handler)(super::ext::ExtCall { runtime: r.clone(), agent: ag.clone(), args: a, workdir: ctx.workdir.clone() }).await,
+            Some(t) => (t.handler)(super::ext::ExtCall { runtime: r.clone(), agent: ag.clone(), args: a, workdir: ctx.workdir.clone() })
+                .await.map(|o| super::ext::take_images(ctx, o)),
             None => Err(format!("{name} has no handler")),
         },
     }
@@ -570,6 +573,11 @@ pub async fn call_any(ctx: &ToolContext, name: &str, args: Args) -> String {
         };
     }
     let Ok((r, ag)) = me(ctx) else { return "[error] no agent".into() };
+    let kind = if name == "load_skill" { "skill" } else { "tool" };
+    let what = if kind == "skill" { args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string() } else { name.to_string() };
+    if let Err(e) = super::ext::allowed(&r, &ag.session, kind, &what) {
+        return format!("[denied] {e}");
+    }
     let allowed = allowlist(&r.cfg, !ag.is_root(), true);
     if !allowed.iter().any(|t| t == name) {
         return format!("[error] {name} is not available in exec");
@@ -617,6 +625,7 @@ fn share_paths(r: &Runtime, ag: &Agent, paths: &[String]) -> Result<Vec<Value>, 
         let src = resolve_in(&ag.workdir, p).ok_or(format!("no file {p} (paths are relative to {})", ag.workdir))?;
         let name = src.file_name().unwrap_or_default().to_string_lossy().to_string();
         let v = super::extras::validate_file(&src)?;
+        let warn = super::ext::before_share(&src)?;
         let dir = r.cfg.home().join("files").join(&ag.session);
         let _ = std::fs::create_dir_all(&dir);
         let n = r.store.artifacts(&ag.session).iter().filter(|x| x["name"] == name.as_str()).count() + 1;
@@ -625,7 +634,7 @@ fn share_paths(r: &Runtime, ag: &Agent, paths: &[String]) -> Result<Vec<Value>, 
         let size = std::fs::metadata(&dst).map(|m| m.len() as i64).unwrap_or(0);
         let id = r.store.add_artifact(&ag.session, &name, &dst.display().to_string(), &v.0, size, &v.1);
         out.push(json!({"artifact_id": id, "name": name, "version": n, "mime": v.0, "size": size, "path": dst.display().to_string(),
-                        "url": format!("/v1/files/{id}")}));
+                        "url": format!("/v1/files/{id}"), "warnings": warn}));
     }
     Ok(out)
 }
