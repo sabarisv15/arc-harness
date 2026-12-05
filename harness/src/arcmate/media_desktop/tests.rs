@@ -648,6 +648,7 @@ if (!pw) pw = require('playwright');
 "#;
 
 /// The real MV3 extension in Chromium (headed on Xvfb) answering local_browser commands over the relay.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_chromium_extension_bridge() {
     let np = format!("{}/node_modules", std::env::var("HOME").unwrap_or_default());

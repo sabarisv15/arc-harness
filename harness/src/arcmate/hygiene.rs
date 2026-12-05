@@ -620,6 +620,17 @@ fn still_same(proc_root: &Path, p: &Proc) -> bool {
         .map(|(_, _, _, _, st)| st == p.start).unwrap_or(false)
 }
 
+#[cfg(unix)]
+fn send_signal(pid: u32, kill: bool) {
+    unsafe {
+        libc::kill(pid as i32, if kill { libc::SIGKILL } else { libc::SIGTERM });
+    }
+}
+
+/// No /proc on Windows, so nothing is ever planned for reaping there.
+#[cfg(not(unix))]
+fn send_signal(_pid: u32, _kill: bool) {}
+
 fn reap(proc_root: &Path, me: u32, tag: &str, cfg: &HygieneCfg) -> Vec<Value> {
     let hz = clk_tck();
     let all = scan(proc_root, my_uid(proc_root, me));
@@ -630,9 +641,7 @@ fn reap(proc_root: &Path, me: u32, tag: &str, cfg: &HygieneCfg) -> Vec<Value> {
     let mut done = vec![];
     for (p, _) in &plan {
         if still_same(proc_root, p) {
-            unsafe {
-                libc::kill(p.pid as i32, libc::SIGTERM);
-            }
+            send_signal(p.pid, false);
         }
     }
     let t0 = std::time::Instant::now();
@@ -642,9 +651,7 @@ fn reap(proc_root: &Path, me: u32, tag: &str, cfg: &HygieneCfg) -> Vec<Value> {
     for (p, r) in &plan {
         let mut sig = "TERM";
         if still_same(proc_root, p) {
-            unsafe {
-                libc::kill(p.pid as i32, libc::SIGKILL);
-            }
+            send_signal(p.pid, true);
             sig = "KILL";
         }
         done.push(json!({"ts": now_s(), "pid": p.pid, "comm": p.comm, "reason": r, "signal": sig}));
@@ -815,6 +822,7 @@ mod tests {
 
     /// Real processes: a detached child that carries our marker is found as an orphan and killed; a kept one is not.
     #[test]
+    #[cfg(target_os = "linux")]
     fn reaps_a_real_orphan_on_linux() {
         if !Path::new("/proc/self/stat").exists() {
             return;
