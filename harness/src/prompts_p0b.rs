@@ -120,7 +120,8 @@ pub const OFFICE_PROPORTION_NOTE: &str = "[Office files: do the simplest thing t
 libraries (python-docx, openpyxl, python-pptx) for what they cover and raw XML only for what they lack; change only what \
 was asked and keep the rest as it is. Build a long script in small parts and run each part as you go. Check the result \
 once at the end with a cheap check (reopen the file and print the changed parts, or one render); compare against \
-pictures or pixels only when the task asks for a visual match.]";
+pictures or pixels only when the task asks for a visual match. Keep backups and test copies outside the output folder \
+(in a temp folder), so it ends with only the requested files.]";
 
 pub const P0B_EDITS: &[(&str, &str, &str)] = &[
     ("CRISIS", r#"
