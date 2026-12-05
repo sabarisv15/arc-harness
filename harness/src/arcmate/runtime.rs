@@ -552,7 +552,11 @@ impl Runtime {
                 text += &format!("\n\n[reminder] {n}");
             }
             let only_background = mail.iter().all(|m| m["from"] != "user");
+            // the turn's input survives a crash: a restart re-delivers it (state is saved only at the turn's end)
+            let key = format!("inflight.{}", a.orch_sid);
+            self.store.kv_set(&key, &json!({"text": text, "background": only_background}).to_string());
             self.turn(&a, &text, only_background).await;
+            self.store.kv_del(&key);
         }
     }
 
@@ -683,14 +687,12 @@ impl Runtime {
                 let a = self.make_agent(&sid, p, &g("parent"), &g("task"), &g("model"), &g("effort"), &g("workdir"),
                                         p.rsplit('/').next().unwrap_or(""));
                 if ag["status"] == "running" {
-                    self.store.add_mail(&sid, p, "system", "high", "resume",
-                                        "The service restarted while you were working. Continue your task from where you left off.");
+                    self.requeue_inflight(&sid, p, &a.orch_sid);
                     a.wake.notify_one();
                 }
             }
             if agents.iter().any(|a| a["path"] == "/root" && a["status"] == "running") {
-                self.store.add_mail(&sid, "/root", "system", "high", "resume",
-                                    "The service restarted during your last turn. Continue the user's request from where you left off.");
+                self.requeue_inflight(&sid, "/root", &root.orch_sid);
             }
             root.wake.notify_one();
             for a in self.session_agents(&sid) {
@@ -699,6 +701,19 @@ impl Runtime {
             out.push(sid);
         }
         out
+    }
+
+    /// Re-deliver the input of a turn a restart cut short, with a note to check for partial work first.
+    fn requeue_inflight(&self, session: &str, path: &str, orch_sid: &str) {
+        let key = format!("inflight.{orch_sid}");
+        let v: Value = self.store.kv_get(&key).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        let text = v["text"].as_str().unwrap_or("");
+        let note = "The service restarted while you were working on the message below. Check the workspace for work \
+                    already done (files, finished commands) and continue from there; do not redo finished steps.";
+        let body = if text.is_empty() { note.to_string() } else { format!("{note}\n\n<interrupted_turn>\n{text}\n</interrupted_turn>") };
+        let from = if v["background"].as_bool().unwrap_or(false) || text.is_empty() { "system" } else { "user" };
+        self.store.add_mail(session, path, from, "high", "resume", &body);
+        self.store.kv_del(&key);
     }
 
     /// Drop a session's live agents (they keep their saved state); the next message rebuilds them from disk, exactly

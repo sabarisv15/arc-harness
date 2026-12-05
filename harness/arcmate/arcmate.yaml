@@ -38,7 +38,7 @@ team:
   max_concurrent: 4
   max_agents: 12
   max_depth: 2
-  isolated_workspaces: true
+  isolated_workspaces: false
   sub_max_steps: 40
 
 scheduler: {enabled: true, tick_s: 5, utc_offset_min: 330}

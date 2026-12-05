@@ -124,6 +124,10 @@ impl Store {
     pub fn kv_get(&self, k: &str) -> Option<String> {
         self.q("SELECT v FROM kv WHERE k=?", &[k.into()]).ok()?.first().map(|r| s(&r[0]))
     }
+    pub fn kv_del(&self, k: &str) {
+        let _ = self.x("DELETE FROM kv WHERE k=?", &[k.into()]);
+    }
+
     pub fn kv_set(&self, k: &str, v: &str) {
         let _ = self.x("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", &[k.into(), v.into()]);
     }

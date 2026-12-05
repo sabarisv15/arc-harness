@@ -118,7 +118,7 @@ pub fn builtin_specs() -> Vec<Spec> {
                must hold Objective, Context, Deliverable, Boundaries, Done-when.",
               obj(json!({"name": st("short task name, e.g. research_a (becomes /root/research_a)"), "task": st("the full brief"),
                          "model": st("model id override (see list_models)"), "effort": st("reasoning effort override"),
-                         "isolated": {"type": "boolean", "description": "own workspace folder"},
+                         "isolated": {"type": "boolean", "description": "own empty workspace (it cannot see your files; pass what it needs as attachments). Default: shares your workspace; use lease for shared files"},
                          "attachments": {"type": "array", "items": {"type": "string"}, "description": "files to hand over"}}), &["name", "task"])),
         spec!("message_agent", "team", true, false, false,
               "Send mail to another agent of this session (/root or /root/<name>). priority high wakes it or reaches it mid-turn; low waits for its next turn.",
