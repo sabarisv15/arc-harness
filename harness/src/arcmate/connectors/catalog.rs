@@ -19,11 +19,12 @@ fn mcp_http(url: &str) -> Kind {
 pub fn builtin() -> Vec<ConnectorDef> {
     vec![
         d("github", "GitHub", "Repositories, issues, pull requests and CI via the gh CLI.",
-          Kind::Cli { bin: "gh".into(), auth_check: vec!["gh".into(), "auth".into(), "status".into()],
+          Kind::Cli { bin: "gh".into(), auth_check: vec!["gh".into(), "auth".into(), "token".into()], auth_ok: String::new(),
                       usage: "Use `gh` and `git` via bash.".into() },
           Auth::CliLogin { hint: "Run `gh auth login` in a terminal.".into() }, &["git", "pr", "repo", "code", "issues", "ci"]),
         d("google_drive", "Google Drive", "Drive, Docs, Sheets and Slides via the gws CLI.",
-          Kind::Cli { bin: "gws".into(), auth_check: vec![], usage: "Use `gws` via bash.".into() },
+          Kind::Cli { bin: "gws".into(), auth_check: vec!["gws".into(), "auth".into(), "status".into()],
+                      auth_ok: "/credential_source!=none".into(), usage: "Use `gws` via bash.".into() },
           Auth::CliLogin { hint: "Run `gws auth login`.".into() }, &["docs", "sheets", "slides", "files", "google"]),
         d("notion", "Notion", "Pages and databases through Notion's hosted MCP server.", mcp_http("https://mcp.notion.com/mcp"),
           Auth::Oauth, &["notes", "wiki", "pages", "database"]),

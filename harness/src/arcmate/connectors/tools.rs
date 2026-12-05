@@ -59,8 +59,8 @@ pub async fn connect(r: &Arc<Runtime>, h: &Hub, session: &str, id: &str, account
             return Ok(format!("{id} needs no sign-in; account {account} is CONNECTED."));
         }
         Auth::CliLogin { hint } => {
-            if let Kind::Cli { bin, auth_check, .. } = &def.kind {
-                let (st, _) = super::cli::probe(bin, auth_check).await;
+            if let Kind::Cli { bin, auth_check, auth_ok, .. } = &def.kind {
+                let (st, _) = super::cli::probe(bin, auth_check, auth_ok).await;
                 h.store_lock().upsert_account(id, "cli", bin, st, None)?;
                 if st == ConnState::Connected {
                     return Ok(format!("{bin} is installed and signed in; {id} is CONNECTED. Use it via bash."));

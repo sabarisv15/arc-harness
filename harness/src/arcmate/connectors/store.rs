@@ -71,6 +71,9 @@ pub enum Kind {
         /// command whose exit 0 means "signed in" (empty: present on PATH is enough)
         #[serde(default)]
         auth_check: Vec<String>,
+        /// extra rule on the check's JSON stdout, `/pointer!=value` or `/pointer==value` (for CLIs that exit 0 when signed out)
+        #[serde(default)]
+        auth_ok: String,
         #[serde(default)]
         usage: String,
     },

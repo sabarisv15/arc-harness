@@ -82,6 +82,13 @@ impl Hub {
                 }
             }
         }
+        // a CLI's sign-in from an earlier run is not trusted until it is probed again (start() re-checks at once)
+        let cli_ids: Vec<String> = st.defs.iter().filter(|d| matches!(d.kind, store::Kind::Cli { .. })).map(|d| d.id.clone()).collect();
+        for id in cli_ids {
+            if st.account(&id, Some("cli")).is_some() {
+                let _ = st.set_state(&id, "cli", store::ConnState::TemporarilyUnavailable, "sign-in not checked yet", None);
+            }
+        }
         let router = Arc::new(channels::Router::new(&dir, vault.clone(), telegram_api, slack_api));
         let data = premium::load(&dir.parent().map(|p| p.join("data")).unwrap_or_else(|| dir.join("data")));
         Hub { hooks: webhooks::Hooks::open(&dir), store: Mutex::new(st), vault, mcp: Default::default(), router, data,
@@ -184,7 +191,11 @@ impl Extension for Area {
         tokio::spawn(channels::forward_loop(router));
         let h2 = h.clone();
         tokio::spawn(async move {
-            cli::refresh(&h2.store).await;
+            // sign-in is re-checked every RECHECK_S so `<clis>` and discovery stay true (a CLI can be logged out meanwhile)
+            loop {
+                cli::refresh(&h2.store).await;
+                tokio::time::sleep(std::time::Duration::from_secs(cli::RECHECK_S)).await;
+            }
         });
         tokio::spawn(questions::approval_bridge(r.clone(), h.clone()));
         if r.cfg.ext_config("connectors")["telegram_poll"] == true {
