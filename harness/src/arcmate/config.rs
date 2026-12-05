@@ -210,7 +210,7 @@ impl Default for SafetyConfig {
         Self { confirm_timeout_s: 0, headless_answer: "deny".into(),
                always_confirm: vec!["send_email".into(), "notify".into(), "deploy_website".into(), "publish".into(),
                                     "site_deploy".into()],
-               send_commands: ["gws gmail *send*", "*sendmail *", "mutt *", "msmtp *", "swaks *", "*smtplib*",
+               send_commands: ["*gmail*send*", "*sendmail *", "mutt *", "msmtp *", "swaks *", "*smtplib*",
                                "curl *api.telegram.org*/send*", "curl *slack.com/api/chat.postMessage*",
                                "curl *hooks.slack.com*", "curl *smtp://*", "curl *smtps://*"]
                    .iter().map(|x| x.to_string()).collect() }

@@ -43,6 +43,11 @@ fn me(ctx: &ToolContext) -> Result<(Arc<Runtime>, Arc<Agent>), String> {
 
 /// A file path given by the model, inside `workdir` (relative) or absolute under the ArcMate home / workdir.
 pub fn resolve_in(workdir: &str, p: &str) -> Option<PathBuf> {
+    // `/work/...` is the workspace as the sandboxed shell sees it
+    let p = match p.strip_prefix("/work/") {
+        Some(rest) if !Path::new(p).exists() => rest,
+        _ => p,
+    };
     let pb = if Path::new(p).is_absolute() { PathBuf::from(p) } else { Path::new(workdir).join(p) };
     let pb = pb.canonicalize().ok()?;
     pb.is_file().then_some(pb)

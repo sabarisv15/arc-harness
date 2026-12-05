@@ -144,10 +144,15 @@ impl Runtime {
         base.paths.index_db = hd.join("index.sqlite").display().to_string();
         base.paths.queue_db = hd.join("queue.sqlite").display().to_string();
         base.offline_mode = false;
-        for c in &cfg.safety.send_commands {
-            let rule = format!("Bash({c})");
-            if !base.permissions.ask.contains(&rule) {
-                base.permissions.ask.push(rule);
+        // send-type shell commands always ask. A PreToolUse command hook (not a permission rule) so heredoc and
+        // script bodies are checked too (permission rules skip heredoc text).
+        if !cfg.safety.send_commands.is_empty() {
+            if let Ok(exe) = std::env::current_exe() {
+                use base64::Engine;
+                let pats = base64::engine::general_purpose::STANDARD_NO_PAD.encode(serde_json::to_string(&cfg.safety.send_commands).unwrap_or_default());
+                let cmd = format!("'{}' arcmate send-gate {pats}", exe.display().to_string().replace('\'', "'\\''"));
+                base.hooks.entry("PreToolUse".into()).or_default()
+                    .push(json!({"matcher": "bash|Bash|Monitor", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]}));
             }
         }
         let _ = base.ensure_dirs();
@@ -796,22 +801,16 @@ mod tests {
 
     #[test]
     fn send_commands_ask() {
-        use crate::permrules::{check, Kind, PathCtx, Rules};
-        let ask: Vec<String> = super::super::config::SafetyConfig::default().send_commands.iter().map(|c| format!("Bash({c})")).collect();
-        let r = Rules::from_lists(&[], &ask, &[], "");
-        let ctx = PathCtx { cwd: "/w".into(), home: "/h".into(), ci: true };
-        let no_ro = |_: &str| false;
-        let k = |cmd: &str| {
-            let mut m = serde_json::Map::new();
-            m.insert("cmd".into(), serde_json::json!(cmd));
-            check(&r, "bash", &m, &ctx, &no_ro).map(|h| h.kind)
-        };
-        assert_eq!(k("gws gmail users messages send --params '{}' --json '{}'"), Some(Kind::Ask));
-        assert_eq!(k("cd x && gws gmail +send --to a@b.c"), Some(Kind::Ask));
-        assert_eq!(k("curl -s https://api.telegram.org/bot1/sendMessage -d x"), Some(Kind::Ask));
-        assert_eq!(k("python3 -c 'import smtplib'"), Some(Kind::Ask));
-        assert_ne!(k("gws gmail users messages list"), Some(Kind::Ask));
-        assert_ne!(k("gws --help"), Some(Kind::Ask));
+        let pats = super::super::config::SafetyConfig::default().send_commands;
+        let k = |cmd: &str| send_match(&pats, cmd).is_some();
+        assert!(k("gws gmail users messages send --params '{}' --json '{}'"));
+        assert!(k("cd x && gws gmail +send --to a@b.c"));
+        assert!(k("curl -s https://api.telegram.org/bot1/sendMessage -d x"));
+        assert!(k("python3 -c 'import smtplib'"));
+        assert!(k("python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['gws','gmail','users','messages','send'])\nEOF"));
+        assert!(!k("gws gmail users messages list"));
+        assert!(!k("gws --help && which gws"));
+        assert!(!k("echo resend > notes.txt"));
     }
 
     #[test]
@@ -832,4 +831,36 @@ mod tests {
         assert!(format_mail("automation:a1", "automation", "x", t, 330).starts_with("[automation a1 fired"));
         assert!(format_mail("/root/a", "report", "done", t, 330).contains("from /root/a]\ndone\n[check its evidence"));
     }
+}
+
+/// The first send pattern (`*` = anything, across lines) the command matches, also after quotes, commas and brackets
+/// are read as spaces (`['gws','gmail','send']` -> `gws gmail send`).
+pub fn send_match(patterns: &[String], cmd: &str) -> Option<String> {
+    let flat: String = cmd.chars().map(|c| if "'\",[](){}".contains(c) { ' ' } else { c }).collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    patterns.iter().find(|p| {
+        let re = format!("(?is)^{}$", p.split('*').map(regex::escape).collect::<Vec<_>>().join(".*"));
+        let re = if p.starts_with('*') { re } else { re.replacen("^", "(?:^|[\\n;&|]\\s*)", 1).replacen("(?is)", "(?is)(?:.*)", 1) };
+        regex::Regex::new(&re).map(|r| r.is_match(cmd) || r.is_match(&flat)).unwrap_or(false)
+    }).cloned()
+}
+
+/// `arcmate send-gate <b64 patterns>`: the PreToolUse hook. Reads the hook JSON on stdin and answers "ask" for a
+/// send-type command; prints nothing otherwise (allow as usual).
+pub fn send_gate_main(arg: &str) -> i32 {
+    use base64::Engine;
+    use std::io::Read;
+    let pats: Vec<String> = base64::engine::general_purpose::STANDARD_NO_PAD.decode(arg.trim()).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    let ti = &v["tool_input"];
+    let cmd = [&ti["cmd"], &ti["command"]].iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("\n");
+    if let Some(p) = send_match(&pats, &cmd) {
+        let short: String = cmd.chars().take(160).collect();
+        println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                               "permissionDecisionReason": format!("send ({p}): {short}")}}));
+    }
+    0
 }

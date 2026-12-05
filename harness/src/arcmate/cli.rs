@@ -84,6 +84,7 @@ pub async fn main(args: Vec<String>) -> i32 {
         "serve" => serve(&f).await,
         "repl" => repl(&f).await,
         "run" => run(&f).await,
+        "send-gate" => return super::runtime::send_gate_main(f.rest.first().map(String::as_str).unwrap_or("")),
         "parity" => {
             let mut pa = f.rest.clone();
             if !f.only.is_empty() {
