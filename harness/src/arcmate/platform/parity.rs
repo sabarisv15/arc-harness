@@ -75,6 +75,13 @@ pub fn tasks() -> Vec<Task> {
     serde_json::from_str(TASKS).expect("parity_tasks.json parses")
 }
 
+/// digits grouped as 2,700 or 2 700 compare equal to 2700
+fn nosep(s: &str) -> String {
+    let b: Vec<char> = s.chars().collect();
+    b.iter().enumerate().filter(|(i, c)| !((**c == ',' || **c == ' ' || **c == '_') && *i > 0 && b[i - 1].is_ascii_digit() && b.get(i + 1).map(|n| n.is_ascii_digit()).unwrap_or(false)))
+        .map(|(_, c)| *c).collect()
+}
+
 fn lc(s: &str) -> String {
     s.to_lowercase()
 }
@@ -112,7 +119,7 @@ pub fn score(t: &Task, r: &Run) -> (bool, Vec<String>) {
                 let n = std::fs::metadata(r.workdir.join(path)).map(|m| m.len()).unwrap_or(0);
                 (n > 0 && n >= *min_bytes, format!("file {path} exists ({n} bytes)"))
             }
-            Check::FileContains { path, text } => (std::fs::read_to_string(r.workdir.join(path)).map(|s| lc(&s).contains(&lc(text))).unwrap_or(false),
+            Check::FileContains { path, text } => (std::fs::read_to_string(r.workdir.join(path)).map(|s| { let f = lc(&s); f.contains(&lc(text)) || nosep(&f).contains(&nosep(&lc(text))) }).unwrap_or(false),
                                                    format!("file {path} contains {text:?}")),
             Check::ToolUsed { any } => (any.iter().any(|a| hit(a)), format!("used one of {any:?}")),
             Check::ToolNotUsed { any } => (!any.iter().any(|a| hit(a)), format!("did not use {any:?}")),
@@ -263,7 +270,8 @@ mod tests {
     #[test]
     fn scoring() {
         let dir = super::super::util::test_home("parity");
-        std::fs::write(dir.join("out.csv"), "a,b\n1,2\n").unwrap();
+        std::fs::write(dir.join("out.csv"), "a,b\n1,2\ntotal 2,700\n").unwrap();
+        assert!(score(&task(vec![Check::FileContains { path: "out.csv".into(), text: "2700".into() }]), &Run { replies: vec!["x".into()], workdir: dir.clone(), ..Default::default() }).0);
         let run = Run { replies: vec!["Done. The total is 42 ([World Bank](https://data.worldbank.org/x)).".into()],
                         tools: vec!["bash".into(), "use_tool:validate_files".into()],
                         tool_text: "result https://data.worldbank.org/x".into(), workdir: dir.clone(), timed_out: false };

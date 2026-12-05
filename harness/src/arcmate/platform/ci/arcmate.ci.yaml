@@ -1,6 +1,6 @@
 # ArcMate CI config (item 90): the same suite on two providers behind one gateway. Paths are relative to this file.
 # Endpoints differ only in fields (model, caps); no code path looks at a model name.
-harness_config: ../../../../config.linux.yaml
+harness_config: ../../../../arcmate/config.linux.yaml
 home: /tmp/arcmate-ci-home
 default_model: qwen
 effort: standard
