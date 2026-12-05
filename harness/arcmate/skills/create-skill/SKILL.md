@@ -14,7 +14,7 @@ Turn a workflow the user wants repeated into a skill that loads when relevant.
 1. Name: kebab-case, 2-4 words, the task not the tool (`weekly-sales-report`).
 2. Description (one sentence; it decides when the skill loads): what it does plus trigger phrases ("Load when the user asks for the weekly sales report or sales.csv summaries").
 3. Body (Markdown, under ~80 lines):
-   - Inputs: where data comes from (paths, connectors, credential handles by name, never secret values).
+   - Inputs: where data comes from (paths, connector ids (from `connector_discovery`), credential handles by name, never secret values).
    - Steps: numbered, concrete and checkable, with real tool names and arguments.
    - Output: file names, format, where it is shared, message style.
    - Checks before delivering (validate_files, numbers reconcile, citations).

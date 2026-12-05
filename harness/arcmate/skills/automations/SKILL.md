@@ -20,7 +20,7 @@ An automation wakes you later and continues this conversation with its prompt.
 
 ## Built-in follow-through
 - After you open a PR (`gh pr create`, `git_pr`), a PR watch starts by itself and mails you when CI finishes or fails, a review or comment arrives, or it merges. `watch_list` shows them, `watch_stop` ends one, `pr_watch` {pr} starts one manually.
-- After `deploy_website`, the URL is checked once and the result arrives as mail.
+- `site_deploy` checks the deployed URL itself (the `check` field); re-check later with `site_status` {action: "check"}.
 - Do not poll these yourself and do not sleep waiting for them.
 
 ## Reminders

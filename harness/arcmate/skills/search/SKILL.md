@@ -15,7 +15,9 @@ Deferred tools are called through `use_tool` (or an `exec` cell); core tools dir
 | read one page / get exact wording | `fetch_url` {url, prompt?, max_length?, cache_enabled?} or `web_fetch` {url, prompt} |
 | many entities into a cited table | `research_wide` {entities, fields, hint, name} (load `deep-research`) |
 | one hard question, long cited answer | `research_deep` {question, max_queries, fetch_pages} |
-| JS-rendered or logged-in page | load `browser-use`, then `web_browser` |
+| JSON out of a long page or file | `structured_extract` {schema, text or path, instruction} |
+| a contested judgment call | `model_council` {question, seats} |
+| JS-rendered or logged-in page | load `browser-use`, then `browser_session` |
 
 ## Queries
 - Write what a person would type: 2-5 meaningful words, one topic per query. No quotes, no `site:`, no OR/AND.

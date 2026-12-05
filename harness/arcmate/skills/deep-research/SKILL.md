@@ -18,8 +18,9 @@ description: Wide and deep research recipes: many entities into a cited table, o
 2. `research_deep` {question, max_queries, fetch_pages} drafts a cited answer; use it as the backbone.
 3. For each weakly covered sub-question, run `search_web` with 2 reformulations and fetch primary sources (filings, papers, official docs) with `fetch_url` + prompt.
 4. Write the report: summary first (3-5 sentences), sections by sub-question, inline citations after every sourced sentence, a short "where sources disagree" note, open questions.
-5. Lint the draft with `check_citations`; every URL must come from a tool result.
-6. Long reports go in a file (`report.md`; PDF/DOCX only if asked: load `office`); the chat reply is a brief summary.
+5. Pull figures out of long filings or PDFs with `structured_extract` {schema, path, instruction}; for a contested conclusion ask `model_council` {question} and report the agreement.
+6. Lint the draft with `check_citations`; every URL must come from a tool result.
+7. Long reports go in a file (`report.md`; PDF/DOCX only if asked: load `office`); the chat reply is a brief summary.
 
 ## Quality bar
 - Prefer primary sources over aggregators; note dates of figures.

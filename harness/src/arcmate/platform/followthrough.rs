@@ -28,7 +28,7 @@ pub fn detect(tool: &str, result: &str) -> Vec<Follow> {
             }
         }
     }
-    if matches!(tool, "deploy_website" | "use_tool") && (lower.contains("deployed") || lower.contains("published") || lower.contains("live at")) {
+    if (tool == "site_deploy" && lower.contains("\"url\"")) || matches!(tool, "site_deploy" | "deploy_website" | "use_tool") && (lower.contains("deployed") || lower.contains("published") || lower.contains("live at")) {
         let re = regex::Regex::new(r#"https?://[^\s)"'\]]+"#).unwrap();
         if let Some(m) = re.find(result) {
             out.push(Follow::Url(m.as_str().trim_end_matches(['.', ',']).to_string()));
@@ -73,6 +73,7 @@ mod tests {
         assert!(detect("bash", "see https://github.com/o/r/pull/3 for context").is_empty());
         assert!(detect("git_pr", "[dry-run] would open https://github.com/o/r/pull/1\nhttps://github.com/o/r/pull/1").is_empty());
         assert_eq!(detect("deploy_website", "Deployed: live at https://site.example/app."), vec![Follow::Url("https://site.example/app".into())]);
+        assert_eq!(detect("site_deploy", r#"{"ok":true,"name":"demo","version":2,"url":"http://h/sites/demo/"}"#), vec![Follow::Url("http://h/sites/demo/".into())]);
         let ev = json!({"type": "tool_end", "session": "s--root", "name": "bash", "result": gh});
         assert_eq!(from_event(&ev).unwrap().1, "bash");
         assert!(from_event(&json!({"type": "tool_start"})).is_none());

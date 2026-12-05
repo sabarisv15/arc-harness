@@ -8,7 +8,7 @@ description: Market data, company financials, filings and personal finance analy
 Never answer current prices, financials or rates from memory; fetch them and give the as-of date.
 
 ## Sources (in order)
-1. Connected finance data (check `connectors` for market-data or brokerage connectors).
+1. Connected finance data (`connector_discovery` {query: "stock prices"} or "brokerage"; connect with `connect_connector` if needed).
 2. Primary documents: SEC EDGAR (10-K, 10-Q, 8-K, S-1, DEF 14A) via `fetch_url` on sec.gov, company IR pages, central banks and statistics offices.
 3. `search_web` with `domains` set to reputable sources (sec.gov, the company IR site, federalreserve.gov, rbi.org.in, reuters.com) for news and context.
 

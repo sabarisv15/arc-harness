@@ -76,7 +76,7 @@ pub fn busy_wait(cmd: &str) -> Option<String> {
 /// Rule 2: actions that need confirmation unless already authorized.
 pub fn consequential(tool: &str, args: &serde_json::Value) -> bool {
     let cmd = args["command"].as_str().or(args["cmd"].as_str()).unwrap_or("");
-    matches!(tool, "send_email" | "post_message" | "deploy_website" | "pr_create" | "forget_data" | "purchase" | "notify")
+    matches!(tool, "send_email" | "post_message" | "deploy_website" | "site_deploy" | "pr_create" | "forget_data" | "purchase" | "notify")
         || (tool == "bash" && Regex::new(r"\b(git push|gh pr (create|merge)|rm -rf /|curl[^|]*-X ?(POST|DELETE)|npm publish|cargo publish)\b").unwrap().is_match(cmd))
 }
 
@@ -102,7 +102,7 @@ mod tests {
         assert!(busy_wait("sleep 1; ls").is_none());
         assert!(consequential("bash", &json!({"command": "git push origin feat"})));
         assert!(!consequential("bash", &json!({"command": "git status"})));
-        assert!(consequential("deploy_website", &json!({})));
+        assert!(consequential("site_deploy", &json!({})));
         assert_eq!(lines().len(), 4);
     }
 }

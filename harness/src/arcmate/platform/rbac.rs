@@ -10,7 +10,7 @@
 //!       users: {alice: admin, bob: analyst}
 //!       roles:
 //!         admin: {allow: ["*"]}
-//!         member: {allow: ["tool:*", "skill:*"], deny: ["tool:deploy_website", "connector:*"]}
+//!         member: {allow: ["tool:*", "skill:*"], deny: ["tool:site_deploy", "connector:*"]}
 //!         analyst: {inherit: member, allow: ["connector:gsheets"]}
 //! ```
 
@@ -117,7 +117,7 @@ mod tests {
     fn pol() -> Policy {
         Policy::from_config(&json!({"rbac": {"default_role": "member", "users": {"alice": "admin", "bob": "analyst"},
             "roles": {"admin": {"allow": ["*"]},
-                      "member": {"allow": ["tool:*", "skill:*"], "deny": ["tool:deploy_website", "connector:*"]},
+                      "member": {"allow": ["tool:*", "skill:*"], "deny": ["tool:site_deploy", "connector:*"]},
                       "analyst": {"inherit": "member", "allow": ["connector:gsheets"]}}}})).unwrap()
     }
 
@@ -135,7 +135,7 @@ mod tests {
         let p = pol();
         assert!(p.allows("alice", "connector", "salesforce").is_ok());
         assert!(p.allows("carol", "tool", "web_search").is_ok());
-        assert!(p.allows("carol", "tool", "deploy_website").unwrap_err().contains("blocked"));
+        assert!(p.allows("carol", "tool", "site_deploy").unwrap_err().contains("blocked"));
         assert!(p.allows("carol", "connector", "gsheets").is_err());
         // analyst inherits member's deny connector:* and deny wins over its own allow
         assert!(p.allows("bob", "connector", "gsheets").is_err());

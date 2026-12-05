@@ -15,7 +15,7 @@ Default deliverable format is Markdown. Make Word, Excel, PowerPoint or PDF only
 ## Workflow
 1. Plan the structure (sections / sheets / slides) in `update_plan` for anything over 3 parts.
 2. Write a script `build_<name>.py` that generates the file; rerun it after edits rather than patching binaries.
-3. Inspect the result: render to PDF/PNG (`pdftoppm -png -r 60`) and look at pages with `read`. Check clipped or overflowing text, split words, overlaps, low contrast, empty placeholders.
+3. Inspect the result: `doc_render` {path, pages: "1-5"} shows PDF/PPTX/DOCX pages as images (or `pdftoppm -png -r 60` and `read`). Check clipped or overflowing text, split words, overlaps, low contrast, empty placeholders.
 4. `validate_files` {paths} before sharing; fix anything it reports.
 5. `share_file` {path, message} (or `send_files` for several). Describe the outcome in one or two sentences; do not paste the content.
 

@@ -21,4 +21,4 @@ Over time: line. Categories: bar (horizontal for long labels). Part of whole (<=
 - Font >= 12px, contrast >= 4.5:1, colorblind-safe palette (#0072B2 #E69F00 #009E73 #D55E00 #CC79A7), no 3D.
 - Responsive SVG: viewBox and width 100%.
 - Diagrams: SVG boxes and arrows, left to right, <= 12 nodes (or Mermaid inside the HTML).
-- Look at it (screenshot via `web_browser`, or `read` the PNG) before sending.
+- Look at it (`browser_session` screenshot of a preview, or `read` the PNG) before sending.
