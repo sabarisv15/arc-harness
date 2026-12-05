@@ -779,7 +779,13 @@ impl Runtime {
         let text = v["text"].as_str().unwrap_or("");
         let note = "The service restarted while you were working on the message below. Check the workspace for work \
                     already done (files, finished commands) and continue from there; do not redo finished steps.";
-        let body = if text.is_empty() { note.to_string() } else { format!("{note}\n\n<interrupted_turn>\n{text}\n</interrupted_turn>") };
+        let mut body = if text.is_empty() { note.to_string() } else { format!("{note}\n\n<interrupted_turn>\n{text}\n</interrupted_turn>") };
+        if let Some(t) = v["turn"].as_str() {
+            let done = super::durable::turn_summary(&self.store, t);
+            if !done.is_empty() {
+                body += &format!("\n\nAlready done before the restart (do not repeat these; go on with the remaining steps):\n{done}");
+            }
+        }
         let from = if v["background"].as_bool().unwrap_or(false) || text.is_empty() { "system" } else { "user" };
         // the mail this turn had taken is inside `text`; make sure it is not delivered a second time
         let ids: Vec<i64> = v["mail"].as_array().map(|x| x.iter().filter_map(|i| i.as_i64()).collect()).unwrap_or_default();

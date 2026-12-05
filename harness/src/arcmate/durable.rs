@@ -2,10 +2,12 @@
 //!
 //! * Outbox. Every tool with an outside effect (the configured `safety.idempotent_tools`: user-channel posts,
 //!   notifications, mail, deploys, spawning helpers, mailing agents) runs through [`guard`]. A call gets two keys
-//!   inside the current turn: its ordinal (the n-th `send_message` of the turn) and a hash of its arguments. Before
+//!   inside the current turn: a hash of its arguments, and the arguments' words for near-duplicate matching (a re-run
+//!   turn may rephrase the same message). Before
 //!   running, a `pending` row is committed (SQLite WAL, `synchronous=FULL`) and appended to
 //!   `<home>/outbox/journal.ndjson` with fsync; afterwards it becomes `done` with the result. A turn that a crash cut
-//!   short keeps its turn id when it is re-run, so the same call finds its row: `done` returns the saved result
+//!   short keeps its turn id when it is re-run, and the re-run is told which effects already happened; a call matching
+//!   one (same arguments, or word overlap >= 0.8) finds its row: `done` returns the saved result
 //!   without repeating the effect; `pending` (the crash hit mid-send) is treated as possibly sent and is never repeated
 //!   automatically (at-most-once). Failed calls may be retried.
 //! * Turn ids survive restarts: `inflight.<orch_sid>` holds the turn id, its input and the ids of the mail it took,
@@ -22,7 +24,7 @@ use std::sync::Mutex;
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS outbox (key TEXT PRIMARY KEY, turn TEXT, agent TEXT, tool TEXT, ord INTEGER, args_hash TEXT,
-  status TEXT, result TEXT, ts REAL, done_ts REAL);
+  status TEXT, result TEXT, ts REAL, done_ts REAL, args TEXT DEFAULT '');
 CREATE INDEX IF NOT EXISTS outbox_turn ON outbox(turn, tool);
 ";
 
@@ -32,6 +34,7 @@ pub fn init(st: &Store) {
     let _ = st.exec_batch(SCHEMA);
     // older databases: add the dedup key column (an error just means it is already there)
     let _ = st.exec_batch("ALTER TABLE mail ADD COLUMN dkey TEXT;");
+    let _ = st.exec_batch("ALTER TABLE outbox ADD COLUMN args TEXT DEFAULT '';");
     let _ = st.exec_batch("CREATE UNIQUE INDEX IF NOT EXISTS mail_dkey ON mail(dkey) WHERE dkey IS NOT NULL;");
 }
 
@@ -108,11 +111,13 @@ pub enum Gate {
 pub fn guard(st: &Store, orch_sid: &str, agent: &str, tool: &str, args: &str) -> Gate {
     let (turn, ord) = next_ord(orch_sid, tool);
     let ah = hash(args);
-    let key = hash(&format!("{orch_sid}|{turn}|{tool}|{ord}"));
-    let rows = st.q("SELECT key,status,result,ord,args_hash FROM outbox WHERE turn=? AND tool=? AND status IN ('done','pending','unknown') \
-                     AND (ord=? OR args_hash=?) ORDER BY (args_hash=?) DESC, ts LIMIT 1",
-                    &[turn.as_str().into(), tool.into(), ord.into(), ah.as_str().into(), ah.as_str().into()]).unwrap_or_default();
-    if let Some(r) = rows.first() {
+    let key = hash(&format!("{orch_sid}|{turn}|{tool}|{ord}|{ah}"));
+    let rows = st.q("SELECT key,status,result,args_hash,args FROM outbox WHERE turn=? AND tool=? AND status IN ('done','pending','unknown') ORDER BY ts",
+                    &[turn.as_str().into(), tool.into()]).unwrap_or_default();
+    let mine = words(args);
+    let hit = rows.iter().find(|r| super::store::s(&r[3]) == ah)
+        .or_else(|| rows.iter().find(|r| jaccard(&mine, &words(&super::store::s(&r[4]))) >= 0.8));
+    if let Some(r) = hit {
         let (k, status, result) = (super::store::s(&r[0]), super::store::s(&r[1]), super::store::s(&r[2]));
         journal(st, &json!({"ts": now(), "ev": "dedup", "key": k, "tool": tool, "status": status}));
         return Gate::Skip(match status.as_str() {
@@ -125,10 +130,34 @@ pub fn guard(st: &Store, orch_sid: &str, agent: &str, tool: &str, args: &str) ->
         });
     }
     let t = now();
-    let _ = st.x("INSERT OR REPLACE INTO outbox(key,turn,agent,tool,ord,args_hash,status,result,ts,done_ts) VALUES(?,?,?,?,?,?,'pending','',?,0)",
-                 &[key.as_str().into(), turn.as_str().into(), agent.into(), tool.into(), ord.into(), ah.as_str().into(), t.into()]);
+    let short: String = args.chars().take(4000).collect();
+    let _ = st.x("INSERT OR REPLACE INTO outbox(key,turn,agent,tool,ord,args_hash,status,result,ts,done_ts,args) VALUES(?,?,?,?,?,?,'pending','',?,0,?)",
+                 &[key.as_str().into(), turn.as_str().into(), agent.into(), tool.into(), ord.into(), ah.as_str().into(), t.into(), short.as_str().into()]);
     journal(st, &json!({"ts": t, "ev": "pending", "key": key, "turn": turn, "tool": tool, "ord": ord, "args": ah}));
     Gate::Run(key)
+}
+
+fn words(s: &str) -> std::collections::BTreeSet<String> {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect()
+}
+
+fn jaccard(a: &std::collections::BTreeSet<String>, b: &std::collections::BTreeSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    a.intersection(b).count() as f64 / a.union(b).count().max(1) as f64
+}
+
+/// What a cut-short turn already did, for the re-run's note (empty when nothing).
+pub fn turn_summary(st: &Store, turn: &str) -> String {
+    let rows = st.q("SELECT tool,status,args,result FROM outbox WHERE turn=? AND status IN ('done','pending','unknown') ORDER BY ts",
+                    &[turn.into()]).unwrap_or_default();
+    rows.iter().map(|r| {
+        let (tool, status, args, res) = (super::store::s(&r[0]), super::store::s(&r[1]), super::store::s(&r[2]), super::store::s(&r[3]));
+        let a: String = args.chars().take(300).collect();
+        let res: String = res.chars().take(200).collect();
+        if status == "done" { format!("- {tool} {a} -> {res}") } else { format!("- {tool} {a} -> (started; may have taken effect)") }
+    }).collect::<Vec<_>>().join("\n")
 }
 
 /// Record the outcome. Errors free the slot so a retry may run; successes are kept for dedup.
@@ -193,12 +222,18 @@ mod tests {
         // crash: the turn is requeued with the same id; the model rephrases the same message
         st.kv_set(&format!("resume_turn.{sid}"), &t);
         assert_eq!(begin_turn(&st, sid), t);
-        match guard(&st, sid, "/root", "send_message", "{\"text\":\"hello\"}") {
+        match guard(&st, sid, "/root", "send_message", "{\"text\":\"hi\"}") {
             Gate::Skip(m) => assert!(m.contains("message 7"), "{m}"),
             Gate::Run(_) => panic!("repeated a send"),
         }
-        // a genuinely new second send in the resumed turn runs
+        assert!(turn_summary(&st, &t).contains("send_message"));
+        // the re-run skipped the finished send and goes on: its next, different send runs even as the first of the turn
+        begin_turn(&st, sid);
         assert!(matches!(guard(&st, sid, "/root", "send_message", "{\"text\":\"more\"}"), Gate::Run(_)));
+        // near-duplicate (rephrased, word overlap >= 0.8) of a done send in the same turn is not repeated
+        let Gate::Run(k2) = guard(&st, sid, "/root", "send_message", "{\"text\":\"the weekly report for project apollo is attached and ready\"}") else { panic!() };
+        finish(&st, &k2, &Ok("sent (message 9)".into()));
+        assert!(matches!(guard(&st, sid, "/root", "send_message", "{\"text\":\"the weekly report for project apollo is attached and ready now\"}"), Gate::Skip(_)));
         let _ = std::fs::remove_dir_all(d);
     }
 
