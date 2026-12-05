@@ -2674,6 +2674,10 @@ impl Orchestrator {
                     self.log_hook(&div);
                     pending.push(note(&div.name, &div.note));
                 }
+                if let Some(fiv) = self.hooks.final_save_pacing_note() {
+                    self.log_hook(&fiv);
+                    pending.push(note(&fiv.name, &fiv.note));
+                }
             }
             // Claude Code's task-list reminder: when the list still has open items and many tool calls went by
             // without todo_write, a note asks the model to bring it up to date (the user follows that list; it showed
