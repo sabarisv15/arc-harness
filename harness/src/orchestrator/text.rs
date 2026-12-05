@@ -51,7 +51,7 @@ pub fn announces_action(text: &str) -> bool {
     parts.push(&t[last..]);
     let sentences: Vec<&str> = parts.into_iter().map(strip_set).filter(|s| !s.is_empty()).collect();
     let Some(lastsent) = sentences.last() else { return false };
-    if verb.is_match(lastsent).unwrap_or(false) {
+    if verb.is_match(lastsent).unwrap_or(false) || announces_need(lastsent) {
         return true;
     }
     let endc = t.chars().last().unwrap_or(' ');
@@ -71,6 +71,17 @@ pub fn strip_trailing_tool_markup(text: &str) -> Option<String> {
         r"(?is)(?:\s*</?(?:invoke|function_calls|function|tool_call|tool_use|tool_result|parameter|think|thinking)\b[^<>]{0,200}>)+\s*$").unwrap());
     let m = r.find(text)?;
     Some(text[..m.start()].trim_end().to_string())
+}
+
+/// Bug from logs (an office editing task, arc/qwen 2026-12-04, run d0b6f9): the turn ended after 83 s, nothing
+/// written, with the reply "... Now I need to map which rows end each page in the rendered output." (score 0). The
+/// announce check (CC1-21-5) knew "let me / I'll / I'm going to" but not "I need to / I have to": the same promise of a
+/// next step with no tool call. Rust-only wording (the Python pattern in py_prompts.json is left as it is).
+fn announces_need(sentence: &str) -> bool {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| fancy_regex::Regex::new(
+        r"(?i)^(?:(?:now|next|then|first|so)[,\s]+)?(?:i|we)\s+(?:still\s+|now\s+|first\s+)?(?:need|have)\s+to\s+(?!know\b|be\b|ask\b|confirm\b|clarify\b|check with\b)\w+",
+    ).unwrap()).is_match(sentence).unwrap_or(false)
 }
 
 /// Detects when a model emits a raw JSON/XML tool invocation as plain assistant text with `tool_calls: []`
@@ -445,6 +456,22 @@ fn walk_workspace_shallow(root: &Path, dir: &Path, depth: usize, out: &mut BTree
     }
 }
 
+const DOC_EXTS: &[&str] = &[".docx", ".doc", ".docm", ".xlsx", ".xlsm", ".xls", ".pptx", ".ppt", ".pdf", ".odt", ".ods", ".odp"];
+const COPY_TOKENS: &[&str] = &["orig", "original", "backup", "bak", "pristine", "copy", "tmp", "temp", "stage", "staging", "scratch", "probe", "debug", "old"];
+
+/// A document file whose name marks it as a copy, not a deliverable: hidden (`.x.docx`), private-looking
+/// (`_test.docx`), or with a backup/copy token in the stem (`report_orig.docx`, `out-stage.xlsx`).
+fn is_document_copy_name(fname: &str, stem: &str) -> bool {
+    if !DOC_EXTS.iter().any(|e| fname.ends_with(e)) || fname.starts_with("~$") {
+        return false;
+    }
+    if fname.starts_with('.') || fname.starts_with('_') {
+        return true;
+    }
+    let base = fname.rsplit_once('.').map(|(b, _)| b).unwrap_or(stem);
+    base.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| COPY_TOKENS.contains(&t))
+}
+
 fn is_stray_artifact_path(rel: &str, task_text_lc: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let fname = lower.rsplit('/').next().unwrap_or(&lower);
@@ -489,6 +516,12 @@ fn is_stray_artifact_path(rel: &str, task_text_lc: &str) -> bool {
         if probe_name && (is_root || fname.starts_with("_probe") || fname.starts_with("tmp_")) {
             return true;
         }
+    }
+    // Backup, pristine or test copies of a document left beside the deliverable: a reader of the folder (or a
+    // tool that opens the first .docx it finds) can take the copy for the result. Bug reproduced from logs:
+    // `.git_backup.docx` and `.orig_head.pptx` sorted ahead of the edited file and were taken as the result.
+    if is_document_copy_name(fname, stem) {
+        return true;
     }
     // One-off scratch/helper scripts left at workspace root (depth 0)
     if !lower.contains('/') {
@@ -752,6 +785,30 @@ mod tests {
     }
 
     #[test]
+    fn stray_detector_flags_document_copies_left_beside_the_deliverable() {
+        let dir = std::env::temp_dir().join(format!("arcnave_doccopy_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("统计表.docx"), "in").unwrap();
+        let initial = snapshot_workspace_files(&dir);
+        for f in [".git_backup.docx", ".orig_head.pptx", "_test.docx", "_pristine.xlsx", "out_stage.docx",
+                  "report-copy.pdf", "统计表_修改.docx", "test_report.docx", "summary.xlsx", "~$统计表.docx"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let stray = detect_stray_workspace_files(&dir, &initial, "按要求修改 /work/统计表.docx");
+        for f in [".git_backup.docx", ".orig_head.pptx", "_test.docx", "_pristine.xlsx", "out_stage.docx", "report-copy.pdf"] {
+            assert!(stray.contains(&f.to_string()), "{f} not flagged: {stray:?}");
+        }
+        for f in ["统计表_修改.docx", "test_report.docx", "summary.xlsx", "~$统计表.docx", "统计表.docx"] {
+            assert!(!stray.contains(&f.to_string()), "{f} flagged: {stray:?}");
+        }
+        // a copy the user asked for by name is kept
+        let asked = detect_stray_workspace_files(&dir, &initial, "Also keep a backup as report-copy.pdf");
+        assert!(!asked.contains(&"report-copy.pdf".to_string()), "{asked:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn stray_workspace_detector_flags_scratch_and_ignores_requested_or_initial() {
         let dir = std::env::temp_dir().join(format!("arcnave_hygiene_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -829,3 +886,17 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod announce_need_tests {
+    use super::*;
+
+    #[test]
+    fn a_need_to_next_step_is_an_announcement() {
+        assert!(announces_action("Found 14 tables (8 already have repeat-header set) and the \"续下页\" marker goes in the \
+            bottom-right cell of the row where a table breaks. Now I need to map which rows end each page in the rendered output."));
+        assert!(announces_action("Next, I have to update the formulas in column F."));
+        assert!(!announces_action("Done: the table header repeats on every page. I need to know which file you mean for the second part?"));
+        assert!(!announces_action("The report is saved to /work/out.docx."));
+        assert!(!announces_action("To finish this I need to ask: should the totals include VAT?"));
+    }
+}

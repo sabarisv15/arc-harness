@@ -250,3 +250,29 @@ async fn script_caps_limit_runs() {
     let second = reg.call("bash", &ctx, json!({"cmd": "echo ./deploy.sh again"})).await;
     assert!(second.contains("may run 1 time(s)"), "{second}");
 }
+
+/// unrun_rewrite_note: a script written whole again before it was ever run gets the run-it-now note; once bash has
+/// run it (its name in the command), or for small files and non-scripts, no note.
+#[tokio::test]
+async fn rewriting_an_unrun_script_asks_to_run_it() {
+    let b = base("unrun");
+    let ctx = ctx_at(&b, "native");
+    let reg = default_registry();
+    let big = format!("print('x')\n{}", "# pad\n".repeat(400));
+    let w = reg.call("write", &ctx, json!({"path": "build.py", "content": big})).await;
+    assert!(w.starts_with("created build.py") && !w.contains("[note] This replaced"), "{w}");
+    let w = reg.call("write", &ctx, json!({"path": "build.py", "content": big.clone() + "# v2\n"})).await;
+    assert!(w.contains("[note] This replaced build.py") && w.contains("edit"), "{w}");
+    let r = reg.call("bash", &ctx, json!({"cmd": "true build.py"})).await;
+    assert!(r.contains("exit 0"), "{r}");
+    let w = reg.call("write", &ctx, json!({"path": "build.py", "content": big.clone() + "# v3\n"})).await;
+    assert!(!w.contains("[note] This replaced"), "after a run: {w}");
+    // small scripts and non-script files are left alone
+    let _ = reg.call("write", &ctx, json!({"path": "t.py", "content": "print(1)\n"})).await;
+    let w = reg.call("write", &ctx, json!({"path": "t.py", "content": "print(2)\n"})).await;
+    assert!(!w.contains("[note] This replaced"), "{w}");
+    let _ = reg.call("write", &ctx, json!({"path": "notes.md", "content": big.clone()})).await;
+    let w = reg.call("write", &ctx, json!({"path": "notes.md", "content": big + "more\n"})).await;
+    assert!(!w.contains("[note] This replaced"), "{w}");
+    let _ = std::fs::remove_dir_all(&b);
+}

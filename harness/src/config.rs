@@ -41,6 +41,11 @@ pub struct LlmConfig {
     pub template: String,
     pub vision_temperature: Option<f64>,
     pub image_max_tokens: i64,
+    /// Whether this endpoint's protocol needs the current tool loop's past thinking sent back (DeepSeek and Kimi
+    /// thinking with tool calls, Anthropic signed thinking blocks). true (default) keeps it all; false lets
+    /// fixes.loop_thinking_keep_last drop older steps' thinking. A protocol property of the endpoint, set per endpoint
+    /// or per `models` entry, never inferred from the model name.
+    pub reasoning_replay_required: bool,
     /// Long side (px) of the images this model is sent (read, attached uploads, PDF pages); 0 = the
     /// ingest.agent_image_long_side_px default. Claude vision docs: resize to the model's limit before sending, since
     /// larger images only add time to first token. 2026-11-26 measured on qwen3.8-flash (10 images, cached prompt):
@@ -95,6 +100,7 @@ impl Default for LlmConfig {
             template: "qwen".into(),
             vision_temperature: None,
             image_max_tokens: 0,
+            reasoning_replay_required: true,
             image_long_side_px: 0,
             max_thinking_tokens: 0,
             stream_idle_s: 300,
@@ -617,6 +623,20 @@ pub struct FixesConfig {
     /// `memory` tool (tools/memory.rs): a MEMORY.md index plus one file per memory, saved during the chat. Off = the
     /// earlier design (a note after each run, a nightly merge into one 2,000-character MEMORY.md).
     pub memory_tool: bool,
+    /// 2026-12-05 (an office formatting task, arc/qwen: 46 tool calls / 2.49M prompt tokens on a format task, a
+    /// hand-written raw-XML script patched 14 times; Anthropic prompting guide "Avoid over-engineering"): the first time
+    /// a chat touches an Office file, one short note on doing the simplest edit with the document libraries and
+    /// verifying once (prompts_p0b::OFFICE_PROPORTION_NOTE)
+    pub office_proportion_note: bool,
+    /// 2026-12-05 (terminal tasks, arc/qwen: 30-40 step runs of ~2M prompt tokens, where each step's 3-4k tokens of
+    /// thinking go back for the rest of the tool loop): when the endpoint does not need past thinking sent back
+    /// (llm.reasoning_replay_required: false), keep the thinking of only the last N assistant steps of the current
+    /// turn (0 = keep all, the earlier behaviour). Older steps' thinking is dropped in batches of at least
+    /// loop_thinking_trim_at_least_tokens, so the cached prefix changes only now and then. Qwen3 model card, best
+    /// practices: "the historical model output should only include the final output part and does not need to include
+    /// the thinking content".
+    pub loop_thinking_keep_last: i64,
+    pub loop_thinking_trim_at_least_tokens: i64,
 }
 
 impl Default for FixesConfig {
@@ -634,6 +654,7 @@ impl Default for FixesConfig {
             time_capped_calls: false, full_trace: false, scan_check: false, budget_context_fixes: false,
             defer_tools: false, explicit_cache: false, todo_reminder: false, progress_reminder: false, file_changed_reminder: false, claude_tools_only: false,
             prompt_web_sources: false, fetch_scan_result: false, grep_totals: false, denial_stop: false, job_end_notice: false, keep_partial_stream: false, reply_style_note: false, system_rewrite: false, memory_tool: false,
+            office_proportion_note: false, loop_thinking_keep_last: 0, loop_thinking_trim_at_least_tokens: 12_000,
         }
     }
 }
@@ -663,6 +684,11 @@ pub struct WebConfig {
     pub browser_max_tabs: u32,
     pub browser_idle_min: u32,
     pub browser_max_rss_mb: u32,
+    /// Contact (e.g. "Example Org ops@example.org") that web_fetch adds to its User-Agent; empty (default) = none.
+    /// SEC EDGAR fair access (https://www.sec.gov/os/accessing-edgar-data): "Please declare your user agent in request
+    /// headers", sample "Sample Company Name AdminContact@<sample company domain>.com"; its 403 page says "Please declare your traffic by updating your user agent to include
+    /// company specific information." Off by default so no address is sent unless the owner sets one.
+    pub fetch_contact: String,
 }
 
 impl Default for WebConfig {
@@ -671,7 +697,7 @@ impl Default for WebConfig {
                search_url: String::new(), search_start_cmd: vec![], search_stop_cmd: vec![],
                search_max_per_session: 200, search_results: 10, browser: "auto".into(),
                url_policy: "open".into(), browser_max_contexts: 4, browser_max_tabs: 5, browser_idle_min: 10,
-               browser_max_rss_mb: 1536 }
+               browser_max_rss_mb: 1536, fetch_contact: String::new() }
     }
 }
 
@@ -1262,7 +1288,7 @@ mod tests {
         mine["fixes"].as_object_mut().unwrap().remove("file_changed_reminder");
         mine["fixes"].as_object_mut().unwrap().remove("claude_tools_only");
         // Rust-only keys of 2026-11-26 (bench5: web sources, fetch warning on the result)
-        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool"] {
+        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool", "office_proportion_note", "loop_thinking_keep_last", "loop_thinking_trim_at_least_tokens"] {
             mine["fixes"].as_object_mut().unwrap().remove(k);
         }
         // Rust-only key: a private /tmp per chat in the WSL sandbox
@@ -1285,6 +1311,8 @@ mod tests {
         for k in ["mcp", "plugins_enabled", "disabled_plugins"] {
             mine.as_object_mut().unwrap().remove(k);
         }
+        // Rust-only key of 2026-12-05 (endpoint needs past loop thinking sent back)
+        mine["llm"].as_object_mut().unwrap().remove("reasoning_replay_required");
         // Rust-only key of 2026-11-26 (per-model image size)
         mine["llm"].as_object_mut().unwrap().remove("image_long_side_px");
         // Rust-only key of 2026-11-26 (thinking cap per model)
@@ -1302,7 +1330,7 @@ mod tests {
         // Rust-only key of 2026-12-05 (web_browser, tools/browser.rs)
         mine["web"].as_object_mut().unwrap().remove("browser");
         mine["web"].as_object_mut().unwrap().remove("url_policy");
-        for k in ["browser_max_contexts", "browser_max_tabs", "browser_idle_min", "browser_max_rss_mb"] {
+        for k in ["browser_max_contexts", "browser_max_tabs", "browser_idle_min", "browser_max_rss_mb", "fetch_contact"] {
             mine["web"].as_object_mut().unwrap().remove(k);
         }
         // Rust-only efforts: xhigh (Claude Extra high) and fast (zero-thinking economy profile).

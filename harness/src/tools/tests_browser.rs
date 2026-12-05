@@ -30,17 +30,18 @@ fn args(v: Value) -> Map<String, Value> {
 #[test]
 fn detect_needs_node_playwright_and_chromium() {
     let env = |k: &str| match k {
-        "PATH" => Some("/usr/bin:/opt/n/bin".to_string()),
+        "PATH" => Some(if cfg!(windows) { "/usr/bin;/opt/n/bin" } else { "/usr/bin:/opt/n/bin" }.to_string()),
         "HOME" => Some("/h".to_string()),
         "NODE_PATH" => Some("/h/node_modules".to_string()),
         "PLAYWRIGHT_BROWSERS_PATH" => Some("/h/pw".to_string()),
         _ => None,
     };
-    let files = |p: &Path| p == Path::new("/opt/n/bin/node");
+    let node_bin = if cfg!(windows) { "/opt/n/bin/node.exe" } else { "/opt/n/bin/node" };
+    let files = |p: &Path| p == Path::new(node_bin);
     let dirs_all = |p: &Path| ["/h/node_modules", "/h/node_modules/playwright", "/h/pw"].iter().any(|d| p == Path::new(d));
     let list = |_: &Path| vec!["chromium-1255".to_string(), "ffmpeg-1011".to_string()];
     let rt = detect(env, files, dirs_all, list).expect("runtime found");
-    assert_eq!(rt.node, PathBuf::from("/opt/n/bin/node"));
+    assert_eq!(rt.node, PathBuf::from(node_bin));
     assert!(rt.env.iter().any(|(k, v)| k == "PLAYWRIGHT_BROWSERS_PATH" && v == "/h/pw"));
     // no Chromium build installed
     assert!(detect(env, files, dirs_all, |_: &Path| vec!["firefox-1".to_string()]).is_none());

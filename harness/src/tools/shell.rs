@@ -525,6 +525,9 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     }
     let poll = arg_str(&a, "poll").unwrap_or_default();
     let kill = arg_str(&a, "kill").unwrap_or_default();
+    if !cmd.is_empty() {
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unrun_scripts.retain(|_, name| !cmd.contains(name.as_str()));
+    }
     // Enforce "Stay offline" (`web == Some(false)`) on backends without an OS network namespace (`unsafe` / `native`).
     if !cmd.is_empty() {
         let web_off = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web == Some(false);

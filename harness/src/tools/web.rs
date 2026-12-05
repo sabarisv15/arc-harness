@@ -26,6 +26,27 @@ pub const MAX_DOWNLOAD_BYTES: usize = 10_000_000;
 pub const MAX_REDIRECTS: usize = 10;
 pub const EXTRACT_MAX_TOKENS: i64 = 4096;
 pub const USER_AGENT: &str = "ArcNave-User/1.0 (+https://github.com/sabarisv15/seva1stchallenge; web_fetch)";
+
+/// The User-Agent with web.fetch_contact added. Tested 2026-12-05 against SEC EDGAR: "ArcNave-User/1.0 (web_fetch)
+/// <contact>" is accepted, while any form that also carries a URL is still refused, so the contact form has none.
+pub fn user_agent(contact: &str) -> String {
+    let c = contact.trim();
+    if c.is_empty() { USER_AGENT.to_string() } else { format!("ArcNave-User/1.0 (web_fetch) {c}") }
+}
+
+/// An HTML page with no readable text, or almost none plus scripts, is built in the browser. Bug from benchmark logs:
+/// AB 6f224 (www.fubo.tv/about) and c7af (imdb.com title pages) gave "characters 0-0 of 0" and were still summarised.
+pub fn page_needs_scripts(text: &str, body: &[u8]) -> bool {
+    let n: usize = text.split_whitespace().map(str::len).sum();
+    n == 0 || (n < 40 && String::from_utf8_lossy(body).to_ascii_lowercase().contains("<script"))
+}
+
+/// A refusal page that asks the client to declare its user agent (SEC EDGAR's 403 page: "Please declare your traffic
+/// by updating your user agent ..."). Keyed on what the page says, not on a host name.
+pub fn asks_declared_agent(body: &[u8]) -> bool {
+    let t = String::from_utf8_lossy(&body[..body.len().min(20_000)]).to_ascii_lowercase();
+    (t.contains("user agent") || t.contains("user-agent")) && (t.contains("declare") || t.contains("undeclared"))
+}
 pub const ACCEPT: &str = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.8, */*;q=0.5";
 pub const RETRY_AFTER_MAX_S: f64 = 30.0;
 const CACHE_MAX: usize = 64;
@@ -662,7 +683,7 @@ fn pinned_client(host: &str, pin: &[IpAddr]) -> Result<reqwest::Client, String> 
     b.build().map_err(|e| e.to_string())
 }
 
-async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
+async fn download(url: &str, pin: Vec<IpAddr>, ua: &str) -> Result<Got, String> {
     let host = urlsplit(url).hostname().unwrap_or_default();
     let mut client = pinned_client(&host, &pin)?;
     let mut cur = url.to_string();
@@ -676,7 +697,7 @@ async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
                 .header("Host", parts.netloc.clone()),
             None => client.get(&cur),
         };
-        req = req.header("User-Agent", USER_AGENT).header("Accept", ACCEPT);
+        req = req.header("User-Agent", ua).header("Accept", ACCEPT);
         let r = req.send().await.map_err(|e| format!("{}: {e}", if e.is_timeout() { "ReadTimeout" } else if e.is_connect() { "ConnectError" } else { "HTTPError" }))?;
         let status = r.status().as_u16();
         if status == 429 && !waited {
@@ -774,7 +795,7 @@ async fn page_once(ctx: &ToolContext, url: &str) -> (String, String, String, boo
         return (url.into(), String::new(), err, false);
     }
     let deadline = cfg.fetch_timeout_s.max(1) as f64;
-    let got = match tokio::time::timeout(Duration::from_secs_f64(deadline), download(url, pin)).await {
+    let got = match tokio::time::timeout(Duration::from_secs_f64(deadline), download(url, pin, &user_agent(&cfg.fetch_contact))).await {
         Err(_) => return (url.into(), String::new(), format!("[error] web_fetch: {url} did not finish downloading within {deadline:.0} s (deadline)."), false),
         Ok(Err(e)) => return (url.into(), String::new(), format!("[error] web_fetch could not fetch {url}: {e}"), false),
         Ok(Ok(g)) => g,
@@ -785,8 +806,19 @@ async fn page_once(ctx: &ToolContext, url: &str) -> (String, String, String, boo
     }
     let fin = got.final_url.clone();
     if got.status >= 400 {
-        let hint = if [401, 403, 429].contains(&got.status) {
-            " The site refuses automated readers (bot protection); use another source for the same facts." } else { "" };
+        // Bug from benchmark logs (AB 6f224: two 403s, then a wrong guess): a real browser passes some bot checks that a
+        // plain HTTP reader does not, so name it before "another source".
+        let br = super::browser::available(&ctx.settings);
+        let declare = got.status == 403 && asks_declared_agent(&got.body);
+        let hint = if declare && cfg.fetch_contact.trim().is_empty() {
+            " The site asks automated readers to declare a contact in their User-Agent; this harness sends one only when \
+             web.fetch_contact is set in its config (ask the user). Meanwhile use another source for the same facts: the \
+             company's own site or investor pages, its press releases, or a news article that quotes the filing."
+        } else if [401, 403, 429].contains(&got.status) {
+            if br { " The site refuses automated readers (bot protection). Open the same page with web_browser (a real browser \
+                     often gets through), or use another source for the same facts, such as the company's own press release \
+                     or a news article that quotes it." }
+            else { " The site refuses automated readers (bot protection); use another source for the same facts." } } else { "" };
         return (fin.clone(), String::new(), format!("[error] web_fetch: {fin} returned HTTP {}.{hint}", got.status), false);
     }
     let (text, kind) = to_text(&got.ctype, &got.body, &fin);
@@ -800,6 +832,14 @@ async fn page_once(ctx: &ToolContext, url: &str) -> (String, String, String, boo
         }
         return (fin.clone(), String::new(), save_binary(ctx, &fin, &kind, &got.body).await, false);
     };
+    // page_needs_scripts: say so instead of answering from nothing.
+    if kind.contains("html") && page_needs_scripts(&text, &got.body) {
+        let how = if super::browser::available(&ctx.settings) {
+            "Open it with web_browser, which runs the page's scripts, or find the same facts elsewhere."
+        } else { "Find the same facts on another page or source." };
+        return (fin.clone(), String::new(), format!("[error] web_fetch: {fin} has almost no text without JavaScript \
+                                                    (the page is built by scripts). {how}"), false);
+    }
     if got.cut {
         text += &format!("\n\n[the response was cut at {} MB]", MAX_DOWNLOAD_BYTES / 1_000_000);
     }

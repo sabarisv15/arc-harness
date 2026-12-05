@@ -59,3 +59,5 @@ pub mod trajectory;
 pub mod verdict;
 pub mod workspace;
 pub mod zipxml;
+#[cfg(test)]
+mod hygiene_tests;

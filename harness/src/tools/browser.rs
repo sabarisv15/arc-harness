@@ -34,13 +34,17 @@ pub struct Runtime {
 /// `chromium*` dir under PLAYWRIGHT_BROWSERS_PATH (the layout `npx playwright install` writes).
 pub fn detect(get: impl Fn(&str) -> Option<String>, is_file: impl Fn(&Path) -> bool, is_dir: impl Fn(&Path) -> bool,
               list_dir: impl Fn(&Path) -> Vec<String>) -> Option<Runtime> {
+    // PATH / NODE_PATH use the platform list separator, and Windows installs `node.exe`.
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let names: &[&str] = if cfg!(windows) { &["node.exe", "node"] } else { &["node"] };
     let node = get("ARCNAVE_NODE").map(PathBuf::from).filter(|p| is_file(p)).or_else(|| {
-        get("PATH").unwrap_or_default().split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join("node")).find(|p| is_file(p))
+        get("PATH").unwrap_or_default().split(sep).filter(|d| !d.is_empty())
+            .flat_map(|d| names.iter().map(move |n| Path::new(d).join(n))).find(|p| is_file(p))
     })?;
     let env = crate::sandbox::detect_host_tool_caches(&get, &is_dir);
     let val = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
     let np = val("NODE_PATH")?;
-    if !np.split(':').any(|d| ["playwright", "playwright-core"].iter().any(|m| is_dir(&Path::new(d).join(m)))) {
+    if !np.split(sep).any(|d| ["playwright", "playwright-core"].iter().any(|m| is_dir(&Path::new(d).join(m)))) {
         return None;
     }
     let pw = val("PLAYWRIGHT_BROWSERS_PATH")?;
@@ -60,7 +64,7 @@ fn runtime() -> Option<&'static Runtime> {
 }
 
 /// web.browser: "auto" (default: on when the runtime is found), "on" (the same; the runtime is still needed), "off".
-fn available(s: &crate::config::Settings) -> bool {
+pub(crate) fn available(s: &crate::config::Settings) -> bool {
     s.web.fetch_enabled && !s.web.browser.eq_ignore_ascii_case("off") && runtime().is_some()
 }
 

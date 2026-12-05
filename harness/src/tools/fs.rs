@@ -702,16 +702,42 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
     let (data, enc) = encode_like(&content, if existed { bom_of(&p) } else { b"" });
     ctx.checkpoint_before_write(&p);
     replace_file(&p, &data).map_err(|e| format!("OSError: {e}"))?; // LOG-01c-071 / LOG2E-W25-08
-    {
+    let unrun_note = {
         let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.files_touched.insert(path.clone());
         st.written_this_run.insert(key(&p));
-    }
+        unrun_rewrite_note(&mut st, &key(&p), &p, &path, existed, content.chars().count())
+    };
     mark_read(ctx, &p, Some(&data), true);
     let msg = format!("{} {path} ({} chars{})", if existed { "replaced" } else { "created" }, content.chars().count(),
                       if enc.is_empty() { String::new() } else { format!("; kept the file's {enc} encoding") });
     let syn = syntax_note(ctx, &p, &content).await;
-    Ok(msg + &security_note(ctx, &path, &content) + &syn)
+    Ok(msg + &security_note(ctx, &path, &content) + &syn + &unrun_note)
+}
+
+const SCRIPT_EXTS: &[&str] = &["py", "sh", "bash", "js", "mjs", "cjs", "ts", "rb", "pl", "ps1", "r", "jl", "lua", "php"];
+/// Below this a rewrite is cheap and the note would be noise.
+const UNRUN_REWRITE_MIN_CHARS: usize = 1500;
+
+/// Bug from logs (office tasks, arc/qwen: 18 of 33 timed-out runs): a 10-22k-char build script written whole, then written
+/// whole again two or three times before its first run (one run: four writes of build_pptx.py before running
+/// it; another: four generator scripts) - each such write is ~2 minutes of generation. Claude Code's Write tool: "Prefer
+/// the Edit tool for modifying existing files - it only sends the diff"; Codex: run the changed code to check it.
+/// The write stands (its tokens are already spent); the result asks to run this version and patch with edit.
+fn unrun_rewrite_note(st: &mut super::ToolState, k: &str, p: &Path, path: &str, existed: bool, chars: usize) -> String {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !SCRIPT_EXTS.contains(&ext.as_str()) {
+        return String::new();
+    }
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let rewrote_unrun = existed && st.unrun_scripts.contains_key(k) && chars >= UNRUN_REWRITE_MIN_CHARS;
+    st.unrun_scripts.insert(k.to_string(), name);
+    if !rewrote_unrun {
+        return String::new();
+    }
+    format!("\n[note] This replaced {path}, which you had written in this task and not run since. Run this version now \
+             with bash; if part of it fails, fix that part with edit. Writing the whole file again takes as long as \
+             writing it the first time.")
 }
 
 // ------------------------------------------------------------------ security reminder (CC1-26-5, CC1-26-6)

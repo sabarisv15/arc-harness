@@ -16,6 +16,12 @@ pub(super) fn sse_for(r: &Value, k: usize) -> String {
     if let Some(t) = r.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
         chunks.push(json!({"choices": [{"index": 0, "delta": {"content": t}, "finish_reason": null}]}));
     }
+    if r.get("cut_in_tool").and_then(Value::as_bool) == Some(true) {
+        // the connection closes while a tool call's arguments are still streaming
+        chunks.push(json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "t1", "type": "function",
+            "function": {"name": "bash", "arguments": "{\"cmd\": \"echo par"}}]}, "finish_reason": null}]}));
+        return chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>();
+    }
     if r.get("cut").and_then(Value::as_bool) == Some(true) {
         // the connection closes after the text: no finish_reason, no [DONE]
         return chunks.iter().map(|c| format!("data: {c}
@@ -1186,3 +1192,97 @@ async fn audit_stab10_stab13_stab14_m06_orchestrator_invariants() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+
+
+fn stream_cut_settings(base: &std::path::Path, url: String) -> Settings {
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    s.fixes.keep_partial_stream = true;
+    s.fixes.stream_retry = true;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    s
+}
+
+/// Bug from logs (two office tasks, arc/qwen 2026-12-04, "The run stopped because of an error:
+/// RuntimeError: stream cut: IncompleteRead"): a reply cut mid-tool-call after some text is kept and continued; the
+/// next attempt of the same step is cut before any byte (twice: the client's own resend, then the step retry). That
+/// cut must be retried like any other, not end the run because text was seen in the earlier attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cut_after_a_kept_partial_reply_is_retried_not_fatal() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-cutretry1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, served) = stub(vec![
+        json!({"content": "The total is 4", "cut_in_tool": true}),
+        json!({"cut": true}),
+        json!({"cut": true}),
+        json!({"content": "2."}),
+    ]).await;
+    let s = Arc::new(stream_cut_settings(&base, url));
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut orch = Orchestrator::new(OrchOpts::new(s.clone(), &wd.display().to_string())).await.unwrap();
+    let r = orch.run_session("add the numbers").await.expect("a stream cut must not end the run");
+    assert_eq!(r.final_text, "The total is 42.");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 4);
+}
+
+/// Three cuts in a row mid-reasoning (nothing shown yet) are retried with backoff; the fourth stream answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_mid_reasoning_stream_cuts_are_retried() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-cutretry2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let think = "thinking about it. ".repeat(40);
+    let (url, served) = stub(vec![
+        json!({"reasoning": think, "cut": true}),
+        json!({"reasoning": think, "cut": true}),
+        json!({"reasoning": think, "cut": true}),
+        json!({"content": "ok."}),
+    ]).await;
+    let s = Arc::new(stream_cut_settings(&base, url));
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut orch = Orchestrator::new(OrchOpts::new(s.clone(), &wd.display().to_string())).await.unwrap();
+    let t0 = std::time::Instant::now();
+    let r = orch.run_session("hi").await.expect("retried stream cuts must not end the run");
+    assert_eq!(r.final_text, "ok.");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 4);
+    assert!(t0.elapsed().as_secs_f64() >= 3.0, "backoff 0.5 + 1 + 2 s between the retries");
+}
+
+/// fixes.office_proportion_note: the first call that names an Office file gets the note, once per chat; a call on other
+/// files does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn office_proportion_note_once_per_chat() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-officenote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, _served) = stub(vec![
+        json!({"tool_calls": [["c1", "bash", {"cmd": "ls notes.txt"}]]}),
+        json!({"tool_calls": [["c2", "bash", {"cmd": "ls report.docx"}]]}),
+        json!({"tool_calls": [["c3", "bash", {"cmd": "ls sheet.xlsx"}]]}),
+        json!({"content": "done"}),
+    ]).await;
+    let mut s = stream_cut_settings(&base, url);
+    s.fixes.office_proportion_note = true;
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut orch = Orchestrator::new(OrchOpts::new(s.clone(), &wd.display().to_string())).await.unwrap();
+    orch.run_session("look at the files").await.unwrap();
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert_eq!(all.matches("[Office files: do the simplest thing").count(), 1, "{all}");
+    assert!(all.contains("in the input's file type unless the request names another"), "{all}");
+    let pos_note = all.find("[Office files:").unwrap();
+    assert!(all.find("report.docx").unwrap() < pos_note && pos_note < all.find("sheet.xlsx").unwrap());
+}

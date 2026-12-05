@@ -93,6 +93,7 @@ pub struct HookState {
     pub budget_warned: bool,
     pub early_deliverable_pacing_issued: bool,
     pub deadline_pacing_issued: bool,
+    pub final_save_pacing_issued: bool,
     pub next_reminder: f64,
     pub soft: bool,
     pub time: TimeNotes,
@@ -123,7 +124,7 @@ impl HookState {
                stuck_window: b.stuck_window.max(0) as usize, stuck_count: 0, verifications: 0, solve_active: false,
                solve_runs: 0, root: true, last_error: None, same_error: 0, steps: 0, tokens: 0, t0: Instant::now(),
                effort_name: effort_name.into(), interventions: vec![], pushback_active: false,
-               last_reasoning_windows: VecDeque::new(), budget_warned: false, early_deliverable_pacing_issued: false, deadline_pacing_issued: false,
+               last_reasoning_windows: VecDeque::new(), budget_warned: false, early_deliverable_pacing_issued: false, deadline_pacing_issued: false, final_save_pacing_issued: false,
                next_reminder: b.budget_reminder_interval,
                soft: false, time: TimeNotes::new(), rep: None, seen_tokens: 0 }
     }
@@ -228,8 +229,8 @@ impl Hooks {
     }
 
     /// The hard wall the pacing cues count down to: the caller's task deadline when one is set, otherwise the
-    /// configured `budget.max_wall_s` (the run is stopped there just the same). Bug from logs (OmegaUse
-    /// officeval_009/016/008 and TB2 circuit-fibsqrt, llm-inference-batching-scheduler, arc/qwen dev): the bench
+    /// configured `budget.max_wall_s` (the run is stopped there just the same). Bug from logs (three office
+    /// tasks and two terminal tasks, arc/qwen): the evaluation
     /// sets only `max_wall_s`, so neither cue ever fired and every run hit the wall still exploring, with no
     /// deliverable written. `None` when there is no wall at all.
     fn pacing_horizon(&self) -> Option<f64> {
@@ -247,7 +248,7 @@ impl Hooks {
         if self.settings.budget.budget_notes || self.s.early_deliverable_pacing_issued || files_written > 0 {
             return None;
         }
-        let Some(horizon) = self.pacing_horizon() else { return None };
+        let horizon = self.pacing_horizon()?;
         let wall = self.wall();
         if wall < self.s.max_wall_s * 0.40 || wall >= self.s.max_wall_s * 0.65 {
             return None;
@@ -273,7 +274,7 @@ impl Hooks {
         if self.settings.budget.budget_notes || self.s.deadline_pacing_issued {
             return None;
         }
-        let Some(horizon) = self.pacing_horizon() else { return None };
+        let horizon = self.pacing_horizon()?;
         let wall = self.wall();
         if wall < self.s.max_wall_s * 0.65 || wall >= self.s.max_wall_s {
             return None;
@@ -284,6 +285,35 @@ impl Hooks {
             "deadline_pacing",
             &format!(
                 "[Harness note] About {rem}s remain before the task deadline. Assemble, build, and verify a complete working deliverable now (run the real build command, tests, or `check_page` for visual/UI outputs), fix any defects, and remove temporary scratch/install artifacts before finishing."
+            ),
+            "continue",
+        )
+        .with_meta(json!({"wall": (wall * 10.0).round() / 10.0, "deadline_s": horizon}));
+        self.s.interventions.push(iv.clone());
+        Some(iv)
+    }
+
+    /// One-shot late cue at 85% of `max_wall_s` (same conditions as `deadline_pacing_note`). Bug from logs (an office
+    /// formatting task, arc/qwen 2026-12-05, run 2e835b): the finished document sat in /tmp/workbuild while the model ran
+    /// a third audit pass; the wall came before "then install to /work" and nothing was delivered. The 65% cue says to
+    /// build and verify, not to put the result where the task asks for it. Source: Anthropic "context awareness"
+    /// (Claude is told the budget left as it works, so it can wrap up before the limit) and the Codex prompt (keep
+    /// going until the task is resolved: the deliverable in place is the resolution).
+    pub fn final_save_pacing_note(&mut self) -> Option<Intervention> {
+        if self.settings.budget.budget_notes || self.s.final_save_pacing_issued {
+            return None;
+        }
+        let horizon = self.pacing_horizon()?;
+        let wall = self.wall();
+        if wall < self.s.max_wall_s * 0.85 || wall >= self.s.max_wall_s {
+            return None;
+        }
+        self.s.final_save_pacing_issued = true;
+        let rem = (horizon - wall).max(1.0).round() as i64;
+        let iv = Intervention::new(
+            "final_save_pacing",
+            &format!(
+                "[Harness note] About {rem}s remain before the task deadline. If the finished output is not yet at the path the task asks for (for example it is still in a scratch or /tmp folder), save or copy it there now, before any further checks. Use the time left only for one quick check and the final answer."
             ),
             "continue",
         )
@@ -1817,6 +1847,28 @@ mod audit_tests {
         assert!(iv.note.contains("verify") || iv.note.contains("verified"), "{}", iv.note);
         // One-shot: second call returns None.
         assert!(h.deadline_pacing_note().is_none());
+    }
+
+    #[test]
+    fn final_save_pacing_fires_once_at_85pct_of_the_wall() {
+        let mut cfg = Settings::default();
+        cfg.budget.budget_notes = false;
+        cfg.budget.max_wall_s = 840;
+        let cfg = Arc::new(cfg);
+        let mut h = Hooks::new(cfg.clone(), HookState::new(&cfg, "standard", None));
+        h.s.t0 = Instant::now() - Duration::from_secs(700);
+        assert!(h.final_save_pacing_note().is_none(), "83%: not yet");
+        h.s.t0 = Instant::now() - Duration::from_secs(720);
+        let iv = h.final_save_pacing_note().expect("fires at 85%+");
+        assert!(iv.note.contains("About 120s remain") && iv.note.contains("path the task asks for"), "{}", iv.note);
+        assert!(h.final_save_pacing_note().is_none(), "one-shot");
+        let mut u = Settings::default();
+        u.budget.budget_notes = false;
+        u.budget.max_wall_s = 0;
+        let u = Arc::new(u);
+        let mut hu = Hooks::new(u.clone(), HookState::new(&u, "standard", None));
+        hu.s.t0 = Instant::now() - Duration::from_secs(5000);
+        assert!(hu.final_save_pacing_note().is_none(), "no wall, no cue");
     }
 
     #[test]

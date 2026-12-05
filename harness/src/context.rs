@@ -358,6 +358,38 @@ impl Context {
             m.insert("reasoning_content".into(), json!(r));
         }
         self.messages.push(Value::Object(m));
+        self.trim_loop_thinking();
+    }
+
+    /// fixes.loop_thinking_keep_last (Qwen3 model card, "No Thinking Content in History"): when the endpoint's protocol
+    /// does not need past thinking sent back (llm.reasoning_replay_required: false), the thinking of the current
+    /// turn's older assistant steps is dropped, keeping the last N steps'. It goes in one batch once at least
+    /// loop_thinking_trim_at_least_tokens would be freed, so the cached prefix is rewritten only every few steps.
+    /// Endpoints that need replay (Anthropic signed thinking, DeepSeek / Kimi thinking with tools) keep all of it.
+    /// Returns tokens freed.
+    pub fn trim_loop_thinking(&mut self) -> i64 {
+        let n = self.settings.fixes.loop_thinking_keep_last;
+        if n <= 0 || self.settings.llm.reasoning_replay_required {
+            return 0;
+        }
+        let from = self.last_user_index().map(|i| i + 1).unwrap_or(0);
+        let idx: Vec<usize> = (from..self.messages.len())
+            .filter(|&i| role(&self.messages[i]) == "assistant"
+                && self.messages[i].get("reasoning_content").and_then(Value::as_str).is_some_and(|r| !r.is_empty()))
+            .collect();
+        let old = &idx[..idx.len().saturating_sub(n as usize)];
+        let gain: i64 = old.iter().map(|&i| estimate_tokens(self.messages[i]["reasoning_content"].as_str().unwrap_or(""))).sum();
+        if old.is_empty() || gain < self.settings.fixes.loop_thinking_trim_at_least_tokens.max(1) {
+            return 0;
+        }
+        let old = old.to_vec();
+        self.invalidate_from(old[0]);
+        for i in old {
+            if let Some(o) = self.messages[i].as_object_mut() {
+                o.remove("reasoning_content");
+            }
+        }
+        gain
     }
 
     pub fn add_tool_result(&mut self, call_id: &str, name: &str, result: &str) {

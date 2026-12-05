@@ -143,7 +143,7 @@ function isBlockedIpv4(o) {
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16/12
   if (a === 192 && b === 168) return true; // RFC1918 192.168/16
   if (a === 192 && b === 0 && (o[2] === 0 || o[2] === 2)) return true; // IETF / TEST-NET-1
-  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && (b === 18 || b === 19)) return true; // RFC 2544 network test range
   if (a >= 224) return true; // multicast & reserved
   return false;
 }
