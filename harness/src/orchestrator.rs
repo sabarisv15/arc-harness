@@ -2986,7 +2986,7 @@ impl Orchestrator {
                         hygiene_retries += 1;
                         let listed = stray.join(", ");
                         let msg = format!(
-                            "[Harness note] Before finishing, these temporary/scratch artifacts created during this run are still in the workspace: {listed}. Delete any temporary scripts, probe screenshots, caches, or scratch files that are not requested deliverables, then give your final answer."
+                            "[Harness note] Before finishing, these temporary/scratch artifacts created during this run are still in the workspace: {listed}. Delete any temporary scripts, probe screenshots, caches, scratch files, or backup and test copies of documents that are not requested deliverables, then give your final answer."
                         );
                         let mut iv = Intervention::new("workspace_hygiene_retry", &msg, "continue");
                         iv.meta.insert("files".into(), json!(stray));

@@ -456,6 +456,22 @@ fn walk_workspace_shallow(root: &Path, dir: &Path, depth: usize, out: &mut BTree
     }
 }
 
+const DOC_EXTS: &[&str] = &[".docx", ".doc", ".docm", ".xlsx", ".xlsm", ".xls", ".pptx", ".ppt", ".pdf", ".odt", ".ods", ".odp"];
+const COPY_TOKENS: &[&str] = &["orig", "original", "backup", "bak", "pristine", "copy", "tmp", "temp", "stage", "staging", "scratch", "probe", "debug", "old"];
+
+/// A document file whose name marks it as a copy, not a deliverable: hidden (`.x.docx`), private-looking
+/// (`_test.docx`), or with a backup/copy token in the stem (`report_orig.docx`, `out-stage.xlsx`).
+fn is_document_copy_name(fname: &str, stem: &str) -> bool {
+    if !DOC_EXTS.iter().any(|e| fname.ends_with(e)) || fname.starts_with("~$") {
+        return false;
+    }
+    if fname.starts_with('.') || fname.starts_with('_') {
+        return true;
+    }
+    let base = fname.rsplit_once('.').map(|(b, _)| b).unwrap_or(stem);
+    base.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| COPY_TOKENS.contains(&t))
+}
+
 fn is_stray_artifact_path(rel: &str, task_text_lc: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let fname = lower.rsplit('/').next().unwrap_or(&lower);
@@ -500,6 +516,12 @@ fn is_stray_artifact_path(rel: &str, task_text_lc: &str) -> bool {
         if probe_name && (is_root || fname.starts_with("_probe") || fname.starts_with("tmp_")) {
             return true;
         }
+    }
+    // Backup, pristine or test copies of a document left beside the deliverable: a reader of the folder (or a
+    // grader that opens the first .docx) can take the copy for the result. Bug reproduced from logs:
+    // `.git_backup.docx` and `.orig_head.pptx` sorted ahead of the edited file and were scored instead of it.
+    if is_document_copy_name(fname, stem) {
+        return true;
     }
     // One-off scratch/helper scripts left at workspace root (depth 0)
     if !lower.contains('/') {
@@ -760,6 +782,30 @@ mod tests {
         assert!(step_needs_full_effort("bash", "ok"));
         assert!(step_needs_full_effort("check_page", "{\"ok\": true}"));
         assert!(step_needs_full_effort("grep", "error: invalid regex"));
+    }
+
+    #[test]
+    fn stray_detector_flags_document_copies_left_beside_the_deliverable() {
+        let dir = std::env::temp_dir().join(format!("arcnave_doccopy_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("统计表.docx"), "in").unwrap();
+        let initial = snapshot_workspace_files(&dir);
+        for f in [".git_backup.docx", ".orig_head.pptx", "_test.docx", "_pristine.xlsx", "out_stage.docx",
+                  "report-copy.pdf", "统计表_修改.docx", "test_report.docx", "summary.xlsx", "~$统计表.docx"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let stray = detect_stray_workspace_files(&dir, &initial, "按要求修改 /work/统计表.docx");
+        for f in [".git_backup.docx", ".orig_head.pptx", "_test.docx", "_pristine.xlsx", "out_stage.docx", "report-copy.pdf"] {
+            assert!(stray.contains(&f.to_string()), "{f} not flagged: {stray:?}");
+        }
+        for f in ["统计表_修改.docx", "test_report.docx", "summary.xlsx", "~$统计表.docx", "统计表.docx"] {
+            assert!(!stray.contains(&f.to_string()), "{f} flagged: {stray:?}");
+        }
+        // a copy the user asked for by name is kept
+        let asked = detect_stray_workspace_files(&dir, &initial, "Also keep a backup as report-copy.pdf");
+        assert!(!asked.contains(&"report-copy.pdf".to_string()), "{asked:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
