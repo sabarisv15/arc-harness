@@ -32,5 +32,6 @@ pub mod tools;
 pub mod ext;
 pub mod connectors;
 pub mod media_desktop;
+pub mod hygiene;
 pub mod memory_research;
 pub mod platform;

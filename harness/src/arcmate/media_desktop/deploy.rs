@@ -138,7 +138,7 @@ pub async fn start_app(st: &HostState, name: &str, v: u32) -> Result<u16, String
     std::fs::create_dir_all(log.parent().unwrap()).map_err(|e| e.to_string())?;
     let lf = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     let mut c = tokio::process::Command::new("sh");
-    c.arg("-c").arg(&cmd).current_dir(&dir).env("PORT", port.to_string()).env("HOST", "127.0.0.1")
+    c.arg("-c").arg(&cmd).current_dir(&dir).env(crate::arcmate::hygiene::KEEP_ENV, "1").env("PORT", port.to_string()).env("HOST", "127.0.0.1")
         .env("BASE_PATH", format!("/apps/{name}")).env("ARCMATE_APP_VERSION", v.to_string())
         .stdin(std::process::Stdio::null()).stdout(lf.try_clone().map_err(|e| e.to_string())?).stderr(lf).kill_on_drop(true);
     for (k, val) in secrets(root, name) {

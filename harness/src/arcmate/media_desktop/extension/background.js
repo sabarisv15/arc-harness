@@ -92,8 +92,13 @@ async function handle(cmd) {
     case 'screenshot': {
       const t = await activeTab(a.tab);
       await chrome.tabs.update(t.id, { active: true });
-      const url = await chrome.tabs.captureVisibleTab(t.windowId, { format: 'png' });
-      return { png_b64: url.split(',')[1] };
+      // GPU readback can fail transiently (headless/virtual displays): retry, then try JPEG
+      let url, err, format;
+      for (const fmt of ['png', 'png', 'jpeg']) {
+        try { url = await chrome.tabs.captureVisibleTab(t.windowId, { format: fmt }); format = fmt; break; } catch (e) { err = e; await sleep(500); }
+      }
+      if (!url) throw new Error('screenshot unavailable: ' + (err && err.message || err));
+      return { png_b64: url.split(',')[1], format };
     }
     default: throw new Error('unknown action ' + cmd.action);
   }

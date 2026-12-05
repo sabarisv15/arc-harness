@@ -60,7 +60,7 @@ pub fn start_xvfb(home: &Path, w: i64, h: i64) -> Result<String, String> {
         .ok_or("no free display number")?;
     let d = format!(":{n}");
     let mut c = Command::new("setsid");
-    c.args(["Xvfb", &d, "-screen", "0", &format!("{w}x{h}x24"), "-nolisten", "tcp", "-ac"])
+    c.env(crate::arcmate::hygiene::KEEP_ENV, "1").args(["Xvfb", &d, "-screen", "0", &format!("{w}x{h}x24"), "-nolisten", "tcp", "-ac"])
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let child = c.spawn().map_err(|e| format!("cannot start Xvfb: {e}"))?;
     for _ in 0..50 {
@@ -242,7 +242,7 @@ pub async fn run(cx: Cx, a: Args) -> Result<String, String> {
             let cmd = s(&a, "cmd");
             let log = home.join("launch.log");
             let lf = std::fs::File::create(&log).map_err(|e| e.to_string())?;
-            let ch = Command::new("setsid").args(["sh", "-c", &cmd]).env("DISPLAY", &d).current_dir(&cx.workdir)
+            let ch = Command::new("setsid").args(["sh", "-c", &cmd]).env("DISPLAY", &d).env(crate::arcmate::hygiene::KEEP_ENV, "1").current_dir(&cx.workdir)
                 .stdin(std::process::Stdio::null()).stdout(lf.try_clone().map_err(|e| e.to_string())?).stderr(lf)
                 .spawn().map_err(|e| e.to_string())?;
             json!({"ok": true, "display": d, "pid": ch.id()})

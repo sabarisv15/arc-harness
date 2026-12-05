@@ -63,7 +63,7 @@ async fn spawn(home: &Path, profile: &str, downloads: &Path, display: Option<&st
     }
     let udd = home.join("browser").join(profile).join("user-data");
     let mut c = tokio::process::Command::new("node");
-    c.arg(&js).env("ARCMATE_PROFILE_DIR", &udd).env("ARCMATE_DOWNLOADS", downloads)
+    c.arg(&js).env(crate::arcmate::hygiene::KEEP_ENV, "1").env("ARCMATE_PROFILE_DIR", &udd).env("ARCMATE_DOWNLOADS", downloads)
         .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
     for (k, v) in node_env() {
         c.env(k, v);
