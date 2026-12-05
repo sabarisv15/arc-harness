@@ -118,6 +118,8 @@ async fn backend_app_with_secrets_redeploy_and_rollback() {
     // secret listing shows keys only
     let ks = deploy::status(cx.clone(), args(json!({"action": "secrets", "name": "api"}))).await.unwrap();
     assert!(ks.contains("API_KEY") && !ks.contains("s3cr3t"));
+    let c = deploy::status(cx.clone(), args(json!({"action": "check", "name": "api"}))).await.unwrap();
+    assert!(c.contains("secret=***") && !c.contains("s3cr3t"), "{c}");
     // redeploy
     std::fs::write(app.join("msg.txt"), "hello-v2").unwrap();
     let r2 = jv(&deploy::run(cx.clone(), args(json!({"action": "deploy", "name": "api", "dir": "api"}))).await.unwrap());
@@ -591,4 +593,41 @@ async fn workspace_snapshot_diff_restore_and_undo() {
     assert!(ws.join("src/new.rs").exists());
     let l = jv(&snapshots::run(cx, args(json!({"action": "list"}))).await.unwrap());
     assert!(l["snapshots"].as_array().unwrap().len() >= 3);
+}
+
+#[test]
+fn share_guard() {
+    let h = Path::new("/x/.arcmate/media_desktop");
+    assert!(share_check(&h.join("deploy/api/secrets.json")).is_err());
+    assert!(share_check(&h.join("host.json")).is_err());
+    assert!(share_check(&h.join("relay_tokens.json")).is_err());
+    assert!(share_check(&h.join("browser/default/user-data/Default/Cookies")).is_err());
+    assert_eq!(share_check(Path::new("/ws/phone-pairing.txt")).unwrap().len(), 1);
+    assert!(share_check(Path::new("/ws/report.pdf")).unwrap().is_empty());
+    assert!(share_check(Path::new("/ws/secrets.json")).unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_command_on_host_and_checks() {
+    let (home, ws) = tmp("serve");
+    std::fs::create_dir_all(ws.join("www")).unwrap();
+    std::fs::write(ws.join("www/index.html"), "<html><title>Served</title><body><h1>dev server up</h1></body></html>").unwrap();
+    let cx = Cx::local(&home, &ws);
+    let r = jv(&ports::run(cx.clone(), args(json!({"action": "serve", "cmd": "exec python3 -m http.server $PORT --bind 127.0.0.1", "dir": "www"}))).await.unwrap());
+    assert_eq!(r["listening"], true, "{r}");
+    let port = r["port"].as_u64().unwrap();
+    let c = jv(&ports::run(cx.clone(), args(json!({"action": "check", "port": port}))).await.unwrap());
+    assert_eq!(c["status"], 200);
+    let u = jv(&ports::run(cx.clone(), args(json!({"action": "unexpose", "port": port}))).await.unwrap());
+    assert_eq!(u["stopped_server"], true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!ports::listening(port as u16).await);
+    let e = ports::run(cx.clone(), args(json!({"action": "serve", "cmd": "echo boom; exit 4"}))).await.unwrap_err();
+    assert!(e.contains("boom"), "{e}");
+    // deploy result carries a host-side check; site_status check fetches a path
+    let d = jv(&deploy::run(cx.clone(), args(json!({"action": "deploy", "name": "chk", "dir": "www"}))).await.unwrap());
+    assert_eq!(d["check"]["status"], 200);
+    assert!(d["check"]["text"].as_str().unwrap().contains("dev server up"));
+    let s = jv(&deploy::status(cx, args(json!({"action": "check", "name": "chk", "path": "missing.html"}))).await.unwrap());
+    assert_eq!(s["status"], 404);
 }

@@ -291,7 +291,51 @@ pub async fn deploy(st: &HostState, name: &str, src: &Path, kind: Option<&str>, 
     if !keys.is_empty() {
         r["secrets"] = json!(keys);
     }
+    // verified from the host side (the agent's sandbox may not reach the host's loopback)
+    r["check"] = redact(check_url(&url).await, root, name);
     Ok(r)
+}
+
+/// Secret values never reach the model, even when an app echoes them.
+fn redact(mut v: Value, root: &Path, name: &str) -> Value {
+    if let Some(t) = v["text"].as_str() {
+        let mut t = t.to_string();
+        for (_, val) in secrets(root, name) {
+            if let Some(x) = val.as_str().filter(|x| x.len() >= 4) {
+                t = t.replace(x, "***");
+            }
+        }
+        v["text"] = json!(t);
+    }
+    v
+}
+
+/// GET `url` from the host: status, size and a short text excerpt.
+pub async fn check_url(url: &str) -> Value {
+    let c = match reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).build() {
+        Ok(c) => c,
+        Err(e) => return json!({"error": e.to_string()}),
+    };
+    match c.get(url).send().await {
+        Ok(r) => {
+            let st = r.status().as_u16();
+            let ct = r.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+            let b = r.text().await.unwrap_or_default();
+            let mut txt = String::new();
+            let mut tag = false;
+            for ch in b.chars() {
+                match ch {
+                    '<' => tag = true,
+                    '>' => { tag = false; txt.push(' '); }
+                    c if !tag => txt.push(c),
+                    _ => {}
+                }
+            }
+            let txt: String = txt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+            json!({"status": st, "content_type": ct, "bytes": b.len(), "text": txt})
+        }
+        Err(e) => json!({"error": e.to_string()}),
+    }
 }
 
 pub async fn rollback(st: &HostState, name: &str, v: u32) -> Result<Value, String> {
@@ -413,6 +457,15 @@ pub async fn status(cx: Cx, a: Args) -> Result<String, String> {
             let v = i(&a, "version").map(|v| v as u32).unwrap_or_else(|| cur(&st, &name));
             json!({"log": tail(&site_dir(&st.root, &name).join("logs").join(format!("v{v}.log")), i(&a, "lines").unwrap_or(40) as usize)})
         }
+        "check" => {
+            let m = manifest(&st.root, &name);
+            let kind = m["kind"].as_str().unwrap_or("static").to_string();
+            let (url, _) = urls(&st, &name, &kind, cur(&st, &name));
+            let url = format!("{url}{}", s(&a, "path").trim_start_matches('/'));
+            let mut c = redact(check_url(&url).await, &st.root, &name);
+            c["url"] = json!(url);
+            c
+        }
         o => return Err(format!("unknown action {o}")),
     };
     Ok(out(r))
@@ -434,8 +487,8 @@ pub fn spec() -> Spec {
 }
 
 pub fn status_spec() -> Spec {
-    ("site_status", "web", "Deployed sites/apps: list, versions, secret key names, app logs.",
-     json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "versions", "secrets", "logs"]},
-        "name": {"type": "string"}, "version": {"type": "integer"}, "lines": {"type": "integer"}}, "required": ["action"]}),
+    ("site_status", "web", "Deployed sites/apps: list, versions, secret key names, app logs, check (fetch a deployed path from the host).",
+     json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "versions", "secrets", "logs", "check"]},
+        "name": {"type": "string"}, "version": {"type": "integer"}, "path": {"type": "string"}, "lines": {"type": "integer"}}, "required": ["action"]}),
      |c, a| Box::pin(status(c, a)), false)
 }

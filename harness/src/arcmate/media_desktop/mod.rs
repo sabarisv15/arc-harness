@@ -222,12 +222,17 @@ impl Extension for Area {
             }
         }))
     }
+    fn before_share(&self, path: &Path) -> Result<Vec<String>, String> {
+        share_check(path)
+    }
     fn start(&self, r: Arc<Runtime>) {
         // start the host so deployed apps come back after a restart
-        if r.cfg.ext_config(AREA).get("autostart_host").and_then(Value::as_bool).unwrap_or(true) {
+        let ec = r.cfg.ext_config(AREA);
+        if ec.get("autostart_host").and_then(Value::as_bool).unwrap_or(true) {
             let home = r.cfg.home().join(AREA);
+            let port = ec.get("host_port").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|x| x.parse().ok()))).map(|p| p as u16);
             tokio::spawn(async move {
-                let _ = host::ensure(&home).await;
+                let _ = host::ensure_port(&home, port).await;
             });
         }
     }
@@ -235,4 +240,19 @@ impl Extension for Area {
 
 pub fn extension() -> Box<dyn Extension> {
     Box::new(Area)
+}
+
+/// Share guard (ext before_share hook): internal credential stores never leave the box; pairing files get a warning.
+pub fn share_check(path: &Path) -> Result<Vec<String>, String> {
+    let p = path.to_string_lossy().replace('\\', "/");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let inside = |seg: &str| p.contains(&format!("/{AREA}/{seg}"));
+    if name == "secrets.json" && inside("deploy/") || name == "host.json" && inside("") || inside("browser/") && p.contains("/user-data")
+        || name == "relay_tokens.json" && inside("") || inside("snapshots/") {
+        return Err(format!("refused: {name} is an internal credential or state file of the {AREA} area"));
+    }
+    if name == "phone-pairing.txt" || (name == "config.json" && path.parent().map(|d| d.join("background.js").is_file()).unwrap_or(false)) {
+        return Ok(vec!["this file holds a device pairing token: share it only with the account owner".into()]);
+    }
+    Ok(vec![])
 }
