@@ -185,25 +185,24 @@ fn dense_text_rule() {
 }
 
 /// fixes.loop_thinking_keep_last: older steps' thinking of the current turn goes in one batch, the last N stay, a
-/// finished turn's thinking is not touched by the count, and Claude models are left as they are.
+/// endpoint that needs past thinking sent back keeps all of it, and it is off by default.
 #[test]
 fn loop_thinking_keeps_the_last_steps_and_trims_in_batches() {
     let think = "weighing the next command carefully ".repeat(60);
     let t = estimate_tokens(&think);
-    let mk = |model: &str| {
+    let mk = |replay: bool| {
         let mut s = Settings::default();
         s.fixes.keep_loop_thinking = true;
         s.fixes.loop_thinking_keep_last = 2;
         s.fixes.loop_thinking_trim_at_least_tokens = 2 * t - 1; // two older steps make a batch, one does not
-        s.llm.template = "dashscope".into();
-        s.llm.model = model.into();
+        s.llm.reasoning_replay_required = replay;
         let mut c = Context::new(Arc::new(s), "SYS", "", "", "", "");
         c.messages.clear();
         c.messages.push(json!({"role": "user", "content": "do the task"}));
         c
     };
     let kept = |c: &Context| c.messages.iter().filter(|m| m.get("reasoning_content").is_some()).count();
-    let mut c = mk("qwen3.8-flash");
+    let mut c = mk(false);
     for i in 0..4 {
         c.add_assistant("", Some(vec![json!({"id": format!("c{i}"), "type": "function",
             "function": {"name": "bash", "arguments": "{}"}})]), &think);
@@ -215,15 +214,15 @@ fn loop_thinking_keeps_the_last_steps_and_trims_in_batches() {
     assert!(a[0].get("reasoning_content").is_none() && a[3].get("reasoning_content").is_some());
     c.add_assistant("", None, &think);
     assert_eq!(kept(&c), 3, "below the batch size nothing more is trimmed yet");
-    // Claude keeps all of it
-    let mut c = mk("claude-opus-4-6");
+    // an endpoint that needs replay keeps all of it
+    let mut c = mk(true);
     for _ in 0..5 {
         c.add_assistant("", None, &think);
     }
     assert_eq!(kept(&c), 5);
     // off by default
     let mut s = Settings::default();
-    s.llm.template = "dashscope".into();
+    s.llm.reasoning_replay_required = false;
     let mut c = Context::new(Arc::new(s), "SYS", "", "", "", "");
     for _ in 0..5 {
         c.add_assistant("", None, &think);

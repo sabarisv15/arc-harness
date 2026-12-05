@@ -3797,8 +3797,9 @@ impl Orchestrator {
                             reasoning_cap_cut = true;
                             reasoning_cap_reason = "char_budget";
                             stall.store(true, Ordering::SeqCst);
-                        } else if bl > 1500 && wall_cap_due(stream_started.elapsed().as_secs_f64(), max_reasoning_wall_s,
-                                                            bl, active_thinking_budget) {
+                        } else if bl > 1500 && stream_started.elapsed().as_secs_f64() >= max_reasoning_wall_s
+                            && wall_cap_due(stream_started.elapsed().as_secs_f64(), max_reasoning_wall_s,
+                                            crate::llm::estimate_tokens(&reasoning_buf), active_thinking_budget) {
                             reasoning_cap_cut = true;
                             reasoning_cap_reason = "wall_cap";
                             stall.store(true, Ordering::SeqCst);
@@ -4700,9 +4701,6 @@ fn reasoning_caps_for_attempt(
     (max_chars, max_wall)
 }
 
-/// Median reasoning characters per reasoning token on Qwen (51 steps of OmegaUse / TB2 dev runs, 2026-12-04:
-/// 2.4 to 4.6, median 3.5); used only to estimate how far a thinking budget is spent.
-const REASONING_CHARS_PER_TOKEN: f64 = 3.5;
 /// The longest the wall cap waits past REASONING_CAP_WALL_S for a thinking budget that is about to run out.
 const REASONING_BUDGET_GRACE_S: f64 = 25.0;
 
@@ -4713,16 +4711,16 @@ const REASONING_BUDGET_GRACE_S: f64 = 25.0;
 /// projected end of the budget, at the rate seen so far, is within REASONING_BUDGET_GRACE_S, the cap waits for it
 /// (only when the cap is the base 68 s, not a cap shortened by the wall time left). Source: the provider's own
 /// thinking_budget (Qwen / DashScope `thinking_budget`, Anthropic `budget_tokens`) is the documented way to bound
-/// reasoning; the wall cap is the fallback for providers that ignore it.
-fn wall_cap_due(elapsed_s: f64, cap_s: f64, reasoning_chars: usize, thinking_budget: i64) -> bool {
+/// reasoning; the wall cap is the fallback for providers that ignore it. How much of the budget is spent comes from the
+/// harness's own model-independent estimate (llm::estimate_tokens) of the streamed reasoning, not a per-model ratio.
+fn wall_cap_due(elapsed_s: f64, cap_s: f64, reasoning_tokens: i64, thinking_budget: i64) -> bool {
     if elapsed_s < cap_s {
         return false;
     }
-    if thinking_budget <= 0 || cap_s < REASONING_CAP_WALL_S || reasoning_chars == 0 {
+    if thinking_budget <= 0 || cap_s < REASONING_CAP_WALL_S || reasoning_tokens <= 0 {
         return true;
     }
-    let budget_chars = thinking_budget as f64 * REASONING_CHARS_PER_TOKEN;
-    let left_s = elapsed_s * (budget_chars / reasoning_chars as f64 - 1.0);
+    let left_s = elapsed_s * (thinking_budget as f64 / reasoning_tokens as f64 - 1.0);
     !(left_s <= REASONING_BUDGET_GRACE_S && elapsed_s < cap_s + REASONING_BUDGET_GRACE_S)
 }
 
@@ -4769,17 +4767,18 @@ mod tests_reasoning_cap {
 
     #[test]
     fn wall_cap_waits_for_a_nearly_spent_thinking_budget() {
-        // the logged caps: 68 s, 13,668 / 14,093 / 11,958 chars of a 4,000-token budget -> wait; 7,726 chars -> cut
-        assert!(!wall_cap_due(68.0, 68.0, 13_668, 4000));
-        assert!(!wall_cap_due(68.0, 68.0, 14_093, 4000));
-        assert!(!wall_cap_due(68.0, 68.0, 11_958, 4000));
-        assert!(wall_cap_due(68.1, 68.0, 7_726, 4000));
+        // the logged caps (68 s, 13,668 / 14,093 / 11,958 chars, ~3,900 / 4,000 / 3,400 tokens of a 4,000 budget) -> wait;
+        // 7,726 chars (~2,200 tokens) -> cut
+        assert!(!wall_cap_due(68.0, 68.0, 3_900, 4000));
+        assert!(!wall_cap_due(68.0, 68.0, 4_000, 4000));
+        assert!(!wall_cap_due(68.0, 68.0, 3_400, 4000));
+        assert!(wall_cap_due(68.1, 68.0, 2_200, 4000));
         // the grace ends 25 s after the cap
-        assert!(wall_cap_due(93.0, 68.0, 13_900, 4000));
+        assert!(wall_cap_due(93.0, 68.0, 3_950, 4000));
         // a cap shortened by the wall time left, no budget, or before the cap: unchanged
-        assert!(wall_cap_due(36.9, 36.9, 5_386, 4000));
-        assert!(wall_cap_due(68.0, 68.0, 13_668, 0));
-        assert!(!wall_cap_due(50.0, 68.0, 3_000, 4000));
+        assert!(wall_cap_due(36.9, 36.9, 1_500, 4000));
+        assert!(wall_cap_due(68.0, 68.0, 3_900, 0));
+        assert!(!wall_cap_due(50.0, 68.0, 900, 4000));
     }
 
     #[test]

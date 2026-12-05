@@ -41,6 +41,11 @@ pub struct LlmConfig {
     pub template: String,
     pub vision_temperature: Option<f64>,
     pub image_max_tokens: i64,
+    /// Whether this endpoint's protocol needs the current tool loop's past thinking sent back (DeepSeek and Kimi
+    /// thinking with tool calls, Anthropic signed thinking blocks). true (default) keeps it all; false lets
+    /// fixes.loop_thinking_keep_last drop older steps' thinking. A protocol property of the endpoint, set per endpoint
+    /// or per `models` entry, never inferred from the model name.
+    pub reasoning_replay_required: bool,
     /// Long side (px) of the images this model is sent (read, attached uploads, PDF pages); 0 = the
     /// ingest.agent_image_long_side_px default. Claude vision docs: resize to the model's limit before sending, since
     /// larger images only add time to first token. 2026-11-26 measured on qwen3.8-flash (10 images, cached prompt):
@@ -95,6 +100,7 @@ impl Default for LlmConfig {
             template: "qwen".into(),
             vision_temperature: None,
             image_max_tokens: 0,
+            reasoning_replay_required: true,
             image_long_side_px: 0,
             max_thinking_tokens: 0,
             stream_idle_s: 300,
@@ -623,12 +629,12 @@ pub struct FixesConfig {
     /// verifying once (prompts_p0b::OFFICE_PROPORTION_NOTE)
     pub office_proportion_note: bool,
     /// 2026-12-05 (TB2-lite arc/qwen dev: 30-40 step runs of ~2M prompt tokens, where each step's 3-4k tokens of
-    /// thinking go back for the rest of the tool loop): on the OpenAI-compatible dashscope path, keep the thinking of
-    /// only the last N assistant steps of the current turn (0 = keep all, the earlier behaviour). Older steps' thinking
-    /// is dropped in batches of at least loop_thinking_trim_at_least_tokens, so the cached prefix changes only now and
-    /// then. Qwen3 model card, best practices: "the historical model output should only include the final output part
-    /// and does not need to include the thinking content". Not applied to Claude models (Anthropic interleaved thinking
-    /// keeps the thinking blocks of the current tool loop).
+    /// thinking go back for the rest of the tool loop): when the endpoint does not need past thinking sent back
+    /// (llm.reasoning_replay_required: false), keep the thinking of only the last N assistant steps of the current
+    /// turn (0 = keep all, the earlier behaviour). Older steps' thinking is dropped in batches of at least
+    /// loop_thinking_trim_at_least_tokens, so the cached prefix changes only now and then. Qwen3 model card, best
+    /// practices: "the historical model output should only include the final output part and does not need to include
+    /// the thinking content".
     pub loop_thinking_keep_last: i64,
     pub loop_thinking_trim_at_least_tokens: i64,
 }
@@ -1305,6 +1311,8 @@ mod tests {
         for k in ["mcp", "plugins_enabled", "disabled_plugins"] {
             mine.as_object_mut().unwrap().remove(k);
         }
+        // Rust-only key of 2026-12-05 (endpoint needs past loop thinking sent back)
+        mine["llm"].as_object_mut().unwrap().remove("reasoning_replay_required");
         // Rust-only key of 2026-11-26 (per-model image size)
         mine["llm"].as_object_mut().unwrap().remove("image_long_side_px");
         // Rust-only key of 2026-11-26 (thinking cap per model)

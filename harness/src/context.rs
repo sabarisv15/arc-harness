@@ -361,15 +361,15 @@ impl Context {
         self.trim_loop_thinking();
     }
 
-    /// fixes.loop_thinking_keep_last (Qwen3 model card, "No Thinking Content in History"): on the OpenAI-compatible
-    /// dashscope path, the thinking of the current turn's older assistant steps is dropped, keeping the last N steps'.
-    /// It goes in one batch once at least loop_thinking_trim_at_least_tokens would be freed, so the cached prefix is
-    /// rewritten only every few steps. Claude models keep their thinking (Anthropic interleaved thinking). Returns
-    /// tokens freed.
+    /// fixes.loop_thinking_keep_last (Qwen3 model card, "No Thinking Content in History"): when the endpoint's protocol
+    /// does not need past thinking sent back (llm.reasoning_replay_required: false), the thinking of the current
+    /// turn's older assistant steps is dropped, keeping the last N steps'. It goes in one batch once at least
+    /// loop_thinking_trim_at_least_tokens would be freed, so the cached prefix is rewritten only every few steps.
+    /// Endpoints that need replay (Anthropic signed thinking, DeepSeek / Kimi thinking with tools) keep all of it.
+    /// Returns tokens freed.
     pub fn trim_loop_thinking(&mut self) -> i64 {
         let n = self.settings.fixes.loop_thinking_keep_last;
-        let l = &self.settings.llm;
-        if n <= 0 || l.template != "dashscope" || l.model.to_lowercase().contains("claude") {
+        if n <= 0 || self.settings.llm.reasoning_replay_required {
             return 0;
         }
         let from = self.last_user_index().map(|i| i + 1).unwrap_or(0);
