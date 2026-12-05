@@ -168,14 +168,26 @@ pub async fn run(cx: Cx, a: Args) -> Result<String, String> {
             json!({"ports": v, "host": st.base()})
         }
         "check" => {
-            let port = i(&a, "port").unwrap_or(0) as u16;
-            let url = opt(&a, "path").unwrap_or_else(|| "/".into());
-            let r = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?
-                .get(format!("{}/p/{port}{url}", st.base())).send().await;
-            match r {
-                Ok(r) => json!({"status": r.status().as_u16(), "body_start": r.text().await.unwrap_or_default().chars().take(300).collect::<String>()}),
-                Err(e) => json!({"error": e.to_string()}),
+            // path is relative to the server; a full preview path (/p/<port>/...) or URL is accepted too
+            let mut port = i(&a, "port").unwrap_or(0) as u16;
+            let mut path = opt(&a, "path").or_else(|| opt(&a, "url")).unwrap_or_else(|| "/".into());
+            if let Some(x) = path.strip_prefix(&st.base()) {
+                path = x.to_string();
             }
+            if let Some(rest) = path.strip_prefix("/p/") {
+                let (n, tail) = rest.split_once('/').unwrap_or((rest, ""));
+                if let Ok(n) = n.parse::<u16>() {
+                    port = n;
+                    path = format!("/{tail}");
+                }
+            }
+            if !path.starts_with('/') {
+                path = format!("/{path}");
+            }
+            let url = format!("{}/p/{port}{path}", st.base());
+            let mut c = super::deploy::check_url(&url).await;
+            c["url"] = json!(url);
+            c
         }
         o => return Err(format!("unknown action {o}")),
     };
@@ -187,6 +199,6 @@ pub fn spec() -> Spec {
       (use this, not bash, for servers: the bash sandbox has its own network); expose: a port already listening on the host; \
       list, check (fetch from the host), unexpose (stops a served cmd). public=true uses the tunnel adapter.",
      json!({"type": "object", "properties": {"action": {"type": "string", "enum": ["serve", "expose", "unexpose", "list", "check"]},
-        "cmd": {"type": "string"}, "dir": {"type": "string"}, "port": {"type": "integer"}, "label": {"type": "string"}, "public": {"type": "boolean"}, "path": {"type": "string"}}, "required": ["action"]}),
+        "cmd": {"type": "string"}, "dir": {"type": "string"}, "port": {"type": "integer"}, "label": {"type": "string"}, "public": {"type": "boolean"}, "path": {"type": "string", "description": "check: path on the server, e.g. /index.html"}}, "required": ["action"]}),
      |c, a| Box::pin(run(c, a)), false)
 }

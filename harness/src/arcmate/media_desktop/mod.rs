@@ -80,6 +80,10 @@ impl Cx {
     }
 
     pub fn path(&self, p: &str) -> PathBuf {
+        // the bash sandbox mounts the workspace at /work; map those paths back to the host workspace
+        if (p == "/work" || p.starts_with("/work/")) && !Path::new("/work").exists() {
+            return self.workdir.join(p["/work".len()..].trim_start_matches('/'));
+        }
         let pb = PathBuf::from(p);
         if pb.is_absolute() { pb } else { self.workdir.join(pb) }
     }

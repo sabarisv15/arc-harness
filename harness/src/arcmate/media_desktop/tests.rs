@@ -698,3 +698,25 @@ async fn real_chromium_extension_bridge() {
     let _ = child.kill().await;
     desktop::stop(&home);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_paths_and_preview_path_checks() {
+    let (home, ws) = tmp("wpath");
+    std::fs::create_dir_all(ws.join("www")).unwrap();
+    std::fs::write(ws.join("www/index.html"), "<h1>served ok</h1>").unwrap();
+    let cx = Cx::local(&home, &ws);
+    if !Path::new("/work").exists() {
+        assert_eq!(cx.path("/work/www"), ws.join("www"));
+        assert_eq!(cx.path("/work"), ws.clone());
+    }
+    let r = jv(&ports::run(cx.clone(), args(json!({"action": "serve", "cmd": "exec python3 -m http.server $PORT --bind 127.0.0.1", "dir": "/work/www"}))).await.unwrap());
+    let port = r["port"].as_u64().unwrap();
+    let url = r["url"].as_str().unwrap().to_string();
+    for a in [json!({"action": "check", "port": port}), json!({"action": "check", "port": port, "path": format!("/p/{port}/")}),
+              json!({"action": "check", "path": format!("{url}index.html")})] {
+        let c = jv(&ports::run(cx.clone(), args(a.clone())).await.unwrap());
+        assert_eq!(c["status"], 200, "{a} -> {c}");
+        assert!(c["text"].as_str().unwrap().contains("served ok"));
+    }
+    ports::run(cx, args(json!({"action": "unexpose", "port": port}))).await.unwrap();
+}
