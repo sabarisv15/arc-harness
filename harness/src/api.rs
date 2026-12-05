@@ -64,9 +64,12 @@ pub fn agent_tools(s: &crate::config::Settings) -> Vec<String> {
         if s.fixes.picture_job && s.fixes.prompt_visual_explain {
             v.push("make_picture".into());
         }
+        // 2026-12-05: the headless browser (tools/browser.rs, Playwright MCP's model, which Claude Code has as an MCP
+        // server); its `available` check drops it where node / Playwright / Chromium are missing or web.browser is off
+        v.push("web_browser".into());
         return v;
     }
-    AGENT_TOOLS.iter().map(|t| t.to_string()).collect()
+    AGENT_TOOLS.iter().map(|t| t.to_string()).chain(["web_browser".to_string()]).collect()
 }
 
 pub const AGENT_TOOLS: [&str; 19] = ["tool_search", "bash", "read", "write", "edit", "grep", "glob", "view_pages", "load_skill", "todo_write", "ask_user",
@@ -98,11 +101,57 @@ fn bad_session_id() -> Response<Body> {
     err_obj(400, "invalid session_id (use letters, digits, '_', '-', '.'; at most 80 characters)", "invalid_session_id")
 }
 
+/// SSE comment line sent while no event flows (HTML Living Standard, server-sent events: lines starting with ":" are
+/// comments clients ignore; the spec suggests one "every 15 seconds or so" so proxies keep the connection open).
+pub const SSE_KEEPALIVE: &str = ": keepalive\n\n";
+
+/// Keepalive interval for SSE responses: ARCNAVE_SSE_KEEPALIVE_S (default 15 s, 0 = off).
+fn sse_keepalive_interval() -> Option<Duration> {
+    let s = std::env::var("ARCNAVE_SSE_KEEPALIVE_S").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(15.0);
+    (s > 0.0).then(|| Duration::from_secs_f64(s))
+}
+
+/// The frames of an SSE response: each channel message, plus a keepalive comment after `keepalive` without one.
+/// Bug from benchmark logs: long reasoning / tool phases sent no bytes on /v1/chat/completions, so idle-timeout
+/// proxies and clients dropped the stream.
+fn sse_frames(rx: tokio::sync::mpsc::Receiver<String>, keepalive: Option<Duration>)
+              -> impl futures_util::Stream<Item = String> + Send {
+    futures_util::stream::unfold(rx, move |mut rx| async move {
+        match keepalive {
+            Some(d) => match tokio::time::timeout(d, rx.recv()).await {
+                Ok(Some(s)) => Some((s, rx)),
+                Ok(None) => None,
+                Err(_) => Some((SSE_KEEPALIVE.to_string(), rx)),
+            },
+            None => rx.recv().await.map(|s| (s, rx)),
+        }
+    })
+}
+
+/// The TCP peer of a request (set by the listener; absent for in-process requests).
+#[derive(Debug, Clone, Copy)]
+pub struct PeerAddr(pub std::net::SocketAddr);
+
+/// Requests per minute per user: ARCNAVE_RATE_LIMIT_PER_MIN when set and valid, else rate_limit.per_user_per_min
+/// (0 = off).
+pub fn rate_limit_per_min(cfg: &crate::config::RateLimitConfig, env: Option<&str>) -> usize {
+    env.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| cfg.per_user_per_min.max(0) as usize)
+}
+
+/// A request is not rate-limited when its user is in rate_limit.exempt_users, or when rate_limit.exempt_loopback
+/// is on and it came from a loopback peer.
+pub fn rate_limit_exempt(cfg: &crate::config::RateLimitConfig, user: &str, peer: Option<std::net::IpAddr>) -> bool {
+    cfg.exempt_users.iter().any(|u| u == user)
+        || (cfg.exempt_loopback && peer.is_some_and(|ip| match ip {
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+            v4 => v4.is_loopback(),
+        }))
+}
+
 /// An SSE response fed from a channel.
 fn sse(rx: tokio::sync::mpsc::Receiver<String>) -> Response<Body> {
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|s| (Ok::<_, Infallible>(Frame::data(Bytes::from(s))), rx))
-    });
+    let stream = futures_util::StreamExt::map(sse_frames(rx, sse_keepalive_interval()),
+                                              |s| Ok::<_, Infallible>(Frame::data(Bytes::from(s))));
     Response::builder().status(200).header("content-type", "text/event-stream; charset=utf-8").header("cache-control", "no-cache")
         .body(StreamBody::new(stream).boxed()).unwrap()
 }
@@ -557,11 +606,16 @@ impl App {
         let (parts, body) = req.into_parts();
         let path = parts.uri.path().to_string();
         let query: HashMap<String, String> = crate::pyurl::parse_qsl(parts.uri.query().unwrap_or("")).into_iter().collect();
-        // M-02: rate-limit heavy endpoints (configurable via ARCNAVE_RATE_LIMIT_PER_MIN, default 120/min)
+        // M-02: rate-limit heavy endpoints, per user and endpoint (rate_limit.* in YAML; ARCNAVE_RATE_LIMIT_PER_MIN
+        // overrides the rate). Bug from benchmark logs: a fixed 120/min returned 429 to local parallel eval workers.
         if matches!(path.as_str(), "/v1/chat/completions" | "/ingest" | "/complete") {
-            let max_rpm = std::env::var("ARCNAVE_RATE_LIMIT_PER_MIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(120);
-            let client_key = format!("{}:{}", header(&parts.headers, "x-user").unwrap_or("local"), path);
-            if !self.check_rate_limit(&client_key, max_rpm) {
+            let env_rpm = std::env::var("ARCNAVE_RATE_LIMIT_PER_MIN").ok();
+            let max_rpm = rate_limit_per_min(&self.settings.rate_limit, env_rpm.as_deref());
+            let user = header(&parts.headers, "x-user").unwrap_or("local");
+            let peer = parts.extensions.get::<PeerAddr>().map(|p| p.0.ip());
+            let exempt = rate_limit_exempt(&self.settings.rate_limit, user, peer);
+            let client_key = format!("{user}:{path}");
+            if !exempt && !self.check_rate_limit(&client_key, max_rpm) {
                 return json_resp(429, json!({"error": {"message": "rate limit exceeded; try again shortly", "type": "rate_limited"}}));
             }
         }
@@ -1054,12 +1108,16 @@ impl App {
                 task += &format!("\n\n{}", if web { on } else { off.to_string() });
                 if web {
                     task += &format!("\n\n{}", crate::prompts::WEB_SEARCH_WHEN_NOTE);
+                    task += &format!("\n\n{}", crate::prompts::WEB_READING_NOTE);
                 }
             }
         }
         // 2026-11-28 reply style, near the question (prompts_p0b::REPLY_STYLE_NOTE has the sources)
         if self.settings.fixes.reply_style_note {
             task += &format!("\n\n{}", crate::prompts_p0b::REPLY_STYLE_NOTE);
+        }
+        if let Some(n) = crate::prompts_p0b::romanized_note(&text) {
+            task += &format!("\n\n{n}");
         }
         for n in &switch_notes {
             task += &format!("\n\n{n}");
@@ -1384,6 +1442,8 @@ impl App {
                 Outcome::Error(e) => crate::applog::error(&format!("run {sid} ended with an error: {e}")),
                 Outcome::Cancelled => crate::applog::info(&format!("run {sid} ended: cancelled")),
             }
+            // a run's browser contexts close when it ends, however it ended (tools/browser.rs end_session)
+            crate::tools::browser::end_session(&sid).await;
             *outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
             bus().emit(&sid, "run_end", end);
             me.gate.cancel_session(&sid);
@@ -2463,7 +2523,7 @@ pub async fn serve_listener_with_shutdown<F: std::future::Future<Output = ()>>(
                 break;
             }
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
+                let Ok((stream, peer)) = accepted else { continue };
                 let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
                     crate::applog::warn("connection limit reached; rejecting connection");
                     drop(stream);
@@ -2475,7 +2535,8 @@ pub async fn serve_listener_with_shutdown<F: std::future::Future<Output = ()>>(
                     let _permit = permit;
                     let metrics = app.metrics.clone();
                     let io = hyper_util::rt::TokioIo::new(stream);
-                    let svc = hyper::service::service_fn(move |req| {
+                    let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                        req.extensions_mut().insert(PeerAddr(peer));
                         let app = app.clone();
                         async move {
                             // audit H1: a request that ends in a server error goes to the debug log (applog)

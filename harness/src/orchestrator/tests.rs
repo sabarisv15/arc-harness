@@ -16,6 +16,12 @@ pub(super) fn sse_for(r: &Value, k: usize) -> String {
     if let Some(t) = r.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
         chunks.push(json!({"choices": [{"index": 0, "delta": {"content": t}, "finish_reason": null}]}));
     }
+    if r.get("cut_in_tool").and_then(Value::as_bool) == Some(true) {
+        // the connection closes while a tool call's arguments are still streaming
+        chunks.push(json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "t1", "type": "function",
+            "function": {"name": "bash", "arguments": "{\"cmd\": \"echo par"}}]}, "finish_reason": null}]}));
+        return chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>();
+    }
     if r.get("cut").and_then(Value::as_bool) == Some(true) {
         // the connection closes after the text: no finish_reason, no [DONE]
         return chunks.iter().map(|c| format!("data: {c}
@@ -583,6 +589,7 @@ async fn p1_webfetch_allow_rule_covers_every_call_of_a_parallel_group() {
             s.llm.base_url = url;
             s.budget.parallel_read_only = true;
             s.budget.max_tool_calls_per_step = 8;
+            s.web.url_policy = "strict".into(); // the per-host rule matters only under strict (open fetches any public URL)
             s.permissions.allow = allow.iter().map(|x| x.to_string()).collect();
             for e in s.efforts.values_mut() {
                 e.plan_preview = false;
@@ -603,7 +610,7 @@ async fn p1_webfetch_allow_rule_covers_every_call_of_a_parallel_group() {
     for r in &got {
         assert!(r.starts_with("[web_fetch https://") && r.contains("The value is 42."), "allowed by rule: {r}");
     }
-    // one host by rule: the other two are refused (not from the user, a search or a fetched page; 2026-11-28 web.rs)
+    // one host by rule, web.url_policy strict: the other two are refused (not from the user, a search or a fetched page; 2026-11-28 web.rs)
     let got = run("one", vec!["WebFetch(domain:two.p1web.example)"]).await;
     assert!(got[0].starts_with("[not allowed"), "{}", got[0]);
     assert!(got[1].starts_with("[web_fetch https://two.p1web.example/b"), "{}", got[1]);
@@ -975,6 +982,40 @@ async fn p1_cut_stream_is_kept_and_continued() {
     assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2);
 }
 
+/// Bug from benchmark logs (WebVoyager dev Google Search--19): a reply ending in orphan tool-call markup and no tool
+/// call gets one retry, and no reply the user sees carries the tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stray_tool_markup_final_gets_one_retry() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-markup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, served) = stub(vec![
+        json!({"content": "The repo is first by last push. Now let me view the latest commit details.\n</invoke>"}),
+        json!({"content": "The latest commit is eedf571.\n</function_calls>"}),
+    ]).await;
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let o = OrchOpts::new(s.clone(), &wd.display().to_string());
+    let mut orch = Orchestrator::new(o).await.unwrap();
+    let r = orch.run_session("latest commit of bert?").await.unwrap();
+    // one retry only: the second markup reply is the answer, with the tag dropped
+    assert_eq!(r.final_text, "The latest commit is eedf571.");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 2);
+}
+
 /// CC2-19-5, W010-9, SDK-12-19, W007-28: No with a note refuses only that call with the note as the reason, Yes with a
 /// note runs the call and the note follows its result, a bare No in the main chat ends the turn; refused calls emit
 /// `tool_blocked`.
@@ -1151,3 +1192,97 @@ async fn audit_stab10_stab13_stab14_m06_orchestrator_invariants() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+
+
+fn stream_cut_settings(base: &std::path::Path, url: String) -> Settings {
+    let mut s = Settings::default();
+    let data = base.join("data");
+    s.paths.data_dir = data.display().to_string();
+    s.paths.trajectories_dir = data.join("trajectories").display().to_string();
+    s.paths.skills_dir = base.join("noskills").display().to_string();
+    s.sandbox.backend = "unsafe".into();
+    s.llm.max_model_len = 128000;
+    s.llm.max_retries = 0;
+    s.llm.base_url = url;
+    s.fixes.keep_partial_stream = true;
+    s.fixes.stream_retry = true;
+    for e in s.efforts.values_mut() {
+        e.plan_preview = false;
+    }
+    s
+}
+
+/// Bug from logs (two office tasks, arc/qwen 2026-12-04, "The run stopped because of an error:
+/// RuntimeError: stream cut: IncompleteRead"): a reply cut mid-tool-call after some text is kept and continued; the
+/// next attempt of the same step is cut before any byte (twice: the client's own resend, then the step retry). That
+/// cut must be retried like any other, not end the run because text was seen in the earlier attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_cut_after_a_kept_partial_reply_is_retried_not_fatal() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-cutretry1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, served) = stub(vec![
+        json!({"content": "The total is 4", "cut_in_tool": true}),
+        json!({"cut": true}),
+        json!({"cut": true}),
+        json!({"content": "2."}),
+    ]).await;
+    let s = Arc::new(stream_cut_settings(&base, url));
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut orch = Orchestrator::new(OrchOpts::new(s.clone(), &wd.display().to_string())).await.unwrap();
+    let r = orch.run_session("add the numbers").await.expect("a stream cut must not end the run");
+    assert_eq!(r.final_text, "The total is 42.");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 4);
+}
+
+/// Three cuts in a row mid-reasoning (nothing shown yet) are retried with backoff; the fourth stream answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_mid_reasoning_stream_cuts_are_retried() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-cutretry2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let think = "thinking about it. ".repeat(40);
+    let (url, served) = stub(vec![
+        json!({"reasoning": think, "cut": true}),
+        json!({"reasoning": think, "cut": true}),
+        json!({"reasoning": think, "cut": true}),
+        json!({"content": "ok."}),
+    ]).await;
+    let s = Arc::new(stream_cut_settings(&base, url));
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut orch = Orchestrator::new(OrchOpts::new(s.clone(), &wd.display().to_string())).await.unwrap();
+    let t0 = std::time::Instant::now();
+    let r = orch.run_session("hi").await.expect("retried stream cuts must not end the run");
+    assert_eq!(r.final_text, "ok.");
+    assert_eq!(*served.lock().unwrap_or_else(std::sync::PoisonError::into_inner), 4);
+    assert!(t0.elapsed().as_secs_f64() >= 3.0, "backoff 0.5 + 1 + 2 s between the retries");
+}
+
+/// fixes.office_proportion_note: the first call that names an Office file gets the note, once per chat; a call on other
+/// files does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn office_proportion_note_once_per_chat() {
+    std::env::set_var("ARCNAVE_ALLOW_UNSAFE_SANDBOX", "1");
+    let base = std::env::temp_dir().join(format!("arc-officenote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (url, _served) = stub(vec![
+        json!({"tool_calls": [["c1", "bash", {"cmd": "ls notes.txt"}]]}),
+        json!({"tool_calls": [["c2", "bash", {"cmd": "ls report.docx"}]]}),
+        json!({"tool_calls": [["c3", "bash", {"cmd": "ls sheet.xlsx"}]]}),
+        json!({"content": "done"}),
+    ]).await;
+    let mut s = stream_cut_settings(&base, url);
+    s.fixes.office_proportion_note = true;
+    let s = Arc::new(s);
+    let wd = base.join("work");
+    std::fs::create_dir_all(&wd).unwrap();
+    let mut orch = Orchestrator::new(OrchOpts::new(s.clone(), &wd.display().to_string())).await.unwrap();
+    orch.run_session("look at the files").await.unwrap();
+    let all = serde_json::to_string(&orch.ctx.messages).unwrap();
+    assert_eq!(all.matches("[Office files: do the simplest thing").count(), 1, "{all}");
+    assert!(all.contains("in the input's file type unless the request names another"), "{all}");
+    let pos_note = all.find("[Office files:").unwrap();
+    assert!(all.find("report.docx").unwrap() < pos_note && pos_note < all.find("sheet.xlsx").unwrap());
+}

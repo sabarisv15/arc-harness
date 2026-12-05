@@ -72,6 +72,28 @@ answer from the results with their links. Do not say you do not know, and do not
 you have searched. Answer directly, without searching, for stable knowledge, creative work, what is already in this chat \
 and greetings.]";
 
+/// With Web on, next to WEB_SEARCH_WHEN_NOTE: read the task the way most people asking it mean it, and check the
+/// identity of the thing found before answering. Bugs from benchmark logs (WebVoyager dev, 2026-12-05): Google
+/// Search--19 asked for the latest commit of "bert" and the run took a GitHub user named bert, not the well-known
+/// repository; Apple--18 read "trade-in offers for the latest iPhone" as trading that model in and answered "No"
+/// while the page offered trade-in credit toward it. Google's Search Quality Rater Guidelines, Part 2 "Understanding
+/// Search User Needs" ("Dominant Interpretation: ... what most users mean when they type the query") for the reading;
+/// the identity check against every detail the task gives is the same guidelines' "Fully Meets" (the specific result
+/// the user is looking for). The examples in the note are deliberately not from the benchmark. "not exist ... two ways":
+/// bug from benchmark logs, WebVoyager dev ArXiv--25 (2026-12-05): after the home page and one web search whose results
+/// matched 1 of its words, the run answered "0, arXiv has no store"; Claude Code found the store with a second search.
+/// "Once ... stop searching": bug from benchmark logs, ArXiv--25 on build 9 (2026-12-05): the run had the store at tool
+/// 10 and then spent 25 tools (curl, sitemaps, guessed APIs) confirming it; the rule caps the two-ways search at the
+/// "Fully Meets" result (the guidelines' result that fully satisfies the need, where nothing more is needed).
+pub const WEB_READING_NOTE: &str = "[Reading the task: take the reading most people asking it would mean. A bare name \
+is the best-known thing with that name (a project named only by its name is its main, most-used repository or site; \
+a product is its current version) unless the message points elsewhere. Before answering, check that the page or item \
+you used is that thing and fits every detail the task gives (owner, date, place, version); if it does not, look \
+again. Say that something does not exist or is not offered only after looking for it two ways (the site's own \
+links, search or sitemap, and a web search). Once a page or item fits every detail, stop searching for more confirmation: \
+read what the task asks from it (scroll or extract it if a list is long) and answer. When the evidence answers the question under that reading, lead with that answer \
+and put limits after it.]";
+
 /// fixes.prompt_web_sources, second place: the same rule as one sentence inside the per-message "[Web is on ...]" note,
 /// next to the user's question. Measured 2026-11-26: with the <grounding> lines alone, 0 of 5 re-run answers named a
 /// URL. Anthropic prompting best practices: instructions and the query at the end of the prompt are followed better

@@ -375,6 +375,18 @@ struct Pending {
     kind: &'static str,
 }
 
+/// The start of the prompt text for a critical-path removal (orchestrator.rs builds it; the gate times it).
+pub const CRITICAL_RM_WHY: &str = "removal of a critical path";
+
+/// Claude Code permission-modes.md (critical-path removals): "In `auto` and `bypassPermissions` modes, the terminal
+/// prompt for a critical-path removal shows a two-minute countdown: If the countdown runs out before you answer, Claude
+/// Code denies the command and tells Claude what to do instead, so an unattended session keeps working ... After three
+/// of these prompts run out unanswered in a session, Claude Code stops showing them and denies further critical-path
+/// removals immediately." Bug from logs (a database-recovery shell task, serve + bypass, 2026-12-05): the prompt for
+/// `rm /work_recovered_wal` waited with no time limit and the task hung until the runner's timeout.
+pub const CRITICAL_RM_COUNTDOWN: Duration = Duration::from_secs(120);
+pub const CRITICAL_RM_MAX_RUNOUTS: u32 = 3;
+
 pub struct ApprovalGate {
     pub mode: Mode,
     /// None = no time limit (Agent SDK: approval callbacks can stay pending indefinitely); Stop still ends a wait.
@@ -394,6 +406,10 @@ pub struct ApprovalGate {
     unisolated: Mutex<HashSet<String>>,
     /// R3: a chat's own permission mode from the message box picker (body `permission_mode`), over `mode`
     session_mode: Mutex<HashMap<String, Mode>>,
+    /// critical-path prompts that ran out unanswered, per chat (CRITICAL_RM_MAX_RUNOUTS)
+    critical_runouts: Mutex<HashMap<String, u32>>,
+    /// the countdown for a critical-path prompt in auto / bypassPermissions (CRITICAL_RM_COUNTDOWN; tests shorten it)
+    pub critical_countdown: Duration,
 }
 
 /// R3: the message box's permission picker values (body `permission_mode`) as gate modes. Source: Claude Code
@@ -434,7 +450,8 @@ impl ApprovalGate {
         Self { mode, timeout, headless: false, gates, bus, pending: Mutex::new(HashMap::new()), parent: Mutex::new(HashMap::new()),
                always: Mutex::new(HashSet::new()),
                session_rules: Mutex::new(HashMap::new()), unisolated: Mutex::new(HashSet::new()),
-               session_mode: Mutex::new(HashMap::new()) }
+               session_mode: Mutex::new(HashMap::new()), critical_runouts: Mutex::new(HashMap::new()),
+               critical_countdown: CRITICAL_RM_COUNTDOWN }
     }
 
     /// Mark this gate as headless (no interactive approver attached): forced prompts fail closed immediately instead
@@ -482,6 +499,11 @@ impl ApprovalGate {
             None => { self.session_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&root); }
         }
         (before, self.unisolated.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&root))
+    }
+
+    /// A new user message starts the count of unanswered critical-path prompts over (permission-modes.md).
+    pub fn new_user_message(&self, session: &str) {
+        self.critical_runouts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.root(session));
     }
 
     /// R3: this chat's own mode, if the picker set one.
@@ -588,6 +610,14 @@ impl ApprovalGate {
         // LOG2E-W32-08: invisible / bidi characters are shown as ⟨U+XXXX⟩ in what the user approves
         let (action, details) = (crate::gates::show_invisible(action), crate::gates::show_invisible(details));
         let (action, details) = (action.as_str(), details.as_str());
+        let countdown = force && matches!(mode, Mode::Auto | Mode::BypassPermissions) && action.starts_with(CRITICAL_RM_WHY);
+        if countdown {
+            let n = self.critical_runouts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&self.root(session)).copied().unwrap_or(0);
+            if n >= CRITICAL_RM_MAX_RUNOUTS {
+                self.bus.emit(session, "approval_auto", crate::data!("action" => action, "details" => details, "approved" => false));
+                return Answer::default();
+            }
+        }
         let (id, rx) = self.register(session, "confirm");
         // Fix SA-S1 (security audit 2026-11-25): a sub-agent's request looked like the main chat's. Claude Code
         // sub-agents: the prompt shows "in your main session and names the subagent that is asking".
@@ -604,8 +634,20 @@ impl ApprovalGate {
             d.insert("allow_always".into(), json!(true));
             d.insert("always_keys".into(), json!(k));
         }
+        if countdown {
+            d.insert("countdown_s".into(), json!(self.critical_countdown.as_secs()));
+        }
         self.emit(session, "approval_request", d);
-        let got = self.wait_opt(&id, rx).await;
+        let got = if countdown && self.timeout.is_none_or(|t| t > self.critical_countdown) {
+            let got = tokio::time::timeout(self.critical_countdown, rx).await.ok().and_then(|r| r.ok());
+            self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+            got
+        } else {
+            self.wait_opt(&id, rx).await
+        };
+        if countdown && got.is_none() {
+            *self.critical_runouts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(self.root(session)).or_default() += 1;
+        }
         let by_user = got.is_some();
         let ans = got.unwrap_or(json!(false));
         let ok = approved(&ans);
@@ -979,6 +1021,30 @@ mod tests {
         let gate = ApprovalGate::new(Some(Mode::Default), Some(std::time::Duration::from_secs(1)), GatesConfig::default(), bus);
         gate.set_session_mode("s_dont_ask", Some(Mode::DontAsk));
         assert!(gate.ask("s_dont_ask", "proceed?", &[], false, "", "").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn critical_rm_prompt_counts_down_in_bypass_and_stops_after_three() {
+        let bus = EventBus::new(100);
+        let mut gate = ApprovalGate::new(Some(Mode::BypassPermissions), None, GatesConfig::default(), bus);
+        gate.critical_countdown = Duration::from_millis(50);
+        let why = format!("{CRITICAL_RM_WHY}: rm /x");
+        for _ in 0..CRITICAL_RM_MAX_RUNOUTS {
+            let a = tokio::time::timeout(Duration::from_secs(2), gate.confirm_noted("s1", &why, "rm /x", true, None))
+                .await.expect("the countdown ends the wait");
+            assert!(!a.ok && !a.by_user);
+        }
+        assert_eq!(gate.critical_runouts.lock().unwrap().get("s1").copied(), Some(3));
+        // the fourth is denied at once (no prompt registered)
+        assert!(!gate.confirm_noted("s1", &why, "rm /x", true, None).await.ok);
+        assert!(gate.pending.lock().unwrap().is_empty());
+        // a new user message starts the count over
+        gate.new_user_message("s1");
+        assert!(gate.critical_runouts.lock().unwrap().get("s1").is_none());
+        // other forced prompts (ask rules) keep waiting without a countdown
+        let other = tokio::time::timeout(Duration::from_millis(200),
+            gate.confirm_noted("s1", "permission rule Bash(x) asks before this bash: x", "x", true, None)).await;
+        assert!(other.is_err());
     }
 
     #[tokio::test]

@@ -448,7 +448,13 @@ pub fn files_note(workdir: &Path) -> String {
 /// Same as `files_note`, while also skipping an internal runtime directory (e.g. `paths.data_dir`) if it sits inside
 /// the workspace so trajectories, debug logs, and harness runtime files are never surfaced to the model.
 pub fn files_note_excluding(workdir: &Path, exclude_dir: Option<&Path>) -> String {
-    let excl = exclude_dir.and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())));
+    // Bug from benchmark logs (efficiency audit, 2026-12-04): the default layout puts every workspace UNDER the data
+    // dir (<data_dir>/workspaces/<user>/<ws>), so every file started with the excluded path and the note was always
+    // empty; the model then spent a glob turn to find files the user had named. Only a data dir that sits inside the
+    // workspace is skipped.
+    let wd = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let excl = exclude_dir.and_then(|p| std::fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf())))
+        .filter(|e| e.starts_with(&wd) && *e != wd);
     let mut docs = vec![];
     for (dname, d) in sorted_dir(&workdir.join("docs")) {
         let man = d.join("manifest.json");

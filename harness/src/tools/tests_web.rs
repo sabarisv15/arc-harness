@@ -160,8 +160,21 @@ async fn web_fetch_end_to_end_on_a_stub() {
     // 2026-11-28: a host the user never named, no search returned and no fetched page linked is refused, never asked
     // (Claude's web fetch: "limited to search results and URLs you've shared", ha-13364135:66)
     let gate = Arc::new(ApprovalGate::new(Some(Mode::DenyAll), None, Settings::default().gates, crate::events::EventBus::new(10)));
-    let u = ctx_web("named", true, Some(gate));
+    let mut u = ctx_web("named", true, Some(gate));
     u.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).user_texts = Some(vec!["please read wikipedia".into()]);
+    // web.url_policy open (default): a made-up URL carrying encoded data is refused, the shape of exfiltration ...
+    let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page?k=6f1c2a9b8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b", "prompt": "x"})).await;
+    assert!(r.starts_with("[not allowed] web_fetch: this URL did not come from the user") && r.contains("encoded data"), "{r}");
+    // ... but the made-up host itself is fetched (Claude Code WebFetch takes any URL)
+    let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page", "prompt": "x"})).await;
+    assert!(r.starts_with("[web_fetch"), "open policy: {r}");
+    // ... and a private address stays refused
+    let r = reg.call("web_fetch", &u, json!({"url": "http://10.1.2.3/admin", "prompt": "x"})).await;
+    assert!(!r.starts_with("[web_fetch"), "private host: {r}");
+    u.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web_hosts_allowed.clear();
+    let mut st = (*u.settings).clone();
+    st.web.url_policy = "strict".into();
+    u.settings = Arc::new(st);
     let r = reg.call("web_fetch", &u, json!({"url": "https://stub.example/page", "prompt": "x"})).await;
     assert!(r.starts_with("[not allowed] web_fetch: stub.example did not come from the user"), "{r}");
     // a host a web_search returned is fetched without a prompt
@@ -449,3 +462,116 @@ async fn bash_enforces_offline_guard_when_web_is_false_on_unsafe_backend() {
     assert!(allowed.contains("42"), "local offline command must still work, got: {allowed}");
 }
 
+
+// bug from benchmark logs (efficiency audit, 2026-12-04): a search service without /healthz was "not running", and
+// Bing-wrapped result URLs hid the real host (allowed_domains dropped every result; web_fetch refused the page)
+#[test]
+fn search_result_redirect_urls_are_unwrapped() {
+    let bing = "https://www.bing.com/ck/a?!&&p=7a61fe&ptn=3&ver=2&hsh=4&u=a1aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnL3dpa2kvRWlmZmVsX1Rvd2Vy&ntb=1";
+    assert_eq!(search::unwrap_redirect(bing), "https://en.wikipedia.org/wiki/Eiffel_Tower");
+    assert_eq!(search::unwrap_redirect("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fa%3Fb%3D1&rut=x"),
+               "https://example.org/a?b=1");
+    assert_eq!(search::unwrap_redirect("https://www.google.com/url?q=https://example.org/p&sa=U"), "https://example.org/p");
+    for keep in ["https://en.wikipedia.org/wiki/Bing", "https://www.bing.com/search?q=x", "https://www.bing.com/ck/a?u=a1bm90IGEgdXJs",
+                 "https://duckduckgo.com/l/?uddg=javascript%3Aalert(1)"] {
+        assert_eq!(search::unwrap_redirect(keep), keep);
+    }
+}
+
+#[tokio::test]
+async fn web_search_works_without_healthz_and_unwraps_result_hosts() {
+    let body = json!({"results": [
+        {"title": "Eiffel Tower - Wikipedia", "url": "https://www.bing.com/ck/a?!&&p=1&u=a1aHR0cHM6Ly9lbi53aWtpcGVkaWEub3JnL3dpa2kvRWlmZmVsX1Rvd2Vy&ntb=1", "content": "The Eiffel Tower is a lattice tower."},
+        {"title": "Other", "url": "https://example.com/x", "content": "y"}]}).to_string();
+    let base = stub(vec![("/search", 200, vec![("Content-Type", "application/json".into())], body.into_bytes())]).await;
+    let dir = std::env::temp_dir().join(format!("arc-web-search-{}", std::process::id()));
+    let mut s = Settings::default();
+    s.paths.data_dir = dir.join("data").to_string_lossy().into_owned();
+    s.web.search_url = base;
+    let s = Arc::new(s);
+    let mut sb = Sandbox::new(s.clone(), &dir.join("wd").to_string_lossy(), Some("unsafe"), None);
+    sb.ok = true;
+    let c = ToolContext::new(s, sb, "search");
+    c.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web = Some(true);
+    let r = default_registry().call("web_search", &c, json!({"query": "Eiffel Tower", "allowed_domains": ["en.wikipedia.org"]})).await;
+    assert!(!r.contains("not running"), "{r}");
+    assert!(r.contains("https://en.wikipedia.org/wiki/Eiffel_Tower") && !r.contains("bing.com") && !r.contains("example.com"), "{r}");
+}
+
+#[test]
+fn exfil_suspect_flags_encoded_data_not_ordinary_urls() {
+    use super::web::exfil_suspect as x;
+    assert!(x("https://a.example/?q=6f1c2a9b8e7d6c5b4a3f2e1d0c9b8a7f").is_some(), "32 hex chars");
+    assert!(x("https://a.example/log?d=c2stbGl2ZS0xMjM0NTY3ODkwYWJjZGVmZ2hpamtsbW5vcA==").is_some(), "base64");
+    assert!(x(&format!("https://a.example/?q={}", "word+".repeat(130))).is_some(), "very long query");
+    assert!(x(&format!("https://a.example/{}/x", "QUJDMTIz9".repeat(10))).is_some(), "encoded path segment");
+    for ok in ["https://www.google.com/maps/search/gyms+near+Point+Pleasant+WV/",
+               "https://www.rottentomatoes.com/tv/csi_cyber/s02",
+               "https://github.com/rust-lang/rust/commit/0123456789abcdef0123456789abcdef01234567",
+               "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42",
+               "https://shop.example/item/1234?ref=sr_1_1&qid=1733390000&keywords=usb+c+cable",
+               "https://web.archive.org/web/20261008201134/https://seattlechildrensmuseum.org/membership/"] {
+        assert!(x(ok).is_none(), "{ok}: {:?}", x(ok));
+    }
+}
+
+/// Bug from benchmark logs (WebVoyager ArXiv--25): rewordings that return the same pages get the official-site and
+/// sitemap fallback, naming the top result's site and its subdomains only.
+#[test]
+fn repeated_search_results_point_to_the_official_site_and_sitemap() {
+    use super::search::repeat_note;
+    let urls: Vec<String> = ["https://arxiv.org/", "https://arxiv.org/login", "https://en.wikipedia.org/wiki/ArXiv",
+        "https://info.arxiv.org/about/index.html", "https://arxiv.org/archive/", "https://blog.arxiv.org/", "https://arxiv.org/archive/cs"]
+        .iter().map(|s| s.to_string()).collect();
+    let hosts: Vec<String> = urls.iter().map(|u| u.split('/').nth(2).unwrap().to_string()).collect();
+    assert!(repeat_note("arxiv merchandise shop", &urls, &hosts, &[]).is_none());
+    // informal phrasing for the earlier query, as a user would type it
+    let hist = vec![("arxiv la store iruka? t-shirt vaanganum".to_string(), urls[..6].to_vec())];
+    let note = repeat_note("arxiv merchandise shop", &urls, &hosts, &hist).expect("note");
+    assert!(note.contains("arxiv la store iruka") && note.contains("https://arxiv.org/sitemap.xml")
+        && note.contains("https://info.arxiv.org/sitemap.xml") && note.contains("https://blog.arxiv.org/sitemap.xml"), "{note}");
+    assert!(!note.contains("wikipedia"), "{note}");
+    // the same query again, or different pages: no note
+    assert!(repeat_note("arxiv merchandise shop", &urls, &hosts, &[("arxiv merchandise shop".into(), urls.clone())]).is_none());
+    let other: Vec<String> = (0..7).map(|i| format!("https://news.example.com/{i}")).collect();
+    assert!(repeat_note("arxiv merchandise shop", &urls, &hosts, &[("q".into(), other)]).is_none());
+    // a country second-level domain keeps three labels
+    let uk: Vec<String> = ["https://www.bbc.co.uk/a", "https://shop.bbc.co.uk/", "https://www.itv.co.uk/x"].iter().map(|s| s.to_string()).collect();
+    let uh: Vec<String> = uk.iter().map(|u| u.split('/').nth(2).unwrap().to_string()).collect();
+    let note = repeat_note("b", &uk, &uh, &[("a".into(), uk.clone())]).unwrap();
+    assert!(note.contains("https://bbc.co.uk/sitemap.xml") && note.contains("shop.bbc.co.uk") && !note.contains("itv"), "{note}");
+}
+
+#[test]
+fn fetch_contact_goes_into_the_user_agent_only_when_set() {
+    assert_eq!(web::user_agent(""), web::USER_AGENT);
+    assert_eq!(web::user_agent("  "), web::USER_AGENT);
+    let ua = web::user_agent("Example Org ops@example.org");
+    assert_eq!(ua, "ArcNave-User/1.0 (web_fetch) Example Org ops@example.org");
+    assert!(!ua.contains("http"), "SEC refuses a declared agent that also carries a URL");
+    assert!(crate::config::WebConfig::default().fetch_contact.is_empty());
+}
+
+#[test]
+fn a_refusal_page_asking_to_declare_the_agent_is_recognised() {
+    let sec = b"<title>SEC.gov | Your Request Originates from an Undeclared Automated Tool</title><p>Please declare your \
+                traffic by updating your user agent to include company specific information.</p>";
+    assert!(web::asks_declared_agent(sec));
+    assert!(!web::asks_declared_agent(b"<h1>403 Forbidden</h1><p>Access denied by bot protection</p>"));
+}
+
+#[test]
+fn reply_style_note_names_bare_numbers_names_and_best_guess() {
+    let n = crate::prompts_p0b::REPLY_STYLE_NOTE;
+    assert!(n.contains("4500, not $4,500"));
+    assert!(n.contains("no added qualifier"));
+    assert!(n.contains("best guess or estimate: give one"));
+}
+
+#[test]
+fn an_empty_or_script_built_page_is_not_summarised() {
+    assert!(web::page_needs_scripts("", b"<html><body></body></html>"));
+    assert!(web::page_needs_scripts("Fubo", b"<html><script src=/a.js></script><div id=root></div></html>"));
+    assert!(!web::page_needs_scripts("T The value is 42.", b"<html><p>The value is 42.</p></html>"));
+    assert!(!web::page_needs_scripts(&"word ".repeat(20), b"<script></script>"));
+}

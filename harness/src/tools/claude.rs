@@ -377,6 +377,7 @@ async fn switch_folder(ctx: &ToolContext, folder: &str) -> Result<(), String> {
     let mut nsb = crate::sandbox::make_sandbox(ctx.settings.clone(), folder).await.map_err(|e| e.0)?;
     let mut cur = ctx.sandbox.write().await;
     nsb.scratch = cur.scratch.clone();
+    nsb.share_tmp_from(&cur);
     nsb.network = cur.network;
     nsb.web_hosts = cur.web_hosts.clone();
     *cur = nsb;

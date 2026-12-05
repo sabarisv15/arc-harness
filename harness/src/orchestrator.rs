@@ -448,6 +448,8 @@ pub struct Orchestrator {
     len_boost: bool,
     /// True once a step hits a server stream cut or proactive reasoning cap, keeping follow-up turns on low effort.
     stream_cut_downgrade: bool,
+    /// fixes.office_proportion_note was given in this chat
+    office_note_given: bool,
     /// Adaptive effort signal: true on step 1 or after any mutating/execution/verification/error step so complex
     /// coding, debugging, and verification turns retain full configured effort while routine read-only turns stay fast.
     last_step_needs_full_effort: bool,
@@ -574,6 +576,12 @@ impl Orchestrator {
         }
         {
             let mut sb = sandbox.write().await;
+            // the bwrap backend's /tmp is this chat's folder, so it lasts across messages too (sandbox.rs private_tmp)
+            if !shared_sandbox && sb.backend == "bwrap" && !session_id.is_empty() && session_id.len() <= 80
+                && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                sb.private_tmp = scratch_home(&session_id).join("tmp");
+                sb.spill_session = Some(session_id.clone()); // bash reads its saved outputs (sandbox.rs spill_session)
+            }
             // ENG2-12-15, CC2-20-114: bypassPermissions needs an isolated shell; a warning once per chat otherwise
             if let Some(w) = approvals.note_isolation(&session_id, crate::approvals::bypass_safe(&sb.backend, sb.isolated, &sb.isolation)) {
                 bus().emit(&session_id, "notice", data!("text" => w));
@@ -715,7 +723,7 @@ impl Orchestrator {
             todo_reminded_at: -1, silent_steps: 0, changed_noted: BTreeMap::new(), fallback: None, fallback_tried: BTreeSet::new(), jobs_noted: BTreeSet::new(), progress_reminded: 0, monitor_output: BTreeSet::new(), tools, tool_allow: o.tool_allowlist.clone(), skills, approvals, stream_content: o.stream_content, ctx, traj, hooks, tctx,
             control, had_answer: false, invoked_skills: vec![], spent, is_sub: o.budget.is_some(), max_turns: o.max_turns, denials_row: 0, denials_total: 0, auto_row: 0, auto_total: 0, auto_paused: false,
             denied_what: vec![], log, gate: None, arb: NoteArbiter::new(), cmd_hooks, hook_stop: None, hook_carry: vec![], stop_blocks: 0, tool_calls_n: 0,
-            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, last_step_needs_full_effort: true, reasoning_cap_hits: 0, runaway_thinking_latched: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
+            state_failed: false, recent_files: vec![], probed: false, len_rounds: 0, guard_fired: false, own_spent: 0, len_boost: false, stream_cut_downgrade: false, office_note_given: false, last_step_needs_full_effort: true, reasoning_cap_hits: 0, runaway_thinking_latched: false, tool_images_fallback_user: false, last_max_tokens: 0, window_clamped: false, task_text: String::new(),
             pending_task: None, scan_checked: false, usage: Usage::default(), usage0: Usage::default(), decode: (0, 0.0),
             run_t0: now_s(), changed_cache: None, goal: None, goal_last: None, mode_cap: None, project_mem,
             switches: ChatSwitches::default(), sandbox_down,
@@ -771,6 +779,16 @@ impl Orchestrator {
                 }
             }
             all.iter_mut().for_each(walk);
+        }
+        // lazy web_browser schema (Claude Code's deferred MCP tools: a short entry until the tool is used, the full
+        // schema after): the full one was ~460 tokens on every turn of every chat; the stub is ~90, and the full
+        // action list replaces it once the model has called web_browser in this chat (read from the chat)
+        if let Some(i) = all.iter().position(|s| s["function"]["name"].as_str() == Some("web_browser")) {
+            let used = self.ctx.messages.iter().any(|m| m.get("tool_calls").and_then(|v| v.as_array()).into_iter().flatten()
+                .any(|tc| tc["function"]["name"].as_str() == Some("web_browser")));
+            if !used {
+                all[i] = crate::tools::browser::stub_schema();
+            }
         }
         // deferred tools (Claude Code's tool search): only where tool_search is offered; a deferred tool joins the list
         // once tool_search named it or the model called it (read from the chat, so it holds after a restart)
@@ -1055,6 +1073,7 @@ impl Orchestrator {
         self.stream_cut_downgrade = false;
         self.reasoning_cap_hits = 0;
         self.runaway_thinking_latched = false;
+        self.approvals.new_user_message(&self.session_id);
         self.hooks.s.early_deliverable_pacing_issued = false;
         self.hooks.s.deadline_pacing_issued = false;
         self.traj.record("task", json!({"text": task}));
@@ -1080,6 +1099,7 @@ impl Orchestrator {
                 h.abort();
             }
             st.written_this_run.clear();
+            st.unrun_scripts.clear();
             st.scan_run.clear();
         }
         self.stop_blocks = 0;
@@ -1278,6 +1298,20 @@ impl Orchestrator {
         self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wall_deadline = wd;
     }
 
+    /// Seconds after t0 past which no model call may run (None = no wall budget or budget.wrapup_timeout_s = 0).
+    fn wall_hard_end_s(&self) -> Option<f64> {
+        let h = &self.hooks.s;
+        wall_hard_end(h.max_wall_s, h.deadline_s, self.settings.budget.wrapup_timeout_s as f64)
+    }
+
+    /// Deadline for the next model call, derived from the wall time left (see `llm_call_end_s`).
+    fn llm_call_deadline(&self) -> Option<std::time::Instant> {
+        let h = &self.hooks.s;
+        let elapsed = h.t0.elapsed().as_secs_f64();
+        let end = llm_call_end_s(elapsed, h.max_wall_s, h.deadline_s, self.settings.budget.wrapup_timeout_s as f64)?;
+        Some(h.t0 + std::time::Duration::from_secs_f64(end.max(0.0)))
+    }
+
     fn wall_deadline(&self) -> Option<f64> {
         let h = &self.hooks.s;
         if h.max_wall_s == 0.0 {
@@ -1291,6 +1325,23 @@ impl Orchestrator {
             h.max_wall_s
         };
         Some(now_s() - h.t0.elapsed().as_secs_f64() + hard)
+    }
+
+    /// Bug from logs (an office editing task, arc/qwen, walls 854 s and 862 s): after budget_stop at the wall the
+    /// wrap-up note offers "up to two final tool steps to build, save, or run a quick bash check", but the tools'
+    /// deadline was still max_wall_s, so both save-and-check commands got "[timeout after 1s]". Once the wall has
+    /// passed, commands may run until the run's hard end (max_wall_s + wrapup_timeout_s, or deadline_s - 3), the same
+    /// bound the wrap-up model calls already have.
+    fn extend_tool_deadline_for_wrapup(&mut self) {
+        let h = &self.hooks.s;
+        let elapsed = h.t0.elapsed().as_secs_f64();
+        if let Some(end) = wrapup_tool_end_s(elapsed, h.max_wall_s, self.wall_hard_end_s()) {
+            let dl = now_s() - elapsed + end;
+            let mut st = self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.wall_deadline.is_some_and(|d| d < dl) {
+                st.wall_deadline = Some(dl);
+            }
+        }
     }
 
     fn end_interrupted(&mut self, stopped_by: &str, header: &str, error: &str) {
@@ -2203,6 +2254,21 @@ impl Orchestrator {
     }
 
     /// Claude Code path-scoped skills: a skill whose `paths` globs match a file the agent opens loads automatically.
+    /// fixes.office_proportion_note: the note once per chat, after the first call whose path or command names an Office
+    /// file (prompts_p0b::OFFICE_PROPORTION_NOTE has the source).
+    fn office_note(&mut self, tc: &ToolCall) -> Option<String> {
+        if !self.settings.fixes.office_proportion_note || self.office_note_given {
+            return None;
+        }
+        let text = format!("{} {}", s_arg(&tc.arguments, "path"), s_arg(&tc.arguments, "cmd"));
+        if !mentions_office_file(&text) {
+            return None;
+        }
+        self.office_note_given = true;
+        self.traj.record("hook", json!({"name": "office_proportion_note"}));
+        Some(crate::prompts_p0b::OFFICE_PROPORTION_NOTE.to_string())
+    }
+
     async fn path_skill_note(&mut self, tc: &ToolCall) -> Option<String> {
         let path = if FILE_TOOLS.contains(&tc.name.as_str()) || tc.name == "view_pages" {
             tc.arguments.get("path").and_then(Value::as_str).map(String::from)
@@ -2261,7 +2327,7 @@ impl Orchestrator {
         let prep = std::fs::read(&p).map_err(|e| e.to_string())
             .and_then(|d| docs::prepare_image(&d, side, 0, None, 1.0, ing.agent_image_max_bytes));
         let (data, mime) = match prep {
-            Ok((d, m, _)) => (d, m),
+            Ok((d, m, _)) => docs::compact_image(d, &m, ing.agent_image_compact_bytes),
             Err(_) => return false,
         };
         let (w, h) = docs::image_size(&data);
@@ -2489,6 +2555,7 @@ impl Orchestrator {
         let fx = self.settings.fixes.clone();
         self.len_rounds = 0;
         let (mut empty_nudges, mut announce_retries, mut tool_leak_retries, mut open_todo_rounds) = (0i64, 0i64, 0i64, 0i64);
+        let mut markup_retries = 0i64;
         let (mut hygiene_retries, mut claim_retries, mut post_edit_verify_retries) = (0i64, 0i64, 0i64);
         let mut final_no_tools = false;
         let mut force_final_refusals = 0usize;
@@ -2498,6 +2565,18 @@ impl Orchestrator {
             if self.is_sub || self.spent.load(Ordering::SeqCst) > self.hooks.s.tokens {
                 // the shared budget: this message's and its subagents' spend
                 self.hooks.s.tokens = self.hooks.s.tokens.max(self.spent.load(Ordering::SeqCst));
+            }
+            if let Some(hard) = self.wall_hard_end_s() {
+                // wall budget honored (bug from benchmark logs: max_wall_s=360 runs took 480-650 s): past the hard
+                // end no further model call starts; the run ends with the text it has, as max_turns does below.
+                let wall = self.hooks.s.t0.elapsed().as_secs_f64();
+                if wall >= hard {
+                    final_text = self.last_assistant_text();
+                    stopped_by = "budget".into();
+                    self.traj.record("wall_hard_stop", json!({"wall": (wall * 10.0).round() / 10.0, "hard_end_s": hard,
+                        "max_wall_s": self.hooks.s.max_wall_s}));
+                    break;
+                }
             }
             if self.max_turns > 0 && self.hooks.s.steps >= self.max_turns {
                 // B2, Claude Code subagent `maxTurns`: "Maximum number of agentic turns before the subagent stops. When
@@ -2559,6 +2638,7 @@ impl Orchestrator {
                         // Preserve remaining soft-budget wrap-up step(s) before forcing final.
                     } else if iv.name == "budget_stop" && !(force_final || !final_by.is_empty()) {
                         write_only = true;
+                        self.extend_tool_deadline_for_wrapup();
                         wrapup_steps_left = if self.hooks.s.soft { 2 } else { 1 };
                     } else {
                         force_final = true;
@@ -2595,6 +2675,10 @@ impl Orchestrator {
                 if let Some(div) = self.hooks.deadline_pacing_note() {
                     self.log_hook(&div);
                     pending.push(note(&div.name, &div.note));
+                }
+                if let Some(fiv) = self.hooks.final_save_pacing_note() {
+                    self.log_hook(&fiv);
+                    pending.push(note(&fiv.name, &fiv.note));
                 }
             }
             // Claude Code's task-list reminder: when the list still has open items and many tool calls went by
@@ -2809,8 +2893,14 @@ impl Orchestrator {
                     iv.meta.insert("round".into(), json!(empty_nudges));
                     iv.meta.insert("reasoning_chars".into(), json!(res.reasoning.chars().count()));
                     iv.meta.insert("finish".into(), json!(res.finish_reason));
-                    self.push_iv(iv);
-                    pending.push(stored(py("orchestrator.EMPTY_REPLY_NOTE")));
+                    // Bug from logs (an office editing task, arc/qwen, walls 840 s and 870 s): when the harness
+                    // itself cut the call at the wall (wall_deadline_cut), the model was told "Please continue, do
+                    // not produce an empty response" next to the budget_stop wrap-up note. The reply was not empty
+                    // by the model's choice, so record the round but let the wrap-up note speak alone.
+                    if res.finish_reason != crate::llm::FINISH_DEADLINE {
+                        self.push_iv(iv);
+                        pending.push(stored(py("orchestrator.EMPTY_REPLY_NOTE")));
+                    }
                     self.hooks.s.last_reasoning_windows.clear();
                     continue;
                 }
@@ -2828,6 +2918,11 @@ impl Orchestrator {
             // ---- no tool call -> final answer
             if res.tool_calls.is_empty() {
                 final_text = strip(&res.content).to_string();
+                // orphan tool-call tags at the end are dropped, so the user never sees them (text.rs)
+                let markup = match strip_trailing_tool_markup(&final_text) {
+                    Some(t) => { final_text = t; true }
+                    None => false,
+                };
                 self.ctx.add_assistant(&final_text, None, &res.reasoning);
                 if let Some(z) = self.scan_note(&final_text, &final_by, force_final, write_only) {
                     pending.push(stored(z));
@@ -2836,6 +2931,18 @@ impl Orchestrator {
                 }
                 if let Some(g) = self.gate_note(&final_by, force_final, write_only) {
                     self.arb.offer("completion_gate", &g, false);
+                    self.hooks.s.last_reasoning_windows.clear();
+                    continue;
+                }
+                // a reply ending in orphan tool-call markup meant to call a tool: one retry (WV Google Search--19)
+                if markup && final_by.is_empty() && !force_final && !write_only && markup_retries < 1 {
+                    markup_retries += 1;
+                    let msg = "[Harness note] Your last reply ended with tool-call markup written as plain text and made no \
+                               tool call, so nothing ran. If you meant to use a tool, call it now through the tool-calling \
+                               interface. If the work is done, give the final answer.";
+                    self.push_iv(Intervention::new("tool_markup_retry", msg, "continue"));
+                    pending.push(stored(msg.to_string()));
+                    self.last_step_needs_full_effort = true;
                     self.hooks.s.last_reasoning_windows.clear();
                     continue;
                 }
@@ -2880,7 +2987,7 @@ impl Orchestrator {
                         hygiene_retries += 1;
                         let listed = stray.join(", ");
                         let msg = format!(
-                            "[Harness note] Before finishing, these temporary/scratch artifacts created during this run are still in the workspace: {listed}. Delete any temporary scripts, probe screenshots, caches, or scratch files that are not requested deliverables, then give your final answer."
+                            "[Harness note] Before finishing, these temporary/scratch artifacts created during this run are still in the workspace: {listed}. Delete any temporary scripts, probe screenshots, caches, scratch files, or backup and test copies of documents that are not requested deliverables, then give your final answer."
                         );
                         let mut iv = Intervention::new("workspace_hygiene_retry", &msg, "continue");
                         iv.meta.insert("files".into(), json!(stray));
@@ -3185,7 +3292,7 @@ impl Orchestrator {
                     let crit = if tc.name == "bash" { self.critical_rm(&tc).await } else { None };
                     if let Some(t) = &crit {
                         self.traj.record("critical_rm", json!({"target": t}));
-                        why = Some(format!("removal of a critical path: rm {} (the root, a top-level or drive folder, home, or the working folder or a folder above it)", head(t, 160)));
+                        why = Some(format!("{}: rm {} (the root, a top-level or drive folder, home, or the working folder or a folder above it)", crate::approvals::CRITICAL_RM_WHY, head(t, 160)));
                         akey = None;
                         force = true;
                     }
@@ -3380,6 +3487,9 @@ impl Orchestrator {
                     }
                 }
                 if let Some(n) = self.path_skill_note(&tc).await {
+                    pending.push(stored(n));
+                }
+                if let Some(n) = self.office_note(&tc) {
                     pending.push(stored(n));
                 }
             }
@@ -3592,7 +3702,8 @@ impl Orchestrator {
         let base = self.ctx.system_messages().len() + self.ctx.messages.len();
         let extra: Vec<Value> = msgs.get(base..).map(|x| x.to_vec()).unwrap_or_default();
         let mut recoveries = vec!["mask", "summarize", "minimal"];
-        let (mut images_dropped, mut stream_retries, mut content_seen) = (false, 0, false);
+        let (mut images_dropped, mut stream_retries) = (false, 0);
+        let mut content_seen: bool;
         let mut reasoning_cap_retries = 0u32;
         let mut image_timeout_retries = 0u64;
         // W005-18: the largest max_tokens the server said it takes, once it refused the request's value
@@ -3622,6 +3733,12 @@ impl Orchestrator {
             let mut reasoning_cap_cut = false;
             let mut reasoning_cap_reason = "";
             let mut tool_call_seen = false;
+            // Whether text reached the user in *this* attempt. Bug from logs (two office tasks,
+            // arc/qwen 2026-12-04: "The run stopped because of an error: RuntimeError: stream cut: IncompleteRead"):
+            // the flag was per step, so once a cut reply had been kept and continued (stream_cut_kept: one run's reply
+            // ended "Now I'll write the main transform script." before the cut), a second cut in the same step was no
+            // longer retried and the whole run (~10 min) was lost.
+            content_seen = false;
             // Proactive streaming reasoning guard: providers that ignore server-side thinking_budget
             // or hard-cut streams around ~90-100s are bounded per attempt (by active thinking_budget
             // char cap and wall clock) before upstream drops the connection.
@@ -3642,6 +3759,12 @@ impl Orchestrator {
                 rem_wall_s,
                 self.stream_cut_downgrade,
             );
+            // wall budget honored: this call ends by the wall time left (in-flight step: max_wall_s; wrap-up: short)
+            o.deadline = self.llm_call_deadline();
+            if o.deadline.is_some() && rem_wall_s == Some(0.0) && !thinking_locked(&eff.reasoning_effort) {
+                // a wrap-up call has seconds, not minutes: answer directly instead of thinking first
+                o.enable_thinking = Some(false);
+            }
             let stream_started = std::time::Instant::now();
             self.hooks.new_stream();
             let stall = AtomicBool::new(false);
@@ -3676,7 +3799,9 @@ impl Orchestrator {
                             reasoning_cap_cut = true;
                             reasoning_cap_reason = "char_budget";
                             stall.store(true, Ordering::SeqCst);
-                        } else if bl > 1500 && stream_started.elapsed().as_secs_f64() >= max_reasoning_wall_s {
+                        } else if bl > 1500 && stream_started.elapsed().as_secs_f64() >= max_reasoning_wall_s
+                            && wall_cap_due(stream_started.elapsed().as_secs_f64(), max_reasoning_wall_s,
+                                            crate::llm::estimate_tokens(&reasoning_buf), active_thinking_budget) {
                             reasoning_cap_cut = true;
                             reasoning_cap_reason = "wall_cap";
                             stall.store(true, Ordering::SeqCst);
@@ -3698,6 +3823,15 @@ impl Orchestrator {
             let r = llm.stream(&msgs, &o, &should_stop, &mut on_event).await;
             reasoning_len = reasoning_buf.chars().count();
             match r {
+                Ok(x) if x.finish_reason == crate::llm::FINISH_DEADLINE => {
+                    // the wall budget ended this call: keep its streamed text, drop cut tool calls (their arguments
+                    // may be incomplete) and let the run loop wrap up or stop
+                    self.traj.record("wall_deadline_cut", json!({"stage": stage, "content_chars": x.content.chars().count(),
+                        "reasoning_chars": reasoning_len, "wall": (self.hooks.s.t0.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
+                    res = x;
+                    res.tool_calls.clear();
+                    break;
+                }
                 Ok(x) => {
                     if reasoning_cap_cut && !content_seen && x.tool_calls.is_empty() && reasoning_cap_retries < 2 {
                         let already_downgraded = self.stream_cut_downgrade;
@@ -3762,9 +3896,23 @@ impl Orchestrator {
                 }
                 Err(e) => {
                     let es = e.0.clone();
-                    if fx.stream_retry && stream_retries < 2 && es.contains(STREAM_CUT) && !content_seen {
+                    if fx.stream_retry && stream_retries < STREAM_RETRY_MAX && es.contains(STREAM_CUT) && !content_seen {
                         stream_retries += 1;
+                        // Claude Code errors page / Anthropic SDK: transient failures are retried "with exponential
+                        // backoff"; an immediate resend goes into the same failing upstream. Wait 0.5 s, 1 s, 2 s
+                        // (+ jitter), never past the call's deadline.
+                        let wait = stream_retry_wait_s(stream_retries, self.llm_call_deadline()
+                            .map(|d| d.saturating_duration_since(std::time::Instant::now()).as_secs_f64()));
+                        if wait > 0.0 {
+                            tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+                        }
                         self.stream_cut_downgrade = true;
+                        let cut_after_s = stream_started.elapsed().as_secs_f64();
+                        let long_cut = cut_after_s >= LONG_STREAM_CUT_S;
+                        if long_cut && !thinking_locked(&eff.reasoning_effort) {
+                            o.enable_thinking = Some(false);
+                            o.thinking_budget = None;
+                        }
                         // If the stream cut mid-reasoning before any output arrived, preserve the tail of the
                         // streamed reasoning as transient continuation context so the model does not re-derive
                         // everything from zero into another upstream HTTP stream timeout.
@@ -3781,7 +3929,8 @@ impl Orchestrator {
                                 "role": "user",
                                 "synthetic": true,
                                 "content": format!(
-                                    "[Harness note] The previous response stream was interrupted by the server after {reasoning_len} characters of reasoning before emitting output. Here is the end of your analysis so you can continue without starting over:\n\n<partial_reasoning>\n{tail}\n</partial_reasoning>\n\nContinue directly from this analysis and emit your next tool call or final answer concisely."
+                                    "[Harness note] The previous response stream was interrupted by the server after {reasoning_len} characters of reasoning before emitting output. Here is the end of your analysis so you can continue without starting over:\n\n<partial_reasoning>\n{tail}\n</partial_reasoning>\n\nContinue directly from this analysis and emit your next tool call or final answer concisely.{}",
+                                    if long_cut { long_cut_note(cut_after_s) } else { String::new() }
                                 )
                             });
                             if partial_reasoning_added {
@@ -3792,7 +3941,9 @@ impl Orchestrator {
                                 msgs.push(cue);
                                 partial_reasoning_added = true;
                             }
-                            if stream_retries >= 2 && !thinking_locked(&eff.reasoning_effort) {
+                            if long_cut {
+                                // thinking is already off for a late cut (above)
+                            } else if stream_retries >= 2 && !thinking_locked(&eff.reasoning_effort) {
                                 o.enable_thinking = Some(false);
                             } else {
                                 let cur = o.reasoning_effort.clone().unwrap_or_else(|| eff.reasoning_effort.clone());
@@ -3802,8 +3953,19 @@ impl Orchestrator {
                                     o.thinking_budget = Some(eff.thinking_budget.min(6000));
                                 }
                             }
+                        } else if long_cut {
+                            let cue = json!({"role": "user", "synthetic": true,
+                                             "content": format!("[Harness note]{}", long_cut_note(cut_after_s))});
+                            if partial_reasoning_added {
+                                if let Some(last) = msgs.last_mut() {
+                                    *last = cue;
+                                }
+                            } else {
+                                msgs.push(cue);
+                                partial_reasoning_added = true;
+                            }
                         }
-                        self.traj.record("stream_retry", json!({"error": head(&es, 300), "reasoning_chars": reasoning_len, "attempt": stream_retries, "preserved_reasoning": reasoning_len > 1500}));
+                        self.traj.record("stream_retry", json!({"error": head(&es, 300), "reasoning_chars": reasoning_len, "attempt": stream_retries, "preserved_reasoning": reasoning_len > 1500, "cut_after_s": (cut_after_s * 10.0).round() / 10.0, "thinking_off": o.enable_thinking == Some(false)}));
                         self.emit("hook", data!("name" => "stream_retry"));
                         continue;
                     }
@@ -3920,10 +4082,17 @@ impl Orchestrator {
             // STAB-12: do not inject an empty assistant turn on a zero-content cut, and stop immediately if cancelled.
             if res.finish_reason == "stream_cut" && !self.control.wants_now() && res.tool_calls.is_empty() {
                 let err = res.raw.get("stream_error").and_then(Value::as_str).unwrap_or("").to_string();
-                self.traj.record("stream_cut_kept", json!({"chars": res.content.chars().count(), "tool_call_interrupted": tool_call_seen, "error": head(&err, 300), "attempt": cut_continues + 1}));
+                let cut_after_s = stream_started.elapsed().as_secs_f64();
+                let long_cut = fx.stream_retry && cut_after_s >= LONG_STREAM_CUT_S;
+                self.traj.record("stream_cut_kept", json!({"chars": res.content.chars().count(), "tool_call_interrupted": tool_call_seen, "error": head(&err, 300), "attempt": cut_continues + 1, "cut_after_s": (cut_after_s * 10.0).round() / 10.0}));
                 if cut_continues < 3 {
                     cut_continues += 1;
                     self.stream_cut_downgrade = true;
+                    let late = if long_cut { long_cut_note(cut_after_s) } else { String::new() };
+                    if long_cut && !thinking_locked(&eff.reasoning_effort) {
+                        o.enable_thinking = Some(false);
+                        o.thinking_budget = None;
+                    }
                     self.emit("hook", data!("name" => "stream_cut_continue"));
                     if tool_call_seen {
                         // A tool call payload was streaming when the upstream connection timed out / dropped,
@@ -3932,12 +4101,12 @@ impl Orchestrator {
                         if !res.content.is_empty() {
                             msgs.push(json!({"role": "assistant", "content": res.content}));
                         }
-                        msgs.push(json!({"role": "user", "synthetic": true, "content": "[Harness note] Your previous response stream was interrupted mid-tool-call before the tool arguments finished transmitting. Retry with a smaller, concise tool call (for large files, write a compact initial structure and expand incrementally via edit or shell scripts instead of one oversized single-turn write)."}));
+                        msgs.push(json!({"role": "user", "synthetic": true, "content": format!("[Harness note] Your previous response stream was interrupted mid-tool-call before the tool arguments finished transmitting. Retry with a smaller, concise tool call (for large files, write a compact initial structure and expand incrementally via edit or shell scripts instead of one oversized single-turn write).{late}")}));
                     } else if !res.content.is_empty() {
                         cut_prefix.push_str(&res.content);
                         let tail: String = { let c: Vec<char> = cut_prefix.chars().collect(); c[c.len().saturating_sub(300)..].iter().collect() };
                         msgs.push(json!({"role": "assistant", "content": res.content}));
-                        msgs.push(json!({"role": "user", "content": format!("[Harness note] Your previous response was interrupted and ended with: \"{tail}\". Continue from exactly where it left off, without repeating it.")}));
+                        msgs.push(json!({"role": "user", "content": format!("[Harness note] Your previous response was interrupted and ended with: \"{tail}\". Continue from exactly where it left off, without repeating it.{late}")}));
                     }
                     continue;
                 }
@@ -3998,10 +4167,11 @@ impl Orchestrator {
             // breaks the cache). The appended STALL_REASK_NOTE does the steering.
             let o2 = if fx.budget_context_fixes {
                 RequestOpts { tools: o.tools.clone(), effort: o.effort.clone(), reasoning_effort: o.reasoning_effort.clone(),
-                              max_tokens: o.max_tokens, tool_choice: o.tool_choice.clone(), enable_thinking: o.enable_thinking, ..Default::default() }
+                              max_tokens: o.max_tokens, tool_choice: o.tool_choice.clone(), enable_thinking: o.enable_thinking,
+                              deadline: self.llm_call_deadline(), ..Default::default() }
             } else {
                 RequestOpts { tools: o.tools.clone(), enable_thinking: Some(false), max_tokens: o.max_tokens,
-                              tool_choice: o.tool_choice.clone(), ..Default::default() }
+                              tool_choice: o.tool_choice.clone(), deadline: self.llm_call_deadline(), ..Default::default() }
             };
             // STAB-04: stream with cancellation check instead of blocking `llm.chat(...)`, and handle context overflow.
             let ctrl2 = self.control.clone();
@@ -4308,6 +4478,69 @@ fn truthy_v(v: Option<&Value>) -> bool {
 /// "ultrathink" as a word in the message (any case), as Claude Code reads it in a prompt or a skill.
 /// R1: effort levels at which thinking cannot be switched off (ha-8664678.txt:27: "attempting to disable thinking at
 /// xhigh or max effort returns an error").
+/// Hard end of a run with a wall budget, in seconds after t0: deadline_s - 3 when a hard deadline above max_wall_s
+/// is set, else max_wall_s + wrapup_s. None when there is no wall budget or wrapup_s <= 0 (enforcement off).
+pub fn wall_hard_end(max_wall_s: f64, deadline_s: f64, wrapup_s: f64) -> Option<f64> {
+    if max_wall_s <= 0.0 || wrapup_s <= 0.0 {
+        return None;
+    }
+    Some(if deadline_s > max_wall_s { (deadline_s - 3.0).max(max_wall_s) } else { max_wall_s + wrapup_s })
+}
+
+/// A path or command that names a Word, Excel or PowerPoint file (.docx/.docm/.dotx, .xlsx/.xlsm, .pptx, and the
+/// legacy .doc/.xls/.ppt).
+pub fn mentions_office_file(text: &str) -> bool {
+    static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"(?i)\.(docx|docm|dotx|doc|xlsx|xlsm|xls|pptx|ppt)\b").unwrap()).is_match(text)
+}
+
+/// Stream cuts retried per model step before the run fails (was 2; two office-task runs were lost whole).
+pub const STREAM_RETRY_MAX: u32 = 3;
+
+/// A stream cut this late (seconds after the request started) means an upstream limit on how long one request may
+/// run, which a resend at the same settings meets again. Bug from logs (office tasks, arc/qwen 2026-12-05): 11 stream
+/// cuts in 5 runs, every one 100.4-104.3 s after the request started while a long reply was still streaming; the
+/// resends at the same settings were cut again at ~101 s (one task lost 300 s and delivered almost nothing), and only the attempt
+/// with thinking off finished, in 51 s. Gateways commonly end requests at about 100 s (Cloudflare: "If your origin
+/// server does not return any data after 100 seconds, we will close the connection and serve a 524 error"). So the
+/// resend goes without thinking and the model is told to keep the reply short and write a long file in parts.
+pub const LONG_STREAM_CUT_S: f64 = 60.0;
+
+pub fn long_cut_note(cut_after_s: f64) -> String {
+    format!(" The server ended that reply after about {:.0} s, so a reply as long is cut again: keep this one short. If \
+             you are writing a long file or script, write a first part now and add the rest in later calls.", cut_after_s)
+}
+
+/// Backoff before stream-cut retry `n` (1-based): 0.5 s doubling (llm::RETRY_BASE_S, the client's own policy), with
+/// up to 25 % jitter; 0 when the call's remaining time (`left_s`) would not leave 5 s for the resent request.
+pub fn stream_retry_wait_s(n: u32, left_s: Option<f64>) -> f64 {
+    let base = crate::llm::RETRY_BASE_S * 2f64.powi(n.saturating_sub(1) as i32);
+    let jit = base * 0.25 * (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos()).unwrap_or(0) as f64 / 1e9);
+    let w = base + jit;
+    match left_s {
+        Some(l) if l < w + 5.0 => 0.0,
+        _ => w,
+    }
+}
+
+/// End (seconds after t0) of tool commands in the wrap-up after the wall: the run's hard end, once max_wall_s has
+/// passed (None before the wall, or with no wall budget / wrap-up enforcement).
+pub fn wrapup_tool_end_s(elapsed: f64, max_wall_s: f64, hard_end_s: Option<f64>) -> Option<f64> {
+    if max_wall_s <= 0.0 || elapsed < max_wall_s {
+        return None;
+    }
+    hard_end_s
+}
+
+/// End (seconds after t0) of a model call starting at `elapsed`: a call started before max_wall_s must end by
+/// max_wall_s (the in-flight step); a wrap-up call after it gets at most `wrapup_s`, never past the hard end.
+/// Bug from benchmark logs: the in-flight step plus the budget_stop wrap-up step overshot max_wall_s=360 by 120-290 s.
+pub fn llm_call_end_s(elapsed: f64, max_wall_s: f64, deadline_s: f64, wrapup_s: f64) -> Option<f64> {
+    let hard = wall_hard_end(max_wall_s, deadline_s, wrapup_s)?;
+    Some(if elapsed < max_wall_s { max_wall_s } else { hard.min(elapsed + wrapup_s) })
+}
+
 pub fn thinking_locked(reasoning_effort: &str) -> bool {
     matches!(reasoning_effort, "xhigh" | "max")
 }
@@ -4485,6 +4718,9 @@ fn effective_attempt_thinking_budget(
 /// Gives healthy deep reasoning full single-turn headroom (`budget.max(4000) * 6`, up to `68s`
 /// bounded by remaining wall clock) so complex coding, math, and debugging turns never abort
 /// prematurely, while still catching runaway streams before upstream ~90-100s disconnects.
+/// The base per-attempt reasoning wall cap (seconds).
+const REASONING_CAP_WALL_S: f64 = 68.0;
+
 fn reasoning_caps_for_attempt(
     stage: &str,
     effort_reasoning: &str,
@@ -4500,12 +4736,35 @@ fn reasoning_caps_for_attempt(
     } else {
         usize::MAX
     };
-    let base_wall: f64 = 68.0;
+    let base_wall: f64 = REASONING_CAP_WALL_S;
     let max_wall = match rem_wall_s {
         Some(rem) => base_wall.min((rem * 0.45).max(25.0)),
         None => base_wall,
     };
     (max_chars, max_wall)
+}
+
+/// The longest the wall cap waits past REASONING_CAP_WALL_S for a thinking budget that is about to run out.
+const REASONING_BUDGET_GRACE_S: f64 = 25.0;
+
+/// Whether the per-attempt reasoning wall cap cuts now. Bug from logs (two office tasks and a terminal
+/// scheduling task, arc/qwen 2026-12-04): the 68 s cap cut reasoning at 12-14k characters, about 3,400-4,000 of the 4,000
+/// tokens of the thinking budget the provider enforces itself (reasoning_tokens never exceeded it), so the retry spent
+/// 6-15 s more and kept only the last 6,000 characters of reasoning that was seconds from ending on its own. When the
+/// projected end of the budget, at the rate seen so far, is within REASONING_BUDGET_GRACE_S, the cap waits for it
+/// (only when the cap is the base 68 s, not a cap shortened by the wall time left). Source: the provider's own
+/// thinking_budget (Qwen / DashScope `thinking_budget`, Anthropic `budget_tokens`) is the documented way to bound
+/// reasoning; the wall cap is the fallback for providers that ignore it. How much of the budget is spent comes from the
+/// harness's own model-independent estimate (llm::estimate_tokens) of the streamed reasoning, not a per-model ratio.
+fn wall_cap_due(elapsed_s: f64, cap_s: f64, reasoning_tokens: i64, thinking_budget: i64) -> bool {
+    if elapsed_s < cap_s {
+        return false;
+    }
+    if thinking_budget <= 0 || cap_s < REASONING_CAP_WALL_S || reasoning_tokens <= 0 {
+        return true;
+    }
+    let left_s = elapsed_s * (thinking_budget as f64 / reasoning_tokens as f64 - 1.0);
+    !(left_s <= REASONING_BUDGET_GRACE_S && elapsed_s < cap_s + REASONING_BUDGET_GRACE_S)
 }
 
 /// Latch `enable_thinking: false` for the rest of the current run on non-locked efforts only after
@@ -4539,6 +4798,58 @@ fn should_disable_thinking_on_cap(
 #[cfg(test)]
 mod tests_reasoning_cap {
     use super::*;
+
+    #[test]
+    fn office_files_are_recognised_in_paths_and_commands() {
+        assert!(mentions_office_file("/work/report.docx"));
+        assert!(mentions_office_file("cd /work && python3 -c \"import openpyxl; openpyxl.load_workbook('Sales.XLSX')\""));
+        assert!(mentions_office_file("soffice --convert-to pdf deck.pptx"));
+        assert!(!mentions_office_file("cat notes.md; ls /work/docs"));
+        assert!(!mentions_office_file("python3 -m pip show python-docx"));
+    }
+
+    #[test]
+    fn wall_cap_waits_for_a_nearly_spent_thinking_budget() {
+        // the logged caps (68 s, 13,668 / 14,093 / 11,958 chars, ~3,900 / 4,000 / 3,400 tokens of a 4,000 budget) -> wait;
+        // 7,726 chars (~2,200 tokens) -> cut
+        assert!(!wall_cap_due(68.0, 68.0, 3_900, 4000));
+        assert!(!wall_cap_due(68.0, 68.0, 4_000, 4000));
+        assert!(!wall_cap_due(68.0, 68.0, 3_400, 4000));
+        assert!(wall_cap_due(68.1, 68.0, 2_200, 4000));
+        // the grace ends 25 s after the cap
+        assert!(wall_cap_due(93.0, 68.0, 3_950, 4000));
+        // a cap shortened by the wall time left, no budget, or before the cap: unchanged
+        assert!(wall_cap_due(36.9, 36.9, 1_500, 4000));
+        assert!(wall_cap_due(68.0, 68.0, 3_900, 0));
+        assert!(!wall_cap_due(50.0, 68.0, 900, 4000));
+    }
+
+    #[test]
+    fn a_late_stream_cut_is_told_to_the_model_with_its_length() {
+        // the logged cuts came at 100.4-104.3 s; quick cuts (connection drops) stay below the threshold
+        const { assert!(100.6 >= LONG_STREAM_CUT_S && 12.0 < LONG_STREAM_CUT_S) };
+        let n = long_cut_note(100.6);
+        assert!(n.contains("about 101 s") && n.contains("write a first part now"), "{n}");
+    }
+
+    #[test]
+    fn stream_retry_backoff_doubles_and_respects_the_deadline() {
+        let w1 = stream_retry_wait_s(1, None);
+        let w3 = stream_retry_wait_s(3, None);
+        assert!((0.5..=0.625).contains(&w1), "{w1}");
+        assert!((2.0..=2.5).contains(&w3), "{w3}");
+        assert_eq!(stream_retry_wait_s(2, Some(3.0)), 0.0);
+        assert!(stream_retry_wait_s(2, Some(60.0)) >= 1.0);
+    }
+
+    #[test]
+    fn wrapup_tool_end_only_after_the_wall() {
+        assert_eq!(wrapup_tool_end_s(500.0, 840.0, Some(870.0)), None);
+        assert_eq!(wrapup_tool_end_s(854.6, 840.0, Some(870.0)), Some(870.0));
+        assert_eq!(wrapup_tool_end_s(854.6, 0.0, Some(870.0)), None);
+        assert_eq!(wrapup_tool_end_s(854.6, 840.0, wall_hard_end(840.0, 0.0, 30.0)), Some(870.0));
+        assert_eq!(wrapup_tool_end_s(854.6, 840.0, wall_hard_end(840.0, 0.0, 0.0)), None);
+    }
 
     #[test]
     fn reasoning_cap_retry_never_repeats_low_or_downgraded_attempt() {

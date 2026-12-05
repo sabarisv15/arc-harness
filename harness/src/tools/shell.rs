@@ -501,6 +501,21 @@ fn run_bash<'a>(ctx: &'a ToolContext, a: Map<String, Value>) -> ToolFuture<'a> {
     Box::pin(bash(ctx, a))
 }
 
+/// The search engine whose result page a shell command fetches, if any (see bash).
+pub(crate) fn search_page_host(cmd: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:https?://|\b)((?:www\.)?google\.[a-z.]{2,6}/search|(?:www\.|cn\.)?bing\.com/(?:search|news/search)|(?:html\.|lite\.)?duckduckgo\.com/(?:html|lite)?/?\?|(?:html|lite)\.duckduckgo\.com|(?:www\.)?mojeek\.com/search|search\.yahoo\.com/search|(?:www\.)?startpage\.com/(?:do/)?search|search\.brave\.com/search|(?:www\.)?ecosia\.org/search|yandex\.[a-z]{2,3}/search)",
+        )
+        .unwrap()
+    });
+    if !regex::Regex::new(r"\b(curl|wget|python3?|node|lynx|w3m|links|http)\b").unwrap().is_match(cmd) {
+        return None;
+    }
+    re.captures(cmd).map(|c| c[1].split('/').next().unwrap_or("").to_lowercase())
+}
+
 async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String> {
     let s = ctx.settings.clone();
     let cmd = arg_str(&a, "cmd").unwrap_or_default();
@@ -510,6 +525,9 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
     }
     let poll = arg_str(&a, "poll").unwrap_or_default();
     let kill = arg_str(&a, "kill").unwrap_or_default();
+    if !cmd.is_empty() {
+        ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unrun_scripts.retain(|_, name| !cmd.contains(name.as_str()));
+    }
     // Enforce "Stay offline" (`web == Some(false)`) on backends without an OS network namespace (`unsafe` / `native`).
     if !cmd.is_empty() {
         let web_off = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).web == Some(false);
@@ -523,6 +541,21 @@ async fn bash(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
                     ));
                 }
             }
+        }
+    }
+    // A search engine's result page fetched from bash (curl/wget/python on google.com/search, bing.com/search,
+    // html.duckduckgo.com, ...) is not run: those pages answer scripts with a CAPTCHA or an empty page, and web_search
+    // already queries them. Bug from benchmark logs (AssistantBench dev e6bc98 and c7afe0, 2026-12-05): after weak
+    // search results, 31 bash calls each went to hand-rolled engine queries until the ~870 s wall limit. Claude
+    // Code's documented command blocklist ("blocks risky commands that fetch arbitrary content from the web like curl
+    // and wget by default", code.claude.com/docs/en/security), narrowed to result pages so APIs and files still work.
+    if !cmd.is_empty() {
+        if let Some(host) = search_page_host(&cmd) {
+            return Ok(format!(
+                "[not run] bash: {host} result pages give scripts a CAPTCHA or an empty page here, and web_search already \
+                 queries the search engines. Use web_search with other words (a name, a site's own term, or \
+                 allowed_domains for a site that has the data), then web_fetch or web_browser on a result's URL."
+            ));
         }
     }
     // CC2-24-146: a command that contains a capped substring runs at most that many times in this chat (substring

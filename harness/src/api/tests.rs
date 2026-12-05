@@ -521,3 +521,75 @@ async fn health_probes_metrics_and_request_id() {
     assert!(txt.contains("arc_harness_requests_total"), "{txt}");
     assert!(txt.contains("arc_harness_active_connections"), "{txt}");
 }
+
+// ---- bug from benchmark logs: fixed 120/min rate limit 429'd local parallel eval workers
+#[test]
+fn rate_limit_defaults_per_user_and_env_override() {
+    let cfg = crate::config::RateLimitConfig::default();
+    assert_eq!(cfg.per_user_per_min, 600);
+    assert_eq!(rate_limit_per_min(&cfg, None), 600);
+    assert_eq!(rate_limit_per_min(&cfg, Some("50")), 50);
+    assert_eq!(rate_limit_per_min(&cfg, Some("0")), 0);
+    assert_eq!(rate_limit_per_min(&cfg, Some("junk")), 600);
+    let off = crate::config::RateLimitConfig { per_user_per_min: 0, ..cfg };
+    assert_eq!(rate_limit_per_min(&off, None), 0);
+}
+
+#[test]
+fn rate_limit_exemptions_for_loopback_and_named_users() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let lo4 = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let lo6 = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    let mapped = Some(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()));
+    let remote = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+    let mut cfg = crate::config::RateLimitConfig::default();
+    assert!(!rate_limit_exempt(&cfg, "local", lo4), "loopback is limited unless configured");
+    cfg.exempt_loopback = true;
+    assert!(rate_limit_exempt(&cfg, "local", lo4));
+    assert!(rate_limit_exempt(&cfg, "local", lo6));
+    assert!(rate_limit_exempt(&cfg, "local", mapped));
+    assert!(!rate_limit_exempt(&cfg, "local", remote));
+    assert!(!rate_limit_exempt(&cfg, "local", None));
+    cfg.exempt_users = vec!["eval-runner".into()];
+    assert!(rate_limit_exempt(&cfg, "eval-runner", remote));
+    assert!(!rate_limit_exempt(&cfg, "someone", remote));
+}
+
+#[test]
+fn rate_limit_settings_load_from_yaml() {
+    let mut s = Settings::default();
+    let mut warnings = vec![];
+    crate::config::load_yaml_into(&mut s, "rate_limit:\n  per_user_per_min: 42\n  exempt_loopback: true\n  exempt_users: [eval]\n", &mut warnings).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(s.rate_limit.per_user_per_min, 42);
+    assert!(s.rate_limit.exempt_loopback);
+    assert_eq!(s.rate_limit.exempt_users, vec!["eval".to_string()]);
+}
+
+// ---- bug from benchmark logs: no bytes on /v1/chat/completions during long reasoning/tool phases
+#[tokio::test]
+async fn sse_frames_send_keepalive_comment_while_idle() {
+    use futures_util::StreamExt as _;
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+    let mut frames = Box::pin(sse_frames(rx, Some(Duration::from_millis(40))));
+    tx.send("data: a\n\n".into()).await.unwrap();
+    assert_eq!(frames.next().await.unwrap(), "data: a\n\n");
+    // nothing sent: a keepalive comment comes instead
+    assert_eq!(frames.next().await.unwrap(), SSE_KEEPALIVE);
+    assert_eq!(SSE_KEEPALIVE, ": keepalive\n\n");
+    tx.send("data: b\n\n".into()).await.unwrap();
+    assert_eq!(frames.next().await.unwrap(), "data: b\n\n");
+    drop(tx);
+    assert!(frames.next().await.is_none(), "stream ends when the channel closes");
+}
+
+#[tokio::test]
+async fn sse_frames_without_keepalive_only_forward() {
+    use futures_util::StreamExt as _;
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(4);
+    let mut frames = Box::pin(sse_frames(rx, None));
+    tx.send("x".into()).await.unwrap();
+    drop(tx);
+    assert_eq!(frames.next().await.unwrap(), "x");
+    assert!(frames.next().await.is_none());
+}

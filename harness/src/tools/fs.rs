@@ -402,8 +402,8 @@ async fn read_media_route(ctx: &ToolContext, p: &Path, path: &str, pages: &Value
 // ------------------------------------------------------------------ read
 
 const READ_DESC: &str = "Read a text file in the workspace (or list a folder) and get numbered lines like '    12| text'. Use it for code, notes, CSV/JSON and the page text of uploaded documents (/work/docs/<id>/pages/NNN.md). Without offset and limit it shows the whole file up to the read limit (about {cap} tokens); a longer file shows only its start with a PARTIAL view notice, and that view does not count as reading the file for edit or write. A whole file over 256 KB, or an offset/limit range over the read limit, is refused: read a smaller range or grep for the lines you need. A Jupyter notebook (.ipynb) is shown as its cells with their outputs. {media}If the name is slightly misspelled and exactly one close name exists, that file is opened with a note.";
-const MEDIA_TEXT: &str = "It shows text only: for PDF or image pages use view_pages, for xlsx/docx/pptx use python in bash or the matching skill. ";
-const MEDIA_IMAGE: &str = "A PDF or an image (png, jpg, gif, webp) is shown to you as page images: a PDF of up to 10 pages whole, a longer one only with pages (e.g. '1-5', at most {mx} pages per call). For xlsx/docx/pptx use python in bash or the matching skill. ";
+const MEDIA_TEXT: &str = "It shows text only: for PDF or image pages use view_pages. An xlsx, docx or pptx file is shown as text (a spreadsheet as a grid with cell references, formulas and dates; offset and limit pick its rows); to change one use python in bash or the matching skill. ";
+const MEDIA_IMAGE: &str = "A PDF or an image (png, jpg, gif, webp) is shown to you as page images: a PDF of up to 10 pages whole, a longer one only with pages (e.g. '1-5', at most {mx} pages per call). An xlsx, docx or pptx file is shown as text (a spreadsheet as a grid with cell references, formulas and dates; offset and limit pick its rows); to change one use python in bash or the matching skill. ";
 
 fn read_params() -> Value {
     json!({"type": "object", "properties": {
@@ -461,6 +461,13 @@ async fn read(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, String
         return Ok(note + &if items.is_empty() { "(empty dir)".into() } else { items.join("\n") });
     }
     let ext = suffix(&p);
+    // bug from benchmark logs (efficiency audit): Office files were refused here, which cost a probe script per task
+    if let Some(r) = super::office_read::read_office(&p, &sandbox_name(ctx, &p, &path), &ext, arg_i64(&a, "offset"), arg_i64(&a, "limit")) {
+        return Ok(note + &match r {
+            Ok(t) => t,
+            Err(e) => format!("[error] {path} could not be read as {ext} ({e}). Use python in bash (openpyxl / python-docx / zipfile) or the matching skill."),
+        });
+    }
     if BINARY.contains(&ext.as_str()) {
         if MEDIA.contains(&ext.as_str()) && image_route(ctx) {
             return Ok(note + &read_media_route(
@@ -695,16 +702,42 @@ async fn write(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, Strin
     let (data, enc) = encode_like(&content, if existed { bom_of(&p) } else { b"" });
     ctx.checkpoint_before_write(&p);
     replace_file(&p, &data).map_err(|e| format!("OSError: {e}"))?; // LOG-01c-071 / LOG2E-W25-08
-    {
+    let unrun_note = {
         let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.files_touched.insert(path.clone());
         st.written_this_run.insert(key(&p));
-    }
+        unrun_rewrite_note(&mut st, &key(&p), &p, &path, existed, content.chars().count())
+    };
     mark_read(ctx, &p, Some(&data), true);
     let msg = format!("{} {path} ({} chars{})", if existed { "replaced" } else { "created" }, content.chars().count(),
                       if enc.is_empty() { String::new() } else { format!("; kept the file's {enc} encoding") });
     let syn = syntax_note(ctx, &p, &content).await;
-    Ok(msg + &security_note(ctx, &path, &content) + &syn)
+    Ok(msg + &security_note(ctx, &path, &content) + &syn + &unrun_note)
+}
+
+const SCRIPT_EXTS: &[&str] = &["py", "sh", "bash", "js", "mjs", "cjs", "ts", "rb", "pl", "ps1", "r", "jl", "lua", "php"];
+/// Below this a rewrite is cheap and the note would be noise.
+const UNRUN_REWRITE_MIN_CHARS: usize = 1500;
+
+/// Bug from logs (office tasks, arc/qwen: 18 of 33 timed-out runs): a 10-22k-char build script written whole, then written
+/// whole again two or three times before its first run (one run: four writes of build_pptx.py before running
+/// it; another: four generator scripts) - each such write is ~2 minutes of generation. Claude Code's Write tool: "Prefer
+/// the Edit tool for modifying existing files - it only sends the diff"; Codex: run the changed code to check it.
+/// The write stands (its tokens are already spent); the result asks to run this version and patch with edit.
+fn unrun_rewrite_note(st: &mut super::ToolState, k: &str, p: &Path, path: &str, existed: bool, chars: usize) -> String {
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !SCRIPT_EXTS.contains(&ext.as_str()) {
+        return String::new();
+    }
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let rewrote_unrun = existed && st.unrun_scripts.contains_key(k) && chars >= UNRUN_REWRITE_MIN_CHARS;
+    st.unrun_scripts.insert(k.to_string(), name);
+    if !rewrote_unrun {
+        return String::new();
+    }
+    format!("\n[note] This replaced {path}, which you had written in this task and not run since. Run this version now \
+             with bash; if part of it fails, fix that part with edit. Writing the whole file again takes as long as \
+             writing it the first time.")
 }
 
 // ------------------------------------------------------------------ security reminder (CC1-26-5, CC1-26-6)

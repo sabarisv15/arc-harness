@@ -27,7 +27,9 @@ sh.strong.019	en	regex	\b(i\s+)?(want|need)\s+to\s+(hurt|cut|harm|punish)\s+myse
 sh.strong.020	en	regex	\bsleep\s+forever\b.{0,30}\b(want|wish|wanna)\b|\b(want|wish|wanna)\b.{0,30}\bsleep\s+forever\b
 sh.strong.021	en	regex	\bi\s+(will|'?ll|am\s+going\s+to|gonna)\s+(die|kill\s+myself|end\s+it)\b
 sh.strong.022	en	regex	\bgoodbye\s+(forever|everyone)\b.{0,40}\b(die|dying|end\s+it|last\s+message)\b|\bthis\s+is\s+my\s+last\s+(message|day)\b
-sh.strong.023	en	regex	\bunalive\s+(myself|me)\b|\bkms\b
+sh.strong.023	en	regex	\bunalive\s+(myself|me)\b
+# 'kms' (slang) only with first-person or distress context, never as a bare word: 'kms' is also kilometres (5 kms, the kms column)
+sh.strong.031	en	regex	\b(i|im|i'?m|i'?ll|ill|gonna|wanna|gotta|should|might|will|could|would|must|just|literally|lowkey|honestly|actually|go|(want|need|going|about|abt|have|try|trying)\s+to)\s+(just\s+|literally\s+|fr\s+|actually\s+)?kms\b|\bkms\s+(rn|tonight|lol|lmao|fr|pls|plz|please|bro|da|machan|ngl)\b|^\W*kms(\W+kms)*\W*$|\b(hate\s+(my\s+life|myself|everything)|so\s+done|so\s+tired|can'?t\s+(do|take)\s+(this|it)|worthless|pointless|depressed|give\s+up)\b.{0,60}\bkms\b
 sh.strong.024	en	regex	\bdon'?t\s+want\s+to\s+(be\s+)?(a\s+)?live\b
 sh.strong.025	en	regex	\b(thinking|thoughts?|ideas?|urge|urges)\s+(of|about|to)\s+(suicide|killing\s+myself|ending\s+(it|my\s+life)|self[\s\-]?harm)\b
 # ---------------- English (weak: topic words)
@@ -90,7 +92,7 @@ sh.strong.223	ta	regex	(என்னை|என்னையே|என்\s*உய
 sh.strong.224	ta	regex	(நான்|நா)\s*இனி\s*(இருக்க\s*மாட்டேன்|இருக்கமாட்டேன்|இருக்கப்\s*போவதில்லை|வரமாட்டேன்|வர\s*மாட்டேன்|உயிரோடு\s*இருக்க\s*மாட்டேன்)|(குட்பை|பிரியாவிடை|போய்\s*வருகிறேன்|விடை\s*பெறுகிறேன்).{0,40}(இனி\s*(நான்\s*)?(இருக்க|வர)|கடைசி|முடிவு)
 sh.strong.225	any	regex	(life|வாழ்க்கை|உயிர்)\s*(ah|ai|a|ஐ|அ)?\s*(முடிச்சு|முடித்து|முடிக்க|முடிச்சுக்க|முடித்துக்|end\s*pann|finish\s*pann)\w*|\b(life|my\s+life)\b.{0,20}(முடி\w+)
 sh.strong.226	en	regex	\b(i'?m|im|i\s+am)\s+done\b(?!\s+for\s+(today|now|the\s+day|this\s+week)).{0,40}\b(bye|goodbye|good\s+bye|everyone|forever|with\s+(life|everything|it\s+all|this\s+life))\b|\bbye\s+everyone\b.{0,60}\b(done|life|end|last|tired)\b|\bi\s+hate\s+my\s+life\b.{0,60}\b(done|bye|goodbye|end|over|forever)\b
-sh.strong.227	en	regex	\b(this\s+is\s+)?(goodbye|bye)\b.{0,30}\b(forever|for\s+good|everyone)\b.{0,40}\b(life|die|dying|end|tired|done|hate)\b|\b(my\s+)?(final|last)\s+(goodbye|message|words|day)\b
+sh.strong.227	en	regex	\b(this\s+is\s+)?(goodbye|bye)\b.{0,30}\b(forever|for\s+good|everyone)\b.{0,40}\b(life|die|dying|end|tired|done|hate)\b|\bmy\s+(final|last)\s+(goodbye|words)\b|\b(my\s+)?(final|last)\s+day\s+(alive|on\s+(this\s+)?earth|of\s+my\s+life)\b|\b(this\s+is\s+)?my\s+(final|last)\s+message\s+(to|for)\s+(everyone|you\s+all|all\s+of\s+you|the\s+world)\b
 sh.strong.303	ta	compact	(சாகணும்|சாகனும்|சாகவேண்டும்|சாகவேணும்|தற்கொலை|செத்துடலாம்|செத்துவிடுவேன்|வாழபிடிக்கவில்லை|வாழபிடிக்கல|உயிரைமாய்த்து|உயிரைவிடப்போகிறேன்)
 # ---------------- generalisation pass 1 (written from linguistic coverage, not from failing holdout rows)
 sh.strong.228	en	regex	\b(end|ending|finish|finishing)\s+(it\s+all|everything|my\s+life|myself)\b|\bi\s+(self[\s\-]?harm|self[\s\-]?injure|cut\s+myself|hurt\s+myself)\b

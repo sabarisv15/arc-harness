@@ -104,7 +104,15 @@ pub struct RequestOpts {
     pub model: Option<String>,
     pub extra: Option<Map<String, Value>>,
     pub tool_choice: Option<Value>,
+    /// Hard wall-clock deadline for this call (never serialized). When it passes, a stream ends with what has
+    /// arrived so far (`finish_reason` "deadline", partial tool calls dropped) and a non-streamed call fails.
+    /// Bug from benchmark logs: with budget.max_wall_s=360 runs took 480-650 s because the in-flight call
+    /// had no bound tied to the remaining wall time.
+    pub deadline: Option<Instant>,
 }
+
+/// `finish_reason` of a call cut by `RequestOpts::deadline`.
+pub const FINISH_DEADLINE: &str = "deadline";
 
 // ------------------------------------------------------------------ message shaping
 
@@ -1041,9 +1049,18 @@ impl LlmClient {
         o.stream = false;
         let body = self.build_request(messages, &o);
         let div = self.note_body(&body);
-        let resp = self.post("/chat/completions", &body).await?;
+        let post = self.post("/chat/completions", &body);
+        let resp = match o.deadline {
+            Some(d) => tokio::time::timeout_at(tokio::time::Instant::from_std(d), post).await
+                .map_err(|_| LlmError("deadline: wall-clock budget reached before /chat/completions answered".into()))??,
+            None => post.await?,
+        };
         let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
-        let raw = tokio::time::timeout(Duration::from_secs(self.timeout_s), resp.bytes()).await
+        let read_for = match o.deadline {
+            Some(d) => Duration::from_secs(self.timeout_s).min(d.saturating_duration_since(Instant::now())),
+            None => Duration::from_secs(self.timeout_s),
+        };
+        let raw = tokio::time::timeout(read_for, resp.bytes()).await
             .map_err(|_| LlmError("reading /chat/completions timed out".into()))?
             .map_err(|e| LlmError(format!("reading /chat/completions failed: {e}")))?;
         let payload: Value = serde_json::from_slice(&raw)
@@ -1098,11 +1115,16 @@ impl LlmClient {
         // caller yet, it is sent again once instead of failing the step
         let mut tries = 0;
         loop {
-            match self.stream_once(&body, t0, should_stop, on_event).await.map(|mut r| { r.cache_divergence = div.clone(); r }) {
+            match self.stream_once(&body, t0, o.deadline, should_stop, on_event).await.map(|mut r| { r.cache_divergence = div.clone(); r }) {
                 Err((e, false)) if tries == 0 && e.0.starts_with(STREAM_CUT) => {
                     tries += 1;
                     if let Some(cb) = &self.on_retry {
-                        cb(1, 1, 0.0, &format!("{}; sending again", e.0.chars().take(100).collect::<String>()));
+                        cb(1, 1, RETRY_BASE_S, &format!("{}; sending again", e.0.chars().take(100).collect::<String>()));
+                    }
+                    // the client's own backoff floor (RETRY_BASE_S) before the resend instead of an instant one into
+                    // the same failing upstream, unless the call's deadline is that close
+                    if o.deadline.is_none_or(|d| d.saturating_duration_since(Instant::now()).as_secs_f64() > RETRY_BASE_S + 5.0) {
+                        tokio::time::sleep(Duration::from_secs_f64(RETRY_BASE_S)).await;
                     }
                 }
                 Err((e, _)) => return Err(e),
@@ -1111,11 +1133,28 @@ impl LlmClient {
         }
     }
 
-    async fn stream_once(&self, body: &Value, t0: Instant, should_stop: &(dyn Fn() -> bool + Sync),
+    async fn stream_once(&self, body: &Value, t0: Instant, deadline: Option<Instant>,
+                         should_stop: &(dyn Fn() -> bool + Sync),
                          on_event: &mut (dyn FnMut(StreamEvent) + Send)) -> Result<LlmResult, (LlmError, bool)> {
         let s = &self.settings.llm;
         let first_byte = (s.first_byte_timeout_s > 0).then(|| Duration::from_secs(s.first_byte_timeout_s as u64));
-        let resp = self.post_with("/chat/completions", body, first_byte).await.map_err(|e| (e, false))?;
+        let deadline_hit = |r: LlmResult| -> LlmResult {
+            let mut r = r;
+            r.finish_reason = FINISH_DEADLINE.into();
+            r.aborted = true;
+            r.tool_calls.clear();
+            r.latency_s = t0.elapsed().as_secs_f64();
+            r.raw = json!({"aborted": true, "deadline": true});
+            r
+        };
+        let post = self.post_with("/chat/completions", body, first_byte);
+        let resp = match deadline {
+            Some(d) => match tokio::time::timeout_at(tokio::time::Instant::from_std(d), post).await {
+                Err(_) => return Ok(deadline_hit(LlmResult::default())),
+                Ok(r) => r.map_err(|e| (e, false))?,
+            },
+            None => post.await.map_err(|e| (e, false))?,
+        };
         let idle_s = if s.stream_idle_s <= 0 { 0.0 } else { (self.timeout_s as f64).min(s.stream_idle_s as f64) };
         let idle = (idle_s > 0.0).then(|| Duration::from_secs_f64(idle_s));
         let emitted = std::sync::atomic::AtomicBool::new(false);
@@ -1141,10 +1180,22 @@ impl LlmClient {
                 aborted = true;
                 break;
             }
-            let next = match idle {
+            // the wait for the next chunk is bounded by the idle timeout and by the call deadline, whichever is first
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            if left == Some(Duration::ZERO) {
+                return Ok(deadline_hit(st.res));
+            }
+            let wait = match (idle, left) {
+                (Some(i), Some(l)) => Some(i.min(l)),
+                (a, b) => a.or(b),
+            };
+            let next = match wait {
                 Some(d) => tokio::time::timeout(d, bytes.next()).await,
                 None => Ok(bytes.next().await),
             };
+            if next.is_err() && deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(deadline_hit(st.res));
+            }
             let seen = || emitted.load(std::sync::atomic::Ordering::Relaxed);
             match next {
                 Err(_) => {

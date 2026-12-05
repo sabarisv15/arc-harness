@@ -47,6 +47,7 @@ fn opts_from(o: &Value) -> RequestOpts {
         model: o.get("model").and_then(|v| v.as_str()).map(String::from),
         extra: o.get("extra").and_then(|v| v.as_object()).cloned(),
         tool_choice: o.get("tool_choice").cloned(),
+        deadline: None,
     }
 }
 
@@ -535,3 +536,51 @@ fn normalize_messages_handles_consecutive_malformed_user_contents_without_panic(
     assert_eq!(out.last().and_then(|m| m.get("role")).and_then(|r| r.as_str()), Some("user"));
 }
 
+
+// ---- bug from benchmark logs: the in-flight call had no bound tied to the wall budget (max_wall_s=360 -> 480-650 s)
+
+#[tokio::test]
+async fn stream_deadline_keeps_partial_text_and_drops_tool_calls() {
+    let m = mock(vec![vec![
+        Some(SSE_HEAD),
+        Some("data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n"),
+        Some("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\": \\\"l\"}}]}}]}\n\n"),
+        None,
+    ]]).await;
+    let o = RequestOpts { deadline: Some(Instant::now() + Duration::from_millis(700)), ..Default::default() };
+    let t = Instant::now();
+    let r = client(&m.base, 0).stream(&user("x"), &o, &|| false, &mut |_| {}).await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3), "deadline not honoured: {:?}", t.elapsed());
+    assert_eq!(r.finish_reason, FINISH_DEADLINE);
+    assert!(r.aborted);
+    assert_eq!(r.content, "partial answer");
+    assert!(r.tool_calls.is_empty(), "cut tool call arguments must not run");
+}
+
+#[tokio::test]
+async fn stream_deadline_before_headers_returns_empty_deadline_result() {
+    let m = mock(vec![vec![None]]).await;
+    let o = RequestOpts { deadline: Some(Instant::now() + Duration::from_millis(400)), ..Default::default() };
+    let t = Instant::now();
+    let r = client(&m.base, 0).stream(&user("x"), &o, &|| false, &mut |_| {}).await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!(r.finish_reason, FINISH_DEADLINE);
+    assert!(r.content.is_empty());
+}
+
+#[tokio::test]
+async fn chat_deadline_fails_fast() {
+    let m = mock(vec![vec![None]]).await;
+    let o = RequestOpts { deadline: Some(Instant::now() + Duration::from_millis(400)), ..Default::default() };
+    let t = Instant::now();
+    let e = client(&m.base, 0).chat(&user("x"), &o).await.unwrap_err();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(e.0.starts_with("deadline"), "{}", e.0);
+}
+
+#[tokio::test]
+async fn stream_without_deadline_is_unchanged() {
+    let m = mock(vec![vec![Some(SSE_HEAD), Some("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")]]).await;
+    let r = client(&m.base, 0).stream(&user("x"), &RequestOpts::default(), &|| false, &mut |_| {}).await.unwrap();
+    assert_eq!((r.content.as_str(), r.finish_reason.as_str(), r.aborted), ("ok", "stop", false));
+}

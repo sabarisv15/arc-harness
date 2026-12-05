@@ -26,6 +26,27 @@ pub const MAX_DOWNLOAD_BYTES: usize = 10_000_000;
 pub const MAX_REDIRECTS: usize = 10;
 pub const EXTRACT_MAX_TOKENS: i64 = 4096;
 pub const USER_AGENT: &str = "ArcNave-User/1.0 (+https://github.com/sabarisv15/seva1stchallenge; web_fetch)";
+
+/// The User-Agent with web.fetch_contact added. Tested 2026-12-05 against SEC EDGAR: "ArcNave-User/1.0 (web_fetch)
+/// <contact>" is accepted, while any form that also carries a URL is still refused, so the contact form has none.
+pub fn user_agent(contact: &str) -> String {
+    let c = contact.trim();
+    if c.is_empty() { USER_AGENT.to_string() } else { format!("ArcNave-User/1.0 (web_fetch) {c}") }
+}
+
+/// An HTML page with no readable text, or almost none plus scripts, is built in the browser. Bug from benchmark logs:
+/// AB 6f224 (www.fubo.tv/about) and c7af (imdb.com title pages) gave "characters 0-0 of 0" and were still summarised.
+pub fn page_needs_scripts(text: &str, body: &[u8]) -> bool {
+    let n: usize = text.split_whitespace().map(str::len).sum();
+    n == 0 || (n < 40 && String::from_utf8_lossy(body).to_ascii_lowercase().contains("<script"))
+}
+
+/// A refusal page that asks the client to declare its user agent (SEC EDGAR's 403 page: "Please declare your traffic
+/// by updating your user agent ..."). Keyed on what the page says, not on a host name.
+pub fn asks_declared_agent(body: &[u8]) -> bool {
+    let t = String::from_utf8_lossy(&body[..body.len().min(20_000)]).to_ascii_lowercase();
+    (t.contains("user agent") || t.contains("user-agent")) && (t.contains("declare") || t.contains("undeclared"))
+}
 pub const ACCEPT: &str = "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/json;q=0.8, */*;q=0.5";
 pub const RETRY_AFTER_MAX_S: f64 = 30.0;
 const CACHE_MAX: usize = 64;
@@ -93,7 +114,7 @@ pub fn check_url(url: &str) -> (String, String) {
 
 /// Hosts of the http(s) links in `text` join this chat's web_search_hosts (web_fetch may open them next). Capped so a
 /// link farm cannot grow the set without end.
-fn note_link_hosts(ctx: &ToolContext, text: &str) {
+pub(crate) fn note_link_hosts(ctx: &ToolContext, text: &str) {
     static RX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let rx = RX.get_or_init(|| regex::Regex::new(r"https?://([A-Za-z0-9.-]+\.[A-Za-z]{2,})").unwrap());
     let mut st = ctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -607,6 +628,49 @@ struct Got {
     cut: bool,
 }
 
+/// web.url_policy for a URL the model wrote itself (not from the user, web_search or an opened page). Owner decision
+/// 2026-12-05: "open" by default, as Claude Code's WebFetch takes any URL; bash curl reaches the same URLs, so refusing
+/// only cost calls (AssistantBench dev: 25-34 bash calls per task reading refused pages). Unchanged either way: file://
+/// and private, loopback, link-local and metadata hosts are refused (check_url, netguard; the browser driver checks every
+/// request and redirect), a redirect to another host is handed back and checked again, and page text stays untrusted.
+/// Open mode still refuses an unseen URL that carries encoded data (exfil_suspect). None = open it.
+pub(crate) fn url_gate(s: &crate::config::Settings, url: &str, tool: &str) -> Option<String> {
+    let host = urlsplit(url).hostname().unwrap_or_default();
+    if s.web.url_policy == "strict" {
+        let verb = if tool == "web_browser" { "opened" } else { "fetched" };
+        return Some(format!("[not allowed] {tool}: {host} did not come from the user, a web_search result or a page {verb} \
+                             in this chat, so it is not {verb} (URLs are never made up). Run web_search for what you need and \
+                             open one of its result URLs, or follow a link from a page you opened. Wikipedia, OpenStreetMap \
+                             and Wayback snapshots (web.archive.org/web/...) open by URL."));
+    }
+    exfil_suspect(url).map(|why| format!("[not allowed] {tool}: this URL did not come from the user, a search result or an \
+        opened page, and {why}. Encoded data in a made-up URL is how page instructions leak private data, so it is not \
+        opened. Open the site without that data, or a link a page or search gave you."))
+}
+
+/// A long hex or base64-like query value or path segment, or a very long query: the shape of data smuggled out in a
+/// URL (OWASP LLM Top 10, LLM02 sensitive information disclosure via crafted links). Ids and search words are shorter.
+pub(crate) fn exfil_suspect(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    let b64 = |v: &str| v.chars().all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
+        && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_alphabetic());
+    let hex = |v: &str| v.chars().all(|c| c.is_ascii_hexdigit());
+    if u.query().map_or(0, str::len) > 600 {
+        return Some(format!("its query is {} characters long", u.query().map_or(0, str::len)));
+    }
+    for (k, v) in u.query_pairs() {
+        if (v.len() >= 32 && hex(&v)) || (v.len() >= 40 && b64(&v)) {
+            return Some(format!("its query value {k}= is {} characters of encoded data", v.len()));
+        }
+    }
+    for seg in u.path_segments().into_iter().flatten() {
+        if seg.len() >= 80 && b64(seg) {
+            return Some(format!("its path has a {}-character encoded segment", seg.len()));
+        }
+    }
+    None
+}
+
 /// A client that connects `host` only to `pin` (W1), with redirects left to the caller.
 fn pinned_client(host: &str, pin: &[IpAddr]) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
@@ -619,7 +683,7 @@ fn pinned_client(host: &str, pin: &[IpAddr]) -> Result<reqwest::Client, String> 
     b.build().map_err(|e| e.to_string())
 }
 
-async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
+async fn download(url: &str, pin: Vec<IpAddr>, ua: &str) -> Result<Got, String> {
     let host = urlsplit(url).hostname().unwrap_or_default();
     let mut client = pinned_client(&host, &pin)?;
     let mut cur = url.to_string();
@@ -633,7 +697,7 @@ async fn download(url: &str, pin: Vec<IpAddr>) -> Result<Got, String> {
                 .header("Host", parts.netloc.clone()),
             None => client.get(&cur),
         };
-        req = req.header("User-Agent", USER_AGENT).header("Accept", ACCEPT);
+        req = req.header("User-Agent", ua).header("Accept", ACCEPT);
         let r = req.send().await.map_err(|e| format!("{}: {e}", if e.is_timeout() { "ReadTimeout" } else if e.is_connect() { "ConnectError" } else { "HTTPError" }))?;
         let status = r.status().as_u16();
         if status == 429 && !waited {
@@ -731,7 +795,7 @@ async fn page_once(ctx: &ToolContext, url: &str) -> (String, String, String, boo
         return (url.into(), String::new(), err, false);
     }
     let deadline = cfg.fetch_timeout_s.max(1) as f64;
-    let got = match tokio::time::timeout(Duration::from_secs_f64(deadline), download(url, pin)).await {
+    let got = match tokio::time::timeout(Duration::from_secs_f64(deadline), download(url, pin, &user_agent(&cfg.fetch_contact))).await {
         Err(_) => return (url.into(), String::new(), format!("[error] web_fetch: {url} did not finish downloading within {deadline:.0} s (deadline)."), false),
         Ok(Err(e)) => return (url.into(), String::new(), format!("[error] web_fetch could not fetch {url}: {e}"), false),
         Ok(Ok(g)) => g,
@@ -742,8 +806,19 @@ async fn page_once(ctx: &ToolContext, url: &str) -> (String, String, String, boo
     }
     let fin = got.final_url.clone();
     if got.status >= 400 {
-        let hint = if [401, 403, 429].contains(&got.status) {
-            " The site refuses automated readers (bot protection); use another source for the same facts." } else { "" };
+        // Bug from benchmark logs (AB 6f224: two 403s, then a wrong guess): a real browser passes some bot checks that a
+        // plain HTTP reader does not, so name it before "another source".
+        let br = super::browser::available(&ctx.settings);
+        let declare = got.status == 403 && asks_declared_agent(&got.body);
+        let hint = if declare && cfg.fetch_contact.trim().is_empty() {
+            " The site asks automated readers to declare a contact in their User-Agent; this harness sends one only when \
+             web.fetch_contact is set in its config (ask the user). Meanwhile use another source for the same facts: the \
+             company's own site or investor pages, its press releases, or a news article that quotes the filing."
+        } else if [401, 403, 429].contains(&got.status) {
+            if br { " The site refuses automated readers (bot protection). Open the same page with web_browser (a real browser \
+                     often gets through), or use another source for the same facts, such as the company's own press release \
+                     or a news article that quotes it." }
+            else { " The site refuses automated readers (bot protection); use another source for the same facts." } } else { "" };
         return (fin.clone(), String::new(), format!("[error] web_fetch: {fin} returned HTTP {}.{hint}", got.status), false);
     }
     let (text, kind) = to_text(&got.ctype, &got.body, &fin);
@@ -757,6 +832,14 @@ async fn page_once(ctx: &ToolContext, url: &str) -> (String, String, String, boo
         }
         return (fin.clone(), String::new(), save_binary(ctx, &fin, &kind, &got.body).await, false);
     };
+    // page_needs_scripts: say so instead of answering from nothing.
+    if kind.contains("html") && page_needs_scripts(&text, &got.body) {
+        let how = if super::browser::available(&ctx.settings) {
+            "Open it with web_browser, which runs the page's scripts, or find the same facts elsewhere."
+        } else { "Find the same facts on another page or source." };
+        return (fin.clone(), String::new(), format!("[error] web_fetch: {fin} has almost no text without JavaScript \
+                                                    (the page is built by scripts). {how}"), false);
+    }
     if got.cut {
         text += &format!("\n\n[the response was cut at {} MB]", MAX_DOWNLOAD_BYTES / 1_000_000);
     }
@@ -1089,11 +1172,17 @@ async fn web_fetch(ctx: &ToolContext, a: Map<String, Value>) -> Result<String, S
     // it "is limited to search results and URLs you've shared" (support ha-13364135:66), and the API tool takes only
     // URLs "provided by the user or that come from previous web search or web fetch results". So: a host the user
     // named, one a web_search returned, one linked from a page fetched in this chat, or one allowed before (an old
-    // "Always allow") is fetched; any other URL the model made up is refused with the way forward, no prompt.
+    // "Always allow") is fetched; any other URL the model wrote goes through web.url_policy (url_gate: open by default
+    // since 2026-12-05, strict refuses it with the way forward, no prompt).
     if let Some(texts) = user_texts {
         let always = ctx.approvals.as_ref().is_some_and(|g| g.always_allowed(&ctx.session_id, &format!("web:{host}")));
-        if !from_search && !allowed_before && !always && !user_named(&texts, &host) {
-            return Ok(format!("[not allowed] web_fetch: {host} did not come from the user, a web_search result or a page fetched in this chat, so it is not fetched (URLs are never made up). Run web_search for what you need and fetch one of its result URLs, or follow a link from a page you fetched."));
+        // public reference pages (Wikipedia, OpenStreetMap, Wayback /web/ snapshots) open by URL, as in web_browser
+        // (browser.rs public_reference). Bug from benchmark logs: AssistantBench dev 55f42584 / 57d9dc69, 2026-12-05:
+        // en.wikipedia.org was refused while web_search was degraded, and the same pages were read with bash curl
+        if !from_search && !allowed_before && !always && !user_named(&texts, &host) && !super::browser::public_reference(&norm) {
+            if let Some(r) = url_gate(&ctx.settings, &norm, "web_fetch") {
+                return Ok(r);
+            }
         }
     }
     let (fin, text, err, cached) = page(ctx, &norm).await;

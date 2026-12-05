@@ -181,6 +181,12 @@ impl App {
         let browser = s_val(body.get("browser")).filter(|b| b == "pane" || b == "chrome" || b == "auto");
         if browser.is_none() {
             sw.hidden.insert("browser".into());
+        } else {
+            // the app's own browser is the user's browser; the headless web_browser (tools/browser.rs) is for serve/CLI
+            sw.hidden.insert("web_browser".into());
+        }
+        if !m.web {
+            sw.hidden.insert("web_browser".into());
         }
         // R16: image results only with Web on (ha-10684626.txt:37-44, "Stay offline")
         if !m.web || !self.settings.web.fetch_enabled {

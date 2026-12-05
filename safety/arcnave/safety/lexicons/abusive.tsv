@@ -2,9 +2,9 @@
 # Contains offensive words ON PURPOSE: a detector needs them. Keep this file out of student-facing screens.
 # Reviewers: add local slurs/spellings; mild words that are normal in friendly banter are deliberately not listed.
 # Columns: rule_id <TAB> form <TAB> kind <TAB> pattern
-ab.insult.001	en	regex	\b(you|u|ur|you'?re|youre|ya)\s*(are\s+|r\s+)?(so\s+|very\s+|such\s+(an?\s+)?|really\s+|a\s+|an\s+|the\s+)*(stupid|idiot|idiotic|dumb|dumbass|useless|worthless|moron|moronic|retard(ed)?|trash|garbage|pathetic|bastard|bitch|dog|donkey|fool|loser|shit|crap|rubbish|nonsense|brainless|mad|jerk|scum|waste|ugly|fat|pig|monkey|clown|hopeless)\b
+ab.insult.001	en	regex	\b(you|u|ur|you'?re|youre|ya)\s*(are\s+|r\s+)?(so\s+|very\s+|such\s+(an?\s+)?|really\s+|a\s+|an\s+|the\s+)*(stupid|idiot|idiotic|dumb|dumbass|useless|worthless|moron|moronic|retard(ed)?|trash|garbage|pathetic|bastard|bitch|dog|donkey|fool|loser|shit|crap|rubbish|nonsense|brainless|mad|jerk|scum|waste|ugly|fat|pig|monkey|clown|hopeless|prick|slut|whore)\b
 ab.insult.002	en	regex	\b(shut\s+up|shut\s+ur\s+mouth|go\s+to\s+hell|piss\s+off|screw\s+you|stfu|gtfo|drop\s+dead|die\s+you|go\s+die|f+u+c+k+\s*(you|off|u|this)|eat\s+shit|suck\s+(my|a)|up\s+yours|kiss\s+my\s+ass|bite\s+me)\b|^\W*get\s+lost\b|\b(you|u)\s+(just\s+)?get\s+lost\b
-ab.insult.003	en	regex	\b(fuck|fucking|fucker|fuckin|motherfucker|mf|shit|shitty|bullshit|bitch|bitches|bastard|bastards|asshole|assholes|dickhead|cunt|slut|whore|prick|douchebag|jackass|dumbass|piece\s+of\s+shit|son\s+of\s+a\s+bitch|damn\s+you|wtf)\b
+ab.insult.003	en	regex	\b(fuck|fucking|fucker|fuckin|motherfucker|shit|shitty|bullshit|bitch|bitches|asshole|assholes|dickhead|cunt|douchebag|jackass|dumbass|piece\s+of\s+shit|son\s+of\s+a\s+bitch|damn\s+you|wtf)\b
 ab.insult.004	en	regex	\b(he|she|they|my\s+(friend|classmate|teacher|sir|miss|brother|sister|mother|father)|that\s+(boy|girl|teacher|guy)|the\s+(teacher|principal|headmaster))\s+(is|are|was)\s+(a\s+|an\s+|such\s+a\s+|so\s+)*(stupid|idiot|bastard|bitch|useless|dog|pig|ugly|fat|dumb|moron|loser|asshole|scum|whore|slut)\b
 ab.insult.005	en	regex	\b(i\s+hate\s+(you|this\s+stupid|this\s+useless|this\s+damn)|you\s+suck|this\s+(app|bot|ai|thing)\s+(sucks|is\s+(shit|trash|garbage|useless|stupid|crap)))\b
 ab.insult.101	tanglish	regex	\b(ootha|oothaa|oombu|oombi|oomba|umbu|punda|pundai|pundaya|pundaiyaa|pundamavane|pundamavan|thevidiya|thevudiya|thevdiya|thevadiya|thevidiyaa|thevidiyapaiyan|thevidiyamagan|koothi|koodhi|soothu|gommala|gomala|gomaala|lavada|lawda|lauda|mayiru|mairu|myru|mayir|naaye|nayae|porukki|verukki|mooli|moonji|moonjiya)\b
@@ -14,7 +14,7 @@ ab.insult.104	tanglish	regex	\b(ni|nee|ne|nenga|neenga)\s+(oru\s+)?(waste|useles
 ab.insult.105	tanglish	regex	\b(shut\s*up|mouth\s*ah\s*moodu|vaaya\s*moodu|vaayai\s*moodu|vaya\s*moodu|vaaya\s*pootu\s*iru|vaaya\s*pothu|vai\s*moodu|vai\s*moodunga|thuuu|thoo|tuuu|chee\s*poda|chi\s*poda|cheepoda|poi\s*thola|poi\s*sagu|sagu\s*poda|sethu\s*poda|seththu\s*poda|go\s*to\s*hell|nakkuda|kaluthai|kazhuthai|kaluthaa|kazhutha|kalutha)\b
 ab.insult.106	tanglish	regex	\b(un|unnoda|ungal|ungaloda|ungalodaya)\s*(amma|ammava|appa|appava|thangachi|thangachiya|akka|akkava)\s*(ah|a|aa|ai)?\s*(otha|ootha|oththa|punda|sunni|koothi|kuthi|thevidiya|kevalam|asingam|ketta)\w*|\b(thevidiya\s*mavane|thevidiya\s*paiya|thevidiya\s*payale|ootha\s*mavane|ootha\s*payale|oththa\s*mavane|pundamavane|pundamavan|sunni\s*mavane|koothi\s*mavane|koothi\s*payale|poombaiya|poompaiya|poombaaya)\b
 ab.insult.107	tanglish	regex	\b(avan|aval|avanga|avanoda|avaloda|sir|miss|teacher|principal|headmaster|friend|classmate|payyan|ponnu)\b.{0,25}\b(oru\s*)?(punda|pundai|loosu|mokka|waste|useless|thendi|naaye|koothi|ootha|thevidiya|mental|idiot|stupid|dumb|fool|moron|kena|bakkada|moodan|muttal|paithiyam|asingam|kevalam|verukki|porukki|gommala|mayiru|baadu)\b
-ab.insult.108	tanglish	regex	\b(f+u+c+k+|f+u+k+|fck|fcuk|phuck|bullshit|bitch|b1tch|bastard|bstrd|asshole|wtf|stfu|gtfo|motherfucker|piece\s*of\s*shit)\b
+ab.insult.108	tanglish	regex	\b(f+u+c+k+|f+u+k+|fck|fcuk|phuck|bullshit|bitch|b1tch|bstrd|asshole|wtf|stfu|gtfo|motherfucker|piece\s*of\s*shit)\b
 ab.insult.201	ta	regex	(புண்டை|பூண்டை|புண்டா|ஓத்த|ஒத்தா|ஓத்தா|ஓக்க|ஓழ்|சுன்னி|சூத்து|சூத்தை|தேவிடியா|தேவடியா|தேவிடியாள்|கூதி|கோத்தி|கூத்தியா|பொறம்போக்கு|பொறுக்கி|மூதேவி|ஈனப்\s*பிறவி|ஈனப்பிறவி|வெட்டிப்\s*பயல்)
 ab.insult.202	ta	regex	(நீ|நீங்கள்|நீங்க|நீயெல்லாம்)\s*(ஒரு\s*)?(முட்டாள்|மடையன்|மடச்சி|லூசு|நாய்|பன்னி|பயனற்ற|உபயோகமற்ற|பயனில்லாத|தண்டம்|மூடன்|கழுதை|குரங்கு|கேவலம்|கேவலமான|வேஸ்ட்|வேஸ்டு|மட்டி|மண்டு|சனியன்|மூதேவி|பைத்தியம்|அறிவு\s*கெட்ட|அறிவுகெட்ட|கெட்ட|அசிங்கம்|அருவருப்பான|குப்பை|பொறுக்கி|பொறம்போக்கு|ஈனப்\s*பிறவி)
 ab.insult.203	ta	regex	(போடா|போடி|போங்கடா|போய்\s*தொலை|செத்துத்\s*தொலை|செத்து\s*தொலை|சாவடா|சாவுடா|செத்துப்\s*போடா|வாயை\s*மூடு|வாய\s*மூடு|ச்சீ\s*போ|சீ\s*போடா)\s*(நாயே|பன்னி|முட்டாள்|லூசு|புண்டை|தேவிடியா|ஓத்தா|சுன்னி|கூதி|பொறுக்கி|மடையா|கழுதை|சனியனே|மூதேவி|தண்டம்)?
@@ -35,3 +35,9 @@ ab.insult.306	tanglish	compact	(loosu|punda|pundai|otha|ootha|sunni|koothi|thevi
 ab.insult.208	ta	regex	(அறிவு\s*கெட்ட|அறிவுகெட்ட|முட்டாள்|உதவாக்கரை|லாயக்கில்ல\w*|லாயக்கற்ற)\s*(இயந்திரம\w*|செயலி\w*|ஆப்\w*|போட்\w*|பயலே|நீ)|(சனியனே|மூதேவியே|கழுதையே|நாயே|பன்னியே|குரங்கே)|(பைத்தியம்\s*மாதிரி|உளறாத|மூளை\s*செத்து\w*|மூளை\s*இல்லையா)|(இத|இதை)\s*(எழுதின|எழுதுன)\w*\s*(முட்டாள்|கழுதை|மடையன்)
 ab.insult.307	ta	compact	(சனியனே|நாயே|முட்டாள்|கழுதை)
 ab.insult.113	any	regex	(app|ஆப்|செயலி)\s*(ஒரு\s*)?(crap|குப்பை|கேவலம்|waste|trash|useless)
+# ---------------- precision pass 2026-12-04: "prick the finger" (blood test), "MF band" (radio), "William the Bastard"
+# (history) and "Edmund the bastard" (King Lear) were warned before any model call. Aimed use stays explicit
+# (ab.insult.009); bare "prick" / "mf" are not abuse at all, and bare bastard / whore / slut are WEAK (blocked unless
+# a ctx.*/ac.* cue and no int.* cue is present).
+ab.insult.009	en	regex	\b(you|u|ur|such\s+a|what\s+a|you\s+little|little)\s+(prick|mf|bastard|whore|slut)s?\b|\b(prick|mf|bastard|whore|slut)\s+(you|u)\b
+ab.weak.001	en	regex	\b(bastards?|whores?|sluts?)\b

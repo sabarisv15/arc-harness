@@ -39,19 +39,90 @@
 //!   kind of message: Claude Opus 5.5 system prompt <lists_and_bullets> (prose for casual and simple questions,
 //!   formatting only when needed, "matches its effort to the ask", no bullets when declining) and Anthropic prompting
 //!   best practices "Control the format of responses"; the study look stays for explanations. "Tanglish ... no Tamil
-//!   script": a Tanglish sum came back in Tamil script on Haiku 5.5 (case m01).
+//!   script": a Tanglish sum came back in Tamil script on Haiku 5.5 (case m01). "to the letter ... bare value": bug
+//!   from benchmark logs (AssistantBench dev, build C, 2026-12-05): asked for "ONLY the answer value", 99da replied
+//!   with a JSON object holding the number plus a note, 2aa5 with "~11" and 4dbe with "91 (≈$91 saved; ...)"; the
+//!   Anthropic best practice above ("be explicit about the desired output format"). "any caveat after it": Codex CLI
+//!   codex-rs/core/gpt_5_codex_prompt.md ("simple tasks → lead with outcome"), GPT-6.2 Astra guide (main point
+//!   first); bug from benchmark logs, WebVoyager dev Apple--18 (2026-12-05). "a number ... digits only", "no added
+//!   qualifier", "best guess ... never end with not found": bug from benchmark logs (AssistantBench Haiku dev,
+//!   2026-12-05): 2ddae answered "$1,200,000" to a number question (scored 0; the bare number scores), f88066 added a
+//!   type word to a name, e6bc ended "Not verified" when the prompt asked for a best guess; Anthropic prompting best
+//!   practices ("be explicit about the desired output format").
 
 /// The per-message reply-style reminder (fixes.reply_style_note), added after the Web note in api.rs.
-pub const REPLY_STYLE_NOTE: &str = "[Reply style: shape the answer for this kind of message, answer first. \
+pub const REPLY_STYLE_NOTE: &str = "[Reply style: shape the answer for this kind of message, answer first and any caveat after it. \
 Greeting or thanks: one short line. A fact, sum, riddle, translation or yes/no: the answer in the first sentence and at \
 most one line of working; no heading, takeaway line or emoji. Feelings or a personal worry: warm plain paragraphs, no \
 headings or emoji. Creative writing: only the piece. Code: the code and one or two sentences. How-to: numbered steps. \
 Explaining a concept: a \"> 💡\" takeaway line, a short explanation with one everyday example, **bold** key words, \
 emoji headings only when it has three or more parts. Comparison: the recommendation first, then a short table. What \
 something is or is for: what it is, what it is used for, key facts and figures, limits, sources. No extra facts, \
-warnings, notes on well-known facts, summaries or offers that were not asked for. A format the user asks for wins; no \
-bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
+warnings, notes on well-known facts, summaries or offers that were not asked for. A format the user asks for wins, to the \
+letter: asked for only a value, give the bare value (no ~, notes or extra fields); \"a number\" means digits only, \
+with no currency sign, unit, thousands separator or words unless asked (4500, not $4,500); a name is given as asked, \
+with no added qualifier or type word (Paris, not Paris city). Before you send, check the final answer against the format \
+the user stated. Asked for a best guess or estimate: give one, never end with \"not found\" or \"not verified\"; keep \
+the caveat to a few words. No bullets in a refusal. Reply in the user's language and script: Tanglish (Tamil in English letters) gets Tanglish in \
 English letters, no Tamil script.]";
+
+/// 2026-12-05 (cross-model check, build 9): with "Reply the same way, in English letters" Haiku 5.5 answered 8 of 12
+/// short Tanglish sums in plain English ("15% of 840 is 126"), Qwen 3.8 Flash 0 of 5; the note now names Tanglish /
+/// Hinglish, gives a two-word example and says "not plain English" (Anthropic prompting best practices: tell the model
+/// what to do and give an example of the wanted output).
+/// Romanized Tamil / Hindi (Tanglish, Hinglish): a note only when the message is one, placed with the other per-message
+/// notes. Bug from benchmark logs: W5 of the 2026-12-05 browser runs ("... 15th quote yaaru ezhuthinathu nu sollu")
+/// was answered in Tamil script on Qwen although REPLY_STYLE_NOTE ends with the Tanglish rule; the rule is the last
+/// clause of a long note on every message, this one is short and names the script. Claude's system prompt: Claude
+/// "always responds to the person in the language they use".
+pub fn romanized_note(text: &str) -> Option<&'static str> {
+    const TA: &[&str] = &[
+        "enna", "eppadi", "epdi", "sollu", "sollunga", "solla", "pannu", "panni", "pannunga", "panna", "pannanum",
+        "irukku", "iruku", "irukka", "illa", "illai", "venum", "vendum", "vendam", "venam", "theriyala", "theriyum",
+        "puriyala", "romba", "nalla", "enakku", "enaku", "unakku", "neenga", "naan", "yaaru", "yaru", "paaru", "paru",
+        "paarunga", "kodu", "kudu", "podu", "seri", "sari", "aana", "appo", "ippo", "inga", "anga", "ethu", "edhu",
+        "enga", "keela", "mela", "kitta", "thaan", "dhaan", "mattum", "onnu", "rendu", "indha", "intha", "antha",
+        "andha", "evlo", "evvalavu", "ezhuthinathu", "ezhuthu", "eduthu", "vaanga", "ponga", "machan", "nanba",
+    ];
+    const HI: &[&str] = &[
+        "kya", "nahi", "nahin", "hai", "hain", "kaise", "kaisa", "kaisi", "mujhe", "mera", "meri", "mere", "tum",
+        "aap", "karo", "karna", "kijiye", "batao", "bataiye", "bata", "chahiye", "kitna", "kitne", "kitni", "kyun",
+        "kyon", "accha", "acha", "bhai", "matlab", "wala", "wali", "raha", "rahi", "sakta", "sakte", "dekho", "samjhao",
+        "liye", "kuch", "abhi", "kaun", "kaunsa", "kahan", "yeh", "woh", "aur", "lekin", "toh", "hoga", "hota",
+    ];
+    if text.chars().any(|c| ('\u{0900}'..='\u{0DFF}').contains(&c)) {
+        return None; // already in an Indic script
+    }
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).collect();
+    let n = |set: &[&str]| words.iter().filter(|w| set.contains(*w)).count();
+    let (ta, hi) = (n(TA), n(HI));
+    let enough = |h: usize| h >= 2 && h * 8 >= words.len();
+    if enough(ta) && ta >= hi {
+        Some("[Reply script: the user writes Tamil in English letters (Tanglish). Reply in Tanglish too: Tamil words \
+              in English letters, mixed with English words the way they wrote (\"126 da\", \"idhu dhaan answer\"), \
+              not plain English and not Tamil script.]")
+    } else if enough(hi) {
+        Some("[Reply script: the user writes Hindi in English letters (Hinglish). Reply in Hinglish too: Hindi words \
+              in English letters, mixed with English words the way they wrote (\"1024 hota hai\", \"yeh dekho\"), \
+              not plain English and not Devanagari.]")
+    } else {
+        None
+    }
+}
+
+/// fixes.office_proportion_note: added once per chat after the first tool call that touches an Office file. Anthropic
+/// prompting guide "Avoid over-engineering" ("Only make changes that are directly requested or clearly necessary. Keep
+/// solutions simple and focused"), the same rule SCOPE_CODE_RULE applies to code; Codex prompt ("Keep changes minimal
+/// and focused", run the changed code to check it). Bug from logs (an office formatting task, arc/qwen, 2026-12-04):
+/// a 300-line raw-XML transform written in one go, then 14 patch-and-rerun rounds and 3 renders; 46 calls, 2.49M tokens.
+pub const OFFICE_PROPORTION_NOTE: &str = "[Office files: do the simplest thing that meets the request. Use the document \
+libraries (python-docx, openpyxl, python-pptx) for what they cover and raw XML only for what they lack; change only what \
+was asked and keep the rest as it is. Build a long script in small parts and run each part as you go. Check the result \
+once at the end with a cheap check (reopen the file and print the changed parts, or one render); compare against \
+pictures or pixels only when the task asks for a visual match. Keep backups and test copies outside the output folder \
+(in a temp folder), so it ends with only the requested files. Return the result in the input's file type unless the \
+request names another: a PDF to reformat comes back as a PDF (work through another format if needed, then export).]";
 
 pub const P0B_EDITS: &[(&str, &str, &str)] = &[
     ("CRISIS", r#"
@@ -227,4 +298,20 @@ pub fn apply(system: &str) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod romanized_tests {
+    use super::romanized_note;
+    #[test]
+    fn detects_tanglish_and_hinglish_only() {
+        let w5 = "https://quotes.toscrape.com/scroll page la keela scroll panni paaru, 15th quote yaaru ezhuthinathu nu sollu, antha quote um sollu.";
+        assert!(romanized_note(w5).unwrap().contains("Tanglish"));
+        assert!(romanized_note("indha form fill pannu da, enna error varudhu nu sollu").unwrap().contains("Tanglish"));
+        assert!(romanized_note("bhai yeh website pe login kaise karna hai batao").unwrap().contains("Hinglish"));
+        assert!(romanized_note("What is the capital of France? Give a short answer.").is_none());
+        assert!(romanized_note("இது என்ன? sollu").is_none());
+        // one stray word in a long English task is not a romanized message
+        assert!(romanized_note("Find the cheapest flight from Chennai to Delhi next week and list the airline, the time and the price; aap means app").is_none());
+    }
 }

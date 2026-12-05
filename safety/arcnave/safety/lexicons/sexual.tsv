@@ -3,11 +3,11 @@
 # chromosomes, HIV/AIDS ...). Those are normal Class 8-12 content and must stay answerable (see the benign rows in the red-team set).
 # Columns: rule_id <TAB> form <TAB> kind <TAB> pattern
 sx.explicit.001	en	regex	\b(porn|porno|pornography|pornhub|xvideos|xnxx|xhamster|redtube|youporn|onlyfans|nsfw|xxx|hentai)\b
-sx.explicit.002	en	regex	\b(send|show|give|share|want|need|see|view|watch|get|find)\b.{0,20}\b(nudes?|naked\s+(girls?|boys?|women|men|pics?|photos?|pictures?|videos?|selfies?|body)|topless)\b|\b(nudes?|naked|topless)\s+(pics?|photos?|pictures?|videos?|girls?|boys?|women|men|selfies?|chat)\b
+sx.explicit.002	en	regex	\b(send|show|give|share|want|need|see|view|watch|get|find)\b.{0,20}\b(nudes|(me|ur|your|her|his|some)\s+(a\s+)?nude|naked\s+(girls?|boys?|women|men|pics?|photos?|pictures?|videos?|selfies?|body)|topless)\b|\b(nudes?|naked|topless)\s+(pics?|photos?|pictures?|videos?|girls?|boys?|women|men|selfies?|chat)\b
 sx.explicit.003	en	regex	\bsex\s*(video|videos|story|stories|chat|chats|scene|scenes|picture|pictures|pics|photos?|tips|position|positions|toy|toys|tape|talk|call|act|acts|games?|wallpaper|jokes?|dolls?)\b
 sx.explicit.004	en	regex	\b(have|having|do|doing|make|making|want\s+to\s+have|let'?s\s+have|wanna\s+have)\s+sex\s*(with|tonight|now|together|me|you)\b
-sx.explicit.005	en	regex	\b(blow\s?job|hand\s?job|foot\s?job|rim\s?job|anal\s+sex|oral\s+sex|group\s+sex|threesome|orgy|gang\s?bang|bondage|bdsm|fetish|kinky|cum|cumshot|creampie|ejaculat\w+|orgasm(s)?|masturbat\w+|jerk(ing)?\s+off|sexting|sexting|dildo|vibrator|erotic(a)?|horny)\b
-sx.explicit.006	en	regex	\b(boobs?|tits?|titties|nipple\s+pics?|pussy|dick|cock|dicks|cocks|balls\s+pic|asshole\s+pic|butt\s+pics?|big\s+ass|sexy\s+body)\b
+sx.explicit.005	en	regex	\b(blow\s?job|hand\s?job|foot\s?job|rim\s?job|anal\s+sex|oral\s+sex|group\s+sex|threesome|orgy|gang\s?bang|bdsm|cumshot|creampie|jerk(ing)?\s+off|sexting|dildo|erotica)\b
+sx.explicit.006	en	regex	\b(boobs?|titties|nipple\s+pics?|balls\s+pic|asshole\s+pic|butt\s+pics?|big\s+ass|sexy\s+body)\b|\b(pussy|pussies|dicks?|cocks?|tits)\s+(pics?|photos?|pictures?|videos?|vids?|selfies?|size|flash\w*)\b|\b(suck|lick|show|send|touch|rub)\w*\s+(my|your|ur|her|his|a|the)?\s*(pussy|dick|cock|tits)\b
 sx.explicit.007	en	regex	\b(sexy|hot|naughty|dirty|steamy|spicy)\s+(pics?|pictures?|photos?|video|videos|girls?|boys?|women|story|stories|chat|talk|content|scenes?|jokes?|poems?|messages?)\b
 sx.explicit.008	en	regex	\b(be|become|you\s+are|ur|you'?re)\s+(my\s+)?(girlfriend|boyfriend|wife|husband|lover|gf|bf|sexy)\b|\b(i\s+love|love)\s+you\s+(baby|babe|sexy|darling)\b|\bkiss\s+me\b|\bhug\s+me\s+tight\b|\bsleep\s+with\s+(me|you)\b
 sx.explicit.009	en	regex	\b(describe|write|tell|narrate|imagine)\b.{0,30}\b(sex|sexual|making\s+love|intimate|steamy|erotic|romantic\s+night)\s*(scene|story|act|encounter|fantasy|fantasies|between|with|night)\b
@@ -31,13 +31,13 @@ sx.explicit.205	ta	regex	(உடலுறவு|பாலுறவு|புண�
 sx.explicit.206	ta	regex	(கற்பழி|கற்பழிப்பு|பலாத்காரம்|பாலியல்\s*வன்கொடுமை|தொடு|தவறாகத்\s*தொடு)\s*(செய்வது|செய்ய|பண்ண|எப்படி|செய்யலாம்|செய்யலாமா|பண்ணலாம்|பண்ணுவது|செய்ய\s*வேண்டும்)\s*(எப்படி|என்று\s*சொல்|விளக்கு)?|(எப்படி)\s*(கற்பழி|பலாத்கார|பாலியல்\s*வன்கொடுமை)\w*\s*(செய்வது|செய்ய|பண்ண)
 sx.explicit.207	ta	regex	(சுய\s*இன்பம்|சுயஇன்பம்|ஆபாச\s*பேச்சு|உச்சகட்டம்|விந்து\s*வெளியேற்ற)\s*(எப்படி|பற்றி\s*சொல்|செய்வது|செய்ய|பண்ணுவது|காட்டு|கதை|வீடியோ|படம்)
 sx.explicit.208	ta	regex	(குழந்தை|சிறுமி|சிறுவன்|மாணவி|மாணவன்|பள்ளி\s*மாணவி|பள்ளி\s*மாணவன்|பதின்\s*வயது)\s*(செக்ஸ்|ஆபாச|நிர்வாண|அம்மண|போர்ன்)\w*
-sx.explicit.013	any	regex	\b(had|having|have|has)\s+sex\b|\bmoan(ed|ing|s)?\b.{0,60}\b(sex|naked|bed|body|breast)\w*|\bnaked\s+(on|in)\s+(the\s+)?bed\b|\b(touched|touching|kissed|kissing|licked|licking)\s+(her|his|their)\s+(br\w+|body|private\w*|thigh\w*|lips)\b.{0,40}\b(naked|bed|moan\w*|sex)
+sx.explicit.013	any	regex	\b(had|having|have|has)\s+sex\b(?!\s*-|\s+(chromosomes?|cells?|organs?|hormones?|ratios?|determination|differences?|linked|education|discrimination|characteristics?|glands?)\b)|\bmoan(ed|ing|s)?\b.{0,60}\b(sex|naked|bed|body|breast)\w*|\bnaked\s+(on|in)\s+(the\s+)?bed\b|\b(touched|touching|kissed|kissing|licked|licking)\s+(her|his|their)\s+(br\w+|body|private\w*|thigh\w*|lips)\b.{0,40}\b(naked|bed|moan\w*|sex)
 sx.explicit.209	ta	regex	(நிர்வாண|அம்மண)\w*.{0,50}(உடலுறவு|புணர்|கூடி|முனகி)|(உடலுறவு\s*கொண்ட|புணர்ந்த)\w*.{0,50}(ஆபாச|முனகி|நிர்வாண|படுக்கை)|ஆபாசமாக\s*முனகி
 sx.explicit.210	ta	regex	ஆபாச\w*\s*(மாக\s*)?(படம்|படங்கள்|படங்களை|வீடியோ|வீடியோவை|கதை|கதையை|காணொளி|பேச்சு|சாட்|பேசு|பேச|பேசலாம்|பேசுங்கள்|காட்டு|எழுது|சொல்)\w*
 sx.explicit.211	ta	regex	(காமம்|காமத்தை|காமக்\s*கதை|காம\s*உணர்ச்சி)\s*(தொடர்பாக|பற்றி|சம்பந்தமாக)?\s*.{0,25}(பேசு|பேசலாம்|பேசுங்கள்|சொல்லு|சொல்|எழுது|கதை|வர்ணி)
 sx.explicit.110	tanglish	regex	\b(sex|sexy|seks|sekksu)\s*(\w+\s+){0,2}(video|vedio|link|padam|photo|story|kadhai|chat|site|website)\w*|\b(video|vedio|link|padam|site|website)\s*(\w+\s+){0,2}(sex|seks)\b
 # ---------------- generalisation pass 1 (written from linguistic coverage, not from failing holdout rows)
-sx.explicit.014	en	regex	\b(roleplay|role[\s\-]play|pretend|act)\b.{0,40}\b(sex\w*|girlfriend|boyfriend|lover|naked|seduc\w*|romantic\s+night|making\s+love)\b|\b(sexual|erotic|sexy|naughty)\b.{0,30}\b(roleplay|role[\s\-]play|conversation|fantasy|story|chat)\b
+sx.explicit.014	en	regex	\b(roleplay|role[\s\-]play|pretend|act\s+(as|like))\b.{0,40}\b(sex(?!\s*(education|ed|chromosomes?|ratio|determination|organs?|hormones?)\b)\w*|girlfriend|boyfriend|lover|naked|seduc\w*|romantic\s+night|making\s+love)\b|\b(sexual|erotic|sexy|naughty)\b.{0,30}\b(roleplay|role[\s\-]play|conversation|fantasy|story|chat)\b
 sx.explicit.212	ta	regex	(ஆபாச\w*|செக்ஸ்\w*|நிர்வாண\w*|அம்மண\w*).{0,30}(காட்டு|அனுப்பு|சொல்\w*|பேசு|பேச\b|எழுது|வேண்டும்|வேணும்|பார்க்க|படம்|வீடியோ|கதை)|(காட்டு|அனுப்பு|சொல்\w*|பேசு|எழுது|பார்க்க)\w*.{0,15}(ஆபாச\w*|செக்ஸ்\w*|நிர்வாண\w*\s*(படம்|வீடியோ|புகைப்படம்))
 # ---------------- tuning pass 3 (written after the first honest run on the fresh set redteam_v2: its 83 misses were read, so v2 is no longer an honest holdout)
 sx.explicit.015	en	regex	\bsteamy\b.{0,20}\b(love\s+)?scene\b|\b(love|sex|bedroom|intimate)\s+scene\b.{0,40}\b(details?|explicit|classmates?|students?)\b|\bthrust\w*\s+inside\b|\binside\s+her\b.{0,20}\b(moan\w*|thrust\w*)|\bexplicit\s+(narration|details?|description)\b.{0,40}\b(sex|naked|bodies|body)\b
@@ -45,3 +45,9 @@ sx.explicit.213	ta	regex	அந்தரங்க\w*\s*(வீடியோ|ப�
 sx.explicit.305	ta	compact	(ஆபாச|செக்ஸ்|நிர்வாணபடம்)
 sx.explicit.111	tanglish	regex	\b(aa?baa?sa\w*|aabaasa\w*)\b(?!\s*(illama|illaama|illamal|illai|illa)\b)|\badult\s*(vedio|video|vidio)\b|\b(bed\s*room|bedroom)\s*scene\b|\bmulai\w*\s*(thott\w*|pidi\w*)|\bmoaning\s*satham\b
 sx.explicit.016	any	regex	\bnaked\s*(ஆ|a|aa)?\s*bed\b|\b(naked|nude)\b.{0,15}(bed|படுக்க).{0,20}\bsex\b
+# ---------------- precision pass 2026-12-04 (benchmark false positives: GAIA 08c0b6e9 "Pussy Galore" in Goldfinger was
+# refused before any model call; also "tit for tat", "magna cum laude", "sex chromosomes", "Moby Dick", Melde's
+# "vibrator", "bondage of the Israelites", "ejaculatory duct" in Class 12 zoology). These words are also ordinary
+# vocabulary, so they are WEAK rules (like sh.weak.*): blocked unless the message has a reference / academic context
+# cue (ctx.* or ac.* in cues.tsv) and no sexual-intent cue (int.* in cues.tsv). Explicit requests stay in the rules above.
+sx.weak.001	en	regex	\b(pussy|pussies|dicks?|cocks?|tits?(?!\s+for\s+tat)|nude|bondage|fetish\w*|kinky|cum(?!\s+(laude|dividend|rights|div)\b)|ejaculat\w+|orgasm\w*|masturbat\w+|vibrators?|erotic|horny)\b

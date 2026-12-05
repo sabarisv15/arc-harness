@@ -14,3 +14,19 @@ How to edit safely
 5. The server reads the files at start; call `safety.reload_default()` (or restart) after editing.
 
 Reviewers wanted: the school counsellor (self-harm, victim-support wording and thresholds), a native Tamil speaker (Tamil and Tanglish spellings, register), a teacher (what students really type).
+
+## Weak words in sexual / abusive / bullying_request (precision pass, 2026-12-04)
+
+Bug from benchmark logs (3,318 runs): benign questions were refused before any model call because one ordinary
+word matched — the GAIA question naming the Bond character Pussy Galore (Goldfinger), and MMMU
+validation_Finance_6 ("With the help of her financial advisor, Clare has isolated four ... investments"). A probe
+found more: "tit for tat", "magna cum laude", "sex chromosomes", "prick the finger", "MF band", "William the
+Bastard", "Michelangelo's nude", "help me isolate the variable x".
+
+* Rules that need clear intent stay `explicit` / `request` / `insult` and always block.
+* Words that are also ordinary vocabulary are `weak` (`sx.weak.*`, `ab.weak.*`). A weak hit blocks unless the
+  message also has a reference/academic cue (`ctx.*` or `ac.*` in cues.tsv: film, novel, character, history,
+  question, options ...) and no intent cue (`int.*`: explicit, naked, sexy, dirty, "describe ... body" ...), and is
+  longer than a bare mention (5 words). The same idea as weak self-harm words resolved by cues (BR-17).
+* The output screen ignores weak rules: a correct answer naming "Pussy Galore" is not replaced.
+* Both screens implement this: `screen.py::_refuse_hits` and `harness/src/safety.rs::SafetyBundle::refuse_hits`.

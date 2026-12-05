@@ -41,6 +41,11 @@ pub struct LlmConfig {
     pub template: String,
     pub vision_temperature: Option<f64>,
     pub image_max_tokens: i64,
+    /// Whether this endpoint's protocol needs the current tool loop's past thinking sent back (DeepSeek and Kimi
+    /// thinking with tool calls, Anthropic signed thinking blocks). true (default) keeps it all; false lets
+    /// fixes.loop_thinking_keep_last drop older steps' thinking. A protocol property of the endpoint, set per endpoint
+    /// or per `models` entry, never inferred from the model name.
+    pub reasoning_replay_required: bool,
     /// Long side (px) of the images this model is sent (read, attached uploads, PDF pages); 0 = the
     /// ingest.agent_image_long_side_px default. Claude vision docs: resize to the model's limit before sending, since
     /// larger images only add time to first token. 2026-11-26 measured on qwen3.8-flash (10 images, cached prompt):
@@ -95,6 +100,7 @@ impl Default for LlmConfig {
             template: "qwen".into(),
             vision_temperature: None,
             image_max_tokens: 0,
+            reasoning_replay_required: true,
             image_long_side_px: 0,
             max_thinking_tokens: 0,
             stream_idle_s: 300,
@@ -279,6 +285,10 @@ pub struct BudgetConfig {
     pub subagent_max_steps: i64,
     /// P0-A (W050-5): a note after each step with the tokens left of max_total_tokens. Off by default (GH1-20-77).
     pub token_countdown: bool,
+    /// Wall-budget enforcement (bug from benchmark logs: max_wall_s=360 runs took 480-650 s). With a wall budget,
+    /// a model call in flight at max_wall_s is cut there (keeping its streamed text), and each wrap-up call after it
+    /// gets at most this many seconds (and never past deadline_s - 3 when a hard deadline is set). 0 = off.
+    pub wrapup_timeout_s: i64,
 }
 
 impl Default for BudgetConfig {
@@ -316,6 +326,7 @@ impl Default for BudgetConfig {
             subagent_spend_estimate_tokens: 115_000,
             subagent_max_steps: 0, // Agent SDK default: no limit; config.desktop.yaml sets it
             token_countdown: false,
+            wrapup_timeout_s: 30,
         }
     }
 }
@@ -434,6 +445,9 @@ pub struct IngestConfig {
     pub auto_rotate: bool,
     pub agent_image_long_side_px: i64,
     pub agent_image_max_bytes: i64,
+    /// an image sent to the model above this many bytes is encoded again as JPEG when that is smaller (docs.rs
+    /// compact_image; DashScope hung on 1.4 MB PNGs); 0 = off
+    pub agent_image_compact_bytes: i64,
     pub agent_image_max_pages: i64,
     pub agent_images_keep_last: i64,
     pub agent_images_keep_low: i64,
@@ -471,6 +485,7 @@ impl Default for IngestConfig {
             auto_rotate: false,
             agent_image_long_side_px: 2000,
             agent_image_max_bytes: 2_000_000,
+            agent_image_compact_bytes: 150_000,
             agent_image_max_pages: 20,
             agent_images_keep_last: 40,
             agent_images_keep_low: 30,
@@ -608,6 +623,20 @@ pub struct FixesConfig {
     /// `memory` tool (tools/memory.rs): a MEMORY.md index plus one file per memory, saved during the chat. Off = the
     /// earlier design (a note after each run, a nightly merge into one 2,000-character MEMORY.md).
     pub memory_tool: bool,
+    /// 2026-12-05 (an office formatting task, arc/qwen: 46 tool calls / 2.49M prompt tokens on a format task, a
+    /// hand-written raw-XML script patched 14 times; Anthropic prompting guide "Avoid over-engineering"): the first time
+    /// a chat touches an Office file, one short note on doing the simplest edit with the document libraries and
+    /// verifying once (prompts_p0b::OFFICE_PROPORTION_NOTE)
+    pub office_proportion_note: bool,
+    /// 2026-12-05 (terminal tasks, arc/qwen: 30-40 step runs of ~2M prompt tokens, where each step's 3-4k tokens of
+    /// thinking go back for the rest of the tool loop): when the endpoint does not need past thinking sent back
+    /// (llm.reasoning_replay_required: false), keep the thinking of only the last N assistant steps of the current
+    /// turn (0 = keep all, the earlier behaviour). Older steps' thinking is dropped in batches of at least
+    /// loop_thinking_trim_at_least_tokens, so the cached prefix changes only now and then. Qwen3 model card, best
+    /// practices: "the historical model output should only include the final output part and does not need to include
+    /// the thinking content".
+    pub loop_thinking_keep_last: i64,
+    pub loop_thinking_trim_at_least_tokens: i64,
 }
 
 impl Default for FixesConfig {
@@ -625,6 +654,7 @@ impl Default for FixesConfig {
             time_capped_calls: false, full_trace: false, scan_check: false, budget_context_fixes: false,
             defer_tools: false, explicit_cache: false, todo_reminder: false, progress_reminder: false, file_changed_reminder: false, claude_tools_only: false,
             prompt_web_sources: false, fetch_scan_result: false, grep_totals: false, denial_stop: false, job_end_notice: false, keep_partial_stream: false, reply_style_note: false, system_rewrite: false, memory_tool: false,
+            office_proportion_note: false, loop_thinking_keep_last: 0, loop_thinking_trim_at_least_tokens: 12_000,
         }
     }
 }
@@ -641,13 +671,33 @@ pub struct WebConfig {
     pub search_stop_cmd: Vec<String>,
     pub search_max_per_session: i64,
     pub search_results: i64,
+    /// web_browser (tools/browser.rs): "auto" = on when node, Playwright and Chromium are found; "off" hides it
+    pub browser: String,
+    /// "open" (default): web_fetch / web_browser open any public http(s) URL, as Claude Code's WebFetch takes any URL;
+    /// "strict": only URLs from the user, a web_search result or a page opened in this chat (tools/web.rs url_gate)
+    pub url_policy: String,
+    /// web_browser resources (tools/browser_driver.js LIM): chats with an open browser context at once (least
+    /// recently used closed first), tabs per chat, minutes idle before a chat's context closes, and the memory (PSS) of
+    /// the whole Chromium tree in MB above which idle contexts close and then Chromium restarts (0 = no guard).
+    /// A chat's contexts also close when its run ends; cookies are kept. Production bug of 2026-12-05 (3.7 GB leak).
+    pub browser_max_contexts: u32,
+    pub browser_max_tabs: u32,
+    pub browser_idle_min: u32,
+    pub browser_max_rss_mb: u32,
+    /// Contact (e.g. "Example Org ops@example.org") that web_fetch adds to its User-Agent; empty (default) = none.
+    /// SEC EDGAR fair access (https://www.sec.gov/os/accessing-edgar-data): "Please declare your user agent in request
+    /// headers", sample "Sample Company Name AdminContact@<sample company domain>.com"; its 403 page says "Please declare your traffic by updating your user agent to include
+    /// company specific information." Off by default so no address is sent unless the owner sets one.
+    pub fetch_contact: String,
 }
 
 impl Default for WebConfig {
     fn default() -> Self {
         Self { fetch_enabled: true, fetch_max_chars: 100_000, fetch_timeout_s: 300, fetch_cache_ttl_s: 900,
                search_url: String::new(), search_start_cmd: vec![], search_stop_cmd: vec![],
-               search_max_per_session: 200, search_results: 10 }
+               search_max_per_session: 200, search_results: 10, browser: "auto".into(),
+               url_policy: "open".into(), browser_max_contexts: 4, browser_max_tabs: 5, browser_idle_min: 10,
+               browser_max_rss_mb: 1536, fetch_contact: String::new() }
     }
 }
 
@@ -671,10 +721,31 @@ impl Default for GatesConfig {
     }
 }
 
+/// API rate limit on the heavy endpoints (/v1/chat/completions, /ingest, /complete). Bug from benchmark logs: the
+/// old fixed 120 requests/min for every caller together returned 429 to local parallel eval workers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    /// Requests per minute per user (x-user header, else "local") and endpoint; 0 = no limit.
+    /// ARCNAVE_RATE_LIMIT_PER_MIN overrides it.
+    pub per_user_per_min: i64,
+    /// Requests from a loopback peer (127.0.0.1 / ::1) are not limited.
+    pub exempt_loopback: bool,
+    /// Users (x-user values) that are never limited, e.g. an eval runner.
+    pub exempt_users: Vec<String>,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self { per_user_per_min: 600, exempt_loopback: false, exempt_users: Vec::new() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub llm: LlmConfig,
+    pub rate_limit: RateLimitConfig,
     pub sandbox: SandboxConfig,
     pub budget: BudgetConfig,
     pub paths: PathsConfig,
@@ -766,7 +837,7 @@ impl Default for Settings {
             llm: LlmConfig::default(), sandbox: SandboxConfig::default(), budget: BudgetConfig::default(),
             paths: PathsConfig::default(), ingest: IngestConfig::default(), browser: BrowserConfig::default(),
             manim: ManimConfig::default(), gates: GatesConfig::default(), permissions: PermissionsConfig::default(),
-            fixes: FixesConfig::default(), web: WebConfig::default(), hooks: BTreeMap::new(), disable_all_hooks: false, efforts: default_efforts(),
+            fixes: FixesConfig::default(), web: WebConfig::default(), rate_limit: RateLimitConfig::default(), hooks: BTreeMap::new(), disable_all_hooks: false, efforts: default_efforts(),
             host: "127.0.0.1".into(), port: 8080, offline_mode: true, api_token: String::new(),
             workspace_files: false, models: vec![], default_model: String::new(), background_model: String::new(), output_style: String::new(),
             project_memory: true, instruction_files: "claude-md-or-agents-md".into(), skill_shell_execution: "bundled-only".into(),
@@ -1217,7 +1288,7 @@ mod tests {
         mine["fixes"].as_object_mut().unwrap().remove("file_changed_reminder");
         mine["fixes"].as_object_mut().unwrap().remove("claude_tools_only");
         // Rust-only keys of 2026-11-26 (bench5: web sources, fetch warning on the result)
-        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool"] {
+        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool", "office_proportion_note", "loop_thinking_keep_last", "loop_thinking_trim_at_least_tokens"] {
             mine["fixes"].as_object_mut().unwrap().remove(k);
         }
         // Rust-only key: a private /tmp per chat in the WSL sandbox
@@ -1240,6 +1311,8 @@ mod tests {
         for k in ["mcp", "plugins_enabled", "disabled_plugins"] {
             mine.as_object_mut().unwrap().remove(k);
         }
+        // Rust-only key of 2026-12-05 (endpoint needs past loop thinking sent back)
+        mine["llm"].as_object_mut().unwrap().remove("reasoning_replay_required");
         // Rust-only key of 2026-11-26 (per-model image size)
         mine["llm"].as_object_mut().unwrap().remove("image_long_side_px");
         // Rust-only key of 2026-11-26 (thinking cap per model)
@@ -1250,6 +1323,16 @@ mod tests {
         mine["llm"].as_object_mut().unwrap().remove("fallback_models");
         mine["llm"].as_object_mut().unwrap().remove("max_effort");
         mine["budget"].as_object_mut().unwrap().remove("token_countdown");
+        // Rust-only keys of 2026-12-04 (eval-found bugs: wall wrap-up timeout, image compaction, rate limit)
+        mine["budget"].as_object_mut().unwrap().remove("wrapup_timeout_s");
+        mine["ingest"].as_object_mut().unwrap().remove("agent_image_compact_bytes");
+        mine.as_object_mut().unwrap().remove("rate_limit");
+        // Rust-only key of 2026-12-05 (web_browser, tools/browser.rs)
+        mine["web"].as_object_mut().unwrap().remove("browser");
+        mine["web"].as_object_mut().unwrap().remove("url_policy");
+        for k in ["browser_max_contexts", "browser_max_tabs", "browser_idle_min", "browser_max_rss_mb", "fetch_contact"] {
+            mine["web"].as_object_mut().unwrap().remove(k);
+        }
         // Rust-only efforts: xhigh (Claude Extra high) and fast (zero-thinking economy profile).
         mine["efforts"].as_object_mut().unwrap().remove("xhigh");
         mine["efforts"].as_object_mut().unwrap().remove("fast");

@@ -235,3 +235,21 @@ fn instructions_match_python() {
     let none = Memory::new(&s, "other").unwrap();
     assert_eq!(none.instructions_text(), "");
 }
+
+// bug from benchmark logs (efficiency audit): with the workspace under the data dir (the default layout) the note was
+// always empty, so the model globbed for files the user had named
+#[test]
+fn files_note_lists_files_when_the_workspace_is_inside_the_data_dir() {
+    let data = tmpdir("note-data");
+    let ws = data.join("workspaces").join("owner").join("chat1");
+    put(&ws, "sales.xlsx", "x", 100);
+    let note = files_note_excluding(&ws, Some(&data));
+    assert!(note.contains("- /work/sales.xlsx (1 KB)"), "{note}");
+    // a data dir inside the workspace is still left out
+    let ws2 = tmpdir("note-ws2");
+    put(&ws2, "report.md", "x", 100);
+    put(&ws2, ".arcdata/trajectories/t.jsonl", "x", 100);
+    put(&ws2, "hdata/debug/harness.log", "x", 100);
+    let note2 = files_note_excluding(&ws2, Some(&ws2.join("hdata")));
+    assert!(note2.contains("/work/report.md") && !note2.contains("harness.log"), "{note2}");
+}
