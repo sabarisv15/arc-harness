@@ -116,12 +116,16 @@ pub fn romanized_note(text: &str) -> Option<&'static str> {
 /// solutions simple and focused"), the same rule SCOPE_CODE_RULE applies to code; Codex prompt ("Keep changes minimal
 /// and focused", run the changed code to check it). Bug from logs (an office formatting task, arc/qwen, 2026-12-04):
 /// a 300-line raw-XML transform written in one go, then 14 patch-and-rerun rounds and 3 renders; 46 calls, 2.49M tokens.
+/// Save-first: Anthropic "Effective harnesses for long-running agents" (incremental progress, the work left in a
+/// usable state at every stop). Bug from logs (office tasks, arc/qwen 2026-12-05): of 33 runs stopped at the wall,
+/// 11 never saved the output; they ended on "writing the final build script now".
 pub const OFFICE_PROPORTION_NOTE: &str = "[Office files: do the simplest thing that meets the request. Use the document \
 libraries (python-docx, openpyxl, python-pptx) for what they cover and raw XML only for what they lack; change only what \
 was asked and keep the rest as it is. Build a long script in small parts and run each part as you go. Check the result \
 once at the end with a cheap check (reopen the file and print the changed parts, or one render); compare against \
 pictures or pixels only when the task asks for a visual match. Keep backups and test copies outside the output folder \
-(in a temp folder), so it ends with only the requested files. Return the result in the input's file type unless the \
+(in a temp folder), so it ends with only the requested files. Save a first complete version at the requested path \
+early, then improve it in place, so the file is usable whenever the work stops. Return the result in the input's file type unless the \
 request names another: a PDF to reformat comes back as a PDF (work through another format if needed, then export).]";
 
 pub const P0B_EDITS: &[(&str, &str, &str)] = &[
