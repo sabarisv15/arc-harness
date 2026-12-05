@@ -248,7 +248,7 @@ impl Hooks {
         if self.settings.budget.budget_notes || self.s.early_deliverable_pacing_issued || files_written > 0 {
             return None;
         }
-        let Some(horizon) = self.pacing_horizon() else { return None };
+        let horizon = self.pacing_horizon()?;
         let wall = self.wall();
         if wall < self.s.max_wall_s * 0.40 || wall >= self.s.max_wall_s * 0.65 {
             return None;
@@ -274,7 +274,7 @@ impl Hooks {
         if self.settings.budget.budget_notes || self.s.deadline_pacing_issued {
             return None;
         }
-        let Some(horizon) = self.pacing_horizon() else { return None };
+        let horizon = self.pacing_horizon()?;
         let wall = self.wall();
         if wall < self.s.max_wall_s * 0.65 || wall >= self.s.max_wall_s {
             return None;
@@ -303,7 +303,7 @@ impl Hooks {
         if self.settings.budget.budget_notes || self.s.final_save_pacing_issued {
             return None;
         }
-        let Some(horizon) = self.pacing_horizon() else { return None };
+        let horizon = self.pacing_horizon()?;
         let wall = self.wall();
         if wall < self.s.max_wall_s * 0.85 || wall >= self.s.max_wall_s {
             return None;

@@ -4827,7 +4827,7 @@ mod tests_reasoning_cap {
     #[test]
     fn a_late_stream_cut_is_told_to_the_model_with_its_length() {
         // the logged cuts came at 100.4-104.3 s; quick cuts (connection drops) stay below the threshold
-        assert!(100.6 >= LONG_STREAM_CUT_S && 12.0 < LONG_STREAM_CUT_S);
+        const { assert!(100.6 >= LONG_STREAM_CUT_S && 12.0 < LONG_STREAM_CUT_S) };
         let n = long_cut_note(100.6);
         assert!(n.contains("about 101 s") && n.contains("write a first part now"), "{n}");
     }
