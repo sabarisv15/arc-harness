@@ -3905,6 +3905,12 @@ impl Orchestrator {
                             tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
                         }
                         self.stream_cut_downgrade = true;
+                        let cut_after_s = stream_started.elapsed().as_secs_f64();
+                        let long_cut = cut_after_s >= LONG_STREAM_CUT_S;
+                        if long_cut && !thinking_locked(&eff.reasoning_effort) {
+                            o.enable_thinking = Some(false);
+                            o.thinking_budget = None;
+                        }
                         // If the stream cut mid-reasoning before any output arrived, preserve the tail of the
                         // streamed reasoning as transient continuation context so the model does not re-derive
                         // everything from zero into another upstream HTTP stream timeout.
@@ -3921,7 +3927,8 @@ impl Orchestrator {
                                 "role": "user",
                                 "synthetic": true,
                                 "content": format!(
-                                    "[Harness note] The previous response stream was interrupted by the server after {reasoning_len} characters of reasoning before emitting output. Here is the end of your analysis so you can continue without starting over:\n\n<partial_reasoning>\n{tail}\n</partial_reasoning>\n\nContinue directly from this analysis and emit your next tool call or final answer concisely."
+                                    "[Harness note] The previous response stream was interrupted by the server after {reasoning_len} characters of reasoning before emitting output. Here is the end of your analysis so you can continue without starting over:\n\n<partial_reasoning>\n{tail}\n</partial_reasoning>\n\nContinue directly from this analysis and emit your next tool call or final answer concisely.{}",
+                                    if long_cut { long_cut_note(cut_after_s) } else { String::new() }
                                 )
                             });
                             if partial_reasoning_added {
@@ -3932,7 +3939,9 @@ impl Orchestrator {
                                 msgs.push(cue);
                                 partial_reasoning_added = true;
                             }
-                            if stream_retries >= 2 && !thinking_locked(&eff.reasoning_effort) {
+                            if long_cut {
+                                // thinking is already off for a late cut (above)
+                            } else if stream_retries >= 2 && !thinking_locked(&eff.reasoning_effort) {
                                 o.enable_thinking = Some(false);
                             } else {
                                 let cur = o.reasoning_effort.clone().unwrap_or_else(|| eff.reasoning_effort.clone());
@@ -3942,8 +3951,19 @@ impl Orchestrator {
                                     o.thinking_budget = Some(eff.thinking_budget.min(6000));
                                 }
                             }
+                        } else if long_cut {
+                            let cue = json!({"role": "user", "synthetic": true,
+                                             "content": format!("[Harness note]{}", long_cut_note(cut_after_s))});
+                            if partial_reasoning_added {
+                                if let Some(last) = msgs.last_mut() {
+                                    *last = cue;
+                                }
+                            } else {
+                                msgs.push(cue);
+                                partial_reasoning_added = true;
+                            }
                         }
-                        self.traj.record("stream_retry", json!({"error": head(&es, 300), "reasoning_chars": reasoning_len, "attempt": stream_retries, "preserved_reasoning": reasoning_len > 1500}));
+                        self.traj.record("stream_retry", json!({"error": head(&es, 300), "reasoning_chars": reasoning_len, "attempt": stream_retries, "preserved_reasoning": reasoning_len > 1500, "cut_after_s": (cut_after_s * 10.0).round() / 10.0, "thinking_off": o.enable_thinking == Some(false)}));
                         self.emit("hook", data!("name" => "stream_retry"));
                         continue;
                     }
@@ -4060,10 +4080,17 @@ impl Orchestrator {
             // STAB-12: do not inject an empty assistant turn on a zero-content cut, and stop immediately if cancelled.
             if res.finish_reason == "stream_cut" && !self.control.wants_now() && res.tool_calls.is_empty() {
                 let err = res.raw.get("stream_error").and_then(Value::as_str).unwrap_or("").to_string();
-                self.traj.record("stream_cut_kept", json!({"chars": res.content.chars().count(), "tool_call_interrupted": tool_call_seen, "error": head(&err, 300), "attempt": cut_continues + 1}));
+                let cut_after_s = stream_started.elapsed().as_secs_f64();
+                let long_cut = fx.stream_retry && cut_after_s >= LONG_STREAM_CUT_S;
+                self.traj.record("stream_cut_kept", json!({"chars": res.content.chars().count(), "tool_call_interrupted": tool_call_seen, "error": head(&err, 300), "attempt": cut_continues + 1, "cut_after_s": (cut_after_s * 10.0).round() / 10.0}));
                 if cut_continues < 3 {
                     cut_continues += 1;
                     self.stream_cut_downgrade = true;
+                    let late = if long_cut { long_cut_note(cut_after_s) } else { String::new() };
+                    if long_cut && !thinking_locked(&eff.reasoning_effort) {
+                        o.enable_thinking = Some(false);
+                        o.thinking_budget = None;
+                    }
                     self.emit("hook", data!("name" => "stream_cut_continue"));
                     if tool_call_seen {
                         // A tool call payload was streaming when the upstream connection timed out / dropped,
@@ -4072,12 +4099,12 @@ impl Orchestrator {
                         if !res.content.is_empty() {
                             msgs.push(json!({"role": "assistant", "content": res.content}));
                         }
-                        msgs.push(json!({"role": "user", "synthetic": true, "content": "[Harness note] Your previous response stream was interrupted mid-tool-call before the tool arguments finished transmitting. Retry with a smaller, concise tool call (for large files, write a compact initial structure and expand incrementally via edit or shell scripts instead of one oversized single-turn write)."}));
+                        msgs.push(json!({"role": "user", "synthetic": true, "content": format!("[Harness note] Your previous response stream was interrupted mid-tool-call before the tool arguments finished transmitting. Retry with a smaller, concise tool call (for large files, write a compact initial structure and expand incrementally via edit or shell scripts instead of one oversized single-turn write).{late}")}));
                     } else if !res.content.is_empty() {
                         cut_prefix.push_str(&res.content);
                         let tail: String = { let c: Vec<char> = cut_prefix.chars().collect(); c[c.len().saturating_sub(300)..].iter().collect() };
                         msgs.push(json!({"role": "assistant", "content": res.content}));
-                        msgs.push(json!({"role": "user", "content": format!("[Harness note] Your previous response was interrupted and ended with: \"{tail}\". Continue from exactly where it left off, without repeating it.")}));
+                        msgs.push(json!({"role": "user", "content": format!("[Harness note] Your previous response was interrupted and ended with: \"{tail}\". Continue from exactly where it left off, without repeating it.{late}")}));
                     }
                     continue;
                 }
@@ -4468,6 +4495,20 @@ pub fn mentions_office_file(text: &str) -> bool {
 /// Stream cuts retried per model step before the run fails (was 2; bench3 omega dev 014 / 035 lost whole runs).
 pub const STREAM_RETRY_MAX: u32 = 3;
 
+/// A stream cut this late (seconds after the request started) means an upstream limit on how long one request may
+/// run, which a resend at the same settings meets again. Bug from logs (OmegaUse dev, arc/qwen 2026-12-05): 11 stream
+/// cuts in 5 runs, every one 100.4-104.3 s after the request started while a long reply was still streaming; the
+/// resends at the same settings were cut again at ~101 s (officeval_016: 300 s lost, score 0.03), and only the attempt
+/// with thinking off finished, in 51 s. Gateways commonly end requests at about 100 s (Cloudflare: "If your origin
+/// server does not return any data after 100 seconds, we will close the connection and serve a 524 error"). So the
+/// resend goes without thinking and the model is told to keep the reply short and write a long file in parts.
+pub const LONG_STREAM_CUT_S: f64 = 60.0;
+
+pub fn long_cut_note(cut_after_s: f64) -> String {
+    format!(" The server ended that reply after about {:.0} s, so a reply as long is cut again: keep this one short. If \
+             you are writing a long file or script, write a first part now and add the rest in later calls.", cut_after_s)
+}
+
 /// Backoff before stream-cut retry `n` (1-based): 0.5 s doubling (llm::RETRY_BASE_S, the client's own policy), with
 /// up to 25 % jitter; 0 when the call's remaining time (`left_s`) would not leave 5 s for the resent request.
 pub fn stream_retry_wait_s(n: u32, left_s: Option<f64>) -> f64 {
@@ -4779,6 +4820,14 @@ mod tests_reasoning_cap {
         assert!(wall_cap_due(36.9, 36.9, 1_500, 4000));
         assert!(wall_cap_due(68.0, 68.0, 3_900, 0));
         assert!(!wall_cap_due(50.0, 68.0, 900, 4000));
+    }
+
+    #[test]
+    fn a_late_stream_cut_is_told_to_the_model_with_its_length() {
+        // the logged cuts came at 100.4-104.3 s; quick cuts (connection drops) stay below the threshold
+        assert!(100.6 >= LONG_STREAM_CUT_S && 12.0 < LONG_STREAM_CUT_S);
+        let n = long_cut_note(100.6);
+        assert!(n.contains("about 101 s") && n.contains("write a first part now"), "{n}");
     }
 
     #[test]
