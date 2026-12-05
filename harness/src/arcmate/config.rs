@@ -27,7 +27,7 @@ impl Default for Profile {
             name: "ArcMate".into(),
             role: "a persistent AI coworker: you plan, research, build files and software, coordinate helper agents, \
                    remember what matters across sessions, and run scheduled work for the user".into(),
-            style: "friendly, clear and brief; no filler; complete sentences; reply in the user's language and script \
+            style: "friendly, clear and brief; no filler; no emojis unless the user uses them; complete sentences; reply in the user's language and script \
                     (romanized Tanglish for Tanglish messages, never Tamil script unless the user writes it)".into(),
             user_name: String::new(),
             instructions: String::new(),
@@ -89,13 +89,16 @@ pub struct ModelEndpoint {
     /// a platform credential handle (custom-cred:...): ArcMate fetches a short-lived egress proxy for it with
     /// `pplx credentials run` and refreshes it before it expires; the key never enters ArcMate
     pub credential_handle: String,
+    /// endpoint id used when this one keeps failing after its retries (item 60)
+    pub fallback: String,
 }
 
 impl Default for ModelEndpoint {
     fn default() -> Self {
         Self { id: String::new(), protocol: "openai".into(), base_url: String::new(), model: String::new(),
                api_key_env: String::new(), api_key_file: String::new(), wire_template: String::new(), caps: Caps::default(),
-               prices: Prices::default(), temperature: None, spend_cap_usd: 0.0, credential_handle: String::new() }
+               prices: Prices::default(), temperature: None, spend_cap_usd: 0.0, credential_handle: String::new(),
+               fallback: String::new() }
     }
 }
 
@@ -151,6 +154,22 @@ pub struct SchedulerConfig {
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self { enabled: true, tick_s: 5, utc_offset_min: 330 }
+    }
+}
+
+/// Machine-health guard (item 65).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardConfig {
+    /// below this much available RAM, new helpers and heavy commands wait
+    pub min_free_mb: i64,
+    /// below this, the newest busy helper is interrupted
+    pub critical_free_mb: i64,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self { min_free_mb: 700, critical_free_mb: 350 }
     }
 }
 
@@ -226,6 +245,7 @@ pub struct ArcMateConfig {
     pub server: ServerConfig,
     pub safety: SafetyConfig,
     pub media: MediaConfig,
+    pub guard: GuardConfig,
     /// web_search backend: "duckduckgo" (built-in SearXNG-compatible shim) | "searxng" (harness web.search_url) | "off"
     pub search: String,
     /// extra builtin skill folders (lowest priority)
@@ -244,7 +264,7 @@ impl Default for ArcMateConfig {
         Self { harness_config: String::new(), home: "data/arcmate".into(), profile: Profile::default(), models: vec![],
                default_model: String::new(), effort: "standard".into(), sub_effort: "standard".into(),
                team: TeamConfig::default(), scheduler: SchedulerConfig::default(), server: ServerConfig::default(),
-               safety: SafetyConfig::default(), media: MediaConfig::default(), search: "duckduckgo".into(),
+               safety: SafetyConfig::default(), media: MediaConfig::default(), guard: GuardConfig::default(), search: "duckduckgo".into(),
                builtin_skills: vec![], harness_tools: DEFAULT_HARNESS_TOOLS.iter().map(|s| s.to_string()).collect(),
                extensions: Default::default() }
     }

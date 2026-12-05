@@ -14,6 +14,7 @@ pub mod creds;
 pub mod cron;
 pub mod extras;
 pub mod gateway;
+pub mod guard;
 pub mod http;
 pub mod memory;
 pub mod prompt;

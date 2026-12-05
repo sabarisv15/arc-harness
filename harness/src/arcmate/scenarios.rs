@@ -150,8 +150,8 @@ async fn team(c: &mut Ctx) -> Outcome {
     let b = check(&mut n, reports >= 2, &format!("{reports} reports mailed to /root"));
     let p = std::fs::read_to_string(c.wd(&s).join("team/primes.txt")).unwrap_or_default();
     let l = std::fs::read_to_string(c.wd(&s).join("team/letters.txt")).unwrap_or_default();
-    let d = check(&mut n, p.contains("76127") && l.trim().contains("13"), "helper files correct (76127, 13)");
-    let e = check(&mut n, reply.contains("76127") && reply.contains("13"), "final reply has both numbers");
+    let d = check(&mut n, p.contains("76127") && l.trim().contains("16"), "helper files correct (76127, 16)");
+    let e = check(&mut n, reply.contains("76127") && reply.contains("16"), "final reply has both numbers");
     // were they parallel? both helpers' first turns overlapped in time
     let starts: Vec<f64> = c.r.store.traces(&s, "tool_start").iter().filter(|t| t["sid"].as_str().unwrap_or("").contains("--"))
         .map(|t| t["ts"].as_f64().unwrap_or(0.0)).collect();

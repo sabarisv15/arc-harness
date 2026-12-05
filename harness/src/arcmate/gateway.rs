@@ -72,7 +72,17 @@ async fn handle(gw: Arc<Gw>, req: hyper::Request<hyper::body::Incoming>) -> Resp
         None if tag == "helper" => (String::new(), "helper".to_string()),
         None => (tag.clone(), "/root".to_string()),
     };
-    let res = call(&gw, &ep, body, &session, &agent).await;
+    let fb_body = (!ep.fallback.is_empty()).then(|| body.clone());
+    let mut res = call(&gw, &ep, body, &session, &agent).await;
+    // fallback model (item 60): an endpoint that stays down after its retries hands the same request to its fallback
+    if let (Err((code, m)), Some(b)) = (&res, fb_body) {
+        if !matches!(*code, 400 | 402 | 413) {
+            if let Some(fb) = gw.models.iter().find(|x| x.id == ep.fallback && x.id != ep.id).cloned() {
+                gw.store.diag(&session, "llm_fallback", &format!("{} -> {}: {m}", ep.id, fb.id));
+                res = call(&gw, &fb, b, &session, &agent).await;
+            }
+        }
+    }
     match res {
         Err((code, m)) => err(code, &m),
         Ok(v) if want_stream => {

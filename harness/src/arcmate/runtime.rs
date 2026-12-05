@@ -52,6 +52,7 @@ pub struct Agent {
     pub last_result: Mutex<String>,
     pub closed: AtomicBool,
     tctx: Mutex<Option<Arc<crate::tools::ToolContext>>>,
+    pub created: f64,
 }
 
 impl Agent {
@@ -151,6 +152,7 @@ impl Runtime {
         for t in super::tools::tools() {
             reg.register(t);
         }
+        super::guard::install(&mut reg);
         let rt = Arc::new(Runtime {
             sem: Arc::new(Semaphore::new(cfg.team.max_concurrent.max(1))),
             cfg, base, store, gate, registry: Arc::new(reg), agents: Mutex::new(HashMap::new()),
@@ -162,6 +164,7 @@ impl Runtime {
         let url = super::gateway::start(rt.cfg.models.clone(), rt.cfg.home(), rt.store.clone()).await?;
         *rt.bridge_url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(url);
         super::creds::prime(&rt);
+        super::guard::start(rt.clone());
         super::ext::migrate(&rt.store);
         super::ext::start(&rt);
         if rt.cfg.search != "harness" {
@@ -309,6 +312,9 @@ impl Runtime {
         v.sort_by(|a, b| a.path.cmp(&b.path));
         v
     }
+    pub fn all_agents(&self) -> Vec<Arc<Agent>> {
+        self.agents.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().cloned().collect()
+    }
     pub fn live_sessions(&self) -> Vec<String> {
         let mut v: Vec<String> = self.agents.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values()
             .filter(|a| a.is_root()).map(|a| a.session.clone()).collect();
@@ -349,7 +355,7 @@ impl Runtime {
             control: Mutex::new(None), wake: Notify::new(), cancel: Notify::new(), busy: AtomicBool::new(false),
             mailed_parent: AtomicBool::new(false), sent_final: AtomicBool::new(false), turns: AtomicI64::new(0),
             tool_calls: AtomicI64::new(0), tokens: AtomicI64::new(0), last_result: Mutex::new(String::new()),
-            closed: AtomicBool::new(false), tctx: Mutex::new(None),
+            closed: AtomicBool::new(false), tctx: Mutex::new(None), created: now(),
         });
         self.store.put_agent(session, path, parent, &a.orch_sid, task, "idle", model, effort, workdir);
         if !parent.is_empty() {

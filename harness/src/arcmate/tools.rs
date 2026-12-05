@@ -175,6 +175,11 @@ pub fn builtin_specs() -> Vec<Spec> {
                or in_minutes), cron (cron='m h dom mon dow', local time), or event (event='webhook:<name>' / 'pr:<owner/repo#n>').",
               obj(json!({"kind": {"type": "string", "enum": ["once", "cron", "event"]}, "prompt": st("what to do when it fires"),
                          "at": st(""), "in_minutes": {"type": "number"}, "cron": st(""), "event": st(""), "name": st("label")}), &["kind", "prompt"])),
+        spec!("lease", "team", false, false, false,
+              "Lease a shared resource before using it so agents do not collide: action acquire | release | list; resource \
+               like port:8080, file:report.md, build. Leases expire after ttl_s (default 1800).",
+              obj(json!({"action": {"type": "string", "enum": ["acquire", "release", "list"]}, "resource": st(""),
+                         "ttl_s": {"type": "number"}, "note": st("what it is for")}), &["action"])),
         spec!("list_automations", "automations", false, false, false, "List automations (this session; all=true for every session).",
               obj(json!({"all": {"type": "boolean"}}), &[])),
         spec!("update_automation", "automations", false, false, false, "Pause, resume or delete an automation.",
@@ -350,6 +355,10 @@ async fn dispatch_inner(name: &str, ctx: &ToolContext, a: Args) -> Result<String
             Ok(format!("shared {}", f[0]["name"].as_str().unwrap_or("")))
         }
         "spawn_agent" => {
+            if super::guard::low_ram(&r) {
+                return Ok(format!("[deferred] the machine is low on memory ({} MB free); no helper was started. Do the work \
+                                   yourself or try again later.", super::guard::free_mb()));
+            }
             let task = s(&a, "task");
             let miss = super::prompt::brief_missing(task);
             let o = SpawnOpts { model: a.get("model").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from)
@@ -552,6 +561,8 @@ async fn dispatch_inner(name: &str, ctx: &ToolContext, a: Args) -> Result<String
             Ok("recorded".into())
         }
         "usage_report" => Ok(r.store.usage_summary(if b(&a, "all").unwrap_or(false) { None } else { Some(&sess) }).to_string()),
+        "lease" => super::guard::lease(&r, &sess, &ag.path, s(&a, "action"), s(&a, "resource"),
+                                       a.get("ttl_s").and_then(|v| v.as_f64()).unwrap_or(1800.0), s(&a, "note")),
         "set_profile" => {
             r.store.kv_set(&format!("profile.{}", s(&a, "field")), s(&a, "value"));
             Ok(format!("profile {} saved (applies to new sessions)", s(&a, "field")))
