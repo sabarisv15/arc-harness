@@ -205,7 +205,8 @@ pub struct SafetyConfig {
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self { confirm_timeout_s: 0, headless_answer: "deny".into(),
-               always_confirm: vec!["send_email".into(), "notify".into(), "deploy_website".into(), "publish".into()] }
+               always_confirm: vec!["send_email".into(), "notify".into(), "deploy_website".into(), "publish".into(),
+                                    "send_notification".into(), "site_deploy".into()] }
     }
 }
 

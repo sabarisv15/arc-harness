@@ -84,7 +84,8 @@ macro_rules! spec {
 }
 
 /// Built-in tools an extension replaced (their handlers stay for compatibility but are no longer offered).
-pub const SUPERSEDED: &[&str] = &["council", "extract", "diagnostic", "usage_report"];
+pub const SUPERSEDED: &[&str] = &["council", "extract", "diagnostic", "usage_report", "connectors", "notify", "deploy_website",
+                                  "desktop", "device", "generate_media"];
 
 /// Built-in tools plus every extension's tools (`ext.rs`; extension tools are always deferred).
 pub fn specs() -> Vec<Spec> {
@@ -320,7 +321,7 @@ async fn dispatch_inner(name: &str, ctx: &ToolContext, a: Args) -> Result<String
     if sp.root_only && !ag.is_root() {
         return Err(format!("{name} is only for the session's main agent; report to your parent instead"));
     }
-    if sp.consequential {
+    if sp.consequential || r.cfg.safety.always_confirm.iter().any(|t| t == name) {
         let detail = serde_json::to_string(&a).unwrap_or_default();
         if !confirm(&r, ctx, &ag, name, &detail).await {
             return Ok(format!("[denied] the user did not approve {name}. Do not try it another way; tell the user what is ready instead."));
