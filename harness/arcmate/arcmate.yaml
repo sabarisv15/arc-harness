@@ -1,0 +1,46 @@
+# ArcMate: persistent AI coworker on the ArcNave harness.
+# Start:  ./target/debug/arc-harness arcmate serve --config arcmate/arcmate.yaml
+# REPL:   ./target/debug/arc-harness arcmate repl  --config arcmate/arcmate.yaml
+# Every model difference is a field here (protocol, caps, wire_template); no code path looks at a model name.
+harness_config: config.linux.yaml
+home: ~/.arcmate
+default_model: qwen
+effort: standard
+sub_effort: standard
+search: builtin
+builtin_skills: [skills]
+
+profile:
+  name: ArcMate
+  user_name: ""
+  instructions: ""
+
+models:
+  - id: qwen
+    protocol: openai
+    base_url: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+    model: qwen3.8-flash
+    wire_template: dashscope
+    # short-lived egress credential; the secret never enters config, logs or model context
+    credential_handle: custom-cred:8cae7530-29f1-41b4-93c6-d1bd73ed4d95@token-plan.ap-southeast-1.maas.aliyuncs.com
+    caps: {tools: true, vision: true, parallel_tool_calls: true, prompt_cache: false, thinking: true, max_context: 1000000, max_output: 32000}
+  - id: haiku
+    protocol: anthropic
+    base_url: https://api.anthropic.com
+    model: claude-haiku-5-5
+    credential_handle: custom-cred:d3200047-c1b7-4ab3-829d-d8b5838bdf9f@api.anthropic.com
+    caps: {tools: true, vision: true, parallel_tool_calls: true, prompt_cache: true, thinking: false, max_context: 200000, max_output: 16000}
+    prices: {input: 1.0, output: 5.0, cache_read: 0.10, cache_write: 1.25}
+    # owner's hard cap is $3.00; the gateway refuses calls past this
+    spend_cap_usd: 2.80
+
+team:
+  max_concurrent: 4
+  max_agents: 12
+  max_depth: 2
+  isolated_workspaces: true
+  sub_max_steps: 40
+
+scheduler: {enabled: true, tick_s: 5, utc_offset_min: 330}
+server: {host: 127.0.0.1, port: 47950, token_env: ARCMATE_TOKEN}
+safety: {headless_answer: deny}

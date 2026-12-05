@@ -10,6 +10,7 @@
 pub mod adapter;
 pub mod api;
 pub mod applog;
+pub mod arcmate;
 pub mod checkpoints;
 pub mod approvals;
 pub mod automode;

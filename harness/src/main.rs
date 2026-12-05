@@ -31,6 +31,10 @@ fn redacted(s: &Settings) -> serde_json::Value {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
+    if cmd == "arcmate" {
+        // ArcMate, the persistent coworker mode (src/arcmate/); its own flags and config
+        std::process::exit(arc_harness::arcmate::cli::main(args[1..].to_vec()).await);
+    }
     let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let cfg = args.get(1).filter(|_| split > 1).map(String::as_str);
     let text = args.get(split + 1..).map(|t| t.join(" ")).unwrap_or_default();
