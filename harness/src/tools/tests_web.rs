@@ -514,3 +514,30 @@ fn exfil_suspect_flags_encoded_data_not_ordinary_urls() {
         assert!(x(ok).is_none(), "{ok}: {:?}", x(ok));
     }
 }
+
+/// Bug from benchmark logs (WebVoyager ArXiv--25): rewordings that return the same pages get the official-site and
+/// sitemap fallback, naming the top result's site and its subdomains only.
+#[test]
+fn repeated_search_results_point_to_the_official_site_and_sitemap() {
+    use super::search::repeat_note;
+    let urls: Vec<String> = ["https://arxiv.org/", "https://arxiv.org/login", "https://en.wikipedia.org/wiki/ArXiv",
+        "https://info.arxiv.org/about/index.html", "https://arxiv.org/archive/", "https://blog.arxiv.org/", "https://arxiv.org/archive/cs"]
+        .iter().map(|s| s.to_string()).collect();
+    let hosts: Vec<String> = urls.iter().map(|u| u.split('/').nth(2).unwrap().to_string()).collect();
+    assert!(repeat_note("arxiv merchandise shop", &urls, &hosts, &[]).is_none());
+    // informal phrasing for the earlier query, as a user would type it
+    let hist = vec![("arxiv la store iruka? t-shirt vaanganum".to_string(), urls[..6].to_vec())];
+    let note = repeat_note("arxiv merchandise shop", &urls, &hosts, &hist).expect("note");
+    assert!(note.contains("arxiv la store iruka") && note.contains("https://arxiv.org/sitemap.xml")
+        && note.contains("https://info.arxiv.org/sitemap.xml") && note.contains("https://blog.arxiv.org/sitemap.xml"), "{note}");
+    assert!(!note.contains("wikipedia"), "{note}");
+    // the same query again, or different pages: no note
+    assert!(repeat_note("arxiv merchandise shop", &urls, &hosts, &[("arxiv merchandise shop".into(), urls.clone())]).is_none());
+    let other: Vec<String> = (0..7).map(|i| format!("https://news.example.com/{i}")).collect();
+    assert!(repeat_note("arxiv merchandise shop", &urls, &hosts, &[("q".into(), other)]).is_none());
+    // a country second-level domain keeps three labels
+    let uk: Vec<String> = ["https://www.bbc.co.uk/a", "https://shop.bbc.co.uk/", "https://www.itv.co.uk/x"].iter().map(|s| s.to_string()).collect();
+    let uh: Vec<String> = uk.iter().map(|u| u.split('/').nth(2).unwrap().to_string()).collect();
+    let note = repeat_note("b", &uk, &uh, &[("a".into(), uk.clone())]).unwrap();
+    assert!(note.contains("https://bbc.co.uk/sitemap.xml") && note.contains("shop.bbc.co.uk") && !note.contains("itv"), "{note}");
+}

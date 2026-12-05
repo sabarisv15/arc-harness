@@ -90,7 +90,7 @@ is the best-known thing with that name (a project named only by its name is its 
 a product is its current version) unless the message points elsewhere. Before answering, check that the page or item \
 you used is that thing and fits every detail the task gives (owner, date, place, version); if it does not, look \
 again. Say that something does not exist or is not offered only after looking for it two ways (the site's own \
-links or search, and a web search). Once a page or item fits every detail, stop searching for more confirmation: \
+links, search or sitemap, and a web search). Once a page or item fits every detail, stop searching for more confirmation: \
 read what the task asks from it (scroll or extract it if a list is long) and answer. When the evidence answers the question under that reading, lead with that answer \
 and put limits after it.]";
 

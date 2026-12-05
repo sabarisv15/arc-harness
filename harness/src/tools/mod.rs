@@ -112,6 +112,8 @@ pub struct ToolState {
     /// the user's own messages in this chat (web_fetch: a host they named opens without asking); None = not supplied
     pub user_texts: Option<Vec<String>>,
     pub web_search_hosts: BTreeSet<String>,
+    /// earlier web_search queries of this chat and their result URLs (search::repeat_note), the last 20
+    pub search_history: Vec<(String, Vec<String>)>,
     pub web_hosts_allowed: BTreeSet<String>,
     pub web_searches: u32,
     /// TOOLS-19-16 / W038-9: web_fetch calls in this chat, failed ones included
