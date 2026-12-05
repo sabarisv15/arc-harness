@@ -51,7 +51,7 @@ pub fn announces_action(text: &str) -> bool {
     parts.push(&t[last..]);
     let sentences: Vec<&str> = parts.into_iter().map(strip_set).filter(|s| !s.is_empty()).collect();
     let Some(lastsent) = sentences.last() else { return false };
-    if verb.is_match(lastsent).unwrap_or(false) {
+    if verb.is_match(lastsent).unwrap_or(false) || announces_need(lastsent) {
         return true;
     }
     let endc = t.chars().last().unwrap_or(' ');
@@ -71,6 +71,17 @@ pub fn strip_trailing_tool_markup(text: &str) -> Option<String> {
         r"(?is)(?:\s*</?(?:invoke|function_calls|function|tool_call|tool_use|tool_result|parameter|think|thinking)\b[^<>]{0,200}>)+\s*$").unwrap());
     let m = r.find(text)?;
     Some(text[..m.start()].trim_end().to_string())
+}
+
+/// Bug from logs (OmegaUse dev officeval_009, arc/qwen 2026-12-04, run d0b6f9): the turn ended after 83 s, nothing
+/// written, with the reply "... Now I need to map which rows end each page in the rendered output." (score 0). The
+/// announce check (CC1-21-5) knew "let me / I'll / I'm going to" but not "I need to / I have to": the same promise of a
+/// next step with no tool call. Rust-only wording (the Python pattern in py_prompts.json is left as it is).
+fn announces_need(sentence: &str) -> bool {
+    static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    R.get_or_init(|| fancy_regex::Regex::new(
+        r"(?i)^(?:(?:now|next|then|first|so)[,\s]+)?(?:i|we)\s+(?:still\s+|now\s+|first\s+)?(?:need|have)\s+to\s+(?!know\b|be\b|ask\b|confirm\b|clarify\b|check with\b)\w+",
+    ).unwrap()).is_match(sentence).unwrap_or(false)
 }
 
 /// Detects when a model emits a raw JSON/XML tool invocation as plain assistant text with `tool_calls: []`
@@ -829,3 +840,17 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod announce_need_tests {
+    use super::*;
+
+    #[test]
+    fn a_need_to_next_step_is_an_announcement() {
+        assert!(announces_action("Found 14 tables (8 already have repeat-header set) and the \"续下页\" marker goes in the \
+            bottom-right cell of the row where a table breaks. Now I need to map which rows end each page in the rendered output."));
+        assert!(announces_action("Next, I have to update the formulas in column F."));
+        assert!(!announces_action("Done: the table header repeats on every page. I need to know which file you mean for the second part?"));
+        assert!(!announces_action("The report is saved to /work/out.docx."));
+        assert!(!announces_action("To finish this I need to ask: should the totals include VAT?"));
+    }
+}
