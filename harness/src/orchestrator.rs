@@ -2661,13 +2661,9 @@ impl Orchestrator {
                 }
             }
             if !step_budget_emitted {
-                let written_count = self
-                    .tctx
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .written_this_run
-                    .len();
+                let written_count = text::deliverable_write_count(
+                    &self.tctx.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).written_this_run,
+                );
                 if let Some(eiv) = self.hooks.early_deliverable_pacing_note(written_count) {
                     self.log_hook(&eiv);
                     pending.push(note(&eiv.name, &eiv.note));

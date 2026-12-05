@@ -900,3 +900,33 @@ mod announce_need_tests {
         assert!(!announces_action("To finish this I need to ask: should the totals include VAT?"));
     }
 }
+
+/// Files written this run that can count as a deliverable for the 40% "no deliverable yet" cue: paths under a
+/// temp folder (`/tmp`, `/var/tmp`, the OS temp dir) are scratch, not output. Bug from logs (an office deck task,
+/// arc/qwen 2026-12-05): the model wrote `/tmp/content.json` and two helper scripts with `write` in its first minutes,
+/// so the cue never fired; it was still building in /tmp at the wall, with nothing in the output folder. Source:
+/// Anthropic "Effective harnesses for long-running agents" (make incremental progress and leave the work in a
+/// usable state at every stop), which the cue applies to the requested output, not to scratch files.
+pub fn deliverable_write_count<'a>(paths: impl IntoIterator<Item = &'a String>) -> usize {
+    let tmp = std::env::temp_dir().to_string_lossy().trim_end_matches('/').to_string();
+    paths
+        .into_iter()
+        .filter(|p| {
+            let under = |root: &str| !root.is_empty() && (p.as_str() == root || p.starts_with(&format!("{root}/")));
+            !(under("/tmp") || under("/var/tmp") || under(&tmp))
+        })
+        .count()
+}
+
+#[cfg(test)]
+mod deliverable_write_tests {
+    use super::deliverable_write_count;
+
+    #[test]
+    fn scratch_writes_under_temp_folders_are_not_deliverables() {
+        let v: Vec<String> = ["/tmp/content.json", "/tmp/b/build.py", "/var/tmp/x.txt"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(deliverable_write_count(&v), 0);
+        let v: Vec<String> = ["/tmp/build.py", "/work/report.docx", "/app/solution.py", "/tmpfoo/a.txt"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(deliverable_write_count(&v), 3);
+    }
+}
