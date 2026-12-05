@@ -433,10 +433,12 @@ async fn follow_loop(r: Arc<Runtime>) {
             let Some(a) = r.agent_by_sid(&sid) else { continue };
             for sha in followthrough::commit_shas(&tool, &result) {
                 let trailer = pcfg(&r)["git"]["trailer"].as_str().unwrap_or(gitflow::DEFAULT_TRAILER).to_string();
-                let (wd, key) = (a.workdir.clone(), format!("{}{}", a.session, a.path));
+                let wd = a.workdir.clone();
                 let msg = tokio::task::spawn_blocking(move || followthrough::find_commit_message(&wd, &sha).map(|m| (sha, m))).await.ok().flatten();
                 if let Some(n) = msg.and_then(|(sha, m)| followthrough::trailer_nudge(&sha, &m, &trailer).map(|n| (sha, n))) {
-                    followthrough::push_nudge(&key, format!("trailer:{}", n.0), n.1);
+                    // high-priority mail wakes a follow-up turn even when this turn is already ending
+                    health::log(&home(&r), "warn", "commit_without_trailer", &a.session, json!({"sha": n.0}));
+                    let _ = r.deliver(&a.session, &a.path, "platform:git", "high", "event", &n.1);
                 }
             }
             for f in followthrough::detect(&tool, &result) {
@@ -578,7 +580,7 @@ impl Extension for Area {
         st.unread_jobs = jobs::unread_finished(&o);
         let key = format!("{}{}", agent.session, agent.path);
         let mut all = nudges::compute(&st);
-        all.extend(followthrough::take_nudges(&key));
+        all.extend(followthrough::take_nudges(&key).into_iter().filter(|(_, t)| !t.is_empty()));
         nudges::fresh(&key, all)
     }
     fn route_model(&self, r: &Runtime, task: &str) -> Option<String> {
