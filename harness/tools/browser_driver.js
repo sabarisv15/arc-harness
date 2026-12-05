@@ -193,8 +193,10 @@ async function closeSession(key, reason) {
   await s.ctx.close().catch(() => {});
 }
 
-// RSS of every process under this driver (Chromium, its renderers, GPU and utility processes; Playwright's Browser
-// does not expose the pid), from /proc; 0 where there is no /proc.
+// Memory of every process under this driver (Chromium, its renderers, GPU and utility processes; Playwright's Browser
+// does not expose the pid), from /proc; 0 where there is no /proc. PSS (/proc/<pid>/smaps_rollup, Linux 4.14+)
+// counts a page shared by N processes as 1/N each; summed RSS counts Chromium's shared pages once per process and
+// read ~1.3 GB for one busy tab whose PSS was ~0.7 GB (measured 2026-12-05). RSS (statm) where smaps_rollup is missing.
 function treeRssMb() {
   if (!browser || !fs.existsSync('/proc/self/statm')) return 0;
   const kids = new Map();
@@ -211,7 +213,12 @@ function treeRssMb() {
   const todo = [...(kids.get(process.pid) || [])];
   while (todo.length) {
     const pid = todo.pop();
-    try { pages += Number(fs.readFileSync(`/proc/${pid}/statm`, 'utf8').split(' ')[1]) || 0; } catch (e) { /* gone */ }
+    try {
+      const m = /^Pss:\s+(\d+) kB/m.exec(fs.readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8'));
+      pages += m ? Number(m[1]) / 4 : Number(fs.readFileSync(`/proc/${pid}/statm`, 'utf8').split(' ')[1]) || 0;
+    } catch (e) {
+      try { pages += Number(fs.readFileSync(`/proc/${pid}/statm`, 'utf8').split(' ')[1]) || 0; } catch (e2) { /* gone */ }
+    }
     for (const c of kids.get(pid) || []) todo.push(c);
   }
   return Math.round(pages * 4096 / 1048576);
@@ -246,7 +253,7 @@ setInterval(() => { sweep().catch(() => {}); }, 15000).unref();
 function stats() {
   let pages = 0;
   for (const s of sessions.values()) pages += s.pages.length;
-  return { contexts: sessions.size, pages, parked: parked.size, rss_mb: treeRssMb() };
+  return { contexts: sessions.size, pages, parked: parked.size, rss_mb: treeRssMb() }; // rss_mb: PSS, see treeRssMb
 }
 
 // ------------------------------------------------------------------ page helpers

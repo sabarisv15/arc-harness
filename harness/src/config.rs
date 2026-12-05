@@ -656,8 +656,8 @@ pub struct WebConfig {
     /// "strict": only URLs from the user, a web_search result or a page opened in this chat (tools/web.rs url_gate)
     pub url_policy: String,
     /// web_browser resources (tools/browser_driver.js LIM): chats with an open browser context at once (least
-    /// recently used closed first), tabs per chat, minutes idle before a chat's context closes, and the RSS of the
-    /// whole Chromium tree in MB above which idle contexts close and then Chromium restarts (0 = no guard).
+    /// recently used closed first), tabs per chat, minutes idle before a chat's context closes, and the memory (PSS) of
+    /// the whole Chromium tree in MB above which idle contexts close and then Chromium restarts (0 = no guard).
     /// A chat's contexts also close when its run ends; cookies are kept. Production bug of 2026-12-05 (3.7 GB leak).
     pub browser_max_contexts: u32,
     pub browser_max_tabs: u32,
