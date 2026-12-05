@@ -622,6 +622,15 @@ pub struct FixesConfig {
     /// a chat touches an Office file, one short note on doing the simplest edit with the document libraries and
     /// verifying once (prompts_p0b::OFFICE_PROPORTION_NOTE)
     pub office_proportion_note: bool,
+    /// 2026-12-05 (TB2-lite arc/qwen dev: 30-40 step runs of ~2M prompt tokens, where each step's 3-4k tokens of
+    /// thinking go back for the rest of the tool loop): on the OpenAI-compatible dashscope path, keep the thinking of
+    /// only the last N assistant steps of the current turn (0 = keep all, the earlier behaviour). Older steps' thinking
+    /// is dropped in batches of at least loop_thinking_trim_at_least_tokens, so the cached prefix changes only now and
+    /// then. Qwen3 model card, best practices: "the historical model output should only include the final output part
+    /// and does not need to include the thinking content". Not applied to Claude models (Anthropic interleaved thinking
+    /// keeps the thinking blocks of the current tool loop).
+    pub loop_thinking_keep_last: i64,
+    pub loop_thinking_trim_at_least_tokens: i64,
 }
 
 impl Default for FixesConfig {
@@ -639,7 +648,7 @@ impl Default for FixesConfig {
             time_capped_calls: false, full_trace: false, scan_check: false, budget_context_fixes: false,
             defer_tools: false, explicit_cache: false, todo_reminder: false, progress_reminder: false, file_changed_reminder: false, claude_tools_only: false,
             prompt_web_sources: false, fetch_scan_result: false, grep_totals: false, denial_stop: false, job_end_notice: false, keep_partial_stream: false, reply_style_note: false, system_rewrite: false, memory_tool: false,
-            office_proportion_note: false,
+            office_proportion_note: false, loop_thinking_keep_last: 0, loop_thinking_trim_at_least_tokens: 12_000,
         }
     }
 }
@@ -1273,7 +1282,7 @@ mod tests {
         mine["fixes"].as_object_mut().unwrap().remove("file_changed_reminder");
         mine["fixes"].as_object_mut().unwrap().remove("claude_tools_only");
         // Rust-only keys of 2026-11-26 (bench5: web sources, fetch warning on the result)
-        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool", "office_proportion_note"] {
+        for k in ["prompt_web_sources", "fetch_scan_result", "grep_totals", "denial_stop", "job_end_notice", "keep_partial_stream", "reply_style_note", "system_rewrite", "memory_tool", "office_proportion_note", "loop_thinking_keep_last", "loop_thinking_trim_at_least_tokens"] {
             mine["fixes"].as_object_mut().unwrap().remove(k);
         }
         // Rust-only key: a private /tmp per chat in the WSL sandbox
