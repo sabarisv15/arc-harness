@@ -232,6 +232,8 @@ pub struct ArcMateConfig {
     pub builtin_skills: Vec<String>,
     /// harness tools ArcMate offers (the harness's own tool names)
     pub harness_tools: Vec<String>,
+    /// per-extension settings: `extensions: {<area>: {...}}` (read with `ext_config("<area>")`)
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 pub const DEFAULT_HARNESS_TOOLS: &[&str] = &["bash", "read", "write", "edit", "grep", "glob", "web_search", "web_fetch",
@@ -243,7 +245,8 @@ impl Default for ArcMateConfig {
                default_model: String::new(), effort: "standard".into(), sub_effort: "standard".into(),
                team: TeamConfig::default(), scheduler: SchedulerConfig::default(), server: ServerConfig::default(),
                safety: SafetyConfig::default(), media: MediaConfig::default(), search: "duckduckgo".into(),
-               builtin_skills: vec![], harness_tools: DEFAULT_HARNESS_TOOLS.iter().map(|s| s.to_string()).collect() }
+               builtin_skills: vec![], harness_tools: DEFAULT_HARNESS_TOOLS.iter().map(|s| s.to_string()).collect(),
+               extensions: Default::default() }
     }
 }
 
@@ -306,6 +309,11 @@ impl ArcMateConfig {
     pub fn model(&self, id: Option<&str>) -> Option<&ModelEndpoint> {
         let id = id.filter(|x| !x.is_empty()).unwrap_or(&self.default_model);
         self.models.iter().find(|m| m.id == id).or_else(|| self.models.first())
+    }
+
+    /// An extension's settings block (`Value::Null` when absent).
+    pub fn ext_config(&self, area: &str) -> serde_json::Value {
+        self.extensions.get(area).cloned().unwrap_or(serde_json::Value::Null)
     }
 
     pub fn home(&self) -> PathBuf {
