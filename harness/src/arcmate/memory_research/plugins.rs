@@ -28,7 +28,8 @@ impl Market {
 }
 
 fn manifest(dir: &Path) -> Value {
-    read_json(&dir.join(".claude-plugin").join("plugin.json")).unwrap_or_else(|| json!({}))
+    // the core loader's manifest location, then a root plugin.json (common in hand-made bundles)
+    read_json(&dir.join(".claude-plugin").join("plugin.json")).or_else(|| read_json(&dir.join("plugin.json"))).unwrap_or_else(|| json!({}))
 }
 
 fn skills_of(dir: &Path) -> Vec<String> {

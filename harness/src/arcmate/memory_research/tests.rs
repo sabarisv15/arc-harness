@@ -113,6 +113,7 @@ fn item33_plugin_market_install_pack() {
     std::fs::write(mk.join("skills/prospect/SKILL.md"), "---\nname: prospect\ndescription: Research a prospect. Use when preparing a sales call.\n---\nSteps.\n").unwrap();
     let m = plugins::Market::new(&home, &[]);
     assert_eq!(plugins::search(&m, "sales")[0]["name"], json!("sales-kit"));
+    assert_eq!(plugins::search(&m, "sales")[0]["version"], json!("1.0.0"));
     plugins::install(&i, &m, "sales-kit", false).unwrap();
     assert!(home.join("plugins/sales-kit/skills/prospect/SKILL.md").exists());
     assert_eq!(plugins::installed(&m).len(), 1);
