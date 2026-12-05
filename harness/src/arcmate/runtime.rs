@@ -743,6 +743,9 @@ pub fn format_mail(from: &str, kind: &str, text: &str, ts: f64, off: i64) -> Str
     match (from, kind) {
         ("user", _) => format!("[sent {when}]\n{text}"),
         (_, "task") => format!("[sent {when}] Task from {from}:\n{text}"),
+        // item 63: the parent checks a helper's evidence before it reports the work as done
+        (f, "report") if f.starts_with("/root/") => format!("[report {when} from {f}]\n{text}\n[check its evidence (files, numbers, \
+            commands) before you report this as done]"),
         ("system", _) => format!("[event {when}] {text}"),
         (f, _) if f.starts_with("automation:") => format!("[automation {} fired {when}]\n{text}", &f[11..]),
         (f, _) if f.starts_with("event:") => format!("[event {} {when}]\n{text}", &f[6..]),
@@ -774,6 +777,6 @@ mod tests {
         let t = super::super::cron::parse_local("2026-12-05 15:00", 330).unwrap();
         assert!(format_mail("user", "user", "hi", t, 330).starts_with("[sent 2026-12-05 15:00"));
         assert!(format_mail("automation:a1", "automation", "x", t, 330).starts_with("[automation a1 fired"));
-        assert!(format_mail("/root/a", "report", "done", t, 330).contains("from /root/a (report)"));
+        assert!(format_mail("/root/a", "report", "done", t, 330).contains("from /root/a]\ndone\n[check its evidence"));
     }
 }

@@ -28,7 +28,7 @@ pub struct Flags {
     pub rest: Vec<String>,
 }
 
-fn parse(args: &[String]) -> Flags {
+pub fn parse(args: &[String]) -> Flags {
     let mut f = Flags { config: PathBuf::new(), model: None, session: None, answer: None, only: vec![], wait_s: 900.0, rest: vec![] };
     let mut i = 0;
     while i < args.len() {
