@@ -138,6 +138,11 @@ pub trait Extension: Send + Sync {
     fn turn_context(&self, _r: &Runtime, _session: &str, _user_text: &str) -> Option<String> {
         None
     }
+    /// Review of the main agent's final user-facing reply. Some(note) = the runtime shows the note to the model as a
+    /// system reminder and lets it revise the reply once (one retry at most per turn).
+    fn review_reply(&self, _r: &Runtime, _agent: &Agent, _reply: &str) -> Option<String> {
+        None
+    }
     /// Reminders queued at the start of each agent turn.
     fn nudges(&self, _r: &Runtime, _agent: &Agent) -> Vec<String> {
         vec![]
@@ -219,6 +224,10 @@ pub fn screen_input(text: &str) -> Vec<String> {
 
 pub fn turn_context(r: &Runtime, session: &str, user_text: &str) -> Vec<String> {
     all().iter().filter_map(|e| e.turn_context(r, session, user_text)).collect()
+}
+
+pub fn review_reply(r: &Runtime, agent: &Agent, reply: &str) -> Vec<String> {
+    all().iter().filter_map(|e| e.review_reply(r, agent, reply)).collect()
 }
 
 pub fn nudges(r: &Runtime, agent: &Agent) -> Vec<String> {

@@ -596,6 +596,33 @@ impl Runtime {
                 _ = a.cancel.notified() => None,
             }
         };
+        // one revision pass when an extension flags the main agent's final reply (invented URLs, style rules)
+        let res = match res {
+            Some(Ok(r1)) if a.is_root() && !background && !r1.final_text.trim().is_empty() => {
+                let notes = super::ext::review_reply(self, a, &r1.final_text);
+                if notes.is_empty() {
+                    Some(Ok(r1))
+                } else {
+                    self.store.diag(&a.session, "reply_review", &notes.join(" | "));
+                    let note = format!("<system-reminder>Before the user sees your reply, fix this and send the corrected \
+                                        reply in full (do not mention this check): {}</system-reminder>", notes.join(" "));
+                    let fut = orch.run_session(&note);
+                    let r2 = tokio::select! { r = fut => Some(r), _ = a.cancel.notified() => None };
+                    match r2 {
+                        Some(Ok(mut r2)) if !r2.final_text.trim().is_empty() => {
+                            r2.tool_calls += r1.tool_calls;
+                            r2.steps += r1.steps;
+                            r2.prompt_tokens += r1.prompt_tokens;
+                            r2.completion_tokens += r1.completion_tokens;
+                            r2.cached_tokens += r1.cached_tokens;
+                            Some(Ok(r2))
+                        }
+                        _ => Some(Ok(r1)),
+                    }
+                }
+            }
+            other => other,
+        };
         let (final_text, ok) = match res {
             None => {
                 orch.on_cancelled().await;
