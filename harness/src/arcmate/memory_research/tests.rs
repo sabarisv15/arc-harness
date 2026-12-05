@@ -53,10 +53,11 @@ fn item30_consolidation_with_model() {
     let st = Store::open(&tmp("st30m")).unwrap();
     st.ensure_session("s1", "", "m");
     st.add_message("s1", "user", "text", "I prefer tables over bullet lists.", &[]);
-    let m = script(&[], r#"{"summary":"Prefers tables.","preferences":[{"text":"Prefers tables over bullets","sources":[1],"confidence":0.9}]}"#);
+    let m = script(&[], r#"{"summary":"Prefers tables.","preferences":[{"text":"Prefers tables over bullets","sources":[1],"confidence":0.9}],"facts":[{"text":"User requested classification via structured_extract","sources":[]}]}"#);
     let o = rt().block_on(memory::consolidate(&i, &st, Some(m), true, true)).unwrap();
     assert!(o.used_model && !o.written);
     assert!(memory::render(&o.profile).contains("tables"));
+    assert!(!memory::render(&o.profile).contains("structured_extract"), "tool chatter is filtered");
 }
 
 #[test]

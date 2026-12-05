@@ -132,9 +132,15 @@ fn suggestion(kind: &str) -> &'static str {
 /// Clustered report over our issues + core diagnostics.
 pub fn report(i: &Intel, core: &[Value], since: f64) -> Value {
     let mut rows: Vec<Value> = read_jsonl(&i.path("diagnostics.jsonl"));
+    // record() mirrors into the core table: count those once
+    let mine: std::collections::HashSet<(String, String)> = rows.iter()
+        .map(|r| (r["kind"].as_str().unwrap_or("").to_string(), clip(r["detail"].as_str().unwrap_or(""), 2000))).collect();
     for d in core {
         let kind = d["kind"].as_str().unwrap_or("");
         let detail = d["detail"].as_str().unwrap_or("");
+        if mine.contains(&(kind.to_string(), detail.to_string())) {
+            continue;
+        }
         rows.push(json!({"ts": d["ts"], "session": d["session"], "kind": kind, "severity": "medium", "detail": detail, "sig": signature(kind, detail), "core": true}));
     }
     let mut m: std::collections::BTreeMap<String, Value> = Default::default();

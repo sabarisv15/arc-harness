@@ -238,6 +238,13 @@ pub async fn consolidate(i: &Intel, st: &Store, model: Option<ModelRef>, dry_run
             }
         }
     }
+    // one-off tool usage is not knowledge about the user, even if a model keeps it
+    let tool_talk = regex::Regex::new(r"(?i)\b[a-z]+_[a-z_]+\b.*\b(request|asked|tested|testing|ran|used|via|call)|\b(request|asked|tested|testing|ran|used|via|call)\w*\b.*\b[a-z]+_[a-z_]+\b").unwrap();
+    for sec in SECTIONS {
+        if let Some(a) = fresh[sec].as_array_mut() {
+            a.retain(|it| !tool_talk.is_match(it["text"].as_str().or(it.as_str()).unwrap_or("")));
+        }
+    }
     // the model rewrites the whole profile (it saw the current one), so stale items go; rules only add
     let profile = if used_model { merge(&json!({}), &carry_sources(&old, &fresh)) } else { merge(&old, &fresh) };
     if dry_run {
