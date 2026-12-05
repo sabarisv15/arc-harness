@@ -244,6 +244,40 @@ pub async fn run_suite(r: Arc<Runtime>, only: &[String], net: bool) -> (Vec<Valu
     (rows, base.with_extension("json"))
 }
 
+/// `arcmate parity [--only a,b] [--no-net] [--out file.json] [--min-pass N]` and
+/// `arcmate parity --compare a.json b.json`: for the CLI (cli.rs boots the runtime and passes the remaining args).
+/// Prints the Markdown report; exit 1 when fewer than --min-pass tasks pass (default: all). Compare only reports (2 = bad input).
+pub async fn cli_main(r: Option<Arc<Runtime>>, args: &[String]) -> i32 {
+    let val = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    if let Some(i) = args.iter().position(|a| a == "--compare") {
+        let (Some(a), Some(b)) = (args.get(i + 1), args.get(i + 2)) else {
+            eprintln!("usage: arcmate parity --compare A.json B.json");
+            return 2;
+        };
+        let name = |p: &str| Path::new(p).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+        let (ra, rb) = (read_rows(Path::new(a)), read_rows(Path::new(b)));
+        if ra.is_empty() || rb.is_empty() {
+            eprintln!("parity: no rows in {}", if ra.is_empty() { a } else { b });
+            return 2;
+        }
+        println!("{}", compare(&name(a), &ra, &name(b), &rb).0);
+        return 0;
+    }
+    let Some(r) = r else {
+        eprintln!("parity: runtime not available");
+        return 2;
+    };
+    let only: Vec<String> = val("--only").map(|s| s.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
+    let (rows, path) = run_suite(r.clone(), &only, !args.iter().any(|a| a == "--no-net")).await;
+    println!("{}\nresults: {}", report_md(&r.endpoint(None).map(|e| e.id).unwrap_or_default(), &rows), path.display());
+    if let Some(out) = val("--out") {
+        let _ = std::fs::copy(&path, out);
+    }
+    let passed = rows.iter().filter(|x| x["pass"] == true).count();
+    let need = val("--min-pass").and_then(|x| x.parse().ok()).unwrap_or(rows.len());
+    if passed >= need { 0 } else { 1 }
+}
+
 pub fn read_rows(p: &Path) -> Vec<Value> {
     std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
@@ -254,6 +288,21 @@ mod tests {
 
     fn task(checks: Vec<Check>) -> Task {
         Task { id: "t".into(), title: "t".into(), prompt: "p".into(), setup: vec![], setup_cmds: vec![], checks, wait_s: 1.0, net: false }
+    }
+
+    #[tokio::test]
+    async fn cli_compare_and_usage() {
+        let d = std::env::temp_dir().join(format!("parcli{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (a, b) = (d.join("a.json"), d.join("b.json"));
+        std::fs::write(&a, r#"[{"task":"x","pass":true}]"#).unwrap();
+        std::fs::write(&b, r#"[{"task":"x","pass":false}]"#).unwrap();
+        let args = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(cli_main(None, &args(&["--compare", a.to_str().unwrap(), b.to_str().unwrap()])).await, 0);
+        assert_eq!(cli_main(None, &args(&["--compare", a.to_str().unwrap()])).await, 2);
+        assert_eq!(cli_main(None, &args(&["--compare", a.to_str().unwrap(), "/nonexistent.json"])).await, 2);
+        assert_eq!(cli_main(None, &args(&[])).await, 2);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
