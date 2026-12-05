@@ -230,6 +230,11 @@ impl Extension for Area {
         share_check(path)
     }
     fn start(&self, r: Arc<Runtime>) {
+        // S4 long-run hygiene (metrics, disk quotas, orphan reaping); `extensions.hygiene: {enabled: false}` turns it off
+        let hc = r.cfg.ext_config("hygiene");
+        if hc.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+            super::hygiene::spawn(r.cfg.home(), super::hygiene::HygieneCfg::from_json(&hc));
+        }
         // start the host so deployed apps come back after a restart
         let ec = r.cfg.ext_config(AREA);
         if ec.get("autostart_host").and_then(Value::as_bool).unwrap_or(true) {

@@ -11,6 +11,7 @@
 //!    swaps the route, then stops the old process (no downtime). Rollback restarts an older version the same way.
 //!  - adapter: `$ARCMATE_DEPLOY_CMD` (an external publisher, e.g. a script around a host's CLI) is run as
 //!    `<cmd> <name> <version_dir> <kind>`; the last http(s) URL it prints becomes the public URL of that version.
+//!
 //! Secret values are never returned in tool output or logs (only key names).
 
 use super::host::{self, HostState};
@@ -108,8 +109,10 @@ pub fn set_secret(root: &Path, name: &str, key: &str, value: Option<&str>) -> Re
 }
 
 /// Running backends: (root, name) -> child. kill_on_drop stops them when replaced.
-fn procs() -> &'static Mutex<HashMap<(PathBuf, String), (u32, tokio::process::Child)>> {
-    static P: OnceLock<Mutex<HashMap<(PathBuf, String), (u32, tokio::process::Child)>>> = OnceLock::new();
+type Procs = Mutex<HashMap<(PathBuf, String), (u32, tokio::process::Child)>>;
+
+fn procs() -> &'static Procs {
+    static P: OnceLock<Procs> = OnceLock::new();
     P.get_or_init(Default::default)
 }
 
@@ -138,7 +141,7 @@ pub async fn start_app(st: &HostState, name: &str, v: u32) -> Result<u16, String
     std::fs::create_dir_all(log.parent().unwrap()).map_err(|e| e.to_string())?;
     let lf = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     let mut c = tokio::process::Command::new("sh");
-    c.arg("-c").arg(&cmd).current_dir(&dir).env("PORT", port.to_string()).env("HOST", "127.0.0.1")
+    c.arg("-c").arg(&cmd).current_dir(&dir).env(crate::arcmate::hygiene::KEEP_ENV, "1").env("PORT", port.to_string()).env("HOST", "127.0.0.1")
         .env("BASE_PATH", format!("/apps/{name}")).env("ARCMATE_APP_VERSION", v.to_string())
         .stdin(std::process::Stdio::null()).stdout(lf.try_clone().map_err(|e| e.to_string())?).stderr(lf).kill_on_drop(true);
     for (k, val) in secrets(root, name) {
@@ -223,7 +226,9 @@ pub fn urls(st: &HostState, name: &str, kind: &str, v: u32) -> (String, String) 
 
 fn external_publish(name: &str, dir: &Path, kind: &str) -> Option<Result<String, String>> {
     let cmd = std::env::var("ARCMATE_DEPLOY_CMD").ok().filter(|c| !c.trim().is_empty())?;
-    let o = std::process::Command::new("sh").arg("-c").arg(format!("{cmd} \"$0\" \"$1\" \"$2\"")).arg(name).arg(dir).arg(kind).output();
+    let mut o = std::process::Command::new("sh");
+    o.arg("-c").arg(format!("{cmd} \"$0\" \"$1\" \"$2\"")).arg(name).arg(dir).arg(kind);
+    let o = super::providers::run_timeout(o, Duration::from_secs(publish_timeout()));
     Some(match o {
         Ok(o) if o.status.success() => {
             let t = String::from_utf8_lossy(&o.stdout);
@@ -231,8 +236,13 @@ fn external_publish(name: &str, dir: &Path, kind: &str) -> Option<Result<String,
                 .ok_or_else(|| "external publisher printed no URL".to_string())
         }
         Ok(o) => Err(format!("external publisher failed: {}", String::from_utf8_lossy(&o.stderr).chars().take(400).collect::<String>())),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e),
     })
+}
+
+/// `ARCMATE_DEPLOY_TIMEOUT_S` (default 600 s) bounds the external publisher.
+fn publish_timeout() -> u64 {
+    std::env::var("ARCMATE_DEPLOY_TIMEOUT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(600)
 }
 
 /// Deploy `src` as a new version of `name`.

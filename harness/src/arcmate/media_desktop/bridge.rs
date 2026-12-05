@@ -81,7 +81,7 @@ pub async fn run(cx: Cx, a: Args) -> Result<String, String> {
     if action == "screenshot" {
         let b64 = v["png_b64"].as_str().unwrap_or("");
         let png = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
-        let p = cx.workdir.join(".screens").join(format!("browser-{}.png", super::now_s()));
+        let p = cx.workdir.join(".screens").join(format!("browser-{}.{}", super::now_s(), if v["format"] == "jpeg" { "jpg" } else { "png" }));
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&p, png).map_err(|e| e.to_string())?;
         return Ok(if cx.vision { format!("screenshot {}\n{}", p.display(), img_marker(&p)) }

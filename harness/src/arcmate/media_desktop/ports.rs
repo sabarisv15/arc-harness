@@ -53,7 +53,7 @@ async fn tunnel(cmd: &str, port: u16) -> Result<String, String> {
     use tokio::io::AsyncBufReadExt;
     let cmd = cmd.replace("{port}", &port.to_string());
     let mut c = tokio::process::Command::new("sh");
-    c.arg("-c").arg(&cmd).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(false);
+    c.arg("-c").arg(&cmd).env(crate::arcmate::hygiene::KEEP_ENV, "1").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(false);
     let mut child = c.spawn().map_err(|e| e.to_string())?;
     let (so, se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let mut lines = tokio::io::BufReader::new(so).lines();
@@ -94,7 +94,7 @@ async fn serve(cx: &Cx, st: &HostState, a: &Args) -> Result<Value, String> {
     let log = logs.join(format!("{port}.log"));
     let lf = std::fs::File::create(&log).map_err(|e| e.to_string())?;
     let mut c = tokio::process::Command::new("sh");
-    c.arg("-c").arg(&cmd).current_dir(&dir).env("PORT", port.to_string()).env("HOST", "127.0.0.1").env("BASE_PATH", format!("/p/{port}"))
+    c.arg("-c").arg(&cmd).current_dir(&dir).env(crate::arcmate::hygiene::KEEP_ENV, "1").env("PORT", port.to_string()).env("HOST", "127.0.0.1").env("BASE_PATH", format!("/p/{port}"))
         .stdin(std::process::Stdio::null()).stdout(lf.try_clone().map_err(|e| e.to_string())?).stderr(lf).kill_on_drop(true);
     #[cfg(unix)]
     c.process_group(0);
