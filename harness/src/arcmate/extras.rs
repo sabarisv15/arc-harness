@@ -169,7 +169,11 @@ pub async fn media(r: &Arc<Runtime>, ag: &Agent, a: &Args) -> Result<String, Str
 pub async fn chat(r: &Arc<Runtime>, model: Option<&str>, system: &str, user: &str, max_tokens: i64) -> Result<String, String> {
     let st = r.settings_for(model);
     let mut body = json!({"model": st.llm.model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                          "max_tokens": max_tokens, "temperature": 0.2});
+                          "max_tokens": max_tokens});
+    // Sampling temperature only when the endpoint config sets one (some endpoints reject the field).
+    if let Some(t) = r.endpoint(model).and_then(|e| e.temperature) {
+        body["temperature"] = json!(t);
+    }
     if st.llm.template == "dashscope" || st.llm.template == "qwen" {
         body["enable_thinking"] = json!(false);
     }
