@@ -578,6 +578,7 @@ impl Orchestrator {
             if !shared_sandbox && sb.backend == "bwrap" && !session_id.is_empty() && session_id.len() <= 80
                 && session_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
                 sb.private_tmp = scratch_home(&session_id).join("tmp");
+                sb.spill_session = Some(session_id.clone()); // bash reads its saved outputs (sandbox.rs spill_session)
             }
             // ENG2-12-15, CC2-20-114: bypassPermissions needs an isolated shell; a warning once per chat otherwise
             if let Some(w) = approvals.note_isolation(&session_id, crate::approvals::bypass_safe(&sb.backend, sb.isolated, &sb.isolation)) {

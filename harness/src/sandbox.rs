@@ -975,6 +975,12 @@ pub struct Sandbox {
     /// /tmp/w/ref.c` in one call, then `cd /tmp/w` failed with "No such file or directory" in the next because each
     /// call got a fresh tmpfs. Subagents and folder switches carry it over (`share_tmp_from`).
     pub private_tmp: PathBuf,
+    /// The chat whose saved outputs (/spill/<chat>/, data_dir/spill) bash sees read-only in the bwrap backend. Bug
+    /// from benchmark logs (AssistantBench dev f880, build C, 2026-12-05): a capped bash output said "Full output
+    /// saved to /spill/<chat>/001-bash.txt", then `wc`/`grep` on that path in bash failed with "No such file or
+    /// directory" because only read/grep mapped /spill. Claude Code saves a large tool output to a file the Bash tool
+    /// can read too. Same per-chat limit as the file tools (tools/mod.rs own_spill).
+    pub spill_session: Option<String>,
 }
 
 /// argv, cwd, env (None = inherit), and a cleanup folder.
@@ -1030,6 +1036,7 @@ impl Sandbox {
             initial_git_common,
             isolated_home,
             private_tmp,
+            spill_session: None,
             backend,
             settings,
         }
@@ -1551,6 +1558,12 @@ impl Sandbox {
             .map(|s| s.to_string()).collect();
         // the chat's own /tmp, kept between commands (see `private_tmp`)
         a.extend(["--bind".into(), self.ensure_private_tmp().to_string_lossy().into_owned(), "/tmp".into()]);
+        if let Some(sid) = &self.spill_session {
+            let host = Path::new(&self.settings.paths.data_dir).join("spill").join(sid);
+            if std::fs::create_dir_all(&host).is_ok() {
+                a.extend(["--ro-bind".into(), host.to_string_lossy().into_owned(), format!("/spill/{sid}")]);
+            }
+        }
         a.push("--bind".into());
         a.push(self.workdir.clone());
         a.push("/work".into());

@@ -614,3 +614,20 @@ fn isolated_home_never_points_into_workdir_on_unsafe_or_bwrap() {
 
 
 
+
+/// sandbox.rs spill_session: bash in bwrap sees this chat's saved outputs read-only at /spill/<chat>, no other chat's
+/// (bug from benchmark logs: AssistantBench dev f880, `grep` on a "Full output saved to /spill/..." file failed).
+#[test]
+fn bwrap_mounts_only_this_chats_spill_read_only() {
+    let d = tmpdir("spillbind");
+    let s = settings(&d.join("data"));
+    let mut sb = Sandbox::new(s.clone(), &d.join("wd").to_string_lossy(), Some("bwrap"), None);
+    let a = sb.bwrap_argv("true", &[]);
+    assert!(!a.iter().any(|x| x.starts_with("/spill")), "no chat, no spill mount: {a:?}");
+    sb.spill_session = Some("chat7".into());
+    let a = sb.bwrap_argv("true", &[]);
+    let i = a.iter().position(|x| x == "/spill/chat7").expect("spill mounted");
+    assert_eq!(a[i - 2], "--ro-bind");
+    assert!(Path::new(&a[i - 1]).ends_with("spill/chat7") && Path::new(&a[i - 1]).is_dir());
+    assert!(!a.iter().any(|x| x == "/spill" || x.starts_with("/spill/other")));
+}
