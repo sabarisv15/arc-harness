@@ -17,7 +17,7 @@ pub fn client() -> LlmClient {
     s.llm.base_url = std::env::var("ARCMATE_E2E_BASE").unwrap_or_else(|_| "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1".into());
     s.llm.model = std::env::var("ARCMATE_E2E_MODEL").unwrap_or_else(|_| "qwen3.8-flash".into());
     s.llm.template = "dashscope".into();
-    s.llm.api_key = "PLACEHOLDER".into(); // the egress proxy injects the real key
+    s.llm.api_key = std::env::var("ARCMATE_E2E_KEY").unwrap_or_else(|_| "PLACEHOLDER".into()); // default: the egress proxy injects the real key
     s.llm.timeout_s = 120;
     LlmClient::new(Arc::new(s))
 }
@@ -92,9 +92,9 @@ async fn model_drives_interactive_job() {
     let r2 = client().chat(&msgs, &o).await.unwrap();
     let c2 = r2.tool_calls.first().unwrap_or_else(|| panic!("no follow-up call: {}", r2.content));
     assert_eq!(c2.name, "job_io");
-    assert_eq!(c2.arguments["id"], "job1234abcd");
-    let chars = c2.arguments["chars"].as_str().unwrap_or("").to_lowercase();
-    assert!(chars.starts_with('y') && chars.contains("\\n") || chars.contains('\n'), "{chars:?}");
+    assert_eq!(c2.arguments.get("id").and_then(|v| v.as_str()), Some("job1234abcd"));
+    let chars = super::jobs::with_enter(c2.arguments.get("chars").and_then(|v| v.as_str()).unwrap_or(""), c2.arguments.get("enter").and_then(|v| v.as_bool()).unwrap_or(true)).to_lowercase();
+    assert!(chars.starts_with('y') && (chars.ends_with("\\n") || chars.ends_with('\n')), "{chars:?}");
 }
 
 /// items 40/53/54: the turn context makes the model answer with the user's local day and in the user's language
@@ -142,9 +142,22 @@ async fn model_cites_from_results() {
     let results = "[1] Rust 1.91.0 released | https://blog.rust-lang.org/2025/10/30/Rust-1.91.0/ | The Rust team is happy to announce 1.91.0\n\
                    [2] Releases | https://github.com/rust-lang/rust/releases | Rust 1.91.0 stable";
     let sys = system("Cite sources inline as [Source name](url), right after the sentence. Only use URLs from the results.");
-    let r = ask(&sys, &format!("Search results:\n{results}\n\nWhat is the latest Rust release? One sentence."), vec![]).await;
+    let user = format!("Search results:\n{results}\n\nWhat is the latest Rust release? One sentence.");
+    let r = ask(&sys, &user, vec![]).await;
     let known = super::citations::urls_in(results);
-    let issues = super::citations::lint(&r.content, &known);
+    let mut content = r.content.clone();
+    let mut issues = super::citations::lint(&content, &known);
+    if !issues.is_empty() {
+        // the product loop: check_citations output goes back to the model, which repairs its draft once
+        let msgs = vec![json!({"role": "system", "content": sys}), json!({"role": "user", "content": user}),
+                        json!({"role": "assistant", "content": content}),
+                        json!({"role": "user", "content": format!("check_citations found problems; rewrite the answer fixing them:\n{}", super::citations::render(&issues))})];
+        let o = RequestOpts { enable_thinking: Some(false), max_tokens: Some(400), ..Default::default() };
+        content = client().chat(&msgs, &o).await.unwrap().content;
+        eprintln!("repaired after lint: {content}");
+        issues = super::citations::lint(&content, &known);
+    }
+    let r = crate::llm::LlmResult { content, ..r };
     assert!(issues.iter().all(|i| i.kind != "unknown_url" && i.kind != "no_citations"), "{issues:?}: {}", r.content);
     assert!(r.content.contains("]("), "{}", r.content);
     let v = super::policy::lint_reply(&r.content, &["web_search", "search_web"], false);

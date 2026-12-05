@@ -5,12 +5,23 @@ description: Wide and deep research recipes: many entities into a cited table, o
 
 # Deep and wide research
 
-## Wide (rows)
-1. Make the entity list first (search, then confirm each exists).
-2. Fix the columns before collecting. Spawn sub-agents for batches of 5-10 entities when there are more than 15.
-3. Each cell carries its own source link; unknown stays `n/a`, never guessed.
-4. Merge, deduplicate, and write `research/<topic>.md` (table) and share it.
+## Wide: many entities, one row each
+1. Build the entity list first. If the user gave it, use it; otherwise `search_web` for candidate lists and confirm each entity exists (official site or a reliable listing). State the inclusion rule you used.
+2. Fix the columns (fields) before collecting. Each field is a short noun phrase with a unit ("2025 revenue (USD)", "HQ city").
+3. Run `research_wide` {entities, fields, hint, name, fetch_pages}. It searches per entity, fills every cell with a cited value, and saves `<name>.md` and `<name>.csv` in the workspace.
+4. Over ~25 entities: split into batches and give each batch to a helper (`spawn_agent`, one batch each, same field list), then merge.
+5. Review: open the CSV, look for `n/a` cells and implausible values; re-search those cells with `search_web` + `fetch_url`. Unknown stays `n/a`, never guessed.
+6. Deliver: `validate_files` on the outputs, then `share_file` (or `send_files` for md + csv together) and summarize patterns in 3-5 sentences with inline citations.
 
-## Deep (report)
-1. Outline 4-6 questions. 2. Search each with reformulations. 3. Fetch primary sources.
-4. Write findings with inline citations; note disagreements between sources.
+## Deep: one question, a cited report
+1. Break the question into 4-6 sub-questions; write them as plan steps (`update_plan`).
+2. `research_deep` {question, max_queries, fetch_pages} drafts a cited answer; use it as the backbone.
+3. For each weakly covered sub-question, run `search_web` with 2 reformulations and fetch primary sources (filings, papers, official docs) with `fetch_url` + prompt.
+4. Write the report: summary first (3-5 sentences), sections by sub-question, inline citations after every sourced sentence, a short "where sources disagree" note, open questions.
+5. Lint the draft with `check_citations`; every URL must come from a tool result.
+6. Long reports go in a file (`report.md`; PDF/DOCX only if asked: load `office`); the chat reply is a brief summary.
+
+## Quality bar
+- Prefer primary sources over aggregators; note dates of figures.
+- Separate facts from estimates; label projections.
+- Never pad: if something could not be found, say so.

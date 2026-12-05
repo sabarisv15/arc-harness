@@ -256,11 +256,12 @@ fn t_jobs() -> Vec<ExtTool> {
                 let j = jobs::start(&owner(&c.agent), &cmd, &c.workdir, &env)?;
                 Ok(jobs::io(&j, "", num(&c, "yield_ms", 3000.0) as u64).await)
             }),
-        ExtTool::new("job_io", "jobs background interactive stdin process", "Send input to a job and read new output. chars: text to type (\\n = Enter, \\x03 = Ctrl-C, \\x04 = Ctrl-D); empty = just read. Waits up to yield_ms.",
-            json!({"type":"object","properties":{"id":{"type":"string"},"chars":{"type":"string"},"yield_ms":{"type":"integer"}},"required":["id"]}),
+        ExtTool::new("job_io", "jobs background interactive stdin process", "Send input to a job and read new output. chars: text to type (\\x03 = Ctrl-C, \\x04 = Ctrl-D); Enter is added unless enter=false or chars ends with \\n. Empty chars = just read. Waits up to yield_ms.",
+            json!({"type":"object","properties":{"id":{"type":"string"},"chars":{"type":"string"},"enter":{"type":"boolean"},"yield_ms":{"type":"integer"}},"required":["id"]}),
             |c: ExtCall| async move {
                 let j = jobs::get_owned(&owner(&c.agent), &s(&c, "id")).ok_or("[error] no such job (see job_list)")?;
-                Ok(jobs::io(&j, &s(&c, "chars"), num(&c, "yield_ms", 3000.0) as u64).await)
+                let chars = jobs::with_enter(&s(&c, "chars"), flag(&c, "enter", true));
+                Ok(jobs::io(&j, &chars, num(&c, "yield_ms", 3000.0) as u64).await)
             }),
         ExtTool::new("job_list", "jobs background process", "List your background jobs.", json!({"type":"object","properties":{}}),
             |c: ExtCall| async move {

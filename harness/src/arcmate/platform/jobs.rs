@@ -111,6 +111,17 @@ pub fn get(id: &str) -> Option<Arc<Job>> {
     lock(table()).get(id).cloned()
 }
 
+/// Typed input as a person would send it: a line gets Enter unless it already ends with one, is a control key, or
+/// `enter` is false.
+pub fn with_enter(chars: &str, enter: bool) -> String {
+    let ctl = chars.contains("\\x03") || chars.contains("\\x04") || chars.contains('\x03') || chars.contains('\x04');
+    if chars.is_empty() || !enter || ctl || chars.ends_with('\n') || chars.ends_with("\\n") {
+        chars.to_string()
+    } else {
+        format!("{chars}\n")
+    }
+}
+
 pub fn running_count() -> usize {
     lock(table()).values().filter(|j| lock(&j.exit).is_none()).count()
 }
@@ -126,6 +137,22 @@ pub async fn io(job: &Job, chars: &str, yield_ms: u64) -> String {
         if data.contains('\x03') && !job.pty {
             interrupt(job);
         }
+        if data.contains('\x03') && job.pty {
+            // the byte reaches the tty's foreground job; if the program has not set up the terminal yet, signal it directly
+            let mut g = job.stdin.lock().await;
+            if let Some(si) = g.as_mut() {
+                let _ = si.write_all(b"\x03").await;
+                let _ = si.flush().await;
+            }
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if lock(&job.exit).is_none() {
+                if let Some(p) = job.pid {
+                    let _ = tokio::process::Command::new("pkill").args(["-INT", "-P", &p.to_string()]).status().await;
+                }
+            }
+        }
+        let data = if job.pty { data.replace('\x03', "") } else { data };
         let mut g = job.stdin.lock().await;
         if data.contains('\x04') && !job.pty {
             *g = None; // close stdin = EOF
@@ -203,6 +230,15 @@ mod tests {
         assert!(third.contains("bye mate"), "{third}");
         let fin = io(&j, "", 2000).await;
         assert!(fin.starts_with("[exited 0]"), "{fin}");
+    }
+
+    #[test]
+    fn enter_added_like_a_person() {
+        assert_eq!(with_enter("y", true), "y\n");
+        assert_eq!(with_enter("y\\n", true), "y\\n");
+        assert_eq!(with_enter("y", false), "y");
+        assert_eq!(with_enter("\\x03", true), "\\x03");
+        assert_eq!(with_enter("", true), "");
     }
 
     #[tokio::test]

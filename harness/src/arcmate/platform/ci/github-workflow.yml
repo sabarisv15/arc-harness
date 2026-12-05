@@ -1,0 +1,22 @@
+# Sample GitHub Actions workflow for item 90 (copy to .github/workflows/arcmate.yml). Model calls need a gateway key:
+# set the GATEWAY_KEY secret; without the platform egress proxy, the client reads it via ARCMATE_E2E_KEY / api_key_env.
+name: arcmate-ci
+on: {pull_request: {paths: ["harness/**"]}, workflow_dispatch: {}}
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cd harness && cargo test -j 2 --lib arcmate
+  providers:
+    needs: offline
+    runs-on: ubuntu-latest
+    strategy: {fail-fast: false, matrix: {provider: ["qwen:qwen3.8-flash", "deepseek:deepseek-v4.1-flash-1017"]}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: CRED= PROVIDERS="${{ matrix.provider }}" harness/src/arcmate/platform/ci/arcmate_ci.sh
+        env: {ARCMATE_E2E_KEY: "${{ secrets.GATEWAY_KEY }}"}
+      - uses: actions/upload-artifact@v4
+        with: {name: "arcmate-ci-${{ strategy.job-index }}", path: harness/target/arcmate-ci}

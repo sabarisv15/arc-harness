@@ -190,7 +190,11 @@ pub fn detect_language(text: &str) -> (&'static str, &'static str) {
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let hit = |list: &[&str]| words.iter().filter(|w| list.contains(w)).count();
     let tanglish = hit(&["enna", "illa", "panu", "pannu", "panna", "irukku", "iruku", "seri", "da", "machan", "romba", "venum",
-                         "vendam", "epdi", "eppadi", "sollu", "pannunga", "aachu", "nalla", "kudu", "podu", "theriyum", "enaku", "ungaluku", "elathaum", "ku", "vei"]);
+                         "vendam", "epdi", "eppadi", "sollu", "pannunga", "aachu", "nalla", "kudu", "podu", "theriyum", "enaku", "ungaluku", "elathaum", "ku", "vei", "inniki", "innaiku", "naalaiku", "nalaiku", "kizhamai", "kilamai", "machi", "sollunga", "enakku",
+                         "ungalukku", "naan", "neenga", "paaru", "paru", "vaanga", "konjam", "ippo", "appuram", "sari", "illai", "mattum", "ellam",
+                         "sanikizhamai", "sanikilamai", "sanichayam", "nyayiru", "thingal", "sevvai", "velli", "aagum", "venam", "ezhuthi", "irukken", "pochu"]);
+    // Tamil morphology on romanized words: -ukku / -kitta / -nga / -aachu endings
+    let tanglish = tanglish + words.iter().filter(|w| w.len() > 4 && (w.ends_with("ukku") || w.ends_with("kitta") || w.ends_with("unga") || w.ends_with("aachu"))).count();
     let hinglish = hit(&["hai", "kya", "nahi", "nahin", "karo", "kaise", "kyun", "bhai", "acha", "accha", "theek", "mujhe", "kar", "hain", "aap", "batao", "chahiye"]);
     let es = hit(&["el", "la", "los", "las", "que", "por", "para", "como", "está", "qué", "gracias", "hola", "necesito"]);
     let fr = hit(&["le", "les", "des", "est", "pour", "avec", "je", "vous", "merci", "bonjour", "une", "pas"]);
@@ -208,7 +212,7 @@ pub fn detect_language(text: &str) -> (&'static str, &'static str) {
 
 /// The per-turn block, kept to a few short lines.
 pub fn render(t: &TurnInfo) -> String {
-    let mut out = vec![format!("Now: {}", local_time(t.now_s, &t.tz, t.utc_offset_min))];
+    let mut out = vec![format!("Now (user's local time; use it for today, tomorrow, weekdays and deadlines): {}", local_time(t.now_s, &t.tz, t.utc_offset_min))];
     if !t.location.is_empty() {
         out.push(format!("User location: {}", t.location));
     }
@@ -268,6 +272,8 @@ mod tests {
         assert_eq!(detect_language("இந்த அறிக்கையை சுருக்கவும்").0, "Tamil");
         assert_eq!(detect_language("इस रिपोर्ट का सारांश दो").0, "Hindi");
         assert_eq!(detect_language("enna aachu, report ready ah illa da").0, "Tanglish (romanized Tamil)");
+        assert_eq!(detect_language("Inniki Sanichayam (Saturday).").0, "Tanglish (romanized Tamil)");
+        assert_eq!(detect_language("Community meeting at the bunga lodge").0, "English");
         assert_eq!(detect_language("bhai ye kya hai, report kaise banega").0, "Hinglish (romanized Hindi)");
         assert_eq!(detect_language("¿Qué es esto? Necesito el informe para la reunión").0, "Spanish");
         assert_eq!(detect_language("これは何ですか").0, "Japanese");

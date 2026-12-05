@@ -1,0 +1,31 @@
+# ArcMate CI config (item 90): the same suite on two providers behind one gateway. Paths are relative to this file.
+# Endpoints differ only in fields (model, caps); no code path looks at a model name.
+harness_config: ../../../../config.linux.yaml
+home: /tmp/arcmate-ci-home
+default_model: qwen
+effort: standard
+sub_effort: standard
+search: builtin
+builtin_skills: [../../../../arcmate/skills]
+profile: {name: ArcMate, user_name: "", instructions: ""}
+models:
+  - id: qwen
+    protocol: openai
+    base_url: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+    model: qwen3.8-flash
+    wire_template: dashscope
+    credential_handle: custom-cred:8cae7530-29f1-41b4-93c6-d1bd73ed4d95@token-plan.ap-southeast-1.maas.aliyuncs.com
+    caps: {tools: true, vision: true, parallel_tool_calls: true, prompt_cache: false, thinking: true, max_context: 1000000, max_output: 32000}
+  - id: deepseek
+    protocol: openai
+    base_url: https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+    model: deepseek-v4.1-flash-1017
+    wire_template: dashscope
+    credential_handle: custom-cred:8cae7530-29f1-41b4-93c6-d1bd73ed4d95@token-plan.ap-southeast-1.maas.aliyuncs.com
+    caps: {tools: true, vision: false, parallel_tool_calls: true, prompt_cache: false, thinking: true, max_context: 1000000, max_output: 32000}
+team: {max_concurrent: 3, max_agents: 8, max_depth: 2, isolated_workspaces: true, sub_max_steps: 30}
+scheduler: {enabled: true, tick_s: 5, utc_offset_min: 330}
+server: {host: 127.0.0.1, port: 47959, token_env: ARCMATE_TOKEN}
+safety: {headless_answer: deny}
+extensions:
+  platform: {tz: Asia/Kolkata, location: "Chennai, India"}

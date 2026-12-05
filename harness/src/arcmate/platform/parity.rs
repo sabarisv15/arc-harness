@@ -289,6 +289,22 @@ mod tests {
         assert!(report_md("qwen", &a).contains("1/2 passed"));
     }
 
+    /// CI (item 90): compare two providers' result files; fails when either scores below ARCMATE_MIN_PASS.
+    #[test]
+    #[ignore]
+    fn ci_compare() {
+        let (Ok(a), Ok(b)) = (std::env::var("ARCMATE_CMP_A"), std::env::var("ARCMATE_CMP_B")) else { return };
+        let min: f64 = std::env::var("ARCMATE_MIN_PASS").ok().and_then(|x| x.parse().ok()).unwrap_or(0.5);
+        let name = |p: &str| Path::new(p).file_stem().map(|s| s.to_string_lossy().trim_start_matches("parity-").to_string()).unwrap_or_default();
+        let (ra, rb) = (read_rows(Path::new(&a)), read_rows(Path::new(&b)));
+        let (md, _) = compare(&name(&a), &ra, &name(&b), &rb);
+        println!("{md}");
+        for (n, rows) in [(name(&a), &ra), (name(&b), &rb)] {
+            let frac = rows.iter().filter(|r| r["pass"] == true).count() as f64 / rows.len().max(1) as f64;
+            assert!(frac >= min, "{n} passed {frac:.2} < {min}");
+        }
+    }
+
     /// Live: the whole suite through the real runtime on a real model (needs the model credential).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
